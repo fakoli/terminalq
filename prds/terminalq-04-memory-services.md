@@ -128,16 +128,13 @@ Maintain a local redacted audit trail containing actor, authorizer, resource ide
 
 On unauthorized access or deletion regression, disable affected retrieval, disclosure or service capabilities and preserve revocations. Restore a verified compatible snapshot only after reconciliation. Never roll back to a release that cannot enforce current deletion or authorization state.
 
-## Open Questions
-
-- Which initial services and read-only scopes are approved? Recommend a local portfolio, watchlist and market-data connection before additional integrations.
-- What retention defaults apply separately to messages, memories, artifacts, audit metadata, replay records and encrypted backups?
-- What temporary-room lifetime and expiry warning should users receive?
-- Which export format should be canonical? Recommend versioned JSON with an optional human-readable companion.
-- Which external processing destinations, if any, may receive explicitly approved private context?
-- What pilot measurement periods and targets should govern revocation latency, deletion completion, connection recovery and backup restoration?
-
 ## Decisions
 
 - D001: Launch supports a single authenticated local owner; multi-principal isolation is modeled and tested from inception.
 - D002: Initial retrieval uses SQLite FTS5 full-text search; local embeddings are added only if evaluated recall quality warrants another storage surface.
+- D003: Initial service connections: local portfolio, watchlist and market-data connections, all read-only; no trading or order access.
+- D004: Retention defaults: messages/artifacts until room deletion; memories until forgotten or corrected; audit metadata 90d; replay records 30d; encrypted backups 14d rolling.
+- D005: Temporary rooms last 24h (renewable) with expiry and exceptions shown before creation; purge ≤1h after expiry; excluded from backups; minimal non-content tombstone retained.
+- D006: Canonical export format is versioned JSON with an optional human-readable Markdown companion.
+- D007: No external or paid processing destinations in v1; the local Anvil router is the only live adapter and paid calls stay disabled.
+- D008: Privacy targets during a 2-week pilot: revocation effective ≤1s (blocks the next call), deletion purge ≤1h, restore verified ≤10m.

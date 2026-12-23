@@ -134,16 +134,13 @@ Publish evidence tied to the immutable build revision, dependency versions, migr
 
 Enable live capabilities individually after authorized verification. Disable an affected integration immediately on unauthorized disclosure, uncontrolled execution or duplicate effects. For persistence regressions, stop writes, preserve the affected store and restore a verified compatible checkpoint into separate storage. Confirm integrity and authorization before resuming. Do not downgrade a migrated database in place.
 
-## Open Questions
-
-- What acknowledgement, event delivery, startup and recovery latency targets should apply to synthetic and live environments?
-- Which CI platform and browser combinations must run on every change versus scheduled qualification?
-- What visual difference tolerance and reviewer approval policy should govern screenshot baseline updates?
-- Should MSW remain available for isolated development, or should all interactive development use the synthetic backend?
-- Should WCAG 2.2 AA be the formal release standard, and which screen-reader/browser combinations require recorded manual sign-off?
-- Which live capabilities require smoke verification for each release, and what cadence, authorization and spending controls govern subsequent checks?
-
 ## Decisions
 
 - D001: Supported release platforms are desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort.
 - D002: Qualification scope is the local-first browser application on 127.0.0.1; native GPUI parity is deferred and not an initial release gate.
+- D003: Latency gates: acknowledgement ≤500ms, SSE event delivery p95 ≤250ms, startup ≤5s, recovery ≤30s.
+- D004: CI runs contract/unit/integration tests plus Chromium on every change; Firefox and the macOS/Linux matrix plus visual and accessibility checks run nightly.
+- D005: Screenshot baselines allow perceptual diff ≤0.5% of pixels; any baseline change requires explicit reviewer approval.
+- D006: MSW is allowed for isolated component tests and development only; interactive acceptance and end-to-end tests always use the real synthetic backend.
+- D007: WCAG 2.2 AA is the formal release standard; manual sign-off records macOS VoiceOver and Linux Orca against the Chromium-based browser and Firefox per release.
+- D008: Per release, an opt-in live smoke verifies the local Anvil adapter against a local test book; no paid spending is permitted.

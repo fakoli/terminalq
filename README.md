@@ -40,26 +40,15 @@ required before planning.
 
 | PRD ID | Title | Scope | Rev | Open questions |
 |---|---|---|---|---|
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 5 | 4 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 4 | 7 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 5 | 6 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 5 | 6 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 5 | 6 |
+| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 6 | 0 |
+| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 5 | 0 |
+| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 6 | 0 |
+| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 6 | 0 |
+| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 6 | 0 |
 
-**29 open decisions** remain under `## Open Questions` in the five PRDs. The
-highest-leverage ones still open:
-
-1. Which financial panels belong in the initial Night Wire profile (Mandate,
-   Book, Ledger, verdict strip, watchlist)?
-2. Which accessibility platforms and screen-reader/browser combinations need
-   recorded manual verification?
-3. Keep the TerminalQ name / Night Wire as first room profile, or rename?
-4. Joining history defaults, temporary-room lifetime/purge, thread depth,
-   room search and pin ownership.
-5. Strict vs partial completion policies, bot autonomy bounds, standing
-   approvals, and supported tool-isolation OSes.
-6. Initial service bindings and read-only scopes; retention defaults; export
-   format; latency and event-retention targets.
+**All open decisions are resolved** — no `## Open Questions` remain. Every PRD
+records its full decision log under `## Decisions` and is ready for owner
+approval and planning.
 
 ## Locked decisions (folded into PRDs)
 
@@ -103,8 +92,9 @@ anvil-rs prd approve --prd <id>
 anvil-rs plan --prd <id>
 ```
 
-Waiting on owner decisions is intentional: the PRDs record owner choices as
-open questions, and approval is a hard human gate.
+The PRD decision logs cover platform rules, limits, retention, CI, visual
+tolerance, accessibility sign-off, service scopes and live-smoke policy. Owner
+approval is a hard human gate before planning.
 
 ## Review provenance
 

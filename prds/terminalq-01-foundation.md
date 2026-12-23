@@ -125,13 +125,6 @@ Block promotion on any failed acceptance criterion. Halt rollout on ownership le
 
 Before upgrades, create and verify a consistent private SQLite backup. Roll back using the matching application release and verified pre-upgrade store, preserving the upgraded store separately for recovery. Never silently downgrade a newer schema or discard post-upgrade work.
 
-## Open Questions
-
-- Which financial panels belong in the initial Night Wire profile: Mandate, Book, Ledger, verdict strip and watchlist? Recommend retaining the briefing, dissent and evidence hierarchy while making financial context panels profile-specific.
-- Which accessibility platforms and screen-reader/browser combinations require recorded manual verification?
-- Should TerminalQ remain the application name and Night Wire the first room profile, or should the standalone product adopt a new identity?
-- What startup, first-paint, recovery, pilot completion and event-retention targets should govern release approval, and over what measurement period?
-
 ## Decisions
 
 - D001: Stack: Rust Cargo workspace (Axum, Tokio, SQLite WAL, SQLx migrations) backend with a React 19 + TypeScript + Vite browser application; the interface remains OpenAPI 3.1 + SSE.
@@ -139,4 +132,8 @@ Before upgrades, create and verify a consistent private SQLite backup. Roll back
 - D003: `tq start` authenticates the local browser session by exchanging a one-time bootstrap secret for an HttpOnly, SameSite=Strict cookie; no long-lived bearer token is embedded in browser assets.
 - D004: Single local owner at launch; object ownership and multi-principal isolation are modeled and tested from day one.
 - D005: One shared amber-on-carbon editorial shell applies to all rooms; TerminalQ is a rooms workspace with Night Wire as the first finance profile and finance panels profile-specific.
-- D006: Initial qualification covers desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort. Manual screen-reader/browser combinations remain open.
+- D006: Initial qualification covers desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort.
+- D007: The initial Night Wire profile includes Mandate, Book, Ledger, the verdict/dissent strip and watchlist.
+- D008: Manual accessibility verification records macOS VoiceOver and Linux Orca sessions against the Chromium-based browser and Firefox per release.
+- D009: Keep the TerminalQ application name; Night Wire remains the first room profile.
+- D010: Release targets: startup ≤5s cold, first paint ≤2s, crash recovery ≤30s, a 2-week pilot, and event retention ≥24h / 10,000 events.

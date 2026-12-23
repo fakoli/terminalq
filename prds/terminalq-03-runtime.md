@@ -123,16 +123,13 @@ Monitor run outcomes, authorization decisions, evidence validation, worker termi
 
 Disable an affected adapter, tool version or processing destination on a trust-boundary violation. Stop new dispatches, invalidate outstanding execution authority and reconcile in-flight work. Preserve historical definitions, receipts and evidence permissions. Restore a previously verified compatible version only after the failing acceptance checks pass.
 
-## Open Questions
-
-- Which room profiles require strict completion, and which may publish partial answers? Recommend explicit required contributions per execution plan.
-- How much autonomy should bots receive? Recommend human-initiated work with bounded, visible handoffs.
-- Should standing approvals be available at launch? Recommend invocation-specific approval for sensitive access and disclosure until revocation behavior is proven.
-- Which operating systems and isolation mechanisms qualify for supported tool execution?
-- Which external processing destinations and spending controls, if any, should be eligible for opt-in?
-- What latency, resource, reliability and pilot-duration targets should govern release evaluation?
-
 ## Decisions
 
 - D001: First live bot adapter: the self-hosted local Anvil router model over OpenAI-compatible HTTP, reached through the common harness adapter contract with structured output, cancellation and disabled native tool execution. Deterministic synthetic bots come first for qualification.
 - D002: Initial tool coverage is read-only: document retrieval, permissioned portfolio inspection and deterministic calculations.
+- D003: Night Wire and synthesis rooms require strict completion; other room profiles may publish clearly marked partial answers.
+- D004: Bots may initiate bounded collaboration on their own within room policy, subject to the room's hop, reply and time limits.
+- D005: No standing approvals at launch; sensitive access and disclosure require invocation-specific approval.
+- D006: Tool execution uses container-based worker isolation on both macOS and Linux, and fails closed where isolation cannot be enforced.
+- D007: No external or paid processing destinations in v1; the local Anvil router is the only live adapter and paid calls stay disabled.
+- D008: Runtime targets: p95 acknowledgement ≤500ms, first progress event ≤5s, run completion p95 ≤60s (120s cap), and a 2-week pilot.

@@ -94,19 +94,16 @@ Exercise synthetic identities in independent browser sessions against the real s
 
 On isolation failure, suspend affected access; on runaway work, disable routing and cancel outstanding runs. Preserve authorized history and verify recovery before re-enabling.
 
-## Open Questions
-
-- Should joining default to future messages only, with earlier history granted by explicit range?
-- What temporary lifetime, purge schedule and backup or audit exceptions should users see?
-- What execution limits should apply to each policy, including broadcast and handoffs?
-- Is one visible reply level sufficient, or do research discussions need deeper nesting?
-- Should launch include room search, and which message and artifact fields should be searchable?
-- Should pins be personal or owner-curated for everyone?
-- What pilot measurement window and KPI targets should govern expansion?
-
 ## Decisions
 
 - D001: Launch with a single local owner and bots; shared human rooms are not enabled at launch, while multi-principal isolation and shared membership are modeled and tested from inception.
 - D002: Default room reply policy is explicit selected recipients and resolved @mentions only; coordinator-led replies are available only when the owner opts in.
 - D003: Bot contributions render as attributed dispatch cards; human messages render as compact rows.
 - D004: One shared amber-on-carbon editorial shell applies to all rooms; Night Wire-specific panels remain profile-specific.
+- D005: Joining a room defaults to future messages only; earlier history is granted by explicit range.
+- D006: Temporary rooms last 24h (renewable), purge ≤1h after expiry, are excluded from backups, and keep only a minimal non-content tombstone; exceptions are shown before creation.
+- D007: Default execution limits: one active turn per bot, ≤3 bot replies per human message, ≤2 handoff hops, 60s run timeout; the owner may lower limits per room.
+- D008: One visible reply level in v1; deeper nesting is deferred.
+- D009: Launch includes room search over message text, artifact titles/body, bot names and date range.
+- D010: Pins are personal per user; the owner may also curate shared room pins.
+- D011: Expansion gate: 2-week pilot with ≥80% of requested bot turns completing, 0 unauthorized disclosures, ≥90% clean cancel/replay, and p95 message acknowledgement ≤500ms.
