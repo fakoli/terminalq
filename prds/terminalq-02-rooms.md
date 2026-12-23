@@ -41,7 +41,7 @@ Per pilot cohort, measure the share of addressed turns receiving a substantive r
 - R005: Enforce history boundaries on messages, previews, artifacts, unread counts, replay and bot inputs. Joining grants neither personal resource access nor permission to publish private results.
 - R006: Removal closes streams, blocks subsequent reads and cancels work by or for the removed participant. Archiving cancels work and invitations while preserving authorized read-only history. Retain authorship after departure.
 - R007: Messages record stable ID, room, author, filing time, audience and reply links. A reply to a reply stays under the original root and links to its immediate parent. Follow-ups use permitted context without replacing prior messages.
-- R008: Preview audience separately from responders. Unaddressed posts trigger silence or the configured coordinator per room policy. Explicit selections and resolved @mentions override defaults; only explicit Broadcast requests all eligible bots. Filtering never changes execution or audience.
+- R008: Preview audience separately from responders. Unaddressed posts trigger silence or the configured coordinator per room policy. Explicit selections and resolved @mentions override defaults; only explicit Broadcast requests all eligible bots. Filtering never changes execution or audience. Default room policy addresses selected recipients and resolved @mentions only; coordinator-led replies are opt-in.
 - R009: Each human request for work creates a turn recording trigger, input cutoff, policy versions and participant plan. Each bot execution is a run linked to that turn. Parallel runs share the cutoff, not private context.
 - R010: Allow one active turn per bot per room, including approval waits. Queue later requests visibly in filing order. Other bots and rooms progress independently.
 - R011: Only an explicit, policy-permitted handoff can add a bot to a running plan. Show requester, target, task, parent run, originating message and linked result. Bot prose and mentions never trigger work.
@@ -58,7 +58,7 @@ Per pilot cohort, measure the share of addressed turns receiving a substantive r
 
 ## Architecture & Technical Constraints
 
-Define fresh OpenAPI and event contracts in the standalone repository. The old mock, contract and backend notes are design references only. Retain Night Wire’s amber masthead, environment badge and dispatch rail for coordinated work. Keep transport outside rendering and derived facts on the server.
+Define fresh OpenAPI and event contracts in the standalone repository. The old mock, contract and backend notes are design references only. Retain the shared amber-on-carbon editorial shell — amber masthead, environment badge and dispatch rail — for coordinated work across all rooms; finance panels remain profile-specific. Keep transport outside rendering and derived facts on the server.
 
 Commit message, scheduling intent, idempotency record and events atomically before asynchronous execution. Recheck membership and disclosure rights at execution and publication. Durable events carry room ID and sequence, event ID, entity version, type, UTC time and cause. Deduplicate at-least-once delivery by ID. Resume with `Last-Event-ID`; on `stream.reset` fetch an authorized snapshot and resume above its watermark. Presence and typing are ephemeral.
 
@@ -96,12 +96,17 @@ On isolation failure, suspend affected access; on runaway work, disable routing 
 
 ## Open Questions
 
-- Launch with a single human owner and bots or enable shared human rooms immediately? Recommend personal rooms first, with shared membership tested from inception.
 - Should joining default to future messages only, with earlier history granted by explicit range?
 - What temporary lifetime, purge schedule and backup or audit exceptions should users see?
-- Should mention-only be the default, with coordinator-led replies available by preset?
 - What execution limits should apply to each policy, including broadcast and handoffs?
 - Is one visible reply level sufficient, or do research discussions need deeper nesting?
 - Should launch include room search, and which message and artifact fields should be searchable?
 - Should pins be personal or owner-curated for everyone?
 - What pilot measurement window and KPI targets should govern expansion?
+
+## Decisions
+
+- D001: Launch with a single local owner and bots; shared human rooms are not enabled at launch, while multi-principal isolation and shared membership are modeled and tested from inception.
+- D002: Default room reply policy is explicit selected recipients and resolved @mentions only; coordinator-led replies are available only when the owner opts in.
+- D003: Bot contributions render as attributed dispatch cards; human messages render as compact rows.
+- D004: One shared amber-on-carbon editorial shell applies to all rooms; Night Wire-specific panels remain profile-specific.

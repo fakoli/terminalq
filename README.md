@@ -40,25 +40,55 @@ required before planning.
 
 | PRD ID | Title | Scope | Rev | Open questions |
 |---|---|---|---|---|
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New repo/app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 4 | 8 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 3 | 9 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 4 | 8 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 4 | 8 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 4 | 8 |
+| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 5 | 4 |
+| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 4 | 7 |
+| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 5 | 6 |
+| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 5 | 6 |
+| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 5 | 6 |
 
-**41 open decisions** are listed under `## Open Questions` in the five PRDs.
-The highest-leverage ones to settle first:
+**29 open decisions** remain under `## Open Questions` in the five PRDs. The
+highest-leverage ones still open:
 
-1. Is launch **finance-first** (Night Wire workflows) or a **general rooms
-   workspace** with finance as one bot/service collection?
-2. One local owner at launch, or invitation-only **shared human rooms**?
-3. Default room routing: **mention-only** or **coordinator-led**?
-4. First live harness/model and initial tool set (recommend read-only tools,
-   broker-enforced harness)?
-5. Memory backend and retention/deletion defaults; initial service connections
-   (recommend read-only portfolio, market data, watchlist).
-6. Supported platform/browser matrix, performance targets, and accessibility
-   gate (recommend WCAG 2.2 AA + manual screen-reader review).
+1. Which financial panels belong in the initial Night Wire profile (Mandate,
+   Book, Ledger, verdict strip, watchlist)?
+2. Which accessibility platforms and screen-reader/browser combinations need
+   recorded manual verification?
+3. Keep the TerminalQ name / Night Wire as first room profile, or rename?
+4. Joining history defaults, temporary-room lifetime/purge, thread depth,
+   room search and pin ownership.
+5. Strict vs partial completion policies, bot autonomy bounds, standing
+   approvals, and supported tool-isolation OSes.
+6. Initial service bindings and read-only scopes; retention defaults; export
+   format; latency and event-retention targets.
+
+## Locked decisions (folded into PRDs)
+
+Owner decisions recorded under `## Decisions` in the PRDs:
+
+- **Stack:** Rust Cargo workspace (Axum + Tokio, SQLite WAL, SQLx migrations)
+  backend + React 19 / TypeScript / Vite browser application; OpenAPI 3.1 + SSE
+  contract unchanged.
+- **Delivery:** local-first browser application served on `127.0.0.1` first
+  (`tq setup`, `tq start`, `tq diagnose`); hosted deployment out of scope.
+  Native packaging deferred; later native client is GPUI, not Tauri.
+- **Auth:** `tq start` opens the browser session with a one-time bootstrap
+  secret exchanged for an HttpOnly, SameSite=Strict cookie.
+- **Identity:** single local owner at launch; object ownership and
+  multi-principal isolation modeled and tested from day one; shared human rooms
+  not enabled at launch.
+- **Routing:** selected recipients and resolved @mentions by default;
+  coordinator-led replies opt-in by the owner.
+- **Brand & UX:** one shared amber-on-carbon editorial shell for all rooms;
+  finance panels profile-specific; bot contributions as dispatch cards, human
+  messages as compact rows.
+- **Runtime:** deterministic synthetic bots first; first live adapter is the
+  self-hosted local Anvil router model over OpenAI-compatible HTTP; initial
+  tools are read-only (documents, permissioned portfolio inspection,
+  deterministic calculations).
+- **Memory:** SQLite FTS5 full-text first; local embeddings only if evaluated
+  recall quality warrants them.
+- **Platform qualification:** desktop Chromium-based browsers (Chrome/Edge) and
+  Firefox on macOS and Linux; mobile responsive behavior best-effort.
 
 ## Commands
 

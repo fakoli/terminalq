@@ -70,7 +70,7 @@ Record test duration, intermittent failures, command acknowledgement latency, ev
 
 ## Architecture & Technical Constraints
 
-The new repository owns freshly authored contracts, fixtures, implementations and migrations. Night Wire materials provide design provenance, not executable dependencies. Record which inherited obligations are retained, revised or retired.
+The new repository owns freshly authored contracts, fixtures, implementations and migrations. Night Wire materials provide design provenance, not executable dependencies. Record which inherited obligations are retained, revised or retired. Qualification scope is the local-first browser application served on 127.0.0.1; native GPUI parity is deferred and is not an initial release gate.
 
 Maintain the canonical OpenAPI document, machine-readable SSE event definitions, golden examples and traceability matrix together under `contracts/`. Validate event names, identifiers, ordering, payload schemas, heartbeat framing and reset behavior independently of ordinary JSON response validation.
 
@@ -136,11 +136,14 @@ Enable live capabilities individually after authorized verification. Disable an 
 
 ## Open Questions
 
-- Which operating systems, browsers and device classes constitute supported release platforms?
 - What acknowledgement, event delivery, startup and recovery latency targets should apply to synthetic and live environments?
 - Which CI platform and browser combinations must run on every change versus scheduled qualification?
 - What visual difference tolerance and reviewer approval policy should govern screenshot baseline updates?
 - Should MSW remain available for isolated development, or should all interactive development use the synthetic backend?
 - Should WCAG 2.2 AA be the formal release standard, and which screen-reader/browser combinations require recorded manual sign-off?
 - Which live capabilities require smoke verification for each release, and what cadence, authorization and spending controls govern subsequent checks?
-- Which historical database versions and backup formats must remain eligible for tested upgrade and restoration?
+
+## Decisions
+
+- D001: Supported release platforms are desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort.
+- D002: Qualification scope is the local-first browser application on 127.0.0.1; native GPUI parity is deferred and not an initial release gate.

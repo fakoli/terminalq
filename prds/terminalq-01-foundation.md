@@ -55,7 +55,7 @@ Synthetic determinism, absence of external runtime traffic in synthetic mode, ow
 ## Requirements
 
 - R001: A fresh checkout builds and runs from the new repository without predecessor source, installed plugin packages, Claude Code, an MCP client or an external application harness.
-- R002: Documented `tq setup`, `tq start` and `tq diagnose` commands respectively prepare the local environment, launch the browser-accessible application and report readiness with actionable remediation. Repeating setup preserves existing application data.
+- R002: Documented `tq setup`, `tq start` and `tq diagnose` commands respectively prepare the local environment, launch the browser-accessible application and report readiness with actionable remediation. `tq start` opens the local browser session using a one-time bootstrap secret exchanged for an HttpOnly, SameSite=Strict cookie. Repeating setup preserves existing application data.
 - R003: Startup defaults to synthetic operation. Explicit mode selection supports synthetic and live environments, with separate stores, caches and configuration. Health, diagnostics and visible application chrome agree on the selected mode.
 - R004: Synthetic operation requires no credentials, makes no external network requests and reproduces identical durable snapshots and ordered events for identical scripted inputs from the same initial state.
 - R005: A newly authored OpenAPI 3.1 specification defines versioned REST operations, authentication, health, current identity, room discovery, room snapshots, scripted demonstration submission, user preferences, problem responses and SSE delivery.
@@ -73,7 +73,7 @@ Synthetic determinism, absence of external runtime traffic in synthetic mode, ow
 
 ## Architecture & Technical Constraints
 
-Organize the new repository into independently testable application, domain, persistence, transport, browser and contract packages. Keep domain behavior independent of HTTP, browser rendering and any particular bot harness. The proposed stack is FastAPI, Pydantic, SQLite with WAL and Alembic, and React with TypeScript and Vite.
+Organize the new repository as a Rust Cargo workspace of independently testable crates (domain, store, runtime, API) plus a React browser package and contract artifacts. Keep domain behavior independent of HTTP, browser rendering and any particular bot harness. The stack is Rust (Axum and Tokio, SQLite in WAL mode with SQLx migrations) for the backend and React 19 with TypeScript and Vite for the browser application. The initial release is a local-first browser application served on 127.0.0.1; hosted deployment and native shells are outside initial scope. Native desktop packaging is deferred; any later native client uses GPUI rather than a webview wrapper such as Tauri.
 
 Author the contract before implementing consumers. Generate browser types from it and validate both REST examples and complete SSE transcripts, including framing. Record how each relevant predecessor contract-matrix obligation was retained, revised or retired. Breaking changes require a new API version.
 
@@ -83,7 +83,7 @@ Use serialized SQLite writes, foreign keys and short transactions. Persist work 
 
 Bind locally, restrict accepted hosts and origins, authenticate application sessions, protect private files and prevent caching of sensitive responses. Never place service credentials in browser bundles, URLs, transcripts or diagnostics. Synthetic mode exercises real authorization and persistence rather than bypassing them.
 
-Rebuild Night Wire using warm carbon, the amber masthead, bone reading text, square detents and the continuous dispatch rail. Self-host Spectral for editorial content, Archivo for controls and conversation, and Azeret Mono for data and apparatus. Reserve blue for provenance, labelled red for dissent and green for commit actions. Keep finance-specific panels optional within the room shell.
+Rebuild Night Wire using warm carbon, the amber masthead, bone reading text, square detents and the continuous dispatch rail. Self-host Spectral for editorial content, Archivo for controls and conversation, and Azeret Mono for data and apparatus. Reserve blue for provenance, labelled red for dissent and green for commit actions. One shared amber-on-carbon editorial shell applies to all rooms; finance-specific panels belong to the Night Wire profile.
 
 ## Edge Cases & Failure Modes
 
@@ -127,11 +127,16 @@ Before upgrades, create and verify a consistent private SQLite backup. Roll back
 
 ## Open Questions
 
-- Should TerminalQ launch commercially as a finance-first product or a general rooms workspace? Recommend finance-first positioning with a domain-neutral application foundation.
-- Which financial panels belong in the initial desk presentation: Mandate, Book, Ledger, verdict strip and watchlist? Recommend retaining the briefing, dissent and evidence hierarchy while making financial context panels profile-specific.
-- Which operating systems and browsers must qualify for the initial release, and which accessibility platforms require manual verification?
-- Should native packaging eventually use a desktop wrapper, a local application launcher or remain browser-only? Recommend deciding after browser acceptance.
+- Which financial panels belong in the initial Night Wire profile: Mandate, Book, Ledger, verdict strip and watchlist? Recommend retaining the briefing, dissent and evidence hierarchy while making financial context panels profile-specific.
+- Which accessibility platforms and screen-reader/browser combinations require recorded manual verification?
 - Should TerminalQ remain the application name and Night Wire the first room profile, or should the standalone product adopt a new identity?
-- Is the proposed Python and TypeScript stack preferred, or should the owner select another implementation stack before repository creation?
 - What startup, first-paint, recovery, pilot completion and event-retention targets should govern release approval, and over what measurement period?
-- Should initial distribution support a single local human owner or multiple authenticated human accounts? Recommend a single-owner launch with independently enforceable identity and ownership primitives.
+
+## Decisions
+
+- D001: Stack: Rust Cargo workspace (Axum, Tokio, SQLite WAL, SQLx migrations) backend with a React 19 + TypeScript + Vite browser application; the interface remains OpenAPI 3.1 + SSE.
+- D002: The first release is a local-first browser application served on 127.0.0.1 (`tq setup`, `tq start`, `tq diagnose`); hosted deployment is out of scope. Native desktop packaging is deferred; the later native client direction is GPUI, not Tauri.
+- D003: `tq start` authenticates the local browser session by exchanging a one-time bootstrap secret for an HttpOnly, SameSite=Strict cookie; no long-lived bearer token is embedded in browser assets.
+- D004: Single local owner at launch; object ownership and multi-principal isolation are modeled and tested from day one.
+- D005: One shared amber-on-carbon editorial shell applies to all rooms; TerminalQ is a rooms workspace with Night Wire as the first finance profile and finance panels profile-specific.
+- D006: Initial qualification covers desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort. Manual screen-reader/browser combinations remain open.

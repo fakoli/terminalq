@@ -76,7 +76,7 @@ Build all runtime components and contracts in the new repository. The previous N
 
 The room scheduler supplies a Turn containing the triggering message, participant snapshot, input sequence watermark, policy revision, execution plan and shared budgets. Each BotRun belongs to that Turn. Handoffs create causally linked work through the scheduler rather than direct, unrestricted calls between harnesses.
 
-A context assembler retrieves only authorized inputs. A harness adapter produces typed requests and public activity events. The tool broker resolves registered manifests, validates arguments, obtains decisions and dispatches isolated workers. An output validator resolves evidence and publication permissions before committing messages.
+A context assembler retrieves only authorized inputs. A harness adapter produces typed requests and public activity events. The bootstrap adapter set begins with a deterministic synthetic adapter, followed by the self-hosted local Anvil router model over an OpenAI-compatible HTTP interface using structured output, cancellation and disabled native tool execution. The tool broker resolves registered manifests, validates arguments, obtains decisions and dispatches isolated workers. Initial tool coverage is read-only: document retrieval, permissioned portfolio inspection and deterministic calculations. An output validator resolves evidence and publication permissions before committing messages.
 
 A subprocess alone is not a sandbox. Supported worker platforms must demonstrate enforceable isolation independently of the tool implementation. Harnesses with built-in execution paths that cannot be disabled or mediated are ineligible for privileged work.
 
@@ -125,11 +125,14 @@ Disable an affected adapter, tool version or processing destination on a trust-b
 
 ## Open Questions
 
-- Which harness and local model should establish the first live integration? Prefer a supported interface with structured output, cancellation and disabled native tool execution.
-- Which initial tools establish useful coverage? Recommend read-only document retrieval, permissioned portfolio inspection and deterministic calculations.
 - Which room profiles require strict completion, and which may publish partial answers? Recommend explicit required contributions per execution plan.
 - How much autonomy should bots receive? Recommend human-initiated work with bounded, visible handoffs.
 - Should standing approvals be available at launch? Recommend invocation-specific approval for sensitive access and disclosure until revocation behavior is proven.
 - Which operating systems and isolation mechanisms qualify for supported tool execution?
 - Which external processing destinations and spending controls, if any, should be eligible for opt-in?
 - What latency, resource, reliability and pilot-duration targets should govern release evaluation?
+
+## Decisions
+
+- D001: First live bot adapter: the self-hosted local Anvil router model over OpenAI-compatible HTTP, reached through the common harness adapter contract with structured output, cancellation and disabled native tool execution. Deterministic synthetic bots come first for qualification.
+- D002: Initial tool coverage is read-only: document retrieval, permissioned portfolio inspection and deterministic calculations.

@@ -80,9 +80,9 @@ Operational targets and measurement periods require owner approval. Metrics must
 
 The standalone repository shall define fresh OpenAPI 3.1 resources for personal services, grants, approvals, memory, exports and deletion status. The earlier Night Wire contract is design provenance, not a compatibility requirement. Generated clients, schema-valid fixtures and authorization tests shall accompany each protected operation.
 
-A centralized policy service shall evaluate object access and disclosure. The tool broker and context assembler shall consume its decisions. Model output is a proposal, never an authorization decision. Short-lived application sessions shall identify users independently of provider credentials.
+A centralized policy service shall evaluate object access and disclosure. The tool broker and context assembler shall consume its decisions. Model output is a proposal, never an authorization decision. Short-lived application sessions shall identify users independently of provider credentials. Local browser sessions shall exchange a one-time bootstrap secret from `tq start` for an HttpOnly, SameSite=Strict cookie; long-lived bearer tokens shall not be embedded in browser assets.
 
-SQLite in WAL mode shall provide local persistence with foreign keys, serialized writes, versioned migrations and transactional event publication. Cache keys shall include account, effective authorization context and applicable policy version. Access changes shall invalidate dependent entries.
+SQLite in WAL mode shall provide local persistence with foreign keys, serialized writes, versioned migrations and transactional event publication. Cache keys shall include account, effective authorization context and applicable policy version. Access changes shall invalidate dependent entries. Memory retrieval begins with SQLite FTS5 full-text search; local embeddings are added only if evaluated recall quality warrants another storage surface.
 
 Private notifications shall use authorized delivery rather than client-side filtering. Replay and polling recovery shall recompute visibility against current permissions. Durable events should reference protected resources rather than duplicate sensitive content wherever possible.
 
@@ -130,11 +130,14 @@ On unauthorized access or deletion regression, disable affected retrieval, discl
 
 ## Open Questions
 
-- Should launch support a single authenticated local owner or multiple human accounts? Recommend a single-owner experience with multi-principal isolation tested from inception.
 - Which initial services and read-only scopes are approved? Recommend a local portfolio, watchlist and market-data connection before additional integrations.
-- Should initial retrieval use SQLite full-text search alone or include local embeddings? Recommend full-text search until evaluated recall quality justifies another storage surface.
 - What retention defaults apply separately to messages, memories, artifacts, audit metadata, replay records and encrypted backups?
 - What temporary-room lifetime and expiry warning should users receive?
 - Which export format should be canonical? Recommend versioned JSON with an optional human-readable companion.
 - Which external processing destinations, if any, may receive explicitly approved private context?
 - What pilot measurement periods and targets should govern revocation latency, deletion completion, connection recovery and backup restoration?
+
+## Decisions
+
+- D001: Launch supports a single authenticated local owner; multi-principal isolation is modeled and tested from inception.
+- D002: Initial retrieval uses SQLite FTS5 full-text search; local embeddings are added only if evaluated recall quality warrants another storage surface.
