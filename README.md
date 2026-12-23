@@ -78,7 +78,7 @@ open questions, and approval is a hard human gate.
 
 ## Review provenance
 
-Three read-only reviews and five PRD drafts were produced with **Astra 6.3**
-(`gpt-6-astra` via Codex CLI) subagents on 2026-12-22; the original ticket
-review, room UX review, and architecture review are preserved in
-`docs/astra-review/`.
+Three read-only reviews and five PRD drafts were produced with **GPT-6 Astra**
+(`gpt-6-astra` via Codex CLI — the September 2026 GPT-6 Astra, **not** GPT-6.3
+Astra) subagents on 2026-12-22; the original ticket review, room UX review, and
+architecture review are preserved in `docs/astra-review/`.
