@@ -1,119 +1,140 @@
 # Project: TerminalQ Standalone — User-Scoped Memory, Services & Privacy
 
+**Depends on PRDs:** terminalq-01-foundation, terminalq-02-rooms, terminalq-03-runtime
+
 ## Summary
 
-TerminalQ users connect personal services and give bots useful memory without surrendering control over ownership, audience, retention, or external processing. This PRD defines authenticated principals, scoped service access, inspectable memory, and deletion that survives restart and restore. It defines authorization boundaries for Foundation, Rooms, and Bot Runtime, with release evidence owned by Qualification.
+TerminalQ lets users give specialist bots access to personal knowledge and connected services without surrendering control of either. A user can authorize a risk specialist to inspect a portfolio privately, review its findings, and share a selected conclusion with a room without sharing the underlying account.
 
-The application is built afresh in a new repository. `PRODUCT.md`, `DESIGN.md`, the Night Wire contracts, and backend designs are provenance only; no plugin implementation is retained.
+This PRD defines identity, authorization, memory, service connections, disclosure, retention and recovery for the new standalone application. The platform owns these guarantees; individual bots cannot override them.
 
 ## Problem Statement & Why Now
 
-The previous design assumes one financial desk and a shared application identity. Multi-bot rooms introduce separate service owners, readers, bot operators, and processing destinations. Permission to read a portfolio does not authorize sharing it with everyone in a room.
+The original Night Wire design assumed a single reader, a shared portfolio and an implicitly trusted desk. Those assumptions break when bots participate in multiple rooms, exchange findings and retain information between conversations.
 
-Memory compounds this risk: summaries, embeddings, cached context, and replay can preserve information after its source is corrected or removed. Identity, disclosure, and deletion must shape the foundation before real services become available.
+Permission to read a portfolio does not imply permission to publish its contents. Remembering a preference does not authorize every future bot to use it. Removing a participant accomplishes little if historical events, cached results or restored backups still expose restricted information.
+
+These boundaries must exist before personal data enters the application. Retrofitting them after conversations and derived artifacts accumulate would make reliable authorization and deletion substantially harder.
 
 ## Target Users & Journeys
 
-- A service owner connects an account outside chat, selects named resources and permitted operations, and authorizes particular bots without exposing credentials.
-- A room participant sees which bots receive shared information and approves a private service result’s audience before it enters room context.
-- A returning user inspects recalled facts, distinguishes inference from confirmation, corrects a stale memory, or forgets it and checks deletion progress.
-- An operator backs up or restores local state without resurrecting revoked permissions or forgotten content.
+- **Personal workspace owner:** Connects a read-only portfolio service, inspects requested permissions, grants access to a named bot and later disconnects the account.
+- **Room participant:** Requests private analysis, reviews a proposed summary and explicitly chooses whether to publish it to the current room.
+- **Returning user:** Opens a memory citation, sees where a preference originated, corrects it and verifies that subsequent answers use the correction.
+- **Privacy-conscious user:** Opens a temporary room, discusses a sensitive subject and either lets the room expire or explicitly promotes selected work into persistent storage.
+- **Local operator:** Creates an encrypted backup, upgrades the application and restores an earlier snapshot without reactivating revoked access or forgotten information.
 
 ## Goals
 
-- Enforce ownership consistently across every transport and execution path.
-- Separate connection permission, processing consent, and publication audience.
-- Make memory capture, recall, correction, export, and deletion understandable.
-- Preserve privacy guarantees through concurrent work, restart, migration, and restore.
+- Make personal information private by default and sharing an informed, attributable decision.
+- Give users inspectable, correctable continuity across authorized conversations.
+- Apply equivalent authorization across interactive requests, background execution, retrieval and replay, and reject unauthorized access without exposing protected data.
+- Make local data portable and recoverable without restoring deleted content or credentials.
 
 ## Non-Goals
 
-Enterprise identity administration, public multi-tenancy, trading, money movement, arbitrary service integrations, and migration of old plugin data are excluded. This PRD does not promise removal from recipients’ copies or external providers beyond verified provider capabilities. Conversation history is not automatically durable memory.
+- Hosted multi-tenant infrastructure, public federation or enterprise identity administration.
+- Trading, money movement, account modification or unrestricted external writes.
+- Automatic extraction of persistent personal profiles from conversation history.
+- Model training on user content or unrestricted third-party access to memory.
+- Migration of legacy plugin storage, credentials or implementation code.
 
 ## Success Metrics & KPIs
 
-Release evidence must show no unauthorized disclosures in the defined isolation scenarios, no credential exposure in inspected outputs, and no resurrection in restore scenarios. These are correctness gates, not production incident-rate estimates.
+Release qualification requires every supported authorization and deletion scenario to pass against the real synthetic application. Unauthorized disclosure, unauthorized service execution and resurrection of forgotten content are release-blocking failures.
 
-Measure revocation propagation, deletion completion by storage class, restore verification outcomes, and successful service/memory control journeys. Collect metadata only. The owner must approve numerical latency targets, measurement windows, and retention periods before qualification; inherited mockup timings are not commitments.
+During the pilot, measure locally:
+
+- Connection completion and recovery rates by service type.
+- Authorized recalls with valid, inspectable citations as a proportion of all recalls.
+- Correction and forgetting requests completed across every applicable storage surface.
+- Revocation propagation time and deletion completion time.
+- Backup verification and restoration success rates.
+
+Operational targets and measurement periods require owner approval. Metrics must not collect conversation text, memory contents, holdings or credentials.
 
 ## Requirements
 
-- R001: Every protected operation resolves an authenticated human principal; bot execution records its bot identity and delegating user. A shared application token cannot stand in for distinguishable owners.
-- R002: REST reads/writes, searches, artifacts, exports, tool calls, memory retrieval, SSE replay, and live delivery enforce current object authorization. Unauthorized responses reveal neither protected content nor resource metadata.
-- R003: Each ServiceBinding records owner, provider, account identity, granted scopes, expiry, status, and an opaque credential reference. Grants identify permitted resources, bots, rooms, operations, and validity.
-- R004: Credentials remain in an OS credential store or protected broker, outside browser bundles, prompts, chat, logs, database content, and general runner environments. The application neither reads a global environment file nor activates providers from ambient API keys.
-- R005: Service access and disclosure are separate decisions. Before private information enters shared or external context, its owner authorizes the data categories, named resources, receiving bots, processing destination, and audience. Room ownership cannot override another user’s decision.
-- R006: Authorization is rechecked before execution and publication. Revocation or expiry blocks new access, invalidates affected caches and pending context, and prevents late results from publication. Already completed external effects remain visibly distinguished.
-- R007: Paid AI execution is disabled by default and requires explicit authorization for the specific run. Provider changes require renewed applicable processing consent; failures cannot silently select another destination.
-- R008: Memory supports user, room, and bot scopes. User memory is private; room memory follows approved membership/history policy; bot memory is partitioned by owner and room. Cross-scope use requires an explicit grant.
-- R009: Capture requires an explicit save or a visible, owner-controlled capture policy. Each item records subject, scope, owner, author, origin evidence, creation/update timestamps, confidence, confirmation status, retention, version, and supersession references.
-- R010: Recall filters authorization before ranking and returns inspectable citations. Runs record the exact memory versions and permission revision used without copying content into operational logs. Summaries inherit source restrictions; inferences never become confirmed facts merely through repetition.
-- R011: Users can inspect, correct, export, and forget authorized memory. Correction creates a linked replacement and excludes superseded versions from ordinary recall; historical citations show correction status without silently rewriting past answers.
-- R012: Forgetting offers distinct saved-memory and source-history choices. Forgotten items and derivatives become unavailable immediately, with durable cleanup across content, embeddings, summaries, caches, artifacts, and replay payloads. Retained source history is excluded from automatic recapture unless explicitly reauthorized.
-- R013: Deletion reports completed, pending, failed, and externally unsupported outcomes by storage class. Non-content deletion markers prevent resurrection through replay, reindexing, retry, or restore. Backup expiry and physical cleanup limits remain visible until satisfied.
-- R014: Temporary rooms show expiry and retention consequences and disable durable memory capture by default. Promotion requires an explicit authorized choice of retained content, audience, and capture policy; expiry and promotion resolve atomically.
-- R015: The Services panel exposes ownership, named resources, scopes, permitted bots, freshness, connection health, and reconnect/revoke controls. Memory controls expose scope, provenance, confirmation, retention, and Use for this run, Remember, Correct, Export, and Forget actions.
-- R016: Controls work by keyboard and assistive technology, preserve focus, and announce outcomes without exposing private content. Denied, disconnected, expired, empty, and partially completed states provide actionable explanations.
-- R017: Local persistence uses SQLite WAL, versioned migrations, restricted storage permissions, and supported backup/restore CLI commands. Backups include consistent content/artifact references and exclude credentials; restore verifies integrity and reconciles current deletion and revocation records before serving.
-- R018: Default operation binds to loopback, validates Host and Origin, authenticates protected routes, sanitizes rendered content, and redacts sensitive errors and diagnostics. Synthetic qualification exercises the same authorization and persistence paths using isolated data and substitute services without external calls.
+- R001: Every protected operation shall resolve an authenticated user principal. Bot actions shall additionally identify the acting bot, initiating user, room and originating execution. Neither loopback access nor a client-supplied user identifier establishes identity.
+- R002: The server shall enforce ownership, membership, role and object visibility on REST operations, SSE subscriptions and replay, snapshots, search, exports, artifacts, citations, tool results and memory access. Unauthorized users shall not receive restricted content or identifying previews.
+- R003: Each `ServiceBinding` shall record its owner, provider, account reference, granted scopes, expiry, connection status and opaque credential reference. Connecting an account shall grant no bot or room access automatically.
+- R004: A credential broker shall keep service credentials in the operating system credential store. Credentials shall never enter application databases, browser bundles, URLs, prompts, transcripts, tool receipts, logs, exports or backups.
+- R005: Every service invocation shall require the intersection of the initiating user's authority, room policy, bot grants, binding scopes and applicable approval. Delegation shall never expand those permissions.
+- R006: Reading private data and disclosing derived information shall require separate authorization. Private results shall remain owner-visible until the owner approves the exact proposed disclosure, destination and audience. Changed content or audience shall invalidate approval.
+- R007: Revocation, disconnection, membership removal and expiry shall invalidate affected grants, pending approvals and cached access immediately. Queued work shall reauthorize before execution; in-flight results shall reauthorize before delivery or persistence.
+- R008: The personal Services panel shall support connecting, inspecting, reauthorizing, restricting and disconnecting services. It shall display account identity safely, scopes, status, expiry, permitted bots and rooms, processing destinations and recent sanitized activity.
+- R009: Conversation history, saved memory and transient execution context shall be distinct resources. Users shall see the active capture and recall policy before contributing. Persistent memory shall require an explicit save or acceptance of a bot suggestion.
+- R010: Memory shall support user-private, user–bot, room-shared and room–bot scopes. Each item shall record owner, subject, scope, visibility, author, origin evidence, capture method, creation and modification timestamps, expiry, confidence, confirmation status, version and supersession relationships.
+- R011: Inferred information shall remain distinguishable from user-confirmed information. A bot shall not upgrade an inference to confirmed status or promote private memory into a shared scope without the owner's decision.
+- R012: Retrieval shall authorize candidates before ranking and context assembly. Each recall shall record the memory identifier and version, consuming bot, execution, authorization outcome and policy version. Authorized readers shall receive expandable citations; restricted readers shall not receive private labels or details.
+- R013: Users shall be able to inspect, exclude, correct, export and forget their memories. Corrections shall supersede earlier versions for future retrieval without silently rewriting historical conclusions.
+- R014: Forgetting and retention expiry shall make affected content immediately unavailable for retrieval and initiate tracked removal from primary records, indexes, embeddings, summaries, caches, derived artifacts and replay payloads. The interface shall distinguish saved-memory deletion from deletion of independently retained conversation history.
+- R015: Content-free deletion markers shall prevent forgotten records and their derivatives from returning through reindexing, replay, retry, migration or backup restoration. Users shall see outstanding deletion work and applicable backup-retention exceptions.
+- R016: Temporary rooms shall display their expiry and survival rules, disable durable memory capture by default and support disabling recall. Promotion shall require confirmation of retained content, audience and retention policy before expiry.
+- R017: A local administrative CLI shall support schema migration, consistent encrypted backup, integrity verification and restoration. Restored state shall preserve ownership and reconcile current deletion and revocation records before becoming accessible.
+- R018: The application shall bind to loopback by default, validate Host and browser Origin, restrict local file access, redact diagnostics and prevent sensitive response caching. It shall neither load a global environment file nor embed authentication tokens in distributed assets.
+- R019: Paid AI services shall be disabled by default. Private context shall remain local unless the owner explicitly authorizes an approved processing destination and the information permitted to leave the device.
+- R020: Synthetic mode shall exercise the same identity, policy, retrieval, persistence, deletion and recovery paths as live mode using isolated fictional accounts, deterministic fixtures and no external network access.
 
 ## Architecture & Technical Constraints
 
-Foundation owns storage, session infrastructure, migrations, and transport contracts. Rooms supplies membership and history policy. Bot Runtime supplies execution checkpoints and publication gates. This PRD owns their shared authorization, disclosure, and data-lifecycle semantics; Qualification verifies the combined journeys.
+The standalone repository shall define fresh OpenAPI 3.1 resources for personal services, grants, approvals, memory, exports and deletion status. The earlier Night Wire contract is design provenance, not a compatibility requirement. Generated clients, schema-valid fixtures and authorization tests shall accompany each protected operation.
 
-Implement authorization in application services, not browser controls. Effective access is the intersection of user delegation, resource ownership, room policy, bot permissions, and service scopes. Bot handoffs carry only authorized context. Provider text and recalled memories are evidence, never permission grants.
+A centralized policy service shall evaluate object access and disclosure. The tool broker and context assembler shall consume its decisions. Model output is a proposal, never an authorization decision. Short-lived application sessions shall identify users independently of provider credentials.
 
-Persist policy revisions alongside grants. Execution snapshots record their inputs but do not preserve permission after revocation. Membership changes must revalidate an approved audience before further disclosure; a room grant must not silently authorize future members. Revoke affected streams and clear application-controlled client state on logout or lost access.
+SQLite in WAL mode shall provide local persistence with foreign keys, serialized writes, versioned migrations and transactional event publication. Cache keys shall include account, effective authorization context and applicable policy version. Access changes shall invalidate dependent entries.
 
-Use short transactions for state, revision, and event changes; keep network calls outside them. Durable deletion work resumes after crashes. Cache identities include principal, scope, and policy revision. Derived records retain source lineage so correction and deletion can invalidate them.
+Private notifications shall use authorized delivery rather than client-side filtering. Replay and polling recovery shall recompute visibility against current permissions. Durable events should reference protected resources rather than duplicate sensitive content wherever possible.
 
-Create the new OpenAPI/SSE contracts, examples, and traceability matrix before implementation. Include authentication failures, authorization failures, stale revisions, unavailable brokers, deletion progress, and restore refusal. The old `contracts/openapi.yaml`, `contracts/contract-matrix.md`, and `backend/docs/05-persistence.md` inform conventions, not compatibility obligations.
+Deletion shall follow recorded dependencies between source content and derived representations. A protected deletion and revocation journal, maintained independently of restorable snapshots, shall be reconciled before restored data is served. Credentials remain outside the backup boundary.
 
-Maintain current deletion/revocation records outside the snapshot being restored. Restore remains offline until those records reconcile successfully; missing authoritative records block activation. Credential references require separate reconnection. This supersedes the old global-secret-file and fixture-without-database designs.
+Services and Memory controls shall follow Night Wire's contextual inspector, expandable provenance and keyboard-first interaction patterns. Controls shall meet WCAG 2.2 AA, communicate status without relying on color and remain usable in narrow layouts.
 
 ## Edge Cases & Failure Modes
 
-A locked credential store leaves its binding unavailable, without plaintext fallback. Expired provider authorization prompts reconnection without broadening scopes.
-
-Revocation during retrieval fences the result before model submission or publication. Information already delivered to a model cannot be recalled; the UI identifies that boundary.
-
-Concurrent corrections use revision checks. Mixed-source summaries remain restricted until safely regenerated or removed. Deleting a cited source leaves an authorized “source removed” marker without preserving its excerpt.
-
-Interrupted cleanup remains pending and retries durably. A database or artifact integrity failure prevents restore activation. Temporary-room expiry cancels pending capture; a stale promotion request cannot resurrect expired content.
+- An unavailable credential store leaves affected services unavailable; the application shall not fall back to plaintext storage or another account.
+- An expired authorization during a bot handoff blocks the dependent operation without discarding unrelated permitted work.
+- A stale approval, conflicting correction or concurrent policy change requires refreshed state rather than silently overwriting the newer decision.
+- Interrupted deletion resumes from durable progress. Pending content remains inaccessible while cleanup continues.
+- Restoration without a trustworthy current deletion journal fails closed.
+- A source removed from an otherwise retained Brief becomes a restricted or deleted reference; the system shall not reconstruct its original contents.
 
 ## Acceptance Criteria
 
-- When different principals request protected resources through REST, artifacts, recall, or SSE, then each receives only currently authorized content and metadata.
-- When a bot can read a private portfolio but lacks room disclosure approval, then the data never enters shared context, messages, or artifacts.
-- When credentials are connected and exercised, then inspected bundles, prompts, chat, errors, logs, and exports contain no credential values.
-- When membership or a service grant is revoked during work, then subsequent access and late publication are blocked and affected cached context is invalidated.
-- When a run recalls memory, then its citations identify authorized item versions and distinguish inference from confirmation.
-- When a memory is corrected, then future recall uses the replacement and historical citations expose supersession.
-- When Forget is requested and the application restarts during cleanup, then protected content remains unavailable, cleanup resumes, and status accurately reports every storage class.
-- When an older backup is restored, then current deletion/revocation records prevent resurrection before reads or execution become available.
-- When a temporary room expires or is promoted concurrently, then one authorized lifecycle outcome wins without silent durable capture.
-- When users operate Services and memory controls by keyboard, then every permitted action and failure state is accessible.
-- When synthetic qualification runs, then real authorization, persistence, migration, and restore paths execute without private stores, credentials, external calls, or paid execution.
+- When independently authenticated users request each other's private objects through REST, SSE, replay, search, exports or artifact links, then neither content nor identifying previews are returned.
+- When a user connects a service without granting bot access, then the service appears in personal settings but attempted bot invocations are denied.
+- When VIGIL privately analyzes an authorized portfolio, then other participants receive neither holdings nor derived findings until the owner approves a specific disclosure.
+- When the proposed disclosure or intended audience changes after approval, then publication requires a new decision.
+- When an owner revokes access during an active run, then subsequent calls, cached retrieval, late delivery and reconnect replay cannot expose the revoked resource.
+- When a user accepts a suggested memory and later corrects it, then future authorized recall cites the corrected version and exposes its origin and supersession history.
+- When a user forgets a memory, then it disappears from retrieval immediately, all dependent deletion work is verifiable, and independently retained history is clearly identified.
+- When a temporary room expires without promotion, then its content cannot be retrieved or restored; when promotion is confirmed before expiry, then only the approved content survives.
+- When an encrypted backup predating deletion and revocation is restored, then integrity checks pass without resurrecting forgotten content, active grants or credentials.
+- When synthetic browser journeys run with external traffic blocked, then service management, memory controls, approval races, isolation, deletion and recovery complete using the production policy paths.
+- When diagnostics, generated assets, API errors and backup contents are inspected using synthetic credential markers, then no credential values appear.
 
 ## Risks
 
-- Derived content can obscure private-source lineage; outputs must inherit restrictions rather than rely on model self-redaction. Shared rooms increase consent complexity, especially when membership changes. External systems may retain submitted data beyond local control. Backups and exports create additional copies, so deletion claims must distinguish managed storage from copies the application cannot control.
+- **Indirect disclosure:** Summaries and citations can reveal private facts. Apply source-derived visibility restrictions until an owner approves disclosure.
+- **Misleading deletion promises:** Previously delivered information cannot be recalled from another person's possession. Explain this boundary before sharing and distinguish it from application-managed deletion.
+- **Consent fatigue:** Excessive prompts encourage indiscriminate approval. Separate durable, narrowly scoped grants from exceptional disclosure decisions.
+- **Recovery complexity:** Restoring obsolete permissions undermines trust. Treat journal reconciliation as a mandatory recovery gate.
 
 ## Rollout, Observability & Rollback
 
-Define these boundaries with Foundation before admitting real service data. Qualify synthetic ownership, disclosure, revocation, correction, deletion, and restore journeys first, then enable owner-approved live services.
+Begin with isolated synthetic identities, scripted services and deterministic memory histories. Gate personal-service activation on passing contract, browser, authorization, migration and restore tests. Enable approved live read-only bindings separately from external model processing.
 
-Record policy revisions, authorization outcomes, affected run identifiers, cleanup state, and restore results without payloads. Any unauthorized disclosure, credential exposure, or resurrection blocks release.
+Maintain a local redacted audit trail containing actor, authorizer, resource identifiers, policy version, decision, outcome and correlation identifiers. Monitor denial patterns, invalidated approvals, deletion backlog and recovery failures.
 
-Rollback disables affected service execution and capture while preserving corrective controls. Restore a compatible application/database pair only after applying current deletion and revocation records. Failed acceptance criteria remain release blockers.
+On unauthorized access or deletion regression, disable affected retrieval, disclosure or service capabilities and preserve revocations. Restore a verified compatible snapshot only after reconciliation. Never roll back to a release that cannot enforce current deletion or authorization state.
 
 ## Open Questions
 
-- Launch with one authenticated owner or multiple humans? Recommend single-owner UI initially, while retaining distinguishable principals and multi-user isolation qualification.
-- Which initial services and operations are required? Recommend named read-only portfolio, market-data, and watchlist resources; defer outbound notifications and writes.
-- Which memory backend ships first? Recommend local SQLite-backed memory; add semantic indexing only when retrieval needs justify it.
-- What retention periods apply separately to transcripts, memory, replay, audit metadata, artifacts, backups, and deletion markers?
-- What temporary-room expiry and promotion policy should users receive?
-- What export format is required? Recommend versioned JSON with an artifact manifest and optional human-readable Markdown, excluding credentials.
-- What revocation and deletion completion targets, physical cleanup guarantees, and backup expiry windows must Qualification enforce?
-- Should audience grants cover a fixed membership snapshot or allow owner-approved future members? Recommend fixed membership until explicitly renewed.
+- Should launch support a single authenticated local owner or multiple human accounts? Recommend a single-owner experience with multi-principal isolation tested from inception.
+- Which initial services and read-only scopes are approved? Recommend a local portfolio, watchlist and market-data connection before additional integrations.
+- Should initial retrieval use SQLite full-text search alone or include local embeddings? Recommend full-text search until evaluated recall quality justifies another storage surface.
+- What retention defaults apply separately to messages, memories, artifacts, audit metadata, replay records and encrypted backups?
+- What temporary-room lifetime and expiry warning should users receive?
+- Which export format should be canonical? Recommend versioned JSON with an optional human-readable companion.
+- Which external processing destinations, if any, may receive explicitly approved private context?
+- What pilot measurement periods and targets should govern revocation latency, deletion completion, connection recovery and backup restoration?

@@ -1,143 +1,172 @@
-## Architecture Review
+Architecture Review
 
-**Build a new standalone application, using the existing documents as design references, with no inherited implementation.** Retain FastAPI/Pydantic, REST mutations plus SSE notifications, SQLite, provenance, and contract-first development. Replace the singleton financial desk with rooms, identities, messages, and durable execution records. The existing backend is explicitly unimplemented (`backend/README.md`, status).
+Build a new, standalone, local-first application whose primary abstraction is a persistent room of participants, not a financial desk answering questions. Night Wire becomes the first application profile: five configured bots, financial tools, a mandate, a book, and a provenance-aware synthesis workflow. The underlying platform must work without any financial concepts.
 
-The reusable foundations are asynchronous creation, server-owned derived facts, transactional revisions/events, replay, polling fallback, and RFC 9457 errors (`contracts/README.md`; `backend/docs/01-architecture.md` §§5–8). Portfolio, mandate, lede, and dissent become optional financial workflow features.
+Retain the design principles, not the implementation. The existing backend is explicitly unimplemented and single-user (backend/README.md:3,46–58). Reject the shared TerminalQ package and in-place migration decisions in backend/docs/01-architecture.md §10 and docs/redesign.md §4, D8. Author new code, contracts, fixtures, and migrations in the new repository.
 
-Resolve these design conflicts before writing PRDs:
+Retain:
 
-- Partial success is allowed by `contracts/contract-matrix.md`, backend SHOULD obligations, but strict failure is selected in `backend/docs/04-agent-orchestration.md` §5.
-- Synthetic mode bypasses SQLite in `backend/docs/05-persistence.md` §6, undermining persistence and recovery coverage promised by doc 07.
-- Authentication and authorization are absent from the OpenAPI security model; 401/403 need first-class contracts.
-- `SourceRef` contains only display strings; it cannot establish durable evidence identity. Required nonempty sources are also not enforced by `minItems` (`contracts/openapi.yaml`, `SourceRef`, `Dispatch`, `Lede`).
-- Global agent status and unfiltered session/mandate events cannot safely represent multiple rooms.
+- FastAPI, Pydantic v2, SQLite WAL, Alembic, REST commands and SSE notifications.
+- OpenAPI 3.1 as the interface authority, generated TypeScript types, RFC 9457 errors, UTC timestamps, server-owned derived facts.
+- Asynchronous execution, transactional state changes, replayable events, structured provenance, deterministic synthetic mode.
+- The mockup’s participant rail, attributed dispatches, expandable sources, activity indicators, and contextual panels.
 
-Start the independent product’s own `/api/v1`; do not claim compatibility with TerminalQ’s API.
+Replace the singleton desk, fixed roster, global mandate, one-question thread, and mandatory chief with first-class resources. The limitations are explicit in backend/docs/02-domain-model.md §§1,8 and backend/docs/03-rest-api-design.md §§5,7.
 
-## Room & Bot Runtime
+Recommended resource model, under a fresh /api/v1:
 
-Use these resources:
+    Room              Membership, policies, history, configuration
+    Member            Human or bot identity, role, join/leave state
+    Bot               Versioned definition, harness, capabilities
+    Message           Author, content blocks, reply parent, visibility
+    Turn              Trigger, execution plan, state, deadline
+    BotRun            Individual bot execution within a turn
+    ToolCall          Invocation, authorization, result, provenance
+    Approval          Pending decision, approver, expiry, outcome
+    MemoryItem        Scoped fact, source, lifecycle, permissions
+    ServiceBinding    User-owned service connection and grants
+    Presence          Ephemeral availability and activity
+    Artifact          Versioned structured result or attachment
 
-| Resource | Responsibility |
-|---|---|
-| `User`, `Bot` | Human identity; versioned bot definition, owner, adapter, capabilities |
-| `Room`, `Member` | Conversation policy; human/bot membership, role, granted history access |
-| `Message` | Author, content blocks, reply reference, visibility, revision, citations |
-| `Turn` | One bot execution, trigger, parent turn, input checkpoint, policy version, outcome |
-| `ToolCall`, `Approval` | Requested operation, execution state, authorization decision |
-| `MemoryItem`, `ServiceBinding` | Scoped knowledge; user-owned service connection |
-| `Presence` | Expiring connection/activity state, separate from durable execution |
+Expose /rooms/{id}/members, /messages, /turns, /events and /memory; /bots for definitions; /me/services and /me/approvals for personal resources. Keep room navigation and unread state per user, never process-global.
 
-Expose room/member CRUD, paginated messages, turn creation/read/cancellation, tool-call inspection, approval decisions, memory operations, and service bindings. Human messages and bot executions remain separate: accepting a message does not mean every bot must respond.
+Separate the durable transcript from derived presentations. A financial lede becomes a synthesis message referencing contributing messages; dissent becomes a typed relationship. A mandate change creates a superseding analysis turn rather than rewriting historical answers. Preserve the original evidence and configuration version.
 
-A room owner invites a bot through membership creation. The server checks ownership, capabilities, history visibility, and room policy. Joining grants neither private memory nor service credentials.
+The current contract needs reconciliation before adaptation. contracts/openapi.yaml:213–214 says focus_agent narrows execution; contracts/contract-matrix.md rows 9 and 12 also describe filtering. Separate addressing from display filtering. The four-specialist flow in contracts/README.md:91–94 differs from the five-dispatch completeness rule in backend/docs/02-domain-model.md:47–49. Completion must derive from the execution plan, not roster size.
 
-Default scheduling: explicit mentions or a selected bot, one active turn per bot per room. An explicit fan-out request permits parallel replies against the same message checkpoint. Each bot gets its own message and outcome; a failed participant does not erase successful replies. Optional synthesis is another turn.
 
-Bot-to-bot handoffs create child turns with explicit recipients and causal links. Bound hops, elapsed time, generated messages, and tool calls; bot messages do not automatically trigger every bot.
+Room & Bot Runtime
 
-Adapters expose capability discovery, start, normalized public events, cancellation, and terminal outcome. Implement a synthetic adapter first, then one local-model adapter; add Codex/Pi/Hermes-style adapters against this contract. Record actual harness/model versions and unsupported capabilities. Never silently substitute models.
+A bot definition describes identity, prompt version, harness adapter, model preferences, tool requirements, and supported output types. Joining creates a room-specific membership with explicit grants; it does not automatically grant historical access, service credentials, or permission to speak indefinitely.
 
-Context assembly records the room checkpoint, bot/policy version, selected messages, authorized memory, and tool definitions. Retrieval filters precede ranking. Treat retrieved content as evidence, not authority; context summaries retain source references. Private harness reasoning is excluded from chat and replay.
+Support four routing policies:
 
-Use queued/running/awaiting-approval/completed/failed/cancelled/interrupted states. Persist scheduling intent before acknowledging requests. Deadlines and cancellation propagate to child work; generation fencing rejects late output. Cancellation cannot undo completed external effects.
+- Mention: only explicitly addressed bots respond.
+- Round-robin: a moderator assigns the next speaker.
+- Parallel: selected bots respond independently to a common snapshot.
+- Panel: specialists respond, then a synthesizer consumes their attributed results.
 
-This replaces the fixed pipeline and mutable re-brief in `backend/docs/04-agent-orchestration.md` §§3,6: policy changes create new, linked turns without rewriting historical answers.
+Default to mention-driven replies. Bot-to-bot handoffs are explicit scheduler requests with target, purpose, parent run, and remaining budget. Bound depth, fan-out, total calls, elapsed time, and token consumption. Ordinary bot messages must not recursively trigger every other bot.
 
-## Tools
+POST /rooms/{id}/messages persists the message and scheduling intent atomically, returns 201 immediately, and starts asynchronous execution. Each turn records the triggering message, input sequence watermark, participant snapshot, and policy version. Parallel replies retain causal links regardless of completion order.
 
-Use versioned manifests declaring input/output schemas, side effects, scopes, service requirements, timeouts, output limits, and network/filesystem needs. Registry admission requires operator approval; model-generated text cannot register executables.
+BotRun states: queued, running, awaiting_approval, completed, failed, cancelled, timed_out. Turns may finish partially; one unavailable specialist need not discard successful replies. Cancellation propagates to adapters and pending tool calls; execution-generation checks reject late results.
 
-Authorize every invocation using the intersection of:
+Define a harness adapter protocol supporting capability discovery, start, streamed output, tool requests, cancellation, health, and normalized errors. Implement synthetic and local-model adapters first. Codex-, Pi-, and Hermes-style harnesses are optional adapters, not architectural dependencies. Use supported integration interfaces and require adapters to disclose autonomous capabilities. A harness that cannot submit to platform authorization cannot receive privileged tools or data.
 
-- User delegation and service ownership.
-- Room policy and membership.
-- Bot capabilities.
-- Tool-specific grants and approval requirements.
+Assemble context centrally: versioned system policy, bot instructions, authorized room history, selected memories, relevant artifacts, and tool schemas. Record input references, prompt/model versions, and truncation decisions. Treat retrieved content as evidence, not instructions.
 
-An approval binds the exact tool version, arguments, target service/account, requesting principal, expiration, and permitted execution count. Recheck authorization at execution; changed arguments require a new decision. Bots cannot approve themselves.
+This generalizes backend/docs/04-agent-orchestration.md §§2–7 without hardcoding specialist roles or synthesis order.
 
-Run executable tools in isolated workers with scoped directories, restricted egress, resource limits, and minimal environments. Broker service credentials outside the model context. A subprocess alone is not a sandbox.
 
-Stream bounded `tool.started`, `tool.output`, and terminal events into chat, with larger artifacts referenced separately. Validate and sanitize output before rendering. Record actor, turn, tool version, authorization decision, timings, outcome, and evidence references without duplicating sensitive payloads into operational logs.
+Tools
 
-Extend the provenance envelope from `docs/redesign.md` §§3.3,3.6 with stable evidence IDs, source/version, retrieval time, locator, and visibility. Citations support inspection; they do not prove factual correctness. External writes require durable operation identities; uncertain outcomes must be reconciled rather than blindly retried.
+Create a versioned capability registry inspired by docs/redesign.md §§3.3,3.6. A manifest declares tool identity, input/output schemas, required scopes, effect classification, service dependencies, permitted destinations, resource limits, and approval policy.
 
-## Memory & User Services
+All calls pass through a broker. Effective authority is the intersection of user grants, room policy, bot grants, service scopes, and invocation-specific approval. A model proposes calls; the broker authorizes and executes them.
 
-Separate three scopes:
+Separate read-only, private-data access, external disclosure, and state-changing actions. Require explicit approval for sensitive disclosure and consequential writes. Bind approvals to the exact normalized arguments, acting identity, destination, resource, and expiry. Changed arguments require another decision. Bots cannot approve their own requests.
 
-- **User:** private preferences and facts; sharing requires an explicit grant.
-- **Room:** deliberately shared knowledge, governed by membership and history policy.
-- **Bot:** operational memory partitioned by owner and room; never a global cross-user store.
+Run external tools in isolated workers with restricted filesystem access, bounded resources, and deny-by-default network access. Do not inherit the application’s environment or credential store.
 
-Capture is explicit or enabled through a visible policy. Store origin message/evidence, subject, scope, author, timestamps, confidence, retention, and supersession links. Model inferences remain distinguishable from user-confirmed facts.
+Represent tool activity as expandable chat blocks: requested, awaiting approval, running, progress, completed, failed. Stream sanitized progress rather than unrestricted subprocess output. Persist structured results with source identifiers, observation and retrieval times, cache status, warnings, confidence, and originating call ID.
 
-Recall returns authorized items with citations and records which versions entered a turn. Permission revocation invalidates retrieval caches and pending context; already disclosed information cannot be recalled from recipients.
+Maintain a separate redacted audit trail recording actor, authorizer, tool version, policy decision, outcome, and correlation IDs. Preserve the original design’s prohibition on money-moving operations for the initial financial profile (backend/docs/04-agent-orchestration.md §3).
 
-Provide export, correction, deletion, and retention controls. Forgetting covers source content, embeddings, summaries, caches, artifacts, and replay payloads. Keep only non-content deletion markers where needed. Disclose backup expiry and prevent restored backups from resurrecting deleted knowledge.
 
-A `ServiceBinding` identifies owner, provider, account, granted scopes, expiry, status, and an opaque credential reference. Portfolio/book, market data, watchlists, and notifications become service adapters rather than global resources. Cache keys include authorization scope.
+Memory & User Services
 
-Connection authorization and disclosure are separate: permission to read a user’s portfolio does not authorize publishing it to a room. Require an audience decision before retrieval into shared context.
+Memory is an authorized resource, not unlimited transcript injection.
 
-## Security, Privacy & Isolation
+Define distinct scopes:
 
-Retain loopback binding, Host/origin allowlists, safe errors, restricted file permissions, and local-first packaging (`backend/docs/06-security-and-config.md` §§1–5). Require authentication by default; fixture-only tests may explicitly disable it. User-bound services require distinguishable principals, not one shared bearer identity.
+    User-private         Personal preferences and facts
+    User–bot             Relationship-specific continuity
+    Room-shared          Explicitly shared knowledge
+    Room–bot             Bot working knowledge within one room
+    Run-local            Temporary execution context
 
-Enforce object authorization on REST reads, writes, artifacts, SSE replay, and live delivery. Membership revocation terminates access immediately. Presence is advisory and never an authorization source.
+Each MemoryItem records owner, scope, visibility, source message or artifact, capture method, confidence, creation time, expiry, and supersession history. Start with explicit saves and suggested memories requiring confirmation. Use SQLite full-text retrieval initially; embeddings are optional and inherit identical access rules.
 
-Do not inherit global `~/.env` loading or build-time `VITE_API_TOKEN` delivery. Keep service tokens in an OS credential store or protected broker; never expose them to browser bundles, chat, model prompts, or runner environments. OAuth integrations use established libraries and narrowly scoped grants.
+Authorize candidates before ranking or context assembly. Cite recalled memories through permission-checked references. Never expose private citation titles through a shared ledger.
 
-Local storage does not imply local processing. Before external execution, show the selected destination and permitted data categories. Pay-per-token execution remains disabled unless explicitly authorized for that run.
+Support inspection, correction, export, expiration, and forgetting. Forgetting removes active records, search indexes, cached summaries, and derived retrieval entries. Explain separately what remains in historical messages, audit metadata, and expiring backups.
 
-Use one application service and SQLite WAL initially. Short transactions commit state, revisions, durable work, and events together. Network/model calls occur outside transactions. Parallel bots submit independent results; database constraints and optimistic concurrency protect mutations. Require `If-Match` for conflicting edits.
+A ServiceBinding belongs to a user, not a bot. Portfolio/book, market data, watchlists, and notifications are service adapters with independent grants and revocation. Store account references and scopes in SQLite; retain tokens in the OS credential store through a dedicated credential broker.
 
-Idempotency keys are scoped by principal, operation, and room, claimed atomically, and bound to request content. Specify retention and retry behavior. Do not promise exactly-once external effects.
+A bot may privately analyze Alice’s holdings without permission to publish them into a shared room. Reading and disclosing are separate authorizations. Default sensitive results to a private response; sharing requires an explicit audience decision.
 
-SSE envelopes carry event ID, room sequence, resource revision, actor, turn, and causal reference. Provide:
+Partition caches by account and authorization context. Revocation invalidates pending grants, cached access, and future execution immediately.
 
-- At-least-once delivery with client deduplication.
-- A snapshot watermark and gap-free replay-to-live transition.
-- Persisted, ordered message chunks and a canonical final message.
-- Authorized replay, bounded queues, heartbeat, reset, and polling fallback.
 
-Tail committed events so a crash between commit and notification does not strand connected clients. Presence may be ephemeral and refreshed after reconnect.
+Security, Privacy & Isolation
 
-Version migrations, take consistent SQLite backups, protect artifacts and backups, and test restoration. Restore credentials separately. Ship a supported start/backup/restore CLI and bundled browser UI first; desktop packaging follows browser acceptance (`frontend/docs/06-web-ui-plan.md` §§8–10).
+Replace the optional shared bearer-token assumption in backend/docs/06-security-and-config.md §§1–3 with authenticated principals and resource-level authorization, even when the initial deployment has one human. Enforce membership and visibility on REST, SSE replay, artifacts, search, exports, and tool results.
 
-## Testability & Synthetic Mode
+Retain loopback binding, strict Host/origin allowlists, CSP, no-store responses, redacted logs, and restrictive file permissions. Use short-lived application sessions; never embed service credentials in browser bundles. Remote hosting is a separate security milestone.
 
-Preserve the spec → examples → matrix → generated types → implementation workflow (`backend/docs/07-testing-and-contracts.md` §§1–3).
+Use SQLite WAL with one serialized writer, concurrent readers, foreign keys, and short transactions. Persist messages, execution jobs, revisions, idempotency records, and outbound events atomically. Publish only committed events. Introduce durable job leases and recovery rather than relying solely on in-process tasks.
 
-Synthetic mode must exercise the **real database, migrations, scheduler, authorization, event log, and SSE path**. Replace only external models/services, time, IDs, and scheduling decisions. Use a separate temporary/demo database, no credentials, and blocked outbound networking.
+External writes require provider-supported idempotency or reconciliation. An interrupted operation with uncertain outcome must not be blindly retried.
 
-Script scenarios for parallel replies, handoffs, approvals, failures, cancellation, expired membership, service revocation, duplicate submissions, and restart recovery. Determinism means identical initial state plus ordered inputs produces identical results—not that repeated identical messages collapse into one identity.
+Require Idempotency-Key on retriable creation operations, scoped by actor and operation. Reusing a key with different input returns 409. Use ETags and If-Match for competing policy, membership, and configuration changes.
 
-Playback reconstructs recorded public events without executing tools. Sensitive recordings retain authorization and deletion controls.
+Every durable event carries event ID, room ID, room sequence, entity ID/version, type, timestamp, and causation ID. Define message.created, message.finalized, member.joined, member.left, turn.status, bot_run.status, tool_call.status, approval.requested, approval.resolved, memory.updated, and artifact.created.
 
-“Done” requires schema-valid fixtures; generated-type drift checks; contract tests; transactional idempotency/concurrency tests; isolation and revocation tests; reconnect/reset/crash tests; migration/restore tests; and Playwright against the real synthetic backend. Cover keyboard access, reduced motion, responsive layouts, citations, approvals, and polling fallback. This extends the existing matrix and UI plan §§4–7; no tests were executed for this document-only review.
+Use authenticated fetch-based SSE, Last-Event-ID replay, bounded subscriber queues, heartbeat, and stream.reset followed by a consistent snapshot with watermark. Guarantee ordered, at-least-once delivery; clients deduplicate. Keep presence, typing, and token deltas ephemeral, with final content durable. Private events require separate authorized delivery, not client-side filtering.
 
-## Proposed Requirements (R###)
+Use tested Alembic upgrades, consistent SQLite backup snapshots, encrypted backups, documented restoration and retention. Exclude credentials from backups. Package the proven web application later as a desktop shell with a loopback sidecar, following frontend/docs/06-web-ui-plan.md §§8–10.
 
-- **R001:** New repository, independent package/configuration, no inherited implementation.
-- **R002:** Specify every resource, lifecycle, event, authorization rule, and error in contracts.
-- **R003:** Persist messages, turns, scheduling intent, and events transactionally.
-- **R004:** Support bounded parallel replies and explicit causal handoffs.
-- **R005:** Enforce tool grants, exact-operation approvals, and worker isolation.
-- **R006:** Partition memory/services and enforce audience-specific disclosure.
-- **R007:** Provide replay, deduplication, snapshot watermarks, cancellation, and recovery.
-- **R008:** Provide retention, forget/export, migrations, backup, and verified restore.
-- **R009:** Exercise production control paths in deterministic, network-blocked synthetic mode.
-- **R010:** Gate delivery on contract, isolation, recovery, accessibility, and browser acceptance.
-- **R011:** Require explicit external-processing selection and run-specific paid-API authorization.
 
-## Open Decisions
+Testability & Synthetic Mode
 
-1. Single local owner initially, or authenticated multi-human rooms at launch?
-2. Which live harness is first, and can its tool paths enforce broker policy?
-3. Does joining expose prior history, and can rooms contain private messages?
-4. Which service writes and memory capture policies are permitted initially?
-5. What replay, content, and backup retention periods apply?
+Retain the contract-first workflow in backend/docs/07-testing-and-contracts.md §§1–7 and the UI testing strategy in frontend/docs/06-web-ui-plan.md §§4–7.
 
-Shared Hindsight recall was unavailable in this session; this review relies on the supplied repository documents.
+Author golden REST payloads and complete, schema-validated SSE transcripts. The existing contracts/validate.py:86–112 validates JSON examples but not the illustrative events.stream.txt; the new validator must cover both framing and payloads.
+
+Synthetic mode runs the real scheduler, authorization broker, persistence, and event stream using scripted adapters, fixed clocks, deterministic IDs, and controlled completion order. Block external network access and isolate the synthetic database. Playback reconstructs recorded outcomes without repeating side effects.
+
+Required scenarios include parallel replies, handoff limits, approval denial and expiry, cancellation, conflicting writes, restart recovery, reconnect after pruning, private-service access, memory deletion, member removal, and mandate re-analysis.
+
+Done means OpenAPI validation, generated-type drift checks, Schemathesis, state-machine tests, migration/restore tests, SSE replay tests, and Playwright against the real synthetic backend all pass. Include two independent user sessions, accessibility checks, and responsive visual regression. Live integrations remain opt-in.
+
+
+Proposed Requirements (R###)
+
+R001. The application shall build and run independently of TerminalQ and its repository.
+
+R002. Rooms shall support multiple human and bot memberships with independently enforceable permissions.
+
+R003. Every bot response shall identify its author, triggering turn, and relevant evidence.
+
+R004. The scheduler shall support addressed, sequential, parallel, and synthesized responses with bounded handoffs.
+
+R005. Every harness shall implement the common execution lifecycle and enforce cancellation.
+
+R006. Every privileged invocation shall pass through centralized authorization and audit.
+
+R007. Sensitive disclosure and consequential writes shall require an authorized, invocation-bound decision.
+
+R008. Private memory and service data shall remain inaccessible outside their granted scope.
+
+R009. Concurrent mutations shall preserve committed messages, reject stale configuration writes, and suppress duplicate submissions.
+
+R010. Reconnecting clients shall converge on authoritative state without duplicate visible messages.
+
+R011. Interrupted external operations shall recover without uncontrolled duplicate effects.
+
+R012. Users shall be able to inspect, revoke, export, and forget scoped memory and service connections.
+
+R013. Synthetic scenarios shall reproduce identical durable outcomes without external dependencies.
+
+R014. Every shipping capability shall map to a contract operation or event, fixture, automated test, and acceptance criterion.
+
+
+Open Decisions
+
+- Initial deployment: one human with multiple bots, or multiple authenticated humans from launch? Design for both; release local single-human first.
+- Bot autonomy: permit unsolicited participation and scheduled activity, or require explicit triggers? Default to explicit triggers.
+- Third-party harnesses: trusted built-ins only, or independently installed extensions? Start with reviewed adapters.
+- Data residency: which model destinations may receive private context? Default to local processing.
+- Memory policy: explicit saves only, or automatic capture with review? Start with explicit consent.
+- Financial positioning: primary branded application or optional room profile? Keep finance as the first complete profile, not the platform’s core schema.

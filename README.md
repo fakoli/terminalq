@@ -38,15 +38,15 @@ Markdown sources live in `prds/`; the managed revisions live in the Anvil State
 home workspace. **No PRD is approved** — owner review and explicit approval are
 required before planning.
 
-| PRD ID | Title | Scope | Open questions |
-|---|---|---|---|
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New repo/app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 7 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 9 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 7 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 8 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 7 |
+| PRD ID | Title | Scope | Rev | Open questions |
+|---|---|---|---|---|
+| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New repo/app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 4 | 8 |
+| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 3 | 9 |
+| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 4 | 8 |
+| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 4 | 8 |
+| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 4 | 8 |
 
-**38 open decisions** are listed under `## Open Questions` in the five PRDs.
+**41 open decisions** are listed under `## Open Questions` in the five PRDs.
 The highest-leverage ones to settle first:
 
 1. Is launch **finance-first** (Night Wire workflows) or a **general rooms
@@ -78,7 +78,9 @@ open questions, and approval is a hard human gate.
 
 ## Review provenance
 
-Three read-only reviews and five PRD drafts were produced with **GPT-6 Astra**
-(`gpt-6-astra` via Codex CLI — the September 2026 GPT-6 Astra, **not** GPT-6.3
-Astra) subagents on 2026-12-22; the original ticket review, room UX review, and
-architecture review are preserved in `docs/astra-review/`.
+Three read-only reviews and five PRD drafts were produced with **GPT-6.3 Astra**
+(`gpt-6.3-astra`, reached through Hermes's `openai-codex` provider) subagents on
+2026-12-22; the original ticket review, room UX review, and architecture review
+are preserved in `docs/astra-review/`. An earlier pass used the older GPT-6
+Astra (`gpt-6-astra`); its revisions remain in Anvil State history but are
+superseded by the current GPT-6.3 Astra revisions.

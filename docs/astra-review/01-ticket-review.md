@@ -1,125 +1,135 @@
-## Ticket Review
+# Ticket Review
 
-**Use these tickets as design inputs, not an executable backlog for the new project.** The standalone rebuild supersedes the in-place migration, shared-code reuse, and Claude Code packaging assumptions.
 
-- **TQ-023 identifies the right structural problems:** weak domain boundaries, missing provenance, unvalidated provider data, and workflows duplicated across prose. Preserve those lessons. Its proposed MCP surface, migration phases, and deletion-at-cutover acceptance criteria do not apply to a new repository. (`tickets/TQ-023-redesign-v2.md`, “Decisions required”; `docs/redesign.md` §§3, 8.)
-- **TQ-024 is the strongest delivery baseline:** approved visual reference, explicit states, server-owned derived values, accessibility, responsive checks, and browser integration against a real synthetic backend. Extend its interaction model for rooms rather than treating the existing one-question wire as chat. (`tickets/TQ-024-web-ui-build.md`, “Acceptance criteria”; `frontend/docs/01-ui-spec.md` §§5–9.)
-- **TQ-025 supplies useful service boundaries:** asynchronous work, durable revisions/events, replay, idempotency, safe errors, and synthetic/live separation. Its instruction to reuse `src/terminalq` is explicitly superseded. (`tickets/TQ-025-rest-backend.md`, “Phase 0 scope” and “Notes”.)
-- **The product identity is worth preserving:** attributed specialists, visible dissent, source inspection, and configuration that affects results. However, the documented user profile was inferred, and the product remains a mockup specification—not validation of a general collaboration product. (`PRODUCT.md`, “Users”, “Product Principles”, “Capabilities and Constraints”.)
+Recommendation: build a standalone, local-first multi-bot application in a new repository. Night Wire should be its first fully realized room, not the architecture of every room. Preserve the product experience and engineering guarantees, not the plugin's implementation or deployment model.
 
-These documents describe planned behavior. This review does not establish implementation or test completion.
+- TQ-023 — Architecture. The strongest foundation is its diagnosis: missing domain models, unreliable provenance, uncontracted providers and orchestration duplicated in prose. The proposed pure domain core, structured storage, capability registry and provenance envelopes address those problems. Its MCP-first interface and in-place migration decisions are superseded by the standalone direction. (tickets/TQ-023-redesign-v2.md:8–11,35–50; docs/redesign.md §§1–3,8)
 
-## Gaps & Risks
+- TQ-024 — Experience. Night Wire has unusually good implementation guidance: approved visual reference, component boundaries, interaction states, accessibility expectations and browser-first verification. Preserve the attributed wire, visible dissent, configurable mandate and inspectable sources. The existing scaffold is explicitly a placeholder, not a foundation to migrate. (tickets/TQ-024-web-ui-build.md:14–40; frontend/README.md:6–8; frontend/docs/01–06)
 
-1. **A desk is not yet a room.** There are no room memberships, durable user identities, multi-turn messages, bot invitations, conversation routing, or memory permissions. Follow-ups and configurable agents are explicitly deferred. Singleton desk/mandate tables cannot represent independent rooms. (`backend/docs/02-domain-model.md` §§1, 8; `04-agent-orchestration.md` §10; `05-persistence.md` §2.)
+- TQ-025 — Services. REST commands, SSE notifications, recoverable snapshots, transactional revisions, structured agent outputs and deterministic synthetic operation are sound choices. The backend is design-only. Its assumption that providers, storage and analytics can be reused must become explicit new-build scope. (tickets/TQ-025-rest-backend.md:15–48; backend/README.md:3–4; backend/docs/01-architecture.md §§2–6)
 
-2. **Agent participation is contradictory.** The domain requires five dispatches for readiness; the contract README describes four specialist dispatches plus a lede; orchestration promises an ATLAS rationale but omits its explicit persistence step. `focus_agent` sometimes narrows participation and sometimes merely filters presentation. Define participants, expected outputs, and routing separately. (`backend/docs/02-domain-model.md` §2.7; `04-agent-orchestration.md` §§1–3; `contracts/README.md`, “Ask a question”.)
+The product's enduring differentiator is a configured team that produces an auditable answer, including disagreement. The new room model should extend this promise rather than replace it with generic chat. (PRODUCT.md §§Product Purpose, Product Principles)
 
-3. **Failure policy is unresolved.** The contract matrix permits partial success, orchestration selects strict failure, and the gateway proposes deterministic fallback during live failures. A fallback must never present authored demo facts as live evidence. (`contracts/contract-matrix.md`, “Backend obligations (SHOULD)”; `backend/docs/04-agent-orchestration.md` §§2, 5, 9.)
+# Gaps & Risks
 
-4. **Concurrency needs explicit semantics.** Active-thread selection happens at creation in REST/persistence design but at completion in orchestration. Global mandate changes conflict with historical-thread coherence. Room work needs scoped run state, configuration snapshots, cancellation, and rejection of stale results. (`backend/docs/03-rest-api-design.md` §5; `04-agent-orchestration.md` §§3, 6; `02-domain-model.md` §2.8.)
 
-5. **Privacy claims exceed the design.** “Holdings never leave the machine” conflicts with passing portfolio context to an arbitrary model endpoint. A single bearer token does not establish user ownership. Tool allowlists and write approvals are deferred, but become foundational when bots use user-connected services. (`backend/docs/06-security-and-config.md` §§2–5; `04-agent-orchestration.md` §§2, 10.)
+1. A thread is not a room. The current model has one question per thread, a fixed roster, one process-wide active thread and no follow-ups. It lacks membership, durable conversation, replies, participant identity and independent room state. These are new domain objects, not optional fields on Thread. (backend/docs/02-domain-model.md §§1,8; backend/docs/05-persistence.md:31–69)
 
-6. **Provenance and schemas need strengthening.** `SourceRef` contains only display strings; checking whether a number appears in those strings does not prove support. Source arrays lack minimum lengths despite mandatory-source prose. Authentication errors remain outside the formal contract. (`contracts/openapi.yaml`, schemas `SourceRef`, `Lede`, `Dispatch`; `backend/docs/03-rest-api-design.md` §2; `04-agent-orchestration.md` §4.)
+2. Orchestration is underspecified for conversation. Parallel specialists reporting to a Chief is not bot-to-bot interaction. There is no turn arbitration, delegation policy, loop prevention, cancellation or shared execution budget. Per-agent tool allowlists and cross-turn memory are explicitly deferred. (backend/docs/04-agent-orchestration.md §§3,10)
 
-7. **Synthetic coverage is incomplete as a specification.** The listed examples include one ready-thread golden; the full scenario/risk-band matrix and horizon/coverage behavior still need authoring. Bypassing persistence entirely in synthetic mode would also leave the browser acceptance path unable to prove restart durability. (`backend/docs/02-domain-model.md` §7; `05-persistence.md` §6; `07-testing-and-contracts.md` §§3, 6.)
+3. Participation semantics conflict. The OpenAPI description says focus_agent narrows orchestration; the matrix describes client filtering. The contract walkthrough files four specialist dispatches, while the domain requires five including ATLAS. Define addressing, filtering, participation and completion separately. (contracts/openapi.yaml:213–214; contracts/contract-matrix.md rows 2,12; contracts/README.md:91–94; backend/docs/02-domain-model.md:47–49,93)
 
-## Carry-over vs Rebuild
+4. The golden fixtures are incomplete. I confirmed 11 operations, nine paths and 19 JSON examples, but only one complete ready-thread fixture, for balanced AAPL. The mock contains other scenarios, not a complete executable fixture matrix. The conservative AAPL stance is CAP NOW in the mock/domain but CAP, THEN REBALANCE in the backend test plan. Resolve before treating fixtures as authoritative. (contracts/examples/; frontend/mockups/night-wire.html:665,748; backend/docs/02-domain-model.md:75; backend/docs/07-testing-and-contracts.md:50–54)
 
-| Carry over as requirements/design references | Rebuild in the new repository | Do not carry over |
-|---|---|---|
-| Night Wire palette, typography, dispatch rail, source inspection, visible dissent | Room navigation, membership controls, conversational timeline, bot activity and service controls | Mockup JavaScript, CSS implementation, existing React scaffold |
-| REST/SSE conventions, safe problems, revisions, replay, idempotency | Room/user/message/run contracts and authorization-scoped events | Exact old endpoint completeness as the new product’s definition of done |
-| Server-owned calculations, provenance, capability-based providers | Domain services, adapters, persistence, harness execution and validation | Existing Python modules or presumed shared core |
-| Synthetic-first delivery, fixture traceability, browser/a11y gates | New fixtures, validators, generated clients and tests | Plugin manifests, lifecycle hooks, slash-command counts, MCP compatibility obligations |
-| Local-first operation and private data boundaries | Protected credential storage, user grants, memory lifecycle | Shared `~/.env` loading, baked frontend tokens, automatic paid-provider activation |
+5. Schema validity does not establish financial correctness. The largest-holding cap rule conflicts with the example flagging AAPL instead of the larger VTI holding; eligible securities need defining. SourceRef contains display text, not structured evidence linking individual claims to facts and timestamps. (backend/docs/02-domain-model.md:29–46; contracts/examples/portfolio.json:7–30,65–72; contracts/openapi.yaml:721–732)
 
-Preserve source references and attribution for adopted specifications. The mock remains a visual reference, not code to port. (`DESIGN.md`, “Overview”–“Components”; `frontend/docs/06-web-ui-plan.md` §§7–10; `docs/redesign.md` §§3.5, 3.9.)
+6. Privacy assumptions change materially. Loopback plus a shared bearer token is not user identity or service authorization. The design promises holdings stay local while proposing model calls using portfolio context. Specify permitted data flows, model trust boundaries, memory access and revocation before live integration. (backend/docs/04-agent-orchestration.md §§2,5; backend/docs/06-security-and-config.md §§2–5)
 
-## Proposed PRDs (table + bullets)
+7. Reliability rules need reconciliation. Strict specialist failure versus partial success, replacement of historical answers during re-briefing, and active-thread selection at creation versus completion can produce inconsistent histories. Synthetic fixtures served without a database also leave persistence and replay insufficiently exercised. (contracts/contract-matrix.md §§Backend obligations; backend/docs/03-rest-api-design.md §5; backend/docs/04-agent-orchestration.md §§3,5,9; backend/docs/05-persistence.md §6)
 
-Suggested IDs are provisional. Number requirements within each document and reference them as, for example, `NW-002/R003`.
+# Carry-over vs Rebuild
 
-| ID / title | One-line scope | Dependencies/order |
-|---|---|---|
-| **NW-001 — Standalone Night Wire Foundation** | Independently runnable local application, new contract and durable service foundation | First; incorporate NW-004 ownership/security requirements immediately |
-| **NW-002 — Rooms and Multi-Bot Conversation** | Persistent rooms where users and participating bots exchange messages | NW-001; ownership model agreed with NW-004 |
-| **NW-003 — Bot Harness and Grounded Execution** | Bounded bot collaboration, tool execution, provenance and recovery | NW-001/002 plus NW-004 authorization boundaries |
-| **NW-004 — User Services, Memory and Privacy** | User-owned connections and memory with explicit sharing and revocation | Design alongside NW-001; required before real service access |
-| **NW-005 — Deterministic Qualification and Release** | Reproducible synthetic acceptance and separately gated live qualification | Begins with NW-001; gates every increment |
 
-### NW-001 — Standalone Night Wire Foundation
+Carry over as specifications:
 
-- **R001:** Create an independently installable application in a new repository, with no imported implementation from this repository and no Claude Code dependency.
-- **R002:** Define the new OpenAPI/SSE baseline before implementation; document retained, changed, and removed old-contract obligations.
-- **R003:** Implement durable domain state, migrations, transactional state/event writes, safe errors, and replay recovery.
-- **R004:** Recreate Night Wire’s visual language with server-owned derived facts, responsive layouts, keyboard access, and reduced motion.
-- **R005:** Provide short supported setup/start/diagnostic commands and explicit synthetic/live selection.
+- Night Wire's amber masthead, dispatch rail, editorial hierarchy, keyboard interaction, responsive layouts and visible provenance. (DESIGN.md §§Overview, Layout, Do's and Don'ts)
+- Server-owned calculations and verdicts, structured evidence, explicit dissent, synthetic labeling and no silent example-data substitution.
+- Contract-first development, generated types, shared fixtures, RFC 9457 problems, replayable SSE, polling recovery, SQLite transactions and browser-based acceptance tests.
 
-**Acceptance/verification:** Clean installation starts synthetic mode without keys; browser flows pass against the actual backend; restart preserves durable state; screenshots at 1440/960/390 and accessibility checks pass. Trace to TQ-024 and `backend/docs/01-architecture.md` §§5–7.
+Rebuild from scratch:
 
-**Non-goals:** Desktop packaging, plugin compatibility, old-code migration, distributed deployment.  
-**Risk/open decision:** Finance-first product versus general-purpose room platform; establish which existing financial panels remain launch requirements.
+- Application lifecycle, identity, room membership, message/event contracts, orchestration, tool execution, user services, memory, storage, financial analytics, provider integrations and UI.
+- Treat the current OpenAPI as a requirements baseline. Establish a new room-native contract and map each existing matrix obligation to retained, revised or retired behavior.
 
-### NW-002 — Rooms and Multi-Bot Conversation
+Do not carry over:
 
-- **R001:** Define users, rooms, memberships, bot identities, room-specific bot participation, messages, replies, and runs as distinct entities.
-- **R002:** Support room creation/reopening, authorized bot join/remove actions, user follow-ups, direct mentions, and attributed bot-to-bot replies.
-- **R003:** Specify who may trigger a bot, which history joining bots receive, and when conversation stops or awaits the user.
-- **R004:** Scope timelines, activity, unread state, events, and configuration to the room; switching views must not redirect ongoing work.
-- **R005:** Preserve prior messages; revised conclusions identify the run and configuration that superseded them.
+- Claude Code dependency, MCP stdio as the application boundary, slash-command catalogues, lifecycle hooks, markdown as live storage, legacy migration phases or tool-count parity.
+- Mock JavaScript arithmetic, keyword routing, hardcoded demo values as live policy, global active-thread state, fixed five-agent invariants or automatic access to the user's entire book.
 
-**Acceptance/verification:** A user and two bots complete a multi-turn exchange; a bot addresses another bot; removal prevents subsequent participation; concurrent rooms and reconnects preserve correct attribution and ordering.
+# Proposed PRDs
 
-**Non-goals:** Public discovery, federation, unlimited autonomous chatter.  
-**Risk/open decision:** Single human owner with several rooms, or multiple human participants at launch; chief-led versus peer conversation.
 
-### NW-003 — Bot Harness and Grounded Execution
+    ID      Title                           Scope                              Depends on
+    NW-01   Standalone Harness              Runtime, contract, store, test rig  —
+    NW-02   Rooms and Bot Runtime           Persistent multi-party conversation NW-01
+    NW-03   Personal Services and Memory     User-bound capabilities and policy NW-01, NW-02
+    NW-04   Night Wire Finance Room         Approved experience and domain     NW-01, NW-02
+    NW-05   Live Intelligence               Real models, data and verification NW-03, NW-04
 
-- **R001:** Configure bot identity, instructions, model selection, tool permissions, and room participation independently.
-- **R002:** Enforce bounded turns, time, concurrency, tool calls, and retries; provide user stop and visible terminal run states.
-- **R003:** Execute tools through authorization-checked services and validate outputs before publication.
-- **R004:** Link factual claims to structured evidence identifiers, source times, tool runs, and derivations; preserve dissent without requiring unanimity.
-- **R005:** Record model/configuration versions and define partial success, unavailable capabilities, interrupted work, and stale-result handling. Never silently substitute demo content or another model.
+NW-03 and NW-04 can proceed in parallel once room and identity contracts stabilize. Synthetic operation is a release requirement throughout, not a final testing project.
 
-**Acceptance/verification:** Scripted bots demonstrate collaboration and termination; unavailable tools and invalid outputs produce defined states; cancellation blocks late publication; every displayed financial calculation traces to deterministic service output.
+NW-01 — Standalone Harness
 
-**Non-goals:** Trading, arbitrary shell execution, unrestricted bot installation.  
-**Risk/open decision:** Initial supported model/harness and tools; strict versus partial completion. Sources: `backend/docs/04-agent-orchestration.md` §§3–9.
+- R001: Launch a self-contained local web application and API without Claude Code, MCP clients, provider keys or the old repository.
+- R002: Specify room-native REST/SSE resources, errors, authentication, idempotency, revisions, replay and snapshot recovery in OpenAPI.
+- R003: Provide migrated SQLite storage, explicit ownership, transactional event persistence and interrupted-run recovery.
+- R004: Inject clock, IDs, scheduling, model and tool adapters. Isolate synthetic and live stores.
 
-### NW-004 — User Services, Memory and Privacy
+Acceptance: fresh installation reaches a working synthetic room; identical scripted runs reproduce events and snapshots with outbound network blocked; restart, duplicate submission, replay expiry and polling recovery pass integration tests. Validate schemas and generated-client drift in CI.
 
-- **R001:** Authenticate users and enforce ownership/membership on every resource, tool invocation, memory retrieval, and event replay.
-- **R002:** Bind connections to their owner; grant narrowly scoped bot/room access without exposing credentials in prompts, messages, bundles, or logs.
-- **R003:** Separate conversation history from durable memory; specify consent, visibility, provenance, correction, deletion, retention, and export.
-- **R004:** Make external data disclosure explicit; enforce approved destinations and permitted data classes.
-- **R005:** Keep paid AI calls disabled by default; require explicit run authorization. Require approval for any supported consequential write.
-- **R006:** Enforce local binding, protected storage, safe rendering, redaction, and fail-closed revocation.
+Non-goals: desktop packaging, hosted tenancy, legacy compatibility.
 
-**Acceptance/verification:** Controlled isolation tests cover users, rooms, tools, memory and SSE; revoked grants stop subsequent access; deletion covers derived memory and documented backup limits; synthetic runs access neither real credentials nor private stores.
+Risk/decision: avoid designing a distributed platform before proving the local application. Confirm deployment model and implementation stack.
 
-**Non-goals:** Enterprise SSO, organization administration, public multi-tenancy.  
-**Risk/open decision:** Memory backend and retention defaults; initial service connections and read-only/write scope.
+NW-02 — Rooms and Bot Runtime
 
-### NW-005 — Deterministic Qualification and Release
+- R001: Create, reopen and archive rooms; invite, remove and inspect bots with stable identities, roles and membership history.
+- R002: Persist attributed user and bot messages, replies, mentions, tool activity and run status in an ordered room timeline.
+- R003: Support direct addressing, open discussion, bot-to-bot replies and optional Chief-led synthesis. Filtering never changes execution.
+- R004: Enforce bounded turns, time and tool budgets, cancellation, duplicate suppression and explicit terminal outcomes.
 
-- **R001:** Use the production service/persistence path with synthetic adapters and isolated temporary storage.
-- **R002:** Pin clocks, identifiers, bot outputs, tool results and scheduling inputs; prohibit external network/model calls.
-- **R003:** Author fixtures for room membership, bot interaction, service grants, memory visibility, failures, cancellation, replay and restart.
-- **R004:** Maintain requirement → contract → fixture → test traceability; gate schema/type drift, browser flows, accessibility and visual review.
-- **R005:** Separate synthetic correctness from live capability evidence; live qualification uses approved providers without implicit billing.
+Acceptance: a user invites two bots; one responds, the other challenges it, and the user follows up without losing context. Verify simultaneous rooms, removal during execution, interrupted runs, bounded reciprocal replies and reconnect without duplicate messages.
 
-**Acceptance/verification:** Two clean scripted runs produce equivalent state/events; blocked outbound access passes; real-backend browser tests pass without MSW; release evidence identifies build, configuration, checks and remaining gaps.
+Non-goals: autonomous background conversations, public chat federation, unrestricted bot self-invitation.
 
-**Non-goals:** Claims of investment quality from fixtures, exhaustive benchmarks.  
-**Risk/open decision:** Supported platforms and measured latency targets; adapt `frontend/docs/04-data-requirements.md` §4 rather than inheriting unmeasured promises.
+Risk/decision: runaway conversation and unclear participation. Decide default speaking policy and whether multiple humans share rooms at launch.
 
-## Open Decisions
+NW-03 — Personal Services and Memory
 
-1. **Launch audience:** one local owner, multiple local profiles, or shared human rooms?
-2. **Product boundary:** finance-first Night Wire, or general rooms with finance as one bot/service collection?
-3. **Conversation control:** invited bots only; mention-triggered, chief-orchestrated, or bounded peer replies?
-4. **Initial integrations:** which model/harness, user services, and memory store constitute the smallest complete product?
-5. **Disclosure and actions:** what may leave the host, and are all initial service tools read-only?
-6. **Compatibility:** adopt a fresh contract baseline in the new product, or preserve any external consumers? No compatibility requirement should be inferred from the old tickets.
+- R001: Bind service connections to authenticated users; authorize each invocation against user, room, bot, capability and permitted scope.
+- R002: Separate conversation history, room-shared memory, bot-private memory and user preferences. Record provenance, retention and visibility.
+- R003: Provide inspect, correct, forget, disconnect and revoke controls; enforce them during retrieval and execution.
+- R004: Keep secrets outside model context and transcripts; minimize outbound data, redact logs and record auditable authorization outcomes.
+
+Acceptance: isolated test identities cannot retrieve one another's memories or service data; revoked access stops subsequent calls; deletion removes eligible retained context; synthetic services exercise the same authorization path.
+
+Non-goals: arbitrary executable plugins, unrestricted external writes, implicit cross-room memory sharing.
+
+Risk/decision: information disclosed through bot replies cannot be undone by later revocation. Decide sharing defaults, retention and approved model destinations.
+
+NW-04 — Night Wire Finance Room
+
+- R001: Recreate the approved desktop and mobile experience with room navigation, persistent conversation, participant controls and the existing finance panels.
+- R002: Configure ATLAS, MARA, VIGIL, QUILL and LEDGER as a room preset, not mandatory platform identities.
+- R003: Implement server-owned book valuation, mandate policy, sourced dispatches, linked dissent, conflict ledger and versioned re-briefs preserving prior answers.
+- R004: Author complete synthetic scenarios for AAPL, drift and NVDA across risk bands, plus scope fallback, missing data and failure cases.
+
+Acceptance: Playwright against the real synthetic service reproduces the approved interactions at 1440/960/390; keyboard, axe, reduced-motion and reflow checks pass. Domain tests verify cap eligibility, rounding, evidence links and no-op mandate changes.
+
+Non-goals: trading, brokerage connectivity, exhaustive financial terminal parity.
+
+Risk/decision: chat growth can overwhelm the editorial hierarchy. Approve a revised room mock and decide whether mandate changes affect only the latest analysis or selected historical analyses.
+
+NW-05 — Live Intelligence
+
+- R001: Implement an approved model gateway and independently authored, schema-validated provider adapters with bounded retries, caching, budgets and provenance.
+- R002: Support validated local portfolio ingestion and read-only live analysis; never substitute synthetic holdings or invented facts.
+- R003: Validate structured bot outputs before publication; identify missing evidence, stale data and degraded results explicitly.
+- R004: Preserve identical application contracts across modes and provide opt-in live verification.
+
+Acceptance: recorded provider fixtures cover schema changes and outages; approved live smoke demonstrates a sourced, multi-turn financial discussion. Verify privacy policy enforcement, cancellation and degraded operation without exposing private data.
+
+Non-goals: every legacy provider, paid-service dependencies, money-moving actions.
+
+Risk/decision: agree the minimum useful provider set, model routing and partial-result policy before expanding coverage.
+
+# Open Decisions
+
+
+1. Is launch single-human/multiple-bot, or genuinely shared across authenticated human users? Recommend the former with explicit ownership from day one.
+2. Is Night Wire the primary product or the first preset of a general-purpose harness? Recommend the latter architecturally, finance-first commercially.
+3. Which bot interactions require invitation, explicit mentions or user approval? Recommend bounded, user-initiated discussion.
+4. Which memories may persist or cross rooms, and which services may receive private context? Recommend private-by-default, explicit grants and revocable access.
+5. Should the new project preserve API compatibility? Recommend a clean room-native contract with traceability to the old matrix, not a compatibility server.
+6. What constitutes first release? Recommend a complete offline multi-bot Night Wire experience with tested privacy boundaries, followed by a separately gated live release.

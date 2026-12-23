@@ -2,151 +2,136 @@
 
 ## Summary
 
-Build TerminalQ as an independently runnable, local-first browser application in a new repository. Recreate Night Wire’s visual identity around a durable, ownership-aware foundation that supports the subsequent multi-bot room experience. This foundation precedes and enables Rooms & Conversation, Bot Execution, and Services & Memory.
+Build TerminalQ as an independently runnable, local-first application where users work with teams of specialist bots in persistent rooms. Night Wire is the first expression of that experience: a private desk where a reader can inspect a question, attributed contributions, a synthesized answer, disagreement and supporting evidence.
 
-No implementation from the old plugin repository survives. Its mockup, REST/SSE contract, and backend documents are design provenance, not compatibility commitments. This PRD supersedes the migration, shared-core reuse, MCP, and Claude Code constraints in TQ-023, TQ-024, and TQ-025.
+A fresh installation opens a working browser application without provider credentials or external services. A deterministic synthetic environment demonstrates the experience through the same storage, authorization and delivery mechanisms used by the application.
 
-The deliverable is a working application: supported installation and startup, an authenticated local owner, a rebuilt desk shell, deterministic synthetic content, durable preferences, and verified recovery. It does not claim that room collaboration or live bot execution is complete.
+The new repository starts from scratch. The previous Night Wire mockup, design documents and REST/SSE specification inform product behavior but supply no implementation.
 
 ## Problem Statement & Why Now
 
-The existing design assumes a singleton financial desk, fixed specialist roster, and one-question workflow. Those assumptions cannot safely underpin independent rooms, user-owned services, or concurrent bot work.
+The original TerminalQ design assumed a Claude Code plugin, command catalogue and MCP server. Its proposed redesign improved domain modeling and provenance but retained deployment and migration constraints that no longer serve the product.
 
-The design also contains conflicting foundations: synthetic mode bypasses persistence; authentication lacks a complete contract; global events lack ownership boundaries; and in-memory notification delivery can miss committed changes.
+A multi-bot workspace requires durable conversations, identifiable participants, independently owned resources and reliable recovery. A process-wide desk session and a fixed team answering isolated questions cannot provide those foundations.
 
-A fresh application boundary lets the team resolve these issues before implementing rooms. Night Wire supplies a recognizable visual language, while a new contract and durable service establish consistent behavior across later PRDs.
+The existing visual prototype demonstrates why the product matters: readers can see who contributed, where information came from and where specialists disagree. Rebuilding that experience alongside a room-oriented application foundation prevents the new product from becoming either a generic chat interface or a financial dashboard with conversation added afterward.
 
 ## Target Users & Journeys
 
-- **Local owner:** installs the application, starts synthetic mode without provider credentials, opens the browser, and sees clearly labelled demo content.
-- **Returning user:** restarts the application and recovers saved preferences and authorized content without restarting completed work.
-- **Reader:** inspects an attributed artifact, expands its evidence, and distinguishes dissent, unavailable data, and synthetic content.
-- **Developer or maintainer:** runs documented checks, diagnoses a failed startup, and restores a verified backup without exposing private content.
-
-Financial research is the initial design reference. Whether it defines the launch audience remains an owner decision.
+- **Personal user evaluating TerminalQ:** Runs setup and start, opens the local browser application, recognizes the synthetic environment and explores a populated Night Wire room without supplying credentials.
+- **Returning reader:** Reopens the application, returns to the previously selected room and inspects a saved briefing, including its evidence and dissent, without regenerating it.
+- **Keyboard-first analyst:** Navigates the roster, filters contributions, expands sources and prepares a question while retaining reading position and context.
+- **Local operator:** Diagnoses a failed launch, unavailable service or incompatible store using a short command that explains the problem without exposing private information.
+- **Application contributor:** Extends the room experience through documented contracts, reproducible fixtures and automated integration tests without installing the predecessor application.
 
 ## Goals
 
-- A clean checkout installs, starts in labelled synthetic mode, and displays the browser shell without provider keys or the old plugin.
-- A returning user restarts the service and finds saved preferences, acknowledged state, and authorized artifacts intact.
-- Every panel renders loading, empty, partial, denied, and error states; derived values and evidence come from the server.
-- A synthetic browser run exercises the real database, authentication, migrations, snapshots, and SSE without network access.
-- Later PRDs build rooms, execution, and services on shared identity, event, error, and storage contracts without redefining them.
+- Deliver a self-contained browser application with a recognizable Night Wire experience.
+- Make a useful offline demonstration available from first launch.
+- Establish durable, ownership-aware state and recoverable real-time updates.
+- Give subsequent room, bot, service, memory and intelligence work a shared contract and verification environment.
+- Preserve the distinction between an authoritative answer, its supporting evidence and the presentation of that answer.
 
 ## Non-Goals
 
-Plugin compatibility, old-code migration, MCP delivery, Claude Code integration, desktop packaging, cloud hosting, distributed operation, trading, and money movement are excluded.
-
-Room creation and invitations belong to Rooms & Conversation. Bot scheduling and tool execution belong to Bot Execution. Service connections, memory controls, and delegated permissions belong to Services & Memory. This foundation supplies their shared boundaries without implementing placeholder versions of those features.
+- Migrating plugin installations, Markdown portfolios, MCP tools, hooks, commands or historical plugin state.
+- Maintaining compatibility with the previous REST surface or reproducing its operation counts.
+- Delivering general bot orchestration, membership management, service authorization, durable semantic memory or live model integrations.
+- Implementing financial ingestion, investment calculations, mandate-driven re-analysis or trading.
+- Hosting remote workspaces, distributing native desktop packages or building mobile-native clients.
 
 ## Success Metrics & KPIs
 
-Release evidence records clean installation and synthetic startup outcomes, contract conformance, generated-type drift, restart consistency, replay correctness, backup restoration, and accessibility results.
+Measure the following during clean-install testing and the local pilot, separating synthetic and live observations:
 
-Measure startup-to-shell, startup-to-usable-content, local API latency, and commit-to-display delay with build, platform, fixture, and storage conditions attached. The old documents’ latency and retention numbers are not accepted targets for this application.
+- Setup completion rate and elapsed time from start command to an interactive room.
+- Time from browser navigation to visible shell, usable composer and populated briefing.
+- Successful recovery rate after interrupted writes, application restarts and disconnected event streams.
+- Frequency of duplicate visible contributions, stale-state conflicts and snapshot resets.
+- Completion rate for keyboard-only briefing inspection and source discovery.
 
-Performance thresholds and the supported platform matrix require owner approval. Correctness gates are categorical: failed acceptance criteria block completion and cannot be reclassified as deferred work.
+Synthetic determinism, absence of external runtime traffic in synthetic mode, ownership isolation and contract conformance are release gates rather than aspirational metrics. Performance and adoption targets require owner approval.
 
 ## Requirements
 
-- R001: The application installs and runs from a new repository with fresh implementation, manifests, configuration, and tests. It requires neither the old checkout nor Claude Code.
-
-- R002: The repository records adopted design references and attribution, distinguishing retained visual principles from superseded plugin, singleton-desk, and migration obligations.
-
-- R003: A fresh OpenAPI 3.1 contract defines the application’s own `/api/v1`, including bootstrap, identity, preferences, snapshots, events, errors, and readiness. Examples, generated client types, and a requirement-to-test matrix remain synchronized.
-
-- R004: Setup establishes a durable local-owner identity. Human, bot, session, resource, and execution identifiers have distinct meanings; display names and browser sessions never substitute for ownership.
-
-- R005: Every protected read, mutation, snapshot, and event delivery checks the authenticated principal’s access. Resources carry ownership or explicit scope; absent scope fails closed. Authentication failures and denied access have documented responses.
-
-- R006: SQLite migrations create and upgrade the real store in both modes. State, resource revision, idempotency result, and corresponding durable events commit atomically before success is acknowledged.
-
-- R007: Conflicting edits use version preconditions. Retried mutations use atomically claimed idempotency keys scoped to principal, operation, and resource context. Reusing a key with different content returns a conflict.
-
-- R008: SSE provides stable event IDs, scope, resource revisions, UTC timestamps, actor identity, and applicable causal references. Delivery is at least once; clients deduplicate by event identity without discarding distinct events sharing a revision.
-
-- R009: Snapshots include replay watermarks. Snapshot-to-stream handoff cannot lose intervening changes. Expired cursors trigger explicit reset and resnapshot; polling recovers the same authorized state.
-
-- R010: Committed events remain discoverable after a crash between persistence and notification. Restart preserves acknowledged changes; replay reconstructs public state without executing tools or external actions.
-
-- R011: Failures return RFC 9457 problems with stable codes, safe explanations, and correlation references. Validation, conflict, authentication, authorization, request limits, unavailable storage, and internal errors are represented without leaking submitted secrets or internal traces.
-
-- R012: The rebuilt shell preserves amber-on-carbon, the amber masthead, square marks, hairline divisions, dispatch rail, and distinct editorial, conversational, and data typography. Navigation and an inspector frame the central wire without requiring a fixed bot roster.
-
-- R013: First paint renders the shell independently of optional panels. Loading, empty, partial, disconnected, denied, and failed states remain distinguishable; retries preserve unsaved input. An empty live store never displays demo holdings.
-
-- R014: Counts, financial calculations, cap status, verdicts, mandate summaries, and target text come from the server wherever displayed. The browser only formats presentation; artifacts expose stable evidence references and freshness.
-
-- R015: All controls support keyboard use, visible focus, semantic labels, non-color status cues, and reduced motion. Narrow layouts prioritize the wire, preserve drafts and reading position, and keep actions reachable.
-
-- R016: Synthetic mode boots without provider keys, blocks external network access, uses isolated storage, and exercises production authentication, migrations, transactions, snapshots, and SSE. Fixed inputs, clocks, identifiers, and event ordering reproduce equivalent state.
-
-- R017: Mode selection is explicit and visible. Live mode reports unconfigured capabilities without substituting synthetic content. Ambient credentials cannot activate providers or paid execution; this foundation makes no model calls.
-
-- R018: Supported short commands cover setup, start, diagnose, backup, and restore. Setup owns configuration and local assets. Diagnostics expose version, mode, schema, readiness, and safe corrective guidance without printing credentials or private content.
-
-- R019: Consistent backups preserve database state and required artifacts. Restore validates compatibility and integrity before activation, preserves the existing installation, and leaves credentials outside the archive.
-
-- R020: Delivery requires contract and type checks, transactional concurrency checks, isolation checks, migration and restoration checks, transport recovery checks, and browser acceptance against the actual synthetic backend.
+- R001: A fresh checkout builds and runs from the new repository without predecessor source, installed plugin packages, Claude Code, an MCP client or an external application harness.
+- R002: Documented `tq setup`, `tq start` and `tq diagnose` commands respectively prepare the local environment, launch the browser-accessible application and report readiness with actionable remediation. Repeating setup preserves existing application data.
+- R003: Startup defaults to synthetic operation. Explicit mode selection supports synthetic and live environments, with separate stores, caches and configuration. Health, diagnostics and visible application chrome agree on the selected mode.
+- R004: Synthetic operation requires no credentials, makes no external network requests and reproduces identical durable snapshots and ordered events for identical scripted inputs from the same initial state.
+- R005: A newly authored OpenAPI 3.1 specification defines versioned REST operations, authentication, health, current identity, room discovery, room snapshots, scripted demonstration submission, user preferences, problem responses and SSE delivery.
+- R006: Each persistent resource has a stable identity and explicit ownership or room scope. Human and bot identities are distinguishable. The server authorizes reads, mutations, snapshots and event delivery against the authenticated principal.
+- R007: Users can reopen their last selected authorized room after restarting the application. Navigation state belongs to the user rather than a process-wide active conversation.
+- R008: SQLite persists application state, ownership relationships, revisions, idempotency records and replayable events. Versioned migrations preserve supported existing application data and reject incompatible schemas without destructive initialization.
+- R009: Each durable mutation commits its state change, revision and corresponding events atomically. Only committed events become observable. Repeated equivalent creation requests return the original result; conflicting key reuse and stale conditional updates cannot overwrite committed state.
+- R010: Clients receive ordered, room-scoped SSE notifications with replay cursors and heartbeats. Reconnection, duplicate delivery, expired replay history and polling fallback converge on the authoritative snapshot without duplicate visible content.
+- R011: Failed HTTP requests return RFC 9457 problem details with matching HTTP status, stable machine-readable code and safe explanatory text. Validation failures identify affected fields without echoing sensitive input.
+- R012: First paint presents the Night Wire shell and accessible loading placeholders independently of data readiness. Empty, populated, interrupted, unavailable and partially loaded states remain distinguishable and offer appropriate recovery actions.
+- R013: The synthetic Night Wire room supports an editable starter prompt, scripted submission, visible filing progress, attributed dispatches, a synthesized lede, linked dissent and expandable evidence with source and observation time.
+- R014: Roster filtering changes presentation only. The interface renders server-provided counts, statuses, financial values, verdicts, summaries, warnings and evidence without deriving domain conclusions or substituting missing data.
+- R015: The browser experience meets WCAG 2.2 AA, supports complete keyboard navigation and reduced motion, preserves focus during updates and reflows from desktop rails to a conversation-first narrow layout.
+- R016: Every shipping capability maps to a contract operation or event, a representative fixture, an automated verification and an acceptance outcome. Continuous integration rejects contract, generated-type and fixture drift.
 
 ## Architecture & Technical Constraints
 
-Use a browser client and a local application service backed by SQLite. Keep transport, domain operations, persistence, and external adapters separate within the application; separate deployable services are unnecessary.
+Organize the new repository into independently testable application, domain, persistence, transport, browser and contract packages. Keep domain behavior independent of HTTP, browser rendering and any particular bot harness. The proposed stack is FastAPI, Pydantic, SQLite with WAL and Alembic, and React with TypeScript and Vite.
 
-React/TypeScript and FastAPI/Pydantic are the recommended implementation baseline from the design provenance. New code and dependency pins must be independently established. Contracts precede implementation; generated clients must not introduce a competing schema.
+Author the contract before implementing consumers. Generate browser types from it and validate both REST examples and complete SSE transcripts, including framing. Record how each relevant predecessor contract-matrix obligation was retained, revised or retired. Breaking changes require a new API version.
 
-Use short SQLite transactions, foreign-key enforcement, and WAL-compatible backup procedures. Choose and document durability settings consistent with acknowledged-write guarantees. External work occurs outside transactions. A durable event reader, rather than an in-memory notification alone, drives delivery.
+A room snapshot contains authorized participants, ordered contributions, structured artifacts and an event watermark captured consistently. Durable events identify their room, sequence, entity, revision, cause and UTC timestamp. Authenticated fetch-based SSE resumes using `Last-Event-ID`. Bounded subscriber queues prevent a slow browser from blocking writers. A reset requires a fresh snapshot before resuming incremental updates.
 
-The foundation owns identity primitives and owner-scoped authorization enforcement. Services & Memory extends these with grants and revocation; Rooms & Conversation supplies membership semantics. Agree those interfaces before stabilizing shared schemas. Foundation acceptance uses owner-scoped preferences and persisted demo artifacts, without inventing temporary room APIs.
+Use serialized SQLite writes, foreign keys and short transactions. Persist work intent before asynchronous execution. On restart, reconcile interrupted work into an explicit recoverable outcome rather than silently repeating it. Inject clocks, identifiers, scheduling and scripted adapters for deterministic tests.
 
-Bind locally, authenticate by default, validate Host and origin, protect state files, and render content safely. Bundle fonts and assets locally. Never embed tokens in frontend bundles or URLs, load the old shared environment file, or place provider secrets in application records.
+Bind locally, restrict accepted hosts and origins, authenticate application sessions, protect private files and prevent caching of sensitive responses. Never place service credentials in browser bundles, URLs, transcripts or diagnostics. Synthetic mode exercises real authorization and persistence rather than bypassing them.
+
+Rebuild Night Wire using warm carbon, the amber masthead, bone reading text, square detents and the continuous dispatch rail. Self-host Spectral for editorial content, Archivo for controls and conversation, and Azeret Mono for data and apparatus. Reserve blue for provenance, labelled red for dissent and green for commit actions. Keep finance-specific panels optional within the room shell.
 
 ## Edge Cases & Failure Modes
 
-A missing optional panel produces a local error, while failed authentication prevents private content display. Losing the connection preserves drafts and marks cached content as stale.
-
-Disk exhaustion or lock contention must not yield a success response for an uncommitted mutation. An unsupported schema stops writable startup without modifying the database.
-
-Slow event consumers reconnect through replay or reset. Permission changes apply to replay and live delivery, including queued events. Restored stores invalidate incompatible cursors and client caches.
-
-Synthetic identifiers remain distinct for repeated actions within a run. Determinism means reproducible input sequences, not collapsing repeated requests into one resource.
+- An unavailable live dependency produces an explicit unconfigured or degraded state, never synthetic holdings presented as live data.
+- A failed optional panel retains the working wire and exposes a panel-specific retry. Session failure blocks private content until access is restored.
+- An unsupported synthetic question returns an honest scope explanation rather than fabricated analysis.
+- A lost acknowledgement permits safe retry. A competing update presents a conflict and preserves the user's pending input.
+- An inaccessible or corrupted store stops writes and offers recovery guidance. Startup never silently replaces it.
+- Expired authorization terminates protected delivery; cached private content is cleared when the authenticated identity changes.
 
 ## Acceptance Criteria
 
-- When a clean installation starts synthetic mode without provider credentials, then the authenticated browser application opens with local assets and labelled synthetic content.
-- When external networking is blocked, then synthetic boot and browser acceptance still pass through the real database and service.
-- When a preference change succeeds and the service restarts, then its value, revision, and event remain consistent.
-- When concurrent edits or duplicate submissions occur, then conflicts are explicit and accepted mutations appear only once.
-- When the service stops after commit but before notification, then reconnecting clients recover the committed change.
-- When replay is duplicated, interrupted, or unavailable, then snapshot recovery produces the same authorized state without repeating actions.
-- When a principal lacks access, then REST, snapshots, replay, and live events disclose no protected content.
-- When a panel fails or live data is absent, then the shell remains usable and displays no invented financial data.
-- When artifacts render, then derived values match server responses and evidence expansion preserves attribution and freshness.
-- When keyboard, reduced-motion, narrow-layout, zoom, and screen-reader checks run, then all foundation actions remain understandable and operable.
-- When migration or restore fails validation, then activation stops and the prior state remains recoverable.
-- When live mode has no configured integrations, then diagnostics identify unavailable capabilities without making model calls or switching modes.
+- When a clean installation starts without the predecessor repository, provider keys or external runtime connectivity, then the browser opens a usable, visibly labelled synthetic Night Wire room.
+- When the same scripted journey runs from equivalent clean stores, then persisted snapshots and ordered event transcripts match, and external network monitoring records no outbound requests.
+- When a reader submits a supported demonstration prompt, then filing progress resolves into attributed contributions, an inspectable synthesis, linked dissent and expandable evidence.
+- When the application restarts after a committed briefing, then the authorized reader can reopen it with the same content, identifiers and evidence.
+- When execution stops during a transaction or after commit but before acknowledgement, then recovery exposes neither a partial mutation nor a duplicate result.
+- When a client reconnects after missed events, replay expiry or stream unavailability, then replay or polling restores the authoritative state without missing or duplicated contributions.
+- When independent test identities request each other's private snapshots, mutations or event history, then unauthorized data remains inaccessible.
+- When live mode lacks its dependencies, then the interface reports that condition without reading the synthetic store or displaying demonstration content.
+- When a migration fails, then the prior store remains recoverable and restoration reproduces its committed state and history.
+- When browser journeys run at the reference desktop, intermediate and mobile widths of 1440, 960 and 390 pixels, then reviewed screenshots preserve Night Wire's hierarchy, keyboard and accessibility checks pass, and the interface reflows at 320 CSS pixels.
+- When CI exercises the application, then specification validation, generated-type checks, backend contract tests, migration tests, SSE recovery tests and Playwright journeys against the real synthetic backend pass.
 
 ## Risks
 
-- The financial mockup could dictate a singleton architecture; keep finance-specific panels separate from identity and navigation.
-- A polished demo could imply live capability; persistent mode labels and separately recorded qualification prevent that confusion.
-- Shared ownership and event schemas can diverge across PRDs; review their contracts together before dependent implementation begins.
-- Recovery promises can exceed tested durability; record interruption conditions and restore evidence precisely.
+- **Overgeneralizing the foundation:** Keep the shared schema focused on identity, rooms, contributions, artifacts and delivery. Use Night Wire to verify usefulness.
+- **Mistaking a demonstration for working intelligence:** Label scripted behavior throughout the experience and reject unsupported analysis explicitly.
+- **Visual regression into generic chat:** Review the first viewport, dispatch rail, typography and visible disagreement against the design provenance.
+- **Local data loss or disclosure:** Require isolation, interrupted-write and restore evidence before expanding distribution.
 
 ## Rollout, Observability & Rollback
 
-Deliver the synthetic browser foundation first. Qualification & Release records build, contract revision, fixture revision, environment, and acceptance evidence before dependent capabilities activate.
+Release first to local contributors and pilot users in synthetic mode. Establish browser and contract verification before enabling live integrations or considering packaging.
 
-Observe readiness, transaction failures, migration outcomes, replay resets, event lag, and rendering failures through local diagnostics. Exclude content, credentials, and raw provider payloads from operational logs.
+Record local, redacted diagnostics for startup stage, application and schema versions, mode, request duration, migration outcome, event lag, replay resets and recovery failures. Exclude conversation text, holdings, credentials and private source payloads.
 
-Before upgrades, capture a consistent backup and record schema compatibility. Roll back the binary only when the schema remains compatible; otherwise restore the verified checkpoint into separate storage and preserve newer data for recovery. Failed acceptance blocks rollout.
+Block promotion on any failed acceptance criterion. Halt rollout on ownership leakage, synthetic-to-live contamination, lost committed state or unrecoverable migration failure.
+
+Before upgrades, create and verify a consistent private SQLite backup. Roll back using the matching application release and verified pre-upgrade store, preserving the upgraded store separately for recovery. Never silently downgrade a newer schema or discard post-upgrade work.
 
 ## Open Questions
 
-- Is launch finance-first or a general rooms workspace? Recommend finance-first workflows with domain-neutral room foundations.
-- Which financial panels must ship: Book, Mandate, Ledger, verdicts, and scenario starters? Recommend evidence inspection universally; select financial panels explicitly.
-- Which operating systems, browsers, and assistive technologies define the initial support matrix?
-- Is the first release limited to a local owner, or must it include shared human rooms?
-- Should desktop packaging follow browser acceptance, and which distribution format should be evaluated then?
-- Is TerminalQ the permanent product name, with Night Wire as its visual identity?
-- What measured performance thresholds, replay retention, idempotency retention, and backup retention should gate release?
+- Should TerminalQ launch commercially as a finance-first product or a general rooms workspace? Recommend finance-first positioning with a domain-neutral application foundation.
+- Which financial panels belong in the initial desk presentation: Mandate, Book, Ledger, verdict strip and watchlist? Recommend retaining the briefing, dissent and evidence hierarchy while making financial context panels profile-specific.
+- Which operating systems and browsers must qualify for the initial release, and which accessibility platforms require manual verification?
+- Should native packaging eventually use a desktop wrapper, a local application launcher or remain browser-only? Recommend deciding after browser acceptance.
+- Should TerminalQ remain the application name and Night Wire the first room profile, or should the standalone product adopt a new identity?
+- Is the proposed Python and TypeScript stack preferred, or should the owner select another implementation stack before repository creation?
+- What startup, first-paint, recovery, pilot completion and event-retention targets should govern release approval, and over what measurement period?
+- Should initial distribution support a single local human owner or multiple authenticated human accounts? Recommend a single-owner launch with independently enforceable identity and ownership primitives.

@@ -1,133 +1,107 @@
 # Project: TerminalQ Standalone — Rooms & Multi-Bot Conversation
 
+**Depends on PRDs:** terminalq-01-foundation
+
 ## Summary
 
-Make rooms the durable home for conversations between people and identifiable bots. Users control membership, context access, response routing, and when work stops. Messages remain attributable; syntheses, evidence, and mandates remain inspectable across follow-ups. It depends on `terminalq-01-foundation` and coordinates execution with `terminalq-03-runtime`, privacy with `terminalq-04-memory-services`, and verification with `terminalq-05-qualification`.
-
-This is a fresh implementation in the standalone repository. Night Wire’s mockup, contracts, and backend documents supply design provenance, not implementation or compatibility obligations.
+A room keeps a question, the specialists who answered it and the evidence behind their disagreements together. Members can ask one bot, convene a panel, stop work and return later to challenge a conclusion. Night Wire is the first room preset, not a required roster or workflow.
 
 ## Problem Statement & Why Now
 
-Night Wire describes a specialist desk answering one question through a fixed roster. Its global session, mandate, and agent status cannot represent independent rooms, different human permissions, or continuing conversations.
-
-The standalone rebuild needs these boundaries before runtime, memory, and service integrations harden around the old model. Without them, mentions can be mistaken for privacy controls, joining bots can receive unintended history, and revised conclusions can erase their original context.
+The desk design treats each question as a fresh thread. A follow-up loses its parent, filtering can be mistaken for addressing, and a new mandate can replace the answer a user meant to compare. As bots gain access to personal services, ambiguity about who hears a question or may act on it risks disclosing private data. Room boundaries must precede those integrations.
 
 ## Target Users & Journeys
 
-- A room owner creates a persistent research room, selects bots and their context access, asks a specialist, requests a broader response, and returns later to inspect findings.
-- An invited collaborator reviews participants and history visibility before joining, follows a reply thread, and maintains an independent reading position.
-- A user opens a temporary room for bounded exploration, sees its expiry, stops ongoing work, and explicitly chooses whether to preserve it.
-- A returning reader opens a synthesis, follows dissent and evidence links, changes the mandate, and requests a rebrief without losing the earlier answer.
+- An investor asks QUILL about earnings. QUILL asks VIGIL to check exposure. The investor opens VIGIL’s dissent, follows its citation and asks what would change the conclusion.
+- An owner invites a reviewer to observe future discussion without sharing earlier research. The reviewer returns at the first unread reply and inspects permitted evidence.
+- A researcher compares independent answers in a temporary room and decides whether to keep the conversation before expiry.
 
 ## Goals
 
-- Make participation, audience, context, and response routing understandable before submission.
-- Support purposeful parallel replies and bot handoffs without uncontrolled chatter.
-- Preserve conversation continuity, evidence lineage, and individual reading state.
-- Recover from disconnections without lost messages, duplicate work, or unauthorized replay.
-- Carry Night Wire’s visual identity into an accessible conversation interface.
+- Make the audience, expected speakers and limits on their work clear before sending.
+- Preserve attribution, disagreement and policy history across follow-ups, room switches and reconnects.
+- Support useful conversations without requiring a coordinator, financial data or a fixed roster.
 
 ## Non-Goals
 
-Public room discovery, federation, private messages within shared rooms, unlimited autonomous discussion, arbitrary workflow canvases, trading, desktop packaging, and legacy plugin compatibility are excluded.
-
-This PRD specifies room-facing execution and privacy behavior. Adapter implementation, tool authorization, memory storage, and service credentials belong to the companion PRDs. Search and pinning are owner decisions, not assumed launch requirements.
+- Public discovery, federation, unsolicited background conversations or bot self-invitation.
+- Implementing personal grants, memory storage, model adapters, live data or financial calculations. Rooms consume their contracts.
+- Plugin compatibility, legacy data migration or reuse of the old implementation.
 
 ## Success Metrics & KPIs
 
-Measure message acknowledgement latency, time to first substantive reply, reconnect convergence time, routing corrections, stopped runs, autonomy-limit terminations, and completed return-to-room journeys. Report partial outcomes separately from successful completion.
-
-Qualification must demonstrate correct attribution, independent read state, duplicate-safe submission, and enforced visibility throughout the acceptance scenarios. Unauthorized disclosure, rewritten historical artifacts, and publication after cancellation invalidate acceptance.
-
-Latency targets, evaluation windows, and usability thresholds require owner approval. Existing mockup performance figures are not inherited commitments.
+Per pilot cohort, measure the share of addressed turns receiving a substantive reply, the share of multi-bot turns followed by a linked human reply, time from send to first dispatch, and the proportion of reconnects converging without duplicates. Count each turn or reconnect once. Unauthorized delivery, duplicate execution and publication after cancellation block release.
 
 ## Requirements
 
-- R001: Users can create, name, reopen, and list private persistent or temporary rooms, including rooms without bots.
-- R002: Human owners manage membership and policy; members post and request permitted work; viewers read only. Bots have explicit member or viewer permissions and cannot own rooms, invite participants, or approve actions.
-- R003: Owners can issue expiring, revocable invitations bound to a role and history grant. Acceptance rechecks validity and cannot create duplicate membership.
-- R004: Before joining, humans see participants, processing bots, retention, and granted history. Before adding a bot, owners explicitly select its authorized context; missing choices never imply full-history access.
-- R005: History grants govern messages, threads, artifacts, summaries, context assembly, and replay. Joining never grants another user’s private memory or service access.
-- R006: Removal or departure blocks subsequent access and affected queued work. Owners can archive rooms, stopping active work and preventing new messages while preserving authorized historical reads.
-- R007: Temporary rooms display expiry and deletion scope, disable durable memory capture by default, and require explicit promotion before persistence. Expiry stops work and invokes the retention policy.
-- R008: The composer distinguishes room audience from selected bot recipients. Mentions resolve to stable identities, request responses without creating privacy, and never automatically filter the conversation.
-- R009: Explicit broadcast previews eligible bot recipients. Room policy selects mention-only or coordinator-led routing; ordinary bot messages never implicitly trigger every participant.
-- R010: Each accepted message has stable identity, author, room, timestamp, and revision. Message acceptance is distinct from scheduling or completing bot work.
-- R011: A run groups bounded work from a request; each turn identifies its bot, trigger, parent, input checkpoint, and policy version. Outcomes remain inspectable independently of messages.
-- R012: At most one turn occupies a bot’s execution slot per room, including awaiting approval. Additional work queues visibly; bounded fan-out permits different bots to run concurrently.
-- R013: Bot handoffs identify recipient, requested outcome, allowed context, and causal parent. Limits cover participants, handoffs, generated messages, tool calls, and elapsed time; exhaustion ends autonomous continuation visibly.
-- R014: Owners can stop room work; initiators can cancel their runs. Cancellation propagates to descendants, rejects late publication, and distinguishes completed external effects from stopped work.
-- R015: Successful participant replies survive other participants’ failures. Runs distinguish completed, partial, failed, cancelled, and interrupted outcomes; optional synthesis names missing contributions.
-- R016: Replies support one thread level under a root message, inherit room permissions, and retain direct parent references. Replies to replies stay in that root thread.
-- R017: Read cursors are per human and room, advance only through explicit reading or mark-read actions, and survive reopening. Background delivery does not mark messages read.
-- R018: Human presence, bot availability, and turn activity appear separately with text labels. Availability does not imply continuous reading; dissent belongs to an artifact.
-- R019: Dispatches become substantive bot messages; ledes become versioned syntheses linked to contributing messages. Verdicts remain recommendations unless a human explicitly records approval.
-- R020: Dissent links to its originating objection and evidence; ledgers expose evidence references; book snapshots identify source, access scope, and as-of time. Scenario starters preview editable text, recipients, and context before sending.
-- R021: Mandate changes create versions used by future runs. Rebrief creates a new linked run and artifact version; historical messages and mandate associations remain intact.
-- R022: Room-scoped SSE provides ordered event identities, resource revisions, causal references, authorized replay, and snapshot watermarks. Clients deduplicate delivery and recover expired cursors through reset and refetch.
-- R023: Polling can reconstruct all durable room state when SSE fails. Reconnection, repeated submissions, and ambiguous acknowledgements cannot silently create duplicate messages or runs.
-- R024: Desktop navigation follows rooms → conversation → inspector. Narrow layouts preserve drafts, reading position, composer access, and inspector navigation without forcing desktop columns.
-- R025: Every interaction supports keyboard use, visible focus, accessible labels, reduced motion, and meaningful reading order. New messages neither steal focus nor force scrolling; users can jump to latest.
-- R026: The inspector exposes members, context grants, mandate versions, artifacts, evidence, and authorized service/activity summaries. It never exposes credentials or private model reasoning.
+- R001: Owners can create private rooms with a name, purpose, preset or empty roster, reply policy and lifetime. Persistent rooms reopen after restart with membership, history and artifacts intact.
+- R002: Temporary rooms show expiry and retention exceptions before creation, disable durable memory by default and require owner confirmation to become persistent. Expiry ends access and work and triggers policy-based deletion.
+- R003: Human owners manage membership, policy and retention. Owners and members can post; only humans in those roles can initiate turns. Viewers only read permitted content. Registered bots may be members or viewers, never owners.
+- R004: Owners issue identity-bound, expiring, revocable invitations. Before joining, confirm role, history boundary and included context. For bots, show operator, processing destination, requested capabilities and effective permissions before owner confirmation.
+- R005: Enforce history boundaries on messages, previews, artifacts, unread counts, replay and bot inputs. Joining grants neither personal resource access nor permission to publish private results.
+- R006: Removal closes streams, blocks subsequent reads and cancels work by or for the removed participant. Archiving cancels work and invitations while preserving authorized read-only history. Retain authorship after departure.
+- R007: Messages record stable ID, room, author, filing time, audience and reply links. A reply to a reply stays under the original root and links to its immediate parent. Follow-ups use permitted context without replacing prior messages.
+- R008: Preview audience separately from responders. Unaddressed posts trigger silence or the configured coordinator per room policy. Explicit selections and resolved @mentions override defaults; only explicit Broadcast requests all eligible bots. Filtering never changes execution or audience.
+- R009: Each human request for work creates a turn recording trigger, input cutoff, policy versions and participant plan. Each bot execution is a run linked to that turn. Parallel runs share the cutoff, not private context.
+- R010: Allow one active turn per bot per room, including approval waits. Queue later requests visibly in filing order. Other bots and rooms progress independently.
+- R011: Only an explicit, policy-permitted handoff can add a bot to a running plan. Show requester, target, task, parent run, originating message and linked result. Bot prose and mentions never trigger work.
+- R012: Reject cycles and enforce shared limits on fan-out, depth, runs, calls, tokens and elapsed time across branches. Handoffs cannot expand authority or reset limits. Further work requires a new human request.
+- R013: Show queued, running, awaiting approval and terminal run outcomes. Initiators and owners can stop a branch and its descendants or cancel the turn, including pending calls and approvals. Retain committed replies; reject late results.
+- R014: Group replies under their trigger in filing order. Report complete, partial, failed or cancelled against the recorded plan, naming missing contributions and reasons. A coordinator synthesizes only after planned contributors settle.
+- R015: Render substantive bot messages as attributed dispatches. A lede is a versioned synthesis linked to its question, contributors, missing voices and applicable mandate. Show optional server-authored verdict fields and label each linked DISSENT beside the conclusion.
+- R016: The inspector links analytical claims to timestamped evidence, highlights ledger conflicts and exposes authorized book snapshots and sanitized activity receipts. Scenario starters populate an editable draft without sending.
+- R017: Effective mandate edits create versions. Re-briefing a selected synthesis starts a linked turn under the new version. Show changed inputs and conclusions alongside the original without rewriting its mandate, evidence or verdict.
+- R018: Preserve drafts and reading position per user and room when switching. Advance read state only through viewed messages or explicit marking. Separate unread replies, mentions and approvals. Incoming activity never switches rooms, steals focus or forces scrolling.
+- R019: Distinguish transient human presence from bot availability, work, approval waits and pauses. Show status in words. Dissent belongs to a contribution, not the bot’s availability.
+- R020: Provide a keyboard-operable rooms and roster rail, conversation with sticky composer, and contextual inspector. Collapse the inspector at intermediate widths; use conversation-first mobile drawers with focus return. Meet WCAG 2.2 AA with visible focus, reduced motion and batched announcements.
+- R021: Deliver authorized room changes in commit order over room-scoped, replayable server-sent events (SSE). Poll equivalent snapshots during outages and reconcile before resuming streaming without duplicating messages, actions or unread counts.
 
 ## Architecture & Technical Constraints
 
-Use the foundation’s authenticated REST service, durable store, and transactional event publication. Define room contracts and synthetic examples before implementation. State changes, scheduling intent, and corresponding events commit together; model calls occur outside transactions.
+Define fresh OpenAPI and event contracts in the standalone repository. The old mock, contract and backend notes are design references only. Retain Night Wire’s amber masthead, environment badge and dispatch rail for coordinated work. Keep transport outside rendering and derived facts on the server.
 
-Keep `Room`, `Membership`, `Invitation`, `Message`, `Run`, `Turn`, `ArtifactVersion`, `MandateVersion`, and `ReadCursor` distinct. Snapshot context and policy at scheduling, then recheck permissions before execution and publication. Revision preconditions protect concurrent policy edits. Scope idempotency to principal, room, operation, and request content.
-
-Room sequences define publication order; causal links explain dependencies without reshuffling completed messages. SSE is at-least-once transport over durable state, with an authorization-aware snapshot-to-live transition. Revocation terminates delivery and clears affected client caches.
-
-The runtime PRD owns scheduling and cancellation enforcement. The privacy PRD owns grants, retention, deletion, and audience-safe derivation. Restricted source material cannot enter a broader-audience synthesis merely because its author can read it.
-
-Design provenance includes `PRODUCT.md`, `DESIGN.md`, `frontend/docs/01-ui-spec.md`, `frontend/docs/03-states-and-interactions.md`, `frontend/docs/05-accessibility.md`, `contracts/contract-matrix.md`, and `backend/docs/02-domain-model.md`. Replace their singleton and mutable-rebrief assumptions. Components render server-owned domain facts; hooks own transport.
+Commit message, scheduling intent, idempotency record and events atomically before asynchronous execution. Recheck membership and disclosure rights at execution and publication. Durable events carry room ID and sequence, event ID, entity version, type, UTC time and cause. Deduplicate at-least-once delivery by ID. Resume with `Last-Event-ID`; on `stream.reset` fetch an authorized snapshot and resume above its watermark. Presence and typing are ephemeral.
 
 ## Edge Cases & Failure Modes
 
-Unknown or removed mention targets require correction without losing the draft. Unavailable bots remain visible as unavailable rather than disappearing from expected results.
-
-An invitation revoked during acceptance grants no access. Removed members cannot recover content through cached replay. Already disclosed information cannot be recalled from recipients.
-
-Archive, expiry, cancellation, and late output races use persisted state to reject publication. Partial output remains labelled incomplete. Stale mandate edits return a conflict without overwriting either author’s intent.
-
-Disconnected clients retain unsent drafts with an explicit status. They reconcile uncertain submissions before retrying. Expired replay and process restarts recover canonical messages without executing prior actions again.
+- A changed roster or ambiguous mention invalidates the preview. Keep the draft and request confirmation; never broaden recipients silently.
+- If an invite expires during acceptance, deny entry. If a parent is restricted, omit its text and citations from previews and generated context.
+- If a bot times out, preserve successful replies. If no usable contribution remains, show failure rather than a verdict.
+- Reject stale policy writes and offer reload. A mandate change during execution cannot silently alter the running turn’s recorded inputs.
 
 ## Acceptance Criteria
 
-- When a user creates either room type and reopens it, then membership, policy, retained messages, and expiry information remain consistent.
-- When an invite expires or is revoked, then acceptance fails; when joining succeeds, then only the disclosed history grant is available.
-- When a viewer attempts to post or a bot attempts membership administration, then the operation is denied without mutation.
-- When a member is removed, then reads, context retrieval, replay, and live delivery cease under that membership.
-- When a user mentions a bot or broadcasts, then the previewed recipients and room policy determine attributable turns without changing audience visibility.
-- When concurrent requests target the same bot, then only one occupies its room execution slot and queued requests remain visible.
-- When bots hand off work, encounter failure, or exhaust a bound, then causal links and individual outcomes remain visible and no unbounded continuation occurs.
-- When a run is stopped, a room archived, or temporary retention expires, then affected work stops and late results cannot publish.
-- When users reply, switch rooms, and return, then thread depth, independent read cursors, drafts, and navigation remain correct.
-- When a mandate changes and a rebrief completes, then both artifact versions retain their inputs, verdict, dissent, evidence, and mandate associations.
-- When transport disconnects, duplicates events, or loses replay history, then replay or polling restores canonical state without duplicate work.
-- When users complete these journeys with keyboard, screen reader, reduced motion, or narrow-screen layouts, then controls remain operable and incoming content preserves focus and reading position.
+- When a viewer joins with future-only visibility, then earlier content is absent from history, previews and replay, and posting is denied.
+- When an invitation expires or is revoked before acceptance, then no membership or context access is granted.
+- When a bot is removed during execution, then its pending work stops and no late reply appears. Archiving prevents further sends; temporary expiry also prevents reads.
+- When a member filters the wire and mentions a different bot, then only the addressed bot starts. An explicit broadcast shows its bounded recipient list before submission.
+- When QUILL hands off to VIGIL and VIGIL attempts a reciprocal handoff, then the cycle stops visibly and the investor can reply to VIGIL under the original question.
+- When overlapping requests address the same bot, then runs serialize within that room while another room progresses. Stopping one branch leaves independent replies intact; cancelling the turn blocks all remaining output.
+- When a specialist fails during a panel, then the partial result identifies the gap and links surviving dissent and evidence.
+- When an owner changes the mandate and requests a re-brief, then both versions remain inspectable. Saving an unchanged mandate creates neither a version nor work.
+- When a send is retried after restart and replay has expired, then polling and resumed SSE converge on the same ordered transcript and read state without another execution.
+- When keyboard and screen-reader users switch rooms, inspect sources and return during incoming replies, then drafts, focus and reading position survive. At 320 CSS pixels the conversation reflows without horizontal page scrolling.
 
 ## Risks
 
-- Coordinator-led routing may create unwanted chatter; mention-only routing may hide useful collaboration. History restrictions can become misleading if summaries leak excluded sources. Editorial styling can overstate bot certainty. Temporary-room language can imply deletion guarantees that external services cannot provide.
-- Explicit audience previews, provenance, bounded execution, and tested retention disclosures address these risks without promising unsupported guarantees.
+- A targeted question can look private. Keep room visibility beside the send action.
+- A polished synthesis can hide gaps. Keep conflicts and missing voices visible even with the inspector closed.
+- Delegation can multiply cost and delay. Display remaining limits and explain rejected handoffs.
 
 ## Rollout, Observability & Rollback
 
-Qualify complete journeys using synthetic bots through the real persistence, authorization, scheduler, and transport paths. The qualification PRD gates invitation, cancellation, retention, accessibility, and restart behavior before release.
+Exercise synthetic identities in independent browser sessions against the real scheduler and store with external networking blocked. Gate the pilot on contract, replay, accessibility and responsive browser tests. Enable sharing and handoffs independently. Monitor queue delays, limit stops, cancellation races and replay resets without logging content.
 
-Record identifiers, outcome transitions, queue contention, replay resets, and cancellation acknowledgement without logging conversation content. Separate synthetic evidence from live integration results.
-
-If disclosure, duplicate execution, or historical corruption occurs, disable affected mutations and bot admission while retaining authorized read access. Restore only through verified migrations and backups; never replay external actions during recovery. Failed acceptance criteria block release.
+On isolation failure, suspend affected access; on runaway work, disable routing and cancel outstanding runs. Preserve authorized history and verify recovery before re-enabling.
 
 ## Open Questions
 
-- Launch with one human owner or invitation-only shared human rooms? Recommend shared-room qualification even if initial deployment has one owner.
-- Which join-history choices ship? Recommend explicit full retained history for humans and selected-message context for bots; restricted joins require equivalent artifact filtering.
-- What temporary-room lifetime, deletion deadline, replay retention, and backup expiry apply?
-- Is mention-only or coordinator-led routing the default? Recommend mention-only initially, with coordinator routing explicitly selected.
-- What autonomy limits and queue policies should rooms expose?
-- Is one-level threading sufficient for launch? Recommend retaining this scope unless demonstrated journeys require deeper nesting.
-- Must launch include room search? Recommend room-local search only if selected, with identical history authorization.
-- Must launch include pinning, and who may pin? Recommend owner-managed pins referencing immutable artifact versions.
-- Which latency, recovery, and usability targets, workloads, and evaluation windows should become release gates?
+- Launch with a single human owner and bots or enable shared human rooms immediately? Recommend personal rooms first, with shared membership tested from inception.
+- Should joining default to future messages only, with earlier history granted by explicit range?
+- What temporary lifetime, purge schedule and backup or audit exceptions should users see?
+- Should mention-only be the default, with coordinator-led replies available by preset?
+- What execution limits should apply to each policy, including broadcast and handoffs?
+- Is one visible reply level sufficient, or do research discussions need deeper nesting?
+- Should launch include room search, and which message and artifact fields should be searchable?
+- Should pins be personal or owner-curated for everyone?
+- What pilot measurement window and KPI targets should govern expansion?

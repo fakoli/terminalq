@@ -1,128 +1,189 @@
-## Product Thesis
+# Product Thesis
 
-**A private room where people work with identifiable bots, inspect their evidence, and control what they can access and do.** Conversation provides continuity; sourced artifacts make the work useful beyond chat.
 
-The standalone application should carry forward Night Wire’s configured specialists, visible disagreement, and provenance. Implement it afresh in the new repository; treat existing documents as design references, not reusable implementation.
+TerminalQ should become a private workspace where people assemble teams of specialist bots, work through questions together, and retain an auditable record of how conclusions were reached.
 
-The conceptual hierarchy becomes **room → conversations → work runs → messages and artifacts**. A room persists across questions; a run is a bounded piece of bot work. This replaces the existing one-question thread and process-wide active desk.
+The room replaces the desk as the primary unit of work. The desk survives as a particularly valuable room configuration.
 
-*Basis: `PRODUCT.md`, “Product Principles”; `backend/docs/02-domain-model.md`, §§1, 8; `backend/docs/03-rest-api-design.md`, §§5, 7.*
+A user should be able to ask a quick question of one specialist, invite another to challenge the answer, or convene the entire room for a structured briefing. These are different levels of collaboration within the same conversation, not separate applications.
 
-## Room Model & Journeys
+Three principles distinguish TerminalQ from ordinary group chat:
 
-**Room types**
+- Participants bring capabilities, not just personalities. Each bot has a visible remit, tools, memory permissions and service connections.
+- Conversation produces durable, inspectable work. A conclusion can be traced through contributions to evidence.
+- Personalization belongs to the user. Joining a room does not surrender control of personal information or connected accounts.
 
-- **Persistent, private by default:** named purpose, membership, conversation history, pinned artifacts, room mandate, and explicitly attached services. Archiving stops new activity while preserving permitted history.
-- **Temporary:** the same interaction model with a visible expiry and no durable memory writes by default. Explain retention separately for transcripts, operational records, and external service effects. “Temporary” must not imply nothing was stored anywhere.
-- No public discovery at launch. Private personal rooms and invitation-only shared rooms cover the initial need.
+Build a general-purpose room harness with finance as its first complete domain experience. Do not make portfolio terminology a prerequisite for every room.
 
-**Creation:** choose a name and purpose, persistent or temporary, then an optional bot preset. Show membership, retention, and service access before opening. An empty room remains usable for human conversation; adding bots is optional.
+Reference: PRODUCT.md, Product Purpose, Positioning and Product Principles; frontend/docs/01-ui-spec.md §1.
 
-**Membership:** humans have owner, member, or viewer roles. Owners manage membership and room policy; members converse and start permitted runs; viewers read. Bots are visibly marked as bots and show their operator, purpose, capabilities, and granted access. Bots cannot approve their own actions or invite other members.
+# Room Model & Journeys
 
-**Invites:** owners issue expiring, revocable invitations. Acceptance shows who is present, which bots process room content, and what history becomes accessible. Default shared-room membership includes retained room history; warn the owner before inviting. If history must remain restricted, create a separate room.
 
-Adding a bot similarly requires an explicit context choice: selected messages or retained room history. Membership never silently grants private service access.
+A room is a named conversation with a purpose, membership, configuration, history and retention policy. It is independent of application sessions and individual questions.
 
-**Presence:** separate human online/away status, bot availability, and run activity. “Available” does not mean “reading every message.” Dissent belongs to an answer, not permanent bot presence.
+Room types
 
-**Multiple rooms:** a room list shows unread messages, mentions, running work, and pending approvals. Drafts, scroll position, and selected room are personal. Another person starting work never switches your view.
+- Persistent: the default. Retains conversations, artifacts, approved room memories and membership across sessions.
+- Temporary: for exploratory questions. Shows an explicit expiry time, disables durable memory by default and explains what, if anything, survives expiry. Saving it as persistent requires confirmation.
+- Personal: a persistent, owner-only room containing the user's chosen bots. This is the initial experience and the natural successor to Night Wire.
 
-**Return journey:** open the room at the last read position, inspect “Since your last visit,” resume a conversation, or open a pinned synthesis. Leaving revokes future room access; it cannot retract previously read content.
+Creation
 
-*Evolution of `frontend/docs/01-ui-spec.md`, §§2–4; `backend/docs/02-domain-model.md`, §1.*
+Choose New room, enter a name and purpose, select a template or start empty, add bots, review requested capabilities, then create. Templates might include Investment Desk, Earnings Research and Open Discussion. The original five-agent desk becomes a preconfigured template, not a system constraint.
 
-## Conversation & Orchestration UX
+Membership
 
-**Addressing is explicit.** The composer shows “To: Room” or selected bot recipients. A room message is visible to members; response routing is separate from visibility. `@Vigil` requests Vigil’s response but is not a private message. Use a private room for confidential work.
+- Owner: manages membership, policies, integrations, retention and ownership transfer.
+- Moderator: manages conversation, pins artifacts and stops running bot work.
+- Member: contributes, addresses bots and initiates permitted work.
+- Observer: reads permitted history without initiating work.
+- Bot: a distinct machine identity with a named operator, declared capabilities and room-specific permissions. Never implicitly a moderator.
 
-Default room behavior uses a designated coordinator to acknowledge requests and choose relevant specialists. Show the selected participants before substantive tool work begins. Offer **Ask all bots** explicitly; do not make every casual message trigger every bot. Rooms may instead use “respond only when mentioned.”
+Invitations specify role, expiry and history visibility. Default to private, invitation-only rooms, with new participants seeing messages from joining onward. Sharing earlier history requires an explicit scope decision. A bot invitation previews what context the bot will receive and where processing occurs.
 
-**Bot interaction:** show purposeful exchanges as attributed messages linked to the originating request: “Vigil asked Quill to verify the filing date.” Each handoff identifies the receiving bot, requested outcome, and allowed context. Permission changes pause for approval; bots cannot expand their own access.
+The room switcher groups pinned, recent and archived rooms, showing unread activity, mentions and pending approvals separately. Switching rooms preserves drafts, reading position and active work. Another member starting a question never changes the user's selected conversation.
 
-**Parallel work:** group replies under their initiating message, with a compact progress row showing each participant. Arrival order remains stable; parent links explain dependencies. A synthesis states who contributed, who failed, and what remains unresolved.
+Presence distinguishes human availability from bot activity. A bot can be available, working, awaiting approval, paused or unavailable. Dissent belongs to a contribution, not permanently to a participant.
 
-**Bounded autonomy:** each run has a visible participant list, deadline, and handoff limit. Pause, stop, and retry are available. Reaching a limit yields a partial result and a continuation choice, rather than another autonomous round.
+Reference: backend/docs/02-domain-model.md §§1, 8; backend/docs/03-rest-api-design.md §5. Both currently assume a much narrower session and concurrency model.
 
-**Side threads:** one reply-thread level keeps follow-ups readable. These inherit room visibility and permissions. Background watchers post to an opt-in Activity thread; only configured alerts interrupt the main conversation. Silence and notification settings are per user.
+# Conversation & Orchestration UX
 
-**Artifacts**
 
-| Night Wire element | Room interpretation |
-|---|---|
-| Dispatch | Substantive bot message with findings and sources |
-| Lede | Versioned synthesis linked to contributing messages; optionally pinned |
-| Verdict strip | Decision artifact: stance, proposed action, time window |
-| Dissent | Explicit objection linked from the synthesis to its evidence |
-| Ledger | Inspectable evidence register for a run or artifact |
-| Mandate | Versioned room brief, with optional run-specific override |
-| Book | Permissioned service view or dated snapshot |
-| Scenario chip | Editable starter that previews recipients and context |
+The central wire is a chronological conversation. Messages can start threads, request work, attach evidence or produce artifacts.
 
-A mandate change affects future runs. Existing artifacts retain their original mandate version and offer **Re-brief**; re-briefing produces a linked revision instead of rewriting history.
+Addressing
 
-Citations attach to individual claims where possible. Expansion shows source, as-of time, retrieval time, relevant excerpt, and sanitized query. Distinguish external evidence, computed results, recalled memory, and bot interpretation. Another bot’s agreement is not independent evidence.
+- Plain message: visible to the room. In discussion mode, bots remain quiet unless addressed.
+- @VIGIL: requests a response from that bot. Multiple mentions request independent parallel responses.
+- @desk: convenes the configured specialist team and requests a synthesis.
+- Reply: continues a specific discussion with its relevant context.
+- Ask privately: opens a clearly separated personal conversation. It does not silently convert a public message into a private one.
 
-*Basis: `frontend/docs/01-ui-spec.md`, §§5–6; `backend/docs/04-agent-orchestration.md`, §§3–6; `contracts/contract-matrix.md`, rows 4–7, 10.*
+Each room declares its default response policy. Investment Desk can default to convening; Open Discussion defaults to mentions only. The composer previews who will respond before sending. Mentioning and filtering are separate operations.
 
-## Carrying Forward Night Wire
+Bot collaboration
 
-Keep amber-on-carbon, the amber masthead, square marks, hairline divisions, and the wire’s vertical rail. Preserve Spectral for synthesis, Archivo for conversation, and monospaced timestamps and data. Reserve editorial emphasis for meaningful artifacts; ordinary messages need less ceremony.
+A bot may request another bot's help through a visible, attributed handoff:
 
-On desktop, use **rooms/navigation → conversation → contextual inspector**. The inspector switches among members, artifacts, mandate, evidence, and services. The roster becomes a compact room header with an expandable member list.
+    QUILL → VIGIL
+    Check whether the reported exposure breaches the mandate.
 
-Keep verdicts and unresolved dissent visible on pinned syntheses. Never imply that a bot recommendation is a human-approved decision.
+The handoff links to its originating message, identifies the requested task and shows the recipient's response underneath. Bot-to-bot work inherits the initiating request's limits, not additional permissions.
 
-Drop the compulsory five-agent roster, compulsory Chief response, one-question screen, and automatic filtering after mentions. Defer public bot marketplaces, arbitrary workflow canvases, nested threads, and desktop packaging.
+Parallel work appears together under the initiating message, with individual status lines and responses in filing order. A compact activity summary prevents the room from becoming a stream of tool telemetry. Users can expand the work, stop an individual branch or cancel the entire run.
 
-On narrow screens, show conversation first; room navigation and inspector become accessible drawers or full-screen views. Keep composer and approval actions reachable above the software keyboard. Preserve drafts and reading position when moving between views.
+Bound handoffs by depth, elapsed time and resource budget. Reject recursive delegation. Further work requires a new human request or explicit continuation.
 
-*Basis: `DESIGN.md`, “Typography,” “Layout,” “Do’s and Don’ts”; `frontend/docs/02-components.md`, §§6–7; `frontend/docs/06-web-ui-plan.md`, §§1, 10.*
+Ambient activity
 
-## Tools, Memory & Services in the UI
+Opt-in monitoring bots post into a separate Updates thread by default. Members can follow, mute or promote an update into the main conversation. Background alerts must not continuously convene other bots.
 
-**Tools:** beneath the requesting message, show a compact activity card: bot, service owner, operation, status, and result. Expand to inspect sanitized inputs and output. Show operational progress and concise explanations, not private model reasoning.
+Room artifacts
 
-Read-only access may use an existing scoped grant. Writes, outbound messages, and new data disclosures require approval unless the user explicitly established a bounded standing permission. Approval identifies the exact action, destination, data, and consequence. Changed parameters invalidate approval. Rejection leaves the conversation usable.
+- Dispatch → attributed, sourced specialist message.
+- Lede → versioned Brief linked to the initiating question and contributing messages.
+- Verdict strip → optional structured decision summary within a Brief.
+- Ledger → evidence and conflict record for a message, run or Brief.
+- Mandate → versioned room policy governing analysis.
+- Book → permissioned personal or explicitly shared data resource.
 
-Stop controls distinguish “work stopped” from “external action already completed.”
+A Chief is optional. Any authorized member can request a synthesis after discussion. A Brief identifies its author, participating specialists, missing contributions, applicable mandate and unresolved dissent. It can be pinned without displacing the conversation.
 
-**Memory:** distinguish conversation history from saved memory. A recall chip identifies the saved fact, source, date, and scope. Provide **Use for this run**, **Remember**, **Correct**, and **Forget**.
+Changing the mandate offers Re-brief against new policy. Preserve the original Brief and show what changed rather than rewriting history.
 
-Default new memories to room scope. Personal memory remains private unless the owner explicitly shares selected facts. Cross-room recall requires permission; generated summaries inherit their sources’ access restrictions.
+Reference: frontend/docs/01-ui-spec.md §§5–6; backend/docs/04-agent-orchestration.md §§1, 3–6, 10; contracts/contract-matrix.md rows 4–7, 10, 12.
 
-“Forget” offers separate deletion of saved memory and transcript content. Confirm completed, pending, or unsupported deletion separately; do not promise removal from external systems or other people’s copies. Temporary-room promotion to persistent storage requires an explicit choice.
+# Carrying Forward Night Wire
 
-**Services:** a Services panel lists book, market data, watchlists, and notification connections with owner, permitted bots, allowed operations, freshness, and connection health. Attach a named resource, not an entire account. Private results must remain in a private room unless their owner authorizes sharing.
 
-Credentials are configured outside chat. Show connection identity and reconnect/revoke controls, never secret values. Revocation blocks subsequent use and identifies affected work.
+Keep the visual identity and editorial discipline. Replace the single-question layout with a room-oriented shell.
 
-Room ownership does not confer authority over another member’s services. Notification destinations require their owner’s consent. Provider content cannot grant permissions. Model/provider identity is visible; substitutions require consent. Paid API execution remains disabled unless explicitly authorized for that run.
+    Amber masthead: Room · visibility · environment · activity
+    Rooms / Members     Conversation wire     Context inspector
+                        Thread or Brief        Evidence
+                        Sticky composer        Resources / Policy
 
-*Basis: `frontend/docs/04-data-requirements.md`, §§2–5; `contracts/contract-matrix.md`, backend obligations 2, 9; `backend/docs/04-agent-orchestration.md`, §§3, 10.*
+The left rail switches between room navigation and the current roster. The right inspector is contextual: select a message for evidence, a bot for capabilities, or a Brief for its mandate and ledger.
 
-## Risks & Open Questions
+Retain warm carbon, amber masthead, bone reading text, square detents, hairlines and the three typography voices. Spectral distinguishes editorial artifacts; Archivo carries conversation; Azeret Mono identifies participants, timestamps, sources and data.
 
-- **Initial audience:** finance-first rooms or a general bot workspace? Recommend finance as the first complete experience, with room concepts independent of finance.
-- **Human collaboration:** recommend invitation-only sharing in the first room release. Deferring its UI must not defer authorization boundaries in the model.
-- **Chatter versus usefulness:** validate coordinator-led replies against mention-only rooms. Measure unnecessary bot responses and interruptions.
-- **Trust through presentation:** polished verdicts can overstate certainty. Label missing evidence, stale sources, and incomplete participation; preserve dissent.
-- **Retention:** owner must choose temporary-room expiry, deletion guarantees, and treatment of audit records before that mode ships.
-- **Partial results:** recommend explicit partial completion. Existing strict orchestration and degradation guidance differ; resolve this in the new contract.
-- **Scope:** keep trading and money movement excluded initially. Adding them requires a separate product decision.
+Use the signature dispatch rail for coordinated bot work, not every casual message. Preserve blue provenance, explicitly labelled red DISSENT and green commit actions.
 
-*Sources: `PRODUCT.md`, “Capabilities and Constraints”; `backend/docs/04-agent-orchestration.md`, §§5, 9; `contracts/contract-matrix.md`, backend SHOULD obligations.*
+Keep Stance / Move / Window for finance Briefs. Other templates define their own structured summaries. Scenario chips become editable starter prompts rather than immediate submissions, especially in shared rooms.
 
-## Acceptance Themes
+Drop the fixed roster, permanent five-agent ceremony, global active question, decorative session clock and mandatory portfolio panel. Defer elaborate bot marketplaces, canvas layouts, voice rooms and desktop packaging.
 
-Author Anvil State PRDs around independently demonstrable journeys:
+Reference: DESIGN.md, Overview, Layout, Components and Do's and Don'ts; frontend/docs/02-components.md §§2–4.
 
-1. **Room continuity:** create, invite, join, revoke, archive, and resume; two users maintain independent navigation and drafts.
-2. **Understandable orchestration:** broadcast, mention, parallel replies, handoff, partial failure, cancellation, and bounded continuation remain attributable.
-3. **Evidence integrity:** every synthesis links its inputs, mandate version, citations, and dissent; derived financial truth stays server-owned.
-4. **Consent and isolation:** private memory and services remain private; revoked access blocks future operations; approvals bind to exact actions.
-5. **Resilient states:** cover empty rooms, no bots, unavailable bots, expired invites, disconnected services, pending approvals, failed sends, and reconnecting streams. Preserve drafts; show connection status; never replay actions accidentally.
-6. **Accessible conversation:** keyboard-complete flows, visible focus, text status labels, reduced motion, correct reading order, and restrained live announcements. New messages never steal focus or scroll position; provide “Jump to latest.”
-7. **Testable standalone delivery:** fresh contracts and synthetic fixtures cover room/user/run identities, stable message IDs, revisions, replay, and permission changes. Keep components fixture-driven and I/O separate. Test real synthetic end-to-end flows, transport recovery, 1440/960/390 layouts, 320px reflow, browser zoom, and manual screen-reader use.
+# Tools, Memory & Services in the UI
 
-*Basis: `contracts/README.md`, “Event stream”; `frontend/docs/03-states-and-interactions.md`, §§1–4; `frontend/docs/05-accessibility.md`, §§2–7; `frontend/docs/06-web-ui-plan.md`, §§4–7.*
+
+Capability cards
+
+Selecting a bot reveals its role, operator, available tools, permitted data, processing location, memory scope and recent activity. Distinguish capabilities the bot possesses from permissions granted in this room.
+
+Tool activity
+
+Show compact, expandable receipts beneath messages:
+
+    VIGIL · Read portfolio · Completed
+    QUILL · Retrieved filing · Completed
+    MARA · Market data · Unavailable
+
+Receipts expose safe inputs, source, timestamp, result summary and relevant cost or quota information. Never expose credentials, hidden prompts or private reasoning.
+
+Consequential actions produce an approval card showing requester, action, affected account, destination, information disclosed and expiry. Offer Approve once and Deny; persistent grants belong in settings. Only the resource owner can authorize its use. Cancellation and denial remain visible outcomes.
+
+Keep the initial finance experience advisory: no trading, money movement or book modification.
+
+Memory
+
+Distinguish current conversation context from saved memory. Provide three explicit scopes: personal, room and bot-specific within a room. Temporary runs can disable recall.
+
+A recalled fact appears as a source chip, such as “Memory · Investment horizon,” opening its origin, owner, date and scope. Users can correct, forget or exclude it from future work. Explain when forgetting removes saved memory but leaves an existing conversation intact.
+
+Bots may suggest “Remember this?” rather than silently accumulating sensitive facts. Room memory cannot absorb personal memory without permission.
+
+Services
+
+A personal Connections screen manages books, market-data subscriptions, watchlists, notification destinations and credential status. Room settings reference permitted connections, never credential values.
+
+Separate permission to read a service from permission to publish its results. For example, VIGIL can analyze my portfolio privately, show me a proposed redacted summary and share it only after I approve. Other members do not inherit access to my portfolio.
+
+Every material financial claim carries an expandable citation and as-of time. The evidence inspector links claims to source records, safe queries, calculations or memory. Conflicting sources remain prominent. Restricted evidence is identified as restricted rather than exposed through previews.
+
+Reference: PRODUCT.md, Capabilities and Constraints; frontend/docs/04-data-requirements.md §§2–5; backend/docs/04-agent-orchestration.md §§3–4, 10; contracts/contract-matrix.md, Backend obligations 2, 6, 9.
+
+# Risks & Open Questions
+
+
+1. Is this initially a personal multi-bot application or a shared multi-human workspace? Recommend personal rooms first, with membership and authorization designed from inception.
+2. Who may supply bots? Start with trusted, registered bots. Third-party execution introduces materially different disclosure and consent requirements.
+3. What survives room deletion, temporary-room expiry and memory removal? Define retention and audit exceptions before promising deletion.
+4. Who owns a shared mandate when members have different personal constraints? Keep room policy distinct from personal analysis settings.
+5. How autonomous should bots become? Default to human-initiated, bounded work. Require explicit opt-in for monitoring and delegation.
+6. When is a partial answer acceptable? Show incomplete coverage explicitly; do not manufacture consensus or silently reduce expected participation.
+
+The existing contract excludes multi-user authentication, same-thread follow-ups and agent configuration. These require new product contracts, not cosmetic extensions.
+
+Reference: contracts/README.md, Surface at a glance; backend/docs/02-domain-model.md §8; backend/docs/04-agent-orchestration.md §§9–10.
+
+# Acceptance Themes
+
+
+Use these as independently testable Anvil State PRD boundaries:
+
+- Room lifecycle: create, invite, join, switch, archive and expire rooms; verify history visibility and isolation between users.
+- Conversation: exercise individual mentions, parallel responses, bounded handoffs, cancellation, follow-ups and muted ambient updates.
+- Evidence: every published analytical Brief has citations, applicable policy and linked dissent; prior revisions remain inspectable.
+- Consent: denied, expired and revoked permissions prevent further use. Private resources never appear in unauthorized messages, notifications or citations.
+- Resilience: cover empty rooms, unavailable bots, failed tools, pending approvals, partial answers, stale data and reconnects. Preserve drafts and reading position. Replayed events must not duplicate messages or actions.
+- Accessibility: WCAG 2.2 AA, complete keyboard operation, visible focus, reduced motion, labelled statuses and batched screen-reader announcements. Incoming messages never steal focus or force scrolling.
+- Responsive behavior: full rails on desktop, collapsible inspector at intermediate widths, conversation-first mobile layout with accessible drawers and sticky composer. Verify reflow at 320 CSS pixels.
+- Testability: define fresh contracts and deterministic synthetic room fixtures before implementation. Separate rendering from transport. Test multiple identities, concurrent runs, approval races, event replay and snapshot recovery. Run browser journeys at desktop, tablet and mobile widths without external services.
+
+Reference: frontend/docs/03-states-and-interactions.md §§1–5; frontend/docs/05-accessibility.md §§2–7; frontend/docs/06-web-ui-plan.md §§4–7; backend/docs/03-rest-api-design.md §§3.4–5.
+
+The defining acceptance journey: a user asks a room a question, watches specialists collaborate, inspects a disagreement, authorizes narrowly scoped personal context, and leaves with a sourced conclusion they can revisit without repeating the conversation or surrendering control of their data.
