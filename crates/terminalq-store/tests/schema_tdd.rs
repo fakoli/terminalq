@@ -266,4 +266,15 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         replace_room_owner.is_err(),
         "REPLACE must not change the room owner"
     );
+    sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES ('res_private_01', 'prn_owner', NULL, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("seed resource for immutability tests");
+    let update_resource_scope = sqlx::query("UPDATE resources SET owner_principal_id = NULL, room_id = 'room_night_wire' WHERE id = 'res_private_01'")
+        .execute(&pool)
+        .await;
+    assert!(
+        update_resource_scope.is_err(),
+        "resource ownership or room scope may not be reassigned by UPDATE"
+    );
 }

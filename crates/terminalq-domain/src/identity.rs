@@ -73,7 +73,7 @@ impl Principal {
         display_name: impl Into<String>,
     ) -> Result<Self, PrincipalError> {
         let display_name = display_name.into();
-        if display_name.trim().is_empty() {
+        if display_name.chars().all(|ch| ch.is_ascii_whitespace()) {
             return Err(PrincipalError::EmptyDisplayName);
         }
         Ok(Self {

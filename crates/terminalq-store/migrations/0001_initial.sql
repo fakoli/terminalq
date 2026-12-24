@@ -11,7 +11,7 @@ CREATE TABLE principals (
         ),
     kind TEXT NOT NULL CHECK (kind IN ('human', 'bot')),
     display_name TEXT NOT NULL
-        CHECK (length(trim(display_name, ' ' || char(9) || char(10) || char(13))) > 0),
+        CHECK (length(trim(display_name, ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
 );
 
@@ -24,7 +24,7 @@ CREATE TABLE rooms (
         ),
     owner_principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     title TEXT NOT NULL
-        CHECK (length(trim(title, ' ' || char(9) || char(10) || char(13))) > 0),
+        CHECK (length(trim(title, ' ' || char(9) || char(10) || char(11) || char(12) || char(13))) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
 );
 
@@ -64,6 +64,7 @@ END;
 
 CREATE TRIGGER rooms_owner_immutable
 BEFORE UPDATE OF owner_principal_id ON rooms
+WHEN NEW.owner_principal_id IS NOT OLD.owner_principal_id
 BEGIN
     SELECT RAISE(ABORT, 'room owner is immutable');
 END;
@@ -169,6 +170,14 @@ WHEN EXISTS (SELECT 1 FROM resources WHERE id = NEW.id)
             SELECT room_id FROM resources WHERE id = NEW.id
         )
     )
+BEGIN
+    SELECT RAISE(ABORT, 'resource ownership or room scope is immutable');
+END;
+
+CREATE TRIGGER resources_scope_immutable_update
+BEFORE UPDATE OF owner_principal_id, room_id ON resources
+WHEN NEW.owner_principal_id IS NOT OLD.owner_principal_id
+    OR NEW.room_id IS NOT OLD.room_id
 BEGIN
     SELECT RAISE(ABORT, 'resource ownership or room scope is immutable');
 END;
