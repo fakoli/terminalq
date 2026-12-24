@@ -110,7 +110,10 @@ fn main() {
                         std::process::exit(2);
                     }
                 },
-                None => terminalq_cli::config::DEFAULT_PORT,
+                None => std::env::var("TERMINALQ_PORT")
+                    .ok()
+                    .and_then(|value| value.parse::<u16>().ok())
+                    .unwrap_or(terminalq_cli::config::DEFAULT_PORT),
             };
             let report =
                 terminalq_cli::diagnose::diagnose(&config.app, &config.live, port_for_diagnose);

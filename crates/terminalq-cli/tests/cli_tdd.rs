@@ -711,6 +711,43 @@ fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
 
 #[cfg(unix)]
 #[test]
+fn diagnose_honors_terminalq_port_for_running_instance() {
+    let home = scratch_home("running-env-port");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+    let port = reserved.local_addr().expect("reserved addr").port();
+    drop(reserved);
+    let port_text = port.to_string();
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["start", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", &port_text)
+        .env_remove("TERMINALQ_MODE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start env port");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", &port_text)
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose env port");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: prepared"));
+    assert!(text.contains(&format!("already running on http://127.0.0.1:{port}")));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
 fn diagnose_reports_running_terminalq_as_prepared() {
     let home = scratch_home("running-server");
     let home_arg = home.to_string_lossy().to_string();

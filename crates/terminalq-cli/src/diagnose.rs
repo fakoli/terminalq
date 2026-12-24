@@ -40,17 +40,28 @@ fn running_terminalq_is_ready(port: u16, mode: &str) -> bool {
     ) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let request =
         format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }
-    let mut response = String::new();
-    if stream.read_to_string(&mut response).is_err() {
-        return false;
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 512];
+    while response.len() < 8192 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(deadline - now));
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&buffer[..count]),
+            Err(_) => return false,
+        }
     }
+    let response = String::from_utf8_lossy(&response);
     response.contains("\"status\":\"ready\"") && response.contains(&format!("\"mode\":\"{mode}\""))
 }
 
