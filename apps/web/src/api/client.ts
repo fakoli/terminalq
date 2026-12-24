@@ -19,21 +19,67 @@ export interface RoomList {
 
 export type RoomEventType = "submission.filing" | "contribution.created" | "artifact.published";
 
-export interface RoomEvent {
+export interface RoomEventCause {
+  readonly kind: "submission" | "mutation" | "system";
+  readonly actor_principal_id?: string | null;
+  readonly request_id?: string | null;
+}
+
+interface RoomEventEnvelope<EventType extends RoomEventType, Payload> {
   readonly event_id: string;
   readonly room_id: string;
   readonly room_seq: number;
-  readonly event_type: RoomEventType;
+  readonly event_type: EventType;
   readonly entity_id: string;
   readonly entity_revision: number;
-  readonly cause: Readonly<{
-    kind: "submission" | "mutation" | "system";
-    actor_principal_id?: string | null;
-    request_id?: string | null;
-  }>;
+  readonly cause: RoomEventCause;
   readonly occurred_at: string;
-  readonly payload: Readonly<Record<string, unknown>>;
+  readonly payload: Payload;
 }
+
+export interface SubmissionFilingPayload {
+  readonly submission_id: string;
+  readonly step_id: string;
+  readonly label: string;
+  readonly status: "pending" | "active" | "complete" | "skipped";
+}
+
+export interface ContributionAuthor {
+  readonly principal_id: string;
+  readonly kind: "human" | "bot";
+  readonly display_name: string;
+  readonly handle?: string;
+}
+
+export interface ContributionCreatedPayload {
+  readonly contribution_id: string;
+  readonly order: number;
+  readonly author: ContributionAuthor;
+  readonly contribution_kind: "message" | "dispatch" | "synthesis";
+  readonly title: string;
+  readonly summary: string;
+  readonly status: "filing" | "filed" | "superseded";
+  readonly stance?: "supports" | "challenges" | "neutral" | null;
+}
+
+export interface ArtifactPublishedPayload {
+  readonly artifact_id: string;
+  readonly artifact_kind:
+    | "briefing"
+    | "mandate"
+    | "book"
+    | "ledger"
+    | "verdict"
+    | "watchlist";
+  readonly revision: number;
+  readonly version?: number | null;
+  readonly status: "current" | "superseded";
+}
+
+export type SubmissionFilingEvent = RoomEventEnvelope<"submission.filing", SubmissionFilingPayload>;
+export type ContributionCreatedEvent = RoomEventEnvelope<"contribution.created", ContributionCreatedPayload>;
+export type ArtifactPublishedEvent = RoomEventEnvelope<"artifact.published", ArtifactPublishedPayload>;
+export type RoomEvent = SubmissionFilingEvent | ContributionCreatedEvent | ArtifactPublishedEvent;
 
 export interface RoomStreamHandlers {
   readonly onOpen: () => void;

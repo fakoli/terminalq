@@ -19,31 +19,46 @@ export interface UseRoomStreamOptions {
 const NO_EVENTS: readonly RoomEvent[] = [];
 const IDLE_STATE: RoomStreamState = { status: "idle", events: NO_EVENTS, error: null };
 
+interface ScopedRoomStreamState extends RoomStreamState {
+  readonly roomId: string | null;
+}
+
+function initialState(roomId: string | null, initialEvents: readonly RoomEvent[]): ScopedRoomStreamState {
+  return {
+    roomId,
+    status: roomId === null ? "idle" : "connecting",
+    events: initialEvents,
+    error: null,
+  };
+}
+
 export function useRoomStream({
   roomId,
   transport,
   initialEvents = NO_EVENTS,
 }: UseRoomStreamOptions): RoomStreamState {
-  const [state, setState] = useState<RoomStreamState>(() => ({
-    ...IDLE_STATE,
-    events: initialEvents,
-  }));
+  const [state, setState] = useState<ScopedRoomStreamState>(() => initialState(roomId, initialEvents));
 
   useEffect(() => {
     if (roomId === null) {
-      setState({ ...IDLE_STATE, events: initialEvents });
+      setState({ ...IDLE_STATE, roomId, events: initialEvents });
       return;
     }
 
     let active = true;
     let close: (() => void) | undefined;
-    setState({ status: "connecting", events: initialEvents, error: null });
+    setState(initialState(roomId, initialEvents));
 
     try {
       const subscription = transport.subscribe(roomId, {
         onOpen() {
           if (active) {
-            setState((current) => ({ ...current, status: "open", error: null }));
+            setState((current) => ({
+              roomId,
+              status: "open",
+              events: current.roomId === roomId ? current.events : initialEvents,
+              error: null,
+            }));
           }
         },
         onEvent(event) {
@@ -52,26 +67,33 @@ export function useRoomStream({
           }
 
           setState((current) => {
-            if (current.events.some(({ event_id }) => event_id === event.event_id)) {
-              return { ...current, status: "open", error: null };
+            const currentEvents = current.roomId === roomId ? current.events : initialEvents;
+            if (currentEvents.some(({ event_id }) => event_id === event.event_id)) {
+              return { ...current, roomId, status: "open", events: currentEvents, error: null };
             }
             return {
+              roomId,
               status: "open",
-              events: [...current.events, event],
+              events: [...currentEvents, event],
               error: null,
             };
           });
         },
         onError(error) {
           if (active) {
-            setState((current) => ({ ...current, status: "error", error: error.message }));
+            setState((current) => ({
+              roomId,
+              status: "error",
+              events: current.roomId === roomId ? current.events : initialEvents,
+              error: error.message,
+            }));
           }
         },
       });
       close = () => subscription.close();
     } catch (error) {
       const message = error instanceof Error ? error.message : "Room stream subscription failed";
-      setState({ status: "error", events: initialEvents, error: message });
+      setState({ ...initialState(roomId, initialEvents), status: "error", error: message });
     }
 
     return () => {
@@ -80,5 +102,8 @@ export function useRoomStream({
     };
   }, [initialEvents, roomId, transport]);
 
+  if (state.roomId !== roomId) {
+    return initialState(roomId, initialEvents);
+  }
   return state;
 }
