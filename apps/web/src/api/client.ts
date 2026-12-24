@@ -147,7 +147,7 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
 function isUtcTimestamp(value: string): boolean {
