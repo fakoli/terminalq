@@ -180,10 +180,9 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
         .expect("read index response");
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 200"));
-    assert!(text.contains("data-mode=\"synthetic\""));
-    assert!(text.contains("data-status=\"ready\""));
-    assert!(text.contains("Mode: synthetic"));
-    assert!(text.contains("Status: ready"));
+    assert!(text.contains("src=\"/assets/app.js\""));
+    assert!(text.contains("terminalq-bootstrap-ready"));
+    assert!(!text.contains("Local browser application scaffold."));
     assert!(
         text.to_ascii_lowercase()
             .contains("cache-control: no-store")
@@ -352,11 +351,9 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     assert!(diagnostics.contains("Configuration drift"));
 
     let chrome = get(addr, "/").await;
-    assert!(chrome.contains("data-mode=\"synthetic\""));
-    assert!(chrome.contains("data-status=\"unconfigured\""));
-    assert!(chrome.contains("Mode: synthetic"));
-    assert!(chrome.contains("Status: unconfigured"));
-    assert!(chrome.contains("Configuration drift"));
+    assert!(chrome.contains("src=\"/assets/app.js\""));
+    assert!(chrome.contains("terminalq-bootstrap-ready"));
+    assert!(!chrome.contains("Local browser application scaffold."));
 
     std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("restore config");
     let restored = get(addr, "/api/v1/health").await;

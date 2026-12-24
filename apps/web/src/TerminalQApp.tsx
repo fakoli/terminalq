@@ -4,6 +4,34 @@ function text(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function numeric(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : -1;
+}
+
+function currentBriefing(artifacts: Array<Record<string, unknown>>) {
+  return artifacts
+    .filter((artifact) => artifact.kind === "briefing" && artifact.status === "current")
+    .reduce<Record<string, unknown> | undefined>((selected, candidate) => {
+      if (!selected) {
+        return candidate;
+      }
+      const candidateRank = [numeric(candidate.version), numeric(candidate.revision)];
+      const selectedRank = [numeric(selected.version), numeric(selected.revision)];
+      if (
+        candidateRank[0] > selectedRank[0] ||
+        (candidateRank[0] === selectedRank[0] && candidateRank[1] > selectedRank[1])
+      ) {
+        return candidate;
+      }
+      if (candidateRank[0] !== selectedRank[0] || candidateRank[1] !== selectedRank[1]) {
+        return selected;
+      }
+      const candidateId = text(candidate.artifact_id) ?? "";
+      const selectedId = text(selected.artifact_id) ?? "";
+      return candidateId > selectedId ? candidate : selected;
+    }, undefined);
+}
+
 export function TerminalQApp() {
   const lastRoom = useLastRoom();
 
@@ -35,7 +63,16 @@ export function TerminalQApp() {
   }
 
   const { snapshot } = lastRoom;
-  const briefing = snapshot.artifacts.find((artifact) => artifact.kind === "briefing");
+  const briefing = currentBriefing(snapshot.artifacts);
+  const briefingId = text(briefing?.artifact_id);
+  const briefingEvidenceIds = new Set(
+    Array.isArray(briefing?.evidence_ids)
+      ? briefing.evidence_ids.filter((identifier): identifier is string => typeof identifier === "string")
+      : [],
+  );
+  const briefingEvidence = snapshot.evidence.filter((evidence) =>
+    briefingEvidenceIds.has(evidence.evidence_id),
+  );
 
   return (
     <main data-room-state="ready" data-room-id={lastRoom.roomId}>
@@ -48,8 +85,8 @@ export function TerminalQApp() {
       <section aria-labelledby="saved-briefing-heading">
         <h3 id="saved-briefing-heading">Saved briefing</h3>
         {briefing ? (
-          <article data-artifact-id={briefing.artifact_id}>
-            <code>{briefing.artifact_id}</code>
+          <article data-artifact-id={briefingId ?? undefined}>
+            <code>{briefingId}</code>
             <h4>{text(briefing.title)}</h4>
             <p>{text(briefing.lede)}</p>
           </article>
@@ -60,11 +97,11 @@ export function TerminalQApp() {
 
       <section aria-labelledby="saved-evidence-heading">
         <h3 id="saved-evidence-heading">Evidence</h3>
-        {snapshot.evidence.length === 0 ? (
+        {briefingEvidence.length === 0 ? (
           <p>No saved evidence is available.</p>
         ) : (
           <ul>
-            {snapshot.evidence.map((evidence) => (
+            {briefingEvidence.map((evidence) => (
               <li key={evidence.evidence_id} data-evidence-id={evidence.evidence_id}>
                 <code>{evidence.evidence_id}</code>
                 <strong>{text(evidence.title)}</strong>

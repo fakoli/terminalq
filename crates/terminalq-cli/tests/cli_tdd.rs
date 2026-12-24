@@ -241,10 +241,27 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
         &format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
     );
     assert!(chrome.starts_with("HTTP/1.1 200"));
-    assert!(chrome.contains("TerminalQ"));
-    assert!(chrome.contains("data-mode=\"synthetic\""));
+    assert!(chrome.contains("src=\"/assets/app.js\""));
+    assert!(chrome.contains("terminalq-bootstrap-ready"));
+    assert!(!chrome.contains("Local browser application scaffold."));
     assert!(header_values(&chrome, "set-cookie").is_empty());
     assert!(!chrome.contains("tq_bootstrap"));
+
+    let browser_bundle = http_request(
+        address,
+        &format!("GET /assets/app.js HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(
+        browser_bundle.starts_with("HTTP/1.1 200"),
+        "{browser_bundle}"
+    );
+    assert!(
+        browser_bundle
+            .to_ascii_lowercase()
+            .contains("content-type: application/javascript")
+    );
+    assert!(browser_bundle.contains("/api/v1/preferences"));
+    assert!(browser_bundle.contains("Saved briefing"));
 
     let handoff = std::fs::read_to_string(&handoff_path).expect("read private browser handoff");
     let bootstrap_secret = handoff
@@ -304,6 +321,22 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(session.starts_with("HTTP/1.1 200"), "{session}");
     assert!(!session.contains(bootstrap_secret));
     assert!(!session.contains(session_cookie));
+
+    let preferences = http_request(
+        address,
+        &format!(
+            "GET /api/v1/preferences HTTP/1.1\r\nHost: {address}\r\nCookie: {session_cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(preferences.starts_with("HTTP/1.1 200"), "{preferences}");
+    assert!(
+        preferences
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert!(preferences.contains("\"principal_id\":\"prn_owner_human\""));
+    assert!(preferences.contains("\"last_selected_status\":\"none\""));
+    assert!(!preferences.contains("<!doctype html>"));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while handoff_path.exists() && std::time::Instant::now() < deadline {
@@ -1263,10 +1296,9 @@ fn unconfigured_live_start_reports_shared_unconfigured_state() {
         .expect("write chrome request");
     let mut chrome = String::new();
     stream.read_to_string(&mut chrome).expect("read chrome");
-    assert!(chrome.contains("data-mode=\"live\""));
-    assert!(chrome.contains("data-status=\"unconfigured\""));
-    assert!(chrome.contains("Status: unconfigured"));
-    assert!(chrome.contains("Live mode is unconfigured"));
+    assert!(chrome.contains("src=\"/assets/app.js\""));
+    assert!(chrome.contains("terminalq-bootstrap-ready"));
+    assert!(!chrome.contains("Local browser application scaffold."));
     let mut stream = TcpStream::connect(address).expect("connect health");
     stream
         .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -1275,5 +1307,6 @@ fn unconfigured_live_start_reports_shared_unconfigured_state() {
     stream.read_to_string(&mut health).expect("read health");
     assert!(health.contains("\"status\":\"unconfigured\""));
     assert!(health.contains("\"mode\":\"live\""));
+    assert!(health.contains("Live mode is unconfigured"));
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -42,6 +42,40 @@ describe("TerminalQApp", () => {
     ).toBeTruthy();
   });
 
+  it("ignores a superseded briefing that appears before the current briefing", () => {
+    const staleBriefing = {
+      ...snapshot.artifacts[0],
+      artifact_id: "brief_stale_001",
+      status: "superseded",
+      lede: "Stale briefing must not be restored.",
+      evidence_ids: ["evd_stale_001"],
+    };
+    const unrelatedEvidence = {
+      ...snapshot.evidence[0],
+      evidence_id: "evd_stale_001",
+      excerpt: "Evidence linked only to the superseded briefing.",
+    };
+    useLastRoomMock.mockReturnValue({
+      status: "ready",
+      roomId: "room_night_wire",
+      snapshot: {
+        ...snapshot,
+        artifacts: [staleBriefing, ...snapshot.artifacts],
+        evidence: [unrelatedEvidence, ...snapshot.evidence],
+      },
+      notice: null,
+    });
+
+    render(<TerminalQApp />);
+
+    expect(screen.getByText("brief_0001")).toBeTruthy();
+    expect(screen.getByText("evd_filing_001")).toBeTruthy();
+    expect(screen.queryByText("brief_stale_001")).toBeNull();
+    expect(screen.queryByText("Stale briefing must not be restored.")).toBeNull();
+    expect(screen.queryByText("evd_stale_001")).toBeNull();
+    expect(screen.queryByText("Evidence linked only to the superseded briefing.")).toBeNull();
+  });
+
   it.each([
     ["unavailable", "The saved room is no longer available."],
     ["unauthorized", "Sign in to reopen your saved room."],

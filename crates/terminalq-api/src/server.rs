@@ -16,6 +16,9 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
 
+const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
+const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
+
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 (() => {
   const opener = window.opener;
@@ -83,6 +86,27 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     }
 }
 
+async fn web_index() -> impl IntoResponse {
+    let body = WEB_INDEX_HTML.replacen("</body>", &format!("{BOOTSTRAP_RELAY_SCRIPT}</body>"), 1);
+    (
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        Html(body),
+    )
+}
+
+async fn web_app_javascript() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        WEB_APP_JAVASCRIPT,
+    )
+}
+
 /// Builds the local router with a fresh fail-closed authentication state.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
     let auth = AuthState::disabled(config.mode);
@@ -110,27 +134,6 @@ fn router_with_optional_preferences(
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
 ) -> Router {
-    let index_config = config.clone();
-    let index_live = live.clone();
-    let index = move || {
-        let config = index_config.clone();
-        let live = index_live.clone();
-        async move {
-            let report = compute_report(config, live).await;
-            (
-                [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
-                Html(format!(
-                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main>{bootstrap_relay}</body></html>",
-                    mode = report.chrome_mode_label(),
-                    status = report.status.as_str(),
-                    remediation = report.remediation.as_deref().unwrap_or("none"),
-                    bootstrap_relay = BOOTSTRAP_RELAY_SCRIPT,
-                )),
-            )
-                .into_response()
-        }
-    };
-
     let health_config = config.clone();
     let health_live = live.clone();
     let health = move || {
@@ -189,7 +192,8 @@ fn router_with_optional_preferences(
     };
 
     Router::new()
-        .route("/", get(index))
+        .route("/", get(web_index))
+        .route("/assets/app.js", get(web_app_javascript))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))

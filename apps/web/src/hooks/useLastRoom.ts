@@ -6,6 +6,30 @@ const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/
 const UNAVAILABLE_NOTICE = "The saved room is no longer available.";
 const UNAUTHORIZED_NOTICE = "Sign in to reopen your saved room.";
 const ERROR_NOTICE = "The saved room could not be restored.";
+const PREFERENCE_KEYS = new Set([
+  "principal_id",
+  "last_selected_room_id",
+  "last_selected_status",
+  "unavailable_notice",
+  "revision",
+  "updated_at",
+]);
+const FILING_KEYS = new Set([
+  "submission_id",
+  "room_id",
+  "status",
+  "steps",
+  "started_at",
+  "completed_at",
+  "scope_explanation",
+]);
+const FILING_STEP_KEYS = new Set([
+  "step_id",
+  "label",
+  "status",
+  "started_at",
+  "completed_at",
+]);
 
 type JsonObject = Record<string, unknown>;
 
@@ -57,6 +81,11 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function hasOnlyKeys(value: JsonObject, allowed: ReadonlySet<string>): boolean {
+  const keys = Object.keys(value);
+  return keys.length === allowed.size && keys.every((key) => allowed.has(key));
+}
+
 function isIdentifier(value: unknown): value is string {
   return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
 }
@@ -71,6 +100,21 @@ function isTimestamp(value: unknown): value is string {
 
 function isInteger(value: unknown, minimum: number): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= minimum;
+}
+
+function hasPreferenceShape(value: unknown): value is JsonObject {
+  if (!isObject(value)) {
+    return false;
+  }
+  return (
+    hasOnlyKeys(value, PREFERENCE_KEYS) &&
+    isIdentifier(value.principal_id) &&
+    (value.last_selected_status === "available" ||
+      value.last_selected_status === "unavailable" ||
+      value.last_selected_status === "none") &&
+    isInteger(value.revision, 0) &&
+    isTimestamp(value.updated_at)
+  );
 }
 
 function isNumber(value: unknown): value is number {
@@ -345,6 +389,7 @@ function isCounts(value: unknown): value is JsonObject {
 function isFiling(value: unknown, roomId: string): value is JsonObject {
   return (
     isObject(value) &&
+    hasOnlyKeys(value, FILING_KEYS) &&
     isIdentifier(value.submission_id) &&
     value.room_id === roomId &&
     (value.status === "filed" || value.status === "unsupported") &&
@@ -352,6 +397,7 @@ function isFiling(value: unknown, roomId: string): value is JsonObject {
     value.steps.every(
       (step) =>
         isObject(step) &&
+        hasOnlyKeys(step, FILING_STEP_KEYS) &&
         isIdentifier(step.step_id) &&
         typeof step.label === "string" &&
         (step.status === "pending" ||
@@ -363,7 +409,10 @@ function isFiling(value: unknown, roomId: string): value is JsonObject {
     ) &&
     isTimestamp(value.started_at) &&
     (value.completed_at === null || isTimestamp(value.completed_at)) &&
-    (value.scope_explanation === null || typeof value.scope_explanation === "string")
+    ((value.status === "filed" && value.scope_explanation === null) ||
+      (value.status === "unsupported" &&
+        typeof value.scope_explanation === "string" &&
+        value.scope_explanation.length > 0))
   );
 }
 
@@ -413,7 +462,7 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
     }
 
     const preferences: unknown = await preferencesResponse.json();
-    if (!isObject(preferences)) {
+    if (!hasPreferenceShape(preferences)) {
       return safeState("error", ERROR_NOTICE);
     }
 

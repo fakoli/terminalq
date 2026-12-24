@@ -115,6 +115,29 @@ describe("useLastRoom", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["principal identifier", { ...preferences, principal_id: undefined }],
+    ["selected room identifier", { ...preferences, last_selected_room_id: undefined }],
+    ["selection status", { ...preferences, last_selected_status: undefined }],
+    ["unavailable notice", { ...preferences, unavailable_notice: undefined }],
+    ["revision", { ...preferences, revision: "3" }],
+    ["updated timestamp", { ...preferences, updated_at: "not-a-timestamp" }],
+    ["undeclared field", { ...preferences, private_content: "must not be accepted" }],
+  ])("rejects preferences with a missing or corrupt %s", async (_field, corruptPreferences) => {
+    const fetchMock = stubFetch(jsonResponse(corruptPreferences));
+
+    const { result } = renderHook(() => useLastRoom());
+
+    await waitFor(() => expect(result.current.status).toBe("error"));
+    expect(result.current).toEqual({
+      status: "error",
+      roomId: null,
+      snapshot: null,
+      notice: "The saved room could not be restored.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("returns an empty state when no room is selected", async () => {
     const fetchMock = stubFetch(
       jsonResponse({
@@ -226,6 +249,54 @@ describe("useLastRoom", () => {
       },
     ],
   ])("rejects a snapshot with a %s", async (_case, malformedSnapshot) => {
+    stubFetch(jsonResponse(preferences), jsonResponse(malformedSnapshot));
+
+    const { result } = renderHook(() => useLastRoom());
+
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    expect(result.current).toEqual({
+      status: "unavailable",
+      roomId: null,
+      snapshot: null,
+      notice: "The saved room is no longer available.",
+    });
+  });
+
+  it.each([
+    [
+      "filed with a scope explanation",
+      {
+        ...snapshot,
+        filing: {
+          ...snapshot.filing,
+          status: "filed",
+          scope_explanation: "Contradictory explanation.",
+        },
+      },
+    ],
+    [
+      "unsupported without a scope explanation",
+      {
+        ...snapshot,
+        filing: {
+          ...snapshot.filing,
+          status: "unsupported",
+          scope_explanation: null,
+        },
+      },
+    ],
+    [
+      "unsupported with an empty scope explanation",
+      {
+        ...snapshot,
+        filing: {
+          ...snapshot.filing,
+          status: "unsupported",
+          scope_explanation: "",
+        },
+      },
+    ],
+  ])("rejects contradictory filing state: %s", async (_case, malformedSnapshot) => {
     stubFetch(jsonResponse(preferences), jsonResponse(malformedSnapshot));
 
     const { result } = renderHook(() => useLastRoom());
