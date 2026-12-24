@@ -66,8 +66,11 @@ impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let home = env_home();
         let mode = match std::env::var("TERMINALQ_MODE") {
-            Ok(value) if !value.trim().is_empty() => Mode::parse(&value)?,
-            _ => Mode::Synthetic,
+            Ok(value) => Mode::parse(&value)?,
+            Err(std::env::VarError::NotPresent) => Mode::Synthetic,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(ConfigError::InvalidMode("<non-unicode>".to_owned()));
+            }
         };
         Ok(Self::new(home, mode))
     }

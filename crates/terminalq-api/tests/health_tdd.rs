@@ -280,3 +280,90 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+    String::from_utf8(response).expect("UTF-8 response")
+}
+
+#[tokio::test]
+async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() {
+    let home = scratch_home("mode-drift");
+    let config = AppConfig::new(&home, Mode::Synthetic);
+    seed_managed_layout(&config);
+    std::fs::write(&config.config_path, "mode = \"live\"\n").expect("drifted config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config.config_path, std::fs::Permissions::from_mode(0o600))
+            .expect("private config mode");
+    }
+
+    let direct = HealthReport::for_config(&config, &LiveDependencies::default());
+    assert_eq!(direct.status, HealthStatus::Unconfigured);
+    assert_eq!(direct.mode, Mode::Synthetic);
+    assert_eq!(direct.chrome_mode_label(), "synthetic");
+    assert!(!direct.store_configured);
+    assert!(
+        direct
+            .remediation
+            .as_deref()
+            .is_some_and(|text| text.contains("Configuration drift"))
+    );
+    let lines = diagnostic_lines(&config, &LiveDependencies::default());
+    assert!(lines.iter().any(|line| line == "mode: synthetic"));
+    assert!(lines.iter().any(|line| line == "status: unconfigured"));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Configuration drift"))
+    );
+
+    let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
+    let app = router(config.clone(), LiveDependencies::default());
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve router");
+    });
+
+    let health = get(addr, "/api/v1/health").await;
+    assert!(health.contains("\"mode\":\"synthetic\""));
+    assert!(health.contains("\"status\":\"unconfigured\""));
+    assert!(health.contains("\"store_configured\":false"));
+    assert!(health.contains("Configuration drift"));
+    assert!(
+        health
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+
+    let diagnostics = get(addr, "/api/v1/diagnostics").await;
+    assert!(diagnostics.contains("\"mode\":\"synthetic\""));
+    assert!(diagnostics.contains("\"status\":\"unconfigured\""));
+    assert!(diagnostics.contains("Configuration drift"));
+
+    let chrome = get(addr, "/").await;
+    assert!(chrome.contains("data-mode=\"synthetic\""));
+    assert!(chrome.contains("data-status=\"unconfigured\""));
+    assert!(chrome.contains("Mode: synthetic"));
+    assert!(chrome.contains("Status: unconfigured"));
+    assert!(chrome.contains("Configuration drift"));
+
+    std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("restore config");
+    let restored = get(addr, "/api/v1/health").await;
+    assert!(restored.contains("\"mode\":\"synthetic\""));
+    assert!(restored.contains("\"status\":\"ready\""));
+    assert!(restored.contains("\"store_configured\":true"));
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&home);
+}
