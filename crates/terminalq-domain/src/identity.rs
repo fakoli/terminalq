@@ -60,9 +60,9 @@ pub enum PrincipalKind {
 /// An identified workspace participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
-    pub id: PrincipalId,
-    pub kind: PrincipalKind,
-    pub display_name: String,
+    id: PrincipalId,
+    kind: PrincipalKind,
+    display_name: String,
 }
 
 impl Principal {
@@ -73,7 +73,10 @@ impl Principal {
         display_name: impl Into<String>,
     ) -> Result<Self, PrincipalError> {
         let display_name = display_name.into();
-        if display_name.chars().all(|ch| ch.is_ascii_whitespace()) {
+        if display_name
+            .chars()
+            .all(|ch| ch.is_ascii_whitespace() || ch == '\u{000B}')
+        {
             return Err(PrincipalError::EmptyDisplayName);
         }
         Ok(Self {
@@ -81,6 +84,21 @@ impl Principal {
             kind,
             display_name,
         })
+    }
+
+    /// Returns the stable principal identifier.
+    pub fn id(&self) -> &PrincipalId {
+        &self.id
+    }
+
+    /// Returns the immutable human or bot kind.
+    pub fn kind(&self) -> PrincipalKind {
+        self.kind
+    }
+
+    /// Returns the validated display name.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
     }
 
     /// True only for human principals.

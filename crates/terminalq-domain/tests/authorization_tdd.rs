@@ -47,8 +47,14 @@ fn stable_identifiers_and_human_bot_kinds_are_distinguishable() {
     assert!(!owner.is_bot());
     assert!(bot.is_bot());
     assert!(!bot.is_human());
-    assert_eq!(owner.kind, PrincipalKind::Human);
-    assert_eq!(bot.kind, PrincipalKind::Bot);
+    assert_eq!(owner.kind(), PrincipalKind::Human);
+    assert_eq!(bot.kind(), PrincipalKind::Bot);
+    let vertical_tab = Principal::new(
+        PrincipalId::parse("prn_vtab").expect("valid id"),
+        PrincipalKind::Human,
+        "\u{000B}",
+    );
+    assert!(vertical_tab.is_err(), "vertical tab display name is blank");
     assert!(PrincipalId::parse("Bad Upper").is_err());
     assert!(PrincipalId::parse("").is_err());
     assert!(RoomId::parse("room_night_wire").is_ok());

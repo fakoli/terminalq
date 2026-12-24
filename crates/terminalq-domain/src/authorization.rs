@@ -61,12 +61,12 @@ pub fn authorize_room(
     room: &Room,
     _action: AccessAction,
 ) -> Result<(), AuthorizationError> {
-    if room.has_member(&principal.id) {
+    if room.has_member(principal.id()) {
         Ok(())
     } else {
         Err(AuthorizationError::RoomScopeDenied {
-            principal: principal.id.clone(),
-            room_id: room.id.clone(),
+            principal: principal.id().clone(),
+            room_id: room.id().clone(),
         })
     }
 }
@@ -81,14 +81,14 @@ pub fn authorize_resource_in_room(
 ) -> Result<(), AuthorizationError> {
     match &resource.scope {
         ResourceScope::Private { owner } => {
-            if owner != &principal.id {
+            if owner != principal.id() {
                 return Err(AuthorizationError::PrivateResourceDenied {
-                    principal: principal.id.clone(),
+                    principal: principal.id().clone(),
                 });
             }
             if principal.is_bot() && action == AccessAction::Mutate {
                 return Err(AuthorizationError::BotMutationDenied {
-                    principal: principal.id.clone(),
+                    principal: principal.id().clone(),
                 });
             }
             Ok(())
@@ -96,13 +96,13 @@ pub fn authorize_resource_in_room(
         ResourceScope::Room { room_id } => {
             let Some(room) = room else {
                 return Err(AuthorizationError::RoomScopeDenied {
-                    principal: principal.id.clone(),
+                    principal: principal.id().clone(),
                     room_id: room_id.clone(),
                 });
             };
-            if room.id != *room_id || !room.has_member(&principal.id) {
+            if room.id() != room_id || !room.has_member(principal.id()) {
                 return Err(AuthorizationError::RoomScopeDenied {
-                    principal: principal.id.clone(),
+                    principal: principal.id().clone(),
                     room_id: room_id.clone(),
                 });
             }
@@ -126,7 +126,7 @@ pub fn read_snapshot(
 ) -> Result<AuthorizedSnapshot, AuthorizationError> {
     authorize_resource_in_room(principal, resource, room, AccessAction::Snapshot)?;
     Ok(AuthorizedSnapshot {
-        principal: principal.id.clone(),
+        principal: principal.id().clone(),
         resource: resource.clone(),
     })
 }

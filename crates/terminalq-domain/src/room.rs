@@ -109,9 +109,9 @@ impl std::error::Error for RoomError {}
 /// A room with an owning principal and explicit membership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Room {
-    pub id: RoomId,
-    pub owner: PrincipalId,
-    pub members: Vec<PrincipalId>,
+    id: RoomId,
+    owner: PrincipalId,
+    members: Vec<PrincipalId>,
 }
 
 impl Room {
@@ -121,10 +121,10 @@ impl Room {
         owner: &Principal,
         mut members: Vec<PrincipalId>,
     ) -> Result<Self, RoomError> {
-        if owner.kind != PrincipalKind::Human {
+        if owner.kind() != PrincipalKind::Human {
             return Err(RoomError::BotOwnerNotAllowed);
         }
-        let owner_id = owner.id.clone();
+        let owner_id = owner.id().clone();
         if !members.contains(&owner_id) {
             members.push(owner_id.clone());
         }
@@ -135,6 +135,21 @@ impl Room {
             owner: owner_id,
             members,
         })
+    }
+
+    /// Returns the stable room identifier.
+    pub fn id(&self) -> &RoomId {
+        &self.id
+    }
+
+    /// Returns the immutable human owner identifier.
+    pub fn owner(&self) -> &PrincipalId {
+        &self.owner
+    }
+
+    /// Returns the explicit member identifiers, including the owner.
+    pub fn members(&self) -> &[PrincipalId] {
+        &self.members
     }
 
     /// Reports whether a principal is allowed into this room.
