@@ -7,12 +7,13 @@ use sqlx::{Connection, Sqlite, SqliteConnection, SqlitePool};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use terminalq_store::migrations::{MigrationError, inspect};
+use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::migrations::{MigrationError, MigrationReport, inspect, migrate};
 
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const SQLITE_PRIMARY_RESULT_MASK: i32 = 0xff;
@@ -50,6 +51,31 @@ pub struct RestoreReceipt {
     pub restored: BackupReceipt,
     pub recovery: Option<BackupReceipt>,
     pub outcome: RestoreOutcome,
+}
+
+/// Application startup result. A supported upgrade always carries the retained
+/// verified pre-upgrade artifact that made the migration recoverable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreInitializationReceipt {
+    pub migration: MigrationReport,
+    pub recovery_backup: Option<BackupReceipt>,
+    pub maintenance_warning: Option<String>,
+}
+
+/// Failure while preparing the application store for use.
+#[derive(Debug)]
+pub enum StoreInitializationError {
+    Backup(BackupError),
+    MigrationRecovered {
+        migration: MigrationError,
+        recovery_backup: BackupReceipt,
+        restore: RestoreReceipt,
+    },
+    MigrationRecoveryFailed {
+        migration: MigrationError,
+        recovery_backup: BackupReceipt,
+        restore: BackupError,
+    },
 }
 
 /// Backup or restore failure.
@@ -100,6 +126,51 @@ impl From<sqlx::Error> for BackupError {
 impl From<MigrationError> for BackupError {
     fn from(error: MigrationError) -> Self {
         Self::Schema(error)
+    }
+}
+
+impl fmt::Display for StoreInitializationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Backup(error) => write!(
+                formatter,
+                "application store initialization failed: {error}"
+            ),
+            Self::MigrationRecovered {
+                migration,
+                recovery_backup,
+                ..
+            } => write!(
+                formatter,
+                "store migration failed and the verified recovery backup {} was restored: {migration}",
+                recovery_backup.path.display()
+            ),
+            Self::MigrationRecoveryFailed {
+                migration,
+                recovery_backup,
+                restore,
+            } => write!(
+                formatter,
+                "store migration failed ({migration}); restoring verified recovery backup {} also failed: {restore}",
+                recovery_backup.path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StoreInitializationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Backup(error) => Some(error),
+            Self::MigrationRecovered { migration, .. }
+            | Self::MigrationRecoveryFailed { migration, .. } => Some(migration),
+        }
+    }
+}
+
+impl From<BackupError> for StoreInitializationError {
+    fn from(error: BackupError) -> Self {
+        Self::Backup(error)
     }
 }
 
@@ -339,6 +410,183 @@ impl Drop for PrivateWorkspace {
     }
 }
 
+/// Prepares the application store for use. Fresh stores initialize directly;
+/// every supported existing upgrade first retains and re-verifies a durable
+/// recovery artifact. A failed migration restores that artifact before startup
+/// reports failure.
+pub async fn initialize_application_store(
+    store: &Path,
+) -> Result<StoreInitializationReceipt, StoreInitializationError> {
+    require_real_parent(store)?;
+    let exists = match fs::symlink_metadata(store) {
+        Ok(_) => {
+            require_regular_file(store, "application store")?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(BackupError::Io(error).into()),
+    };
+
+    if !exists {
+        let pool = open_store_pool(store, true).await?;
+        make_private_and_durable(store)?;
+        let migration = migrate(&pool)
+            .await
+            .map_err(BackupError::Schema)
+            .map_err(StoreInitializationError::Backup)?;
+        pool.close().await;
+        return Ok(StoreInitializationReceipt {
+            migration,
+            recovery_backup: None,
+            maintenance_warning: None,
+        });
+    }
+
+    let inspection_pool = open_read_only_pool(store).await?;
+    let inspection = inspect(&inspection_pool)
+        .await
+        .map_err(BackupError::Schema)
+        .map_err(StoreInitializationError::Backup)?;
+    inspection_pool.close().await;
+
+    if inspection.version == STORE_SCHEMA_VERSION {
+        return Ok(StoreInitializationReceipt {
+            migration: MigrationReport {
+                from_version: inspection.version,
+                to_version: inspection.version,
+                applied_versions: Vec::new(),
+            },
+            recovery_backup: None,
+            maintenance_warning: None,
+        });
+    }
+    if inspection.version == 0 {
+        let pool = open_store_pool(store, false).await?;
+        let migration = migrate(&pool)
+            .await
+            .map_err(BackupError::Schema)
+            .map_err(StoreInitializationError::Backup)?;
+        pool.close().await;
+        return Ok(StoreInitializationReceipt {
+            migration,
+            recovery_backup: None,
+            maintenance_warning: None,
+        });
+    }
+
+    // Hold the exclusive application-level maintenance lease from the final
+    // pre-upgrade inspection through backup, migration, and possible recovery.
+    // No coordinated application pool can observe or mutate the store during
+    // this lifecycle, and no stale pool can survive a reported recovery.
+    let maintenance = StoreMaintenanceLock::exclusive(store).await?;
+    let result = initialize_upgrade_locked(store, inspection.version).await;
+    let release = maintenance.release().await;
+    match (result, release) {
+        (Ok(mut receipt), Err(error)) => {
+            receipt.maintenance_warning = Some(format!(
+                "exclusive upgrade maintenance lease release failed: {error}"
+            ));
+            Ok(receipt)
+        }
+        (result, _) => result,
+    }
+}
+
+async fn initialize_upgrade_locked(
+    store: &Path,
+    expected_version: u32,
+) -> Result<StoreInitializationReceipt, StoreInitializationError> {
+    require_regular_file(store, "application store")?;
+    let inspection_pool = open_read_only_pool(store).await?;
+    let inspection = inspect(&inspection_pool)
+        .await
+        .map_err(BackupError::Schema)
+        .map_err(StoreInitializationError::Backup)?;
+    inspection_pool.close().await;
+    if inspection.version == STORE_SCHEMA_VERSION {
+        return Ok(StoreInitializationReceipt {
+            migration: MigrationReport {
+                from_version: inspection.version,
+                to_version: inspection.version,
+                applied_versions: Vec::new(),
+            },
+            recovery_backup: None,
+            maintenance_warning: None,
+        });
+    }
+    if inspection.version != expected_version {
+        return Err(BackupError::Verification(format!(
+            "store schema changed from version {expected_version} to {} before upgrade maintenance began",
+            inspection.version
+        ))
+        .into());
+    }
+
+    let recovery_path = pre_upgrade_backup_path(store, inspection.version);
+    let recovery_backup = create_verified_backup_locked(store, &recovery_path).await?;
+    if recovery_backup.outcome != BackupOutcome::VerifiedDurable {
+        return Err(BackupError::Verification(
+            "pre-upgrade recovery backup was published with a durability warning".to_owned(),
+        )
+        .into());
+    }
+    let verified_again = verify_backup(&recovery_backup.path).await?;
+    if !same_artifact(&verified_again, &recovery_backup) {
+        return Err(BackupError::Verification(
+            "pre-upgrade recovery backup changed before migration".to_owned(),
+        )
+        .into());
+    }
+
+    let pool = open_store_pool(store, false).await?;
+    let migration = migrate(&pool).await;
+    pool.close().await;
+    match migration {
+        Ok(migration) => Ok(StoreInitializationReceipt {
+            migration,
+            recovery_backup: Some(recovery_backup),
+            maintenance_warning: None,
+        }),
+        Err(migration) => {
+            match restore_verified_backup_locked(
+                &recovery_backup.path,
+                &recovery_backup.sha256,
+                store,
+            )
+            .await
+            {
+                Ok(restore) => Err(StoreInitializationError::MigrationRecovered {
+                    migration,
+                    recovery_backup,
+                    restore,
+                }),
+                Err(restore) => Err(StoreInitializationError::MigrationRecoveryFailed {
+                    migration,
+                    recovery_backup,
+                    restore,
+                }),
+            }
+        }
+    }
+}
+
+fn pre_upgrade_backup_path(store: &Path, version: u32) -> PathBuf {
+    let parent = effective_parent(store);
+    let mut name = store
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("store.sqlite3"))
+        .to_os_string();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    name.push(format!(
+        ".pre-upgrade-v{version}-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    parent.join(name)
+}
+
 /// Creates a transactionally consistent SQLite snapshot privately, verifies it,
 /// then publishes it without replacing a destination created concurrently.
 pub async fn create_verified_backup(
@@ -516,14 +764,25 @@ async fn restore_verified_backup_locked(
     expected_sha256: &str,
     destination: &Path,
 ) -> Result<RestoreReceipt, BackupError> {
-    let verified = verify_backup(backup).await?;
+    require_restore_destination(destination)?;
+    reject_sqlite_sidecars(destination, "restore destination")?;
+
+    // Bind every subsequent check and byte copy to one no-follow descriptor.
+    // The public path may be replaced concurrently, but it is never reopened as
+    // the restore source after this point.
+    let mut opened = OpenedBackup::open(backup)?;
+    let workspace = PrivateWorkspace::create(destination, "restore")?;
+    let replacement = workspace.file("replacement.sqlite3");
+    opened.copy_to(&replacement)?;
+    make_private_and_durable(&replacement)?;
+    opened.require_path_unchanged(backup)?;
+
+    let verified = verify_backup(&replacement).await?;
     if verified.sha256 != expected_sha256 {
         return Err(BackupError::Verification(
             "backup digest does not match the trusted creation receipt".to_owned(),
         ));
     }
-    require_restore_destination(destination)?;
-    reject_sqlite_sidecars(destination, "restore destination")?;
     if destination.exists() {
         let pool = open_read_only_pool(destination).await?;
         let current_schema = inspect(&pool).await;
@@ -537,22 +796,10 @@ async fn restore_verified_backup_locked(
         }
     }
 
-    let workspace = PrivateWorkspace::create(destination, "restore")?;
-    let replacement = workspace.file("replacement.sqlite3");
-    copy_owned_file(backup, &replacement)?;
-    make_private_and_durable(&replacement)?;
-    reject_sqlite_sidecars(backup, "backup artifact")?;
-    let copied = verify_backup(&replacement).await?;
-    if !same_artifact(&copied, &verified) {
-        return Err(BackupError::Verification(
-            "backup changed while it was being restored".to_owned(),
-        ));
-    }
-
     let (recovery, publication_warning) = if destination.exists() {
         (
             Some(
-                replace_existing_with_recovery(destination, &replacement, &workspace, &copied)
+                replace_existing_with_recovery(destination, &replacement, &workspace, &verified)
                     .await?,
             ),
             None,
@@ -763,7 +1010,10 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                         FROM durable_events AS events
                         WHERE events.room_id = records.room_id
                           AND events.room_sequence BETWEEN records.first_event_sequence
-                                                       AND records.last_event_sequence)
+                                                       AND records.last_event_sequence
+                          AND events.entity_id = records.resource_id
+                          AND events.actor_principal_id = records.principal_id
+                          AND events.entity_revision = records.entity_revision)
                        <> records.last_event_sequence - records.first_event_sequence + 1
              ),
              ownership_violations AS (
@@ -802,6 +1052,20 @@ async fn read_journal_mode(path: &Path) -> Result<String, BackupError> {
         .await;
     pool.close().await;
     Ok(mode?)
+}
+
+async fn open_store_pool(path: &Path, create: bool) -> Result<SqlitePool, BackupError> {
+    // Deliberately omit journal_mode so startup never changes an existing store
+    // merely by inspecting or migrating it.
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(create)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_millis(100));
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?)
 }
 
 async fn open_maintenance_pool(path: &Path) -> Result<SqlitePool, BackupError> {
@@ -942,6 +1206,127 @@ fn reject_sqlite_sidecars(path: &Path, description: &str) -> Result<(), BackupEr
     Ok(())
 }
 
+struct OpenedBackup {
+    file: fs::File,
+    source: PathBuf,
+    identity: FileIdentity,
+    bytes: u64,
+}
+
+impl OpenedBackup {
+    fn open(path: &Path) -> Result<Self, BackupError> {
+        require_real_parent(path)?;
+        reject_sqlite_sidecars(path, "backup artifact")?;
+        require_regular_file(path, "backup artifact")?;
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        validate_regular_metadata(&metadata, path, "backup artifact")?;
+        if metadata.len() == 0 {
+            return Err(BackupError::Verification(
+                "backup artifact is empty".to_owned(),
+            ));
+        }
+        let identity = descriptor_identity(path, &metadata)?;
+        if file_identity(path)? != identity {
+            return Err(BackupError::UnsafePath(
+                "backup path changed while its descriptor was opened".to_owned(),
+            ));
+        }
+        Ok(Self {
+            file,
+            source: path.to_path_buf(),
+            identity,
+            bytes: metadata.len(),
+        })
+    }
+
+    fn copy_to(&mut self, destination: &Path) -> Result<(), BackupError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(destination)?;
+        let copied = io::copy(&mut self.file, &mut output)?;
+        output.flush()?;
+        output.sync_all()?;
+
+        let metadata = self.file.metadata()?;
+        validate_regular_metadata(&metadata, &self.source, "opened backup descriptor")?;
+        if descriptor_identity(&self.source, &metadata)? != self.identity
+            || metadata.len() != self.bytes
+            || copied != self.bytes
+        {
+            return Err(BackupError::Verification(
+                "opened backup changed while it was being staged".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_path_unchanged(&self, path: &Path) -> Result<(), BackupError> {
+        reject_sqlite_sidecars(path, "backup artifact")?;
+        let metadata = require_regular_file(path, "backup artifact")?;
+        if file_identity(path)? != self.identity || metadata.len() != self.bytes {
+            return Err(BackupError::UnsafePath(
+                "backup path changed after its descriptor was validated".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_regular_metadata(
+    metadata: &fs::Metadata,
+    path: &Path,
+    description: &str,
+) -> Result<(), BackupError> {
+    if !metadata.is_file() {
+        return Err(BackupError::UnsafePath(format!(
+            "{description} {} must be a real file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(BackupError::UnsafePath(format!(
+                "{description} {} must not be hard-linked",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn descriptor_identity(_path: &Path, metadata: &fs::Metadata) -> Result<FileIdentity, BackupError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        file_identity(_path)
+    }
+}
+
 fn copy_owned_file(source: &Path, destination: &Path) -> Result<(), BackupError> {
     let mut input = OpenOptions::new().read(true).open(source)?;
     let mut options = OpenOptions::new();
@@ -1017,8 +1402,15 @@ fn publish_unique_recovery(
         ));
         match fs::hard_link(source, &recovery_path) {
             Ok(()) => {
-                fs::remove_file(source)?;
-                sync_parent(&recovery_path)?;
+                if let Err(error) = fs::remove_file(source) {
+                    let _ = fs::remove_file(&recovery_path);
+                    return Err(BackupError::Io(error));
+                }
+                if let Err(error) = sync_parent(&recovery_path) {
+                    let _ = fs::remove_file(&recovery_path);
+                    let _ = sync_parent(&recovery_path);
+                    return Err(error);
+                }
                 return Ok(BackupReceipt {
                     path: recovery_path,
                     sha256: receipt.sha256,

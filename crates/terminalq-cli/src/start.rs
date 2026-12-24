@@ -124,6 +124,9 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        let _store = crate::backup::initialize_application_store(&config.store_path())
+            .await
+            .map_err(|error| format!("store initialization failed: {error}"))?;
         let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
             .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)

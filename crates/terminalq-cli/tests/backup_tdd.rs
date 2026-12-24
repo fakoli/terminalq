@@ -1,10 +1,12 @@
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
-    BackupError, BackupOutcome, create_verified_backup, open_coordinated_pool,
-    restore_verified_backup, verify_backup,
+    BackupError, BackupOutcome, StoreInitializationError, create_verified_backup,
+    initialize_application_store, open_coordinated_pool, restore_verified_backup, verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -60,6 +62,20 @@ async fn connect_read_only(path: &Path) -> sqlx::SqlitePool {
         .connect_with(options)
         .await
         .expect("connect read-only database")
+}
+
+fn sha256(path: &Path) -> String {
+    let mut file = std::fs::File::open(path).expect("open artifact for digest");
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = file.read(&mut buffer).expect("hash artifact");
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
@@ -187,6 +203,82 @@ fn assert_ownership_membership_and_idempotency(snapshot: &RecoverySnapshot) {
 }
 
 #[tokio::test]
+async fn application_upgrade_retains_verified_pre_upgrade_recovery() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let source = seed_v1(&store_path).await;
+    let before = recovery_snapshot(&source).await;
+    assert_ownership_membership_and_idempotency(&before);
+    source.close().await;
+
+    let initialization = initialize_application_store(&store_path)
+        .await
+        .expect("application initialization must back up before upgrading");
+    assert_eq!(initialization.migration.from_version, 1);
+    assert_eq!(initialization.migration.to_version, 2);
+    assert_eq!(initialization.migration.applied_versions, vec![2]);
+    let recovery = initialization
+        .recovery_backup
+        .expect("supported upgrade must retain a recovery artifact");
+    assert_eq!(recovery.schema_version, 1);
+    assert_eq!(recovery.outcome, BackupOutcome::VerifiedDurable);
+    assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
+
+    let retained = connect_read_only(&recovery.path).await;
+    assert_eq!(recovery_snapshot(&retained).await, before);
+    retained.close().await;
+
+    let upgraded = connect_read_only(&store_path).await;
+    assert_eq!(inspect(&upgraded).await.unwrap().version, 2);
+    assert_eq!(recovery_snapshot(&upgraded).await, before);
+}
+
+#[tokio::test]
+async fn failed_application_upgrade_restores_the_retained_recovery_backup() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let source = seed_v1(&store_path).await;
+    let before = recovery_snapshot(&source).await;
+    assert_ownership_membership_and_idempotency(&before);
+
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&source)
+        .await
+        .expect("materialize source before startup");
+    assert_eq!(journal, "delete");
+    source.close().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&store_path).unwrap().permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&store_path, permissions)
+            .expect("make migration writes fail after backup remains readable");
+    }
+
+    let error = initialize_application_store(&store_path).await.unwrap_err();
+    let (migration, recovery, restore) = match error {
+        StoreInitializationError::MigrationRecovered {
+            migration,
+            recovery_backup,
+            restore,
+        } => (migration, recovery_backup, restore),
+        other => panic!("expected migration recovery, got {other}"),
+    };
+    assert!(matches!(
+        migration,
+        terminalq_store::migrations::MigrationError::MigrationFailed { version: 2, .. }
+    ));
+    assert!(recovery.path.is_file());
+    assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
+    assert_eq!(restore.restored.schema_version, 1);
+
+    let reopened = connect_read_only(&store_path).await;
+    assert_eq!(inspect(&reopened).await.unwrap().version, 1);
+    assert_eq!(recovery_snapshot(&reopened).await, before);
+}
+
+#[tokio::test]
 async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
     let directory = TestDirectory::new();
     let store_path = directory.path().join("store.sqlite3");
@@ -282,6 +374,52 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
     );
     let ownership = recovery_snapshot(&unchanged).await;
     assert_ownership_membership_and_idempotency(&ownership);
+}
+
+#[tokio::test]
+async fn idempotency_receipt_revision_mismatch_is_not_a_verified_or_restorable_backup() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let artifact_path = directory.path().join("history.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &artifact_path)
+        .await
+        .expect("create official backup before adversarial mutation");
+    source.close().await;
+
+    let artifact = connect(&artifact_path, false).await;
+    sqlx::query("UPDATE idempotency_records SET entity_revision = 1")
+        .execute(&artifact)
+        .await
+        .expect("create structurally valid but misbound receipt");
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&artifact)
+        .await
+        .expect("materialize adversarial artifact");
+    assert_eq!(journal, "delete");
+    artifact.close().await;
+    let adversarial_digest = sha256(&artifact_path);
+
+    let destination = seed_v1(&destination_path).await;
+    let before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    let verification_error = verify_backup(&artifact_path).await.unwrap_err().to_string();
+    assert!(
+        verification_error.contains("history") || verification_error.contains("idempotency"),
+        "unexpected verification error: {verification_error}"
+    );
+    assert!(
+        restore_verified_backup(&artifact_path, &adversarial_digest, &destination_path)
+            .await
+            .is_err(),
+        "restore must reject an idempotency receipt bound to the wrong entity revision"
+    );
+
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, before);
 }
 
 #[tokio::test]
@@ -683,6 +821,81 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
         recovery_snapshot(&fresh).await.state_json,
         "{\"status\":\"before-upgrade\"}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restore_rejects_backup_path_replaced_after_validation() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let saved_path = directory.path().join("source.backup.saved.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create large trusted artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    let parent = directory.path().to_path_buf();
+    let backup_for_swap = backup_path.clone();
+    let saved_for_swap = saved_path.clone();
+    let destination_name = destination_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let swapper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let restore_workspace_exists =
+                std::fs::read_dir(&parent).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!(".{destination_name}.restore-"))
+                });
+            if restore_workspace_exists {
+                std::fs::rename(&backup_for_swap, &saved_for_swap).unwrap();
+                symlink(&saved_for_swap, &backup_for_swap).unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    });
+
+    assert!(
+        restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
+            .await
+            .is_err(),
+        "restore must reject a path replaced after its initial validation"
+    );
+    assert!(
+        swapper.join().unwrap(),
+        "swap probe never observed restore workspace"
+    );
+
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, before);
 }
 
 #[tokio::test]

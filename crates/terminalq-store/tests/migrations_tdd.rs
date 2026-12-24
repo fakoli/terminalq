@@ -184,19 +184,24 @@ fn assert_ownership_membership_and_idempotency(snapshot: &CommittedSnapshot) {
 }
 
 #[tokio::test]
-async fn store_initialization_runs_pending_compatible_migrations() {
+async fn store_initialization_refuses_unbacked_compatible_upgrade() {
     let directory = TestDirectory::new();
     let path = directory.path().join("store.sqlite3");
     let pool = create_v1_database(&path).await;
     let before = committed_snapshot(&pool).await;
     assert_ownership_membership_and_idempotency(&before);
 
-    AtomicMutationStore::new(pool.clone())
+    let error = AtomicMutationStore::new(pool.clone())
         .initialize()
         .await
-        .expect("initialize store through migration runner");
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("backup") || error.contains("recovery"),
+        "unexpected initialization error: {error}"
+    );
 
-    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(inspect(&pool).await.unwrap().version, 1);
     assert_eq!(committed_snapshot(&pool).await, before);
 }
 
@@ -300,22 +305,53 @@ async fn rejects_unknown_or_future_schemas_without_destructive_initialization() 
 }
 
 #[tokio::test]
-async fn failed_upgrade_leaves_the_prior_store_recoverable() {
+async fn failed_upgrade_rolls_back_after_migration_sql_begins() {
     let directory = TestDirectory::new();
     let path = directory.path().join("store.sqlite3");
     let writable = create_v1_database(&path).await;
     let before = committed_snapshot(&writable).await;
     assert_ownership_membership_and_idempotency(&before);
+
+    sqlx::query("VACUUM")
+        .execute(&writable)
+        .await
+        .expect("remove free pages before injecting allocation failure");
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&writable)
+        .await
+        .unwrap();
+    let max_page_count: i64 = sqlx::query_scalar(&format!("PRAGMA max_page_count = {page_count}"))
+        .fetch_one(&writable)
+        .await
+        .unwrap();
+    assert_eq!(max_page_count, page_count);
+
+    let error = migrate(&writable).await.unwrap_err();
+    assert!(
+        matches!(error, MigrationError::MigrationFailed { version: 2, .. }),
+        "failure must occur after BEGIN IMMEDIATE while applying migration SQL: {error}"
+    );
     writable.close().await;
 
-    let read_only = connect(&path, false, true).await;
-    assert!(migrate(&read_only).await.is_err());
-    assert_eq!(committed_snapshot(&read_only).await, before);
+    let reopened = connect(&path, false, false).await;
+    assert_eq!(committed_snapshot(&reopened).await, before);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA user_version")
-            .fetch_one(&read_only)
+            .fetch_one(&reopened)
             .await
             .unwrap(),
         0
     );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE type = 'table' AND name = 'terminalq_schema_migrations'"
+        )
+        .fetch_one(&reopened)
+        .await
+        .unwrap(),
+        0,
+        "migration SQL and ledger must roll back together"
+    );
+    assert_eq!(inspect(&reopened).await.unwrap().version, 1);
 }

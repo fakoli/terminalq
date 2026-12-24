@@ -48,8 +48,18 @@ pub struct SchemaInspection {
 #[derive(Debug)]
 pub enum MigrationError {
     Storage(sqlx::Error),
-    IncompatibleSchema { found_version: i64, detail: String },
-    MigrationFailed { version: u32, source: sqlx::Error },
+    IncompatibleSchema {
+        found_version: i64,
+        detail: String,
+    },
+    BackupRequired {
+        found_version: u32,
+        target_version: u32,
+    },
+    MigrationFailed {
+        version: u32,
+        source: sqlx::Error,
+    },
 }
 
 impl fmt::Display for MigrationError {
@@ -63,6 +73,13 @@ impl fmt::Display for MigrationError {
                 f,
                 "incompatible store schema (declared version {found_version}): {detail}"
             ),
+            Self::BackupRequired {
+                found_version,
+                target_version,
+            } => write!(
+                f,
+                "store schema upgrade from version {found_version} to {target_version} requires a verified recovery backup"
+            ),
             Self::MigrationFailed { version, source } => {
                 write!(f, "store migration {version} failed: {source}")
             }
@@ -75,7 +92,7 @@ impl std::error::Error for MigrationError {
         match self {
             Self::Storage(error) => Some(error),
             Self::MigrationFailed { source, .. } => Some(source),
-            Self::IncompatibleSchema { .. } => None,
+            Self::IncompatibleSchema { .. } | Self::BackupRequired { .. } => None,
         }
     }
 }

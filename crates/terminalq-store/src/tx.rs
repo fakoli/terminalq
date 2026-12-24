@@ -560,10 +560,21 @@ impl AtomicMutationStore {
         Self { pool }
     }
 
-    /// Applies compatible schema upgrades and confirms the durable tables exist.
-    /// The migration registry remains the single source of schema truth.
+    /// Initializes a fresh store or confirms the current durable schema.
+    /// Existing stores with pending upgrades fail closed until the application
+    /// recovery orchestrator has retained a verified pre-upgrade backup.
     pub async fn initialize(&self) -> Result<(), MutationError> {
-        crate::migrations::migrate(&self.pool).await?;
+        let inspection = crate::migrations::inspect(&self.pool).await?;
+        if inspection.version > 0 && inspection.version < crate::STORE_SCHEMA_VERSION {
+            return Err(MigrationError::BackupRequired {
+                found_version: inspection.version,
+                target_version: crate::STORE_SCHEMA_VERSION,
+            }
+            .into());
+        }
+        if inspection.version == 0 {
+            crate::migrations::migrate(&self.pool).await?;
+        }
         let table_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema \
              WHERE type = 'table' \
