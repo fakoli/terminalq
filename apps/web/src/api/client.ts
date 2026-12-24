@@ -116,6 +116,71 @@ export class ApiResponseError extends Error {
   }
 }
 
+export class ApiPayloadError extends Error {
+  constructor() {
+    super("TerminalQ API returned an invalid response payload");
+    this.name = "ApiPayloadError";
+  }
+}
+
+const ROOM_SUMMARY_KEYS = [
+  "room_id",
+  "title",
+  "profile",
+  "revision",
+  "role",
+  "participant_count",
+  "contribution_count",
+  "last_selected",
+  "updated_at",
+] as const;
+const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
+const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+  const keys = Object.keys(value);
+  return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isRoomSummary(value: unknown): value is RoomSummary {
+  if (!isRecord(value) || !hasExactKeys(value, ROOM_SUMMARY_KEYS)) {
+    return false;
+  }
+  return (
+    typeof value.room_id === "string" &&
+    IDENTIFIER_PATTERN.test(value.room_id) &&
+    typeof value.title === "string" &&
+    (value.profile === "night_wire" || value.profile === "general") &&
+    isNonNegativeInteger(value.revision) &&
+    (value.role === "owner" || value.role === "member" || value.role === "bot") &&
+    isNonNegativeInteger(value.participant_count) &&
+    isNonNegativeInteger(value.contribution_count) &&
+    typeof value.last_selected === "boolean" &&
+    typeof value.updated_at === "string" &&
+    UTC_TIMESTAMP_PATTERN.test(value.updated_at)
+  );
+}
+
+function parseRoomList(value: unknown): RoomList {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, ["rooms"]) ||
+    !Array.isArray(value.rooms) ||
+    !value.rooms.every(isRoomSummary)
+  ) {
+    throw new ApiPayloadError();
+  }
+  return { rooms: value.rooms };
+}
+
 function apiUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
 }
@@ -136,7 +201,13 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         throw new ApiResponseError(response.status);
       }
 
-      return (await response.json()) as RoomList;
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new ApiPayloadError();
+      }
+      return parseRoomList(payload);
     },
   };
 }

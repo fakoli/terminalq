@@ -6,11 +6,11 @@
   "description": "TerminalQ local-first browser application (Vite + React 19 + TypeScript).",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && vite build",
     "pretest": "npm ci --no-audit --no-fund --prefer-offline",
     "test": "vitest run",
     "pretypecheck": "npm ci --no-audit --no-fund --prefer-offline",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json",
     "preview": "vite preview"
   },
   "dependencies": {

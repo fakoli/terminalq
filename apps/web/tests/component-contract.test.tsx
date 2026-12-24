@@ -6,6 +6,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
+  ApiPayloadError,
   createApiClient,
   type ContributionCreatedPayload,
   type RoomEvent,
@@ -115,6 +116,23 @@ describe("typed component contracts", () => {
     expect(screen.getByRole("list", { name: "Rooms" }).textContent).toContain(
       "Night Wire · 3 participants",
     );
+  });
+
+  it("fails closed with a safe error when a successful room response violates the contract", async () => {
+    server.use(
+      http.get("http://terminalq.test/api/v1/rooms", () =>
+        HttpResponse.json({
+          rooms: [{ ...roomFixture, revision: "not-an-integer", leaked_detail: "do-not-report" }],
+        }),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    const result = client.listRooms();
+
+    await expect(result).rejects.toBeInstanceOf(ApiPayloadError);
+    await expect(result).rejects.toThrow("TerminalQ API returned an invalid response payload");
+    await expect(result).rejects.not.toThrow("do-not-report");
   });
 
   it("keeps subscription setup and cleanup inside the room hook", async () => {

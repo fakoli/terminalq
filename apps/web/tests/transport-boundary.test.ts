@@ -183,6 +183,7 @@ function rootIdentifier(expression: ts.Expression): string | null {
 
 function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
   const aliases = new Set(["window", "globalThis", "self", "navigator", "document"]);
+  const factories = new Set<string>();
   const source = parse(file);
   let changed = true;
 
@@ -200,6 +201,9 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
     }
     if (ts.isCallExpression(unwrapped)) {
       const callee = loaderAccessPath(unwrapped.expression);
+      if (callee && factories.has(callee)) {
+        return true;
+      }
       return (
         (callee === "Object.assign" || callee === "Object.create") &&
         unwrapped.arguments.some((argument) => nodeReferencesBrowserAlias(argument, aliases))
@@ -208,12 +212,44 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
     return false;
   }
 
+  function functionReturnsBrowserGlobal(
+    declaration: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction,
+  ): boolean {
+    if (ts.isArrowFunction(declaration) && !ts.isBlock(declaration.body)) {
+      return producesBrowserGlobal(declaration.body);
+    }
+    let found = false;
+    function visit(node: ts.Node): void {
+      if (found) {
+        return;
+      }
+      if (node !== declaration && ts.isFunctionLike(node)) {
+        return;
+      }
+      if (ts.isReturnStatement(node) && node.expression && producesBrowserGlobal(node.expression)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(declaration);
+    return found;
+  }
+
   while (changed) {
     changed = false;
 
     function addAlias(alias: string | null): void {
       if (alias && !aliases.has(alias)) {
         aliases.add(alias);
+        changed = true;
+      }
+    }
+
+    function addFactory(factory: string | null): void {
+      if (factory && !factories.has(factory)) {
+        factories.add(factory);
+        aliases.add(`${factory}()`);
         changed = true;
       }
     }
@@ -281,7 +317,22 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
     }
 
     function visit(node: ts.Node): void {
-      if (ts.isVariableDeclaration(node)) {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        functionReturnsBrowserGlobal(node)
+      ) {
+        addFactory(node.name.text);
+      } else if (ts.isVariableDeclaration(node)) {
+        const initializer = node.initializer ? unwrapExpression(node.initializer) : undefined;
+        if (
+          ts.isIdentifier(node.name) &&
+          initializer &&
+          (ts.isFunctionExpression(initializer) || ts.isArrowFunction(initializer)) &&
+          functionReturnsBrowserGlobal(initializer)
+        ) {
+          addFactory(node.name.text);
+        }
         record(node.name, node.initializer);
       } else if (
         ts.isBinaryExpression(node) &&
@@ -316,6 +367,10 @@ function expressionReferencesBrowserAlias(
 ): boolean {
   const unwrapped = unwrapExpression(expression);
   if (ts.isCallExpression(unwrapped)) {
+    const calleePath = loaderAccessPath(unwrapped.expression);
+    if (calleePath && aliases.has(`${calleePath}()`)) {
+      return true;
+    }
     const callee = loaderAccessPath(unwrapped.expression);
     if (
       (callee === "Object.assign" || callee === "Object.create") &&
@@ -459,7 +514,59 @@ function reflectGetAliases(file: SourceFile): ReadonlySet<string> {
 
 interface TransportReferenceOptions {
   readonly skipExportedHookBodies?: boolean;
-  readonly includeTransportTypes?: boolean;
+}
+
+function transportObjectAliases(
+  file: SourceFile,
+  factoryNames: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const aliases = new Set(["client", "transport"]);
+  const source = parse(file);
+  let changed = true;
+
+  function isKnownTransport(expression: ts.Expression): boolean {
+    const unwrapped = unwrapExpression(expression);
+    const path = loaderAccessPath(unwrapped);
+    if (path && (aliases.has(path) || /(?:^|\.)(?:client|transport)$/iu.test(path))) {
+      return true;
+    }
+    return (
+      ts.isCallExpression(unwrapped) &&
+      ts.isIdentifier(unwrapped.expression) &&
+      factoryNames.has(unwrapped.expression.text)
+    );
+  }
+
+  while (changed) {
+    changed = false;
+    function add(name: string): void {
+      if (!aliases.has(name)) {
+        aliases.add(name);
+        changed = true;
+      }
+    }
+    function visit(node: ts.Node): void {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        isKnownTransport(node.initializer)
+      ) {
+        add(node.name.text);
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left) &&
+        isKnownTransport(node.right)
+      ) {
+        add(node.left.text);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+
+  return aliases;
 }
 
 function transportReferences(
@@ -469,6 +576,7 @@ function transportReferences(
 ): string[] {
   const references = new Set<string>();
   const factoryNames = apiFactoryNames(file);
+  const transportAliases = transportObjectAliases(file, factoryNames);
   const browserAliases = browserGlobalAliases(file);
   const reflectiveGetAliases = reflectGetAliases(file);
   const exportedHookNames = options.skipExportedHookBodies
@@ -605,7 +713,8 @@ function transportReferences(
         references.add("unresolved browser destructuring");
       }
       const knownTransportObject =
-        (initializerPath !== null && /(?:^|\.)(?:client|transport)$/iu.test(initializerPath)) ||
+        (initializerPath !== null &&
+          (transportAliases.has(initializerPath) || /(?:^|\.)(?:client|transport)$/iu.test(initializerPath))) ||
         (ts.isCallExpression(initializer) &&
           ts.isIdentifier(initializer.expression) &&
           factoryNames.has(initializer.expression.text));
@@ -1387,56 +1496,91 @@ function viteConfigViolation(file: SourceFile): string | null {
   }
   const config = unwrapExpression(configArgument) as ts.ObjectLiteralExpression;
 
-  function auditConfigObject(object: ts.ObjectLiteralExpression): string | null {
+  function exactProperties(
+    object: ts.ObjectLiteralExpression,
+    expected: ReadonlySet<string>,
+    label: string,
+  ): { readonly properties: ReadonlyMap<string, ts.Expression> } | { readonly error: string } {
+    const properties = new Map<string, ts.Expression>();
     for (const property of object.properties) {
       if (ts.isSpreadAssignment(property)) {
-        return `${file.path}: unmodeled config spread`;
+        return { error: `${file.path}: unmodeled config spread in ${label}` };
       }
       const name = propertyName(property.name);
-      if (!ts.isPropertyAssignment(property)) {
-        if (name === "plugins") {
-          return `${file.path}: unmodeled config plugin collection`;
-        }
+      if (!ts.isPropertyAssignment(property) || !name || properties.has(name)) {
+        return { error: `${file.path}: ${label} is not in the reviewed exact config` };
+      }
+      if (!expected.has(name)) {
         if (name === "alias" || name === "resolve") {
-          return `${file.path}: config alias is not in the reviewed positive allowlist`;
+          return { error: `${file.path}: config alias is not in the reviewed positive allowlist` };
         }
-        continue;
+        return { error: `${file.path}: ${label}.${name} is not in the reviewed exact config` };
       }
-      const value = unwrapExpression(property.initializer);
-      if (name === "alias") {
-        return `${file.path}: config alias is not in the reviewed positive allowlist`;
-      }
-      if (name === "resolve" && !ts.isObjectLiteralExpression(value)) {
-        return `${file.path}: config alias is not in the reviewed positive allowlist`;
-      }
-      if (name === "plugins") {
-        if (!ts.isArrayLiteralExpression(value)) {
-          return `${file.path}: unmodeled config plugin collection`;
-        }
-        for (const plugin of value.elements) {
-          const expression = ts.isSpreadElement(plugin) ? null : unwrapExpression(plugin);
-          if (
-            !expression ||
-            !ts.isCallExpression(expression) ||
-            !ts.isIdentifier(expression.expression) ||
-            !reviewedPluginFactories.has(expression.expression.text)
-          ) {
-            return `${file.path}: config plugin is not in the reviewed positive allowlist`;
-          }
-        }
-        continue;
-      }
-      if (ts.isObjectLiteralExpression(value)) {
-        const nestedViolation = auditConfigObject(value);
-        if (nestedViolation) {
-          return nestedViolation;
-        }
-      }
+      properties.set(name, unwrapExpression(property.initializer));
     }
-    return null;
+    return { properties };
   }
 
-  return auditConfigObject(config);
+  const topLevel = exactProperties(config, new Set(["plugins", "server", "preview"]), "config");
+  if ("error" in topLevel) {
+    return topLevel.error;
+  }
+
+  const plugins = topLevel.properties.get("plugins");
+  if (!plugins || !ts.isArrayLiteralExpression(plugins) || plugins.elements.length !== 1) {
+    return `${file.path}: config plugin is not in the reviewed positive allowlist`;
+  }
+  const plugin = plugins.elements[0];
+  const pluginExpression = plugin && !ts.isSpreadElement(plugin) ? unwrapExpression(plugin) : null;
+  if (
+    !pluginExpression ||
+    !ts.isCallExpression(pluginExpression) ||
+    !ts.isIdentifier(pluginExpression.expression) ||
+    !reviewedPluginFactories.has(pluginExpression.expression.text) ||
+    pluginExpression.arguments.length !== 0
+  ) {
+    return `${file.path}: config plugin is not in the reviewed positive allowlist`;
+  }
+
+  for (const sectionName of ["server", "preview"] as const) {
+    const section = topLevel.properties.get(sectionName);
+    if (!section || !ts.isObjectLiteralExpression(section)) {
+      return `${file.path}: config.${sectionName} is not in the reviewed exact config`;
+    }
+    const exactSection = exactProperties(
+      section,
+      new Set(["host", "strictPort"]),
+      `config.${sectionName}`,
+    );
+    if ("error" in exactSection) {
+      return exactSection.error;
+    }
+    const host = exactSection.properties.get("host");
+    const strictPort = exactSection.properties.get("strictPort");
+    if (
+      !host ||
+      !ts.isStringLiteralLike(host) ||
+      host.text !== "127.0.0.1" ||
+      strictPort?.kind !== ts.SyntaxKind.TrueKeyword
+    ) {
+      return `${file.path}: config.${sectionName} is not in the reviewed exact config`;
+    }
+  }
+
+  if (
+    defineConfigNames.size !== 1 ||
+    !defineConfigNames.has("defineConfig") ||
+    reviewedPluginFactories.size !== 1 ||
+    !reviewedPluginFactories.has("react") ||
+    exported.arguments.length !== 1 ||
+    source.statements.some(
+      (statement) => !ts.isImportDeclaration(statement) && statement !== exportAssignment,
+    )
+  ) {
+    return `${file.path}: config module is not in the reviewed exact config`;
+  }
+
+  return null;
 }
 
 function isTransportOwner(path: string): boolean {
@@ -1517,6 +1661,7 @@ interface ProductionComponent {
   readonly declaration: ComponentDeclaration;
   readonly contextualType?: ts.TypeNode;
   readonly unrecognizedHoc?: boolean;
+  readonly ownerFile?: SourceFile;
 }
 
 function nestedComponentFunctions(expression: ts.Expression): readonly ComponentFunction[] {
@@ -1841,6 +1986,136 @@ function productionComponents(file: SourceFile): readonly ProductionComponent[] 
     unique.set(key, component);
   }
   return [...unique.values()];
+}
+
+function localComponentsForExport(
+  file: SourceFile,
+  localName: string,
+  exportedName: string,
+): readonly ProductionComponent[] {
+  const source = parse(file);
+  const components: ProductionComponent[] = [];
+
+  function addExpression(expression: ts.Expression, contextualType?: ts.TypeNode): void {
+    const nested = nestedComponentFunctions(expression);
+    if (nested.length > 0) {
+      for (const declaration of nested) {
+        components.push({ name: exportedName, declaration, contextualType, ownerFile: file });
+      }
+      return;
+    }
+    const unwrapped = unwrapExpression(expression);
+    if (ts.isClassExpression(unwrapped)) {
+      components.push({ name: exportedName, declaration: unwrapped, contextualType, ownerFile: file });
+    } else if (ts.isCallExpression(unwrapped)) {
+      components.push({
+        name: exportedName,
+        declaration: unwrapped,
+        contextualType,
+        unrecognizedHoc: true,
+        ownerFile: file,
+      });
+    }
+  }
+
+  for (const statement of source.statements) {
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      statement.body &&
+      statement.name?.text === localName
+    ) {
+      components.push({ name: exportedName, declaration: statement, ownerFile: file });
+      return components;
+    }
+    if (ts.isClassDeclaration(statement) && statement.name?.text === localName) {
+      components.push({ name: exportedName, declaration: statement, ownerFile: file });
+      return components;
+    }
+    if (ts.isVariableStatement(statement)) {
+      const declaration = statement.declarationList.declarations.find(
+        (candidate) => ts.isIdentifier(candidate.name) && candidate.name.text === localName,
+      );
+      if (declaration?.initializer) {
+        addExpression(declaration.initializer, declaration.type);
+        return components;
+      }
+    }
+  }
+  return components;
+}
+
+function resolveExportedComponents(
+  file: SourceFile,
+  exportName: string,
+  filesByPath: ReadonlyMap<string, SourceFile>,
+  visiting: ReadonlySet<string> = new Set(),
+): readonly ProductionComponent[] {
+  const key = `${file.path}:${exportName}`;
+  if (visiting.has(key)) {
+    return [];
+  }
+  const nextVisiting = new Set(visiting);
+  nextVisiting.add(key);
+
+  const local = localComponentsForExport(file, exportName, exportName);
+  if (local.length > 0) {
+    return local;
+  }
+
+  for (const statement of parse(file).statements) {
+    if (!ts.isExportDeclaration(statement)) {
+      continue;
+    }
+    const module = literalText(statement.moduleSpecifier);
+    const target = module ? resolveLocalImport(file.path, module, filesByPath) : null;
+    const clause = statement.exportClause;
+    if (clause && ts.isNamedExports(clause)) {
+      const exported = clause.elements.find((element) => element.name.text === exportName);
+      if (!exported) {
+        continue;
+      }
+      const originalName = exported.propertyName?.text ?? exported.name.text;
+      if (target) {
+        return resolveExportedComponents(target, originalName, filesByPath, nextVisiting);
+      }
+      return localComponentsForExport(file, originalName, exportName);
+    }
+    if (!clause && target) {
+      const resolved = resolveExportedComponents(target, exportName, filesByPath, nextVisiting);
+      if (resolved.length > 0) {
+        return resolved;
+      }
+    }
+  }
+  return [];
+}
+
+function productionComponentsWithReExports(
+  file: SourceFile,
+  filesByPath: ReadonlyMap<string, SourceFile>,
+): readonly ProductionComponent[] {
+  const components = [...productionComponents(file)];
+  for (const statement of parse(file).statements) {
+    if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier) {
+      continue;
+    }
+    const module = literalText(statement.moduleSpecifier);
+    const target = module ? resolveLocalImport(file.path, module, filesByPath) : null;
+    const clause = statement.exportClause;
+    if (!target || !clause || !ts.isNamedExports(clause)) {
+      continue;
+    }
+    for (const element of clause.elements) {
+      if (!isComponentName(element.name.text)) {
+        continue;
+      }
+      const originalName = element.propertyName?.text ?? element.name.text;
+      for (const resolved of resolveExportedComponents(target, originalName, filesByPath)) {
+        components.push({ ...resolved, name: element.name.text });
+      }
+    }
+  }
+  return components;
 }
 
 function contextualPropsType(type: ts.TypeNode | undefined): ts.TypeNode | undefined {
@@ -2337,7 +2612,7 @@ function componentPropsViolation(
   file: SourceFile,
   filesByPath: ReadonlyMap<string, SourceFile> = new Map([[file.path, file]]),
 ): string | null {
-  const components = productionComponents(file);
+  const components = productionComponentsWithReExports(file, filesByPath);
   if (components.length === 0) {
     return null;
   }
@@ -2346,6 +2621,11 @@ function componentPropsViolation(
     return `${file.path}: component imports fixture/data module ${fixtureModule} instead of receiving typed props`;
   }
   for (const component of components) {
+    const ownerFile = component.ownerFile ?? file;
+    const ownerFixtureModule = ownerFile.path === file.path ? null : fixtureDataImport(ownerFile);
+    if (ownerFixtureModule) {
+      return `${file.path}: component ${component.name} reaches fixture/data module ${ownerFixtureModule}`;
+    }
     if (component.unrecognizedHoc) {
       return `${file.path}: component ${component.name} uses an unrecognized HOC wrapper`;
     }
@@ -2353,10 +2633,10 @@ function componentPropsViolation(
     if (!propsType) {
       return `${file.path}: component ${component.name} must declare typed props`;
     }
-    if (typeHasUnresolvedReferences(propsType, file, filesByPath)) {
+    if (typeHasUnresolvedReferences(propsType, ownerFile, filesByPath)) {
       return `${file.path}: component ${component.name} has an unresolved props type`;
     }
-    if (typeUsesExplicitAny(propsType, file, filesByPath)) {
+    if (typeUsesExplicitAny(propsType, ownerFile, filesByPath)) {
       return `${file.path}: component ${component.name} uses explicit any props`;
     }
     if (embedsFixtureData(component.declaration)) {
@@ -2445,23 +2725,56 @@ function exportedFixtureShape(file: SourceFile): boolean {
     return null;
   }
 
+  function functionReturnsFixtureShape(
+    declaration: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction,
+  ): boolean {
+    if (ts.isArrowFunction(declaration) && !ts.isBlock(declaration.body)) {
+      return containsFixtureShape(declaration.body);
+    }
+    let found = false;
+    function visit(node: ts.Node): void {
+      if (found) {
+        return;
+      }
+      if (node !== declaration && ts.isFunctionLike(node)) {
+        return;
+      }
+      if (ts.isReturnStatement(node) && node.expression && containsFixtureShape(node.expression)) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(declaration);
+    return found;
+  }
+
   function exportedValueContainsFixture(node: ts.Node): boolean {
+    if (ts.isFunctionDeclaration(node)) {
+      return functionReturnsFixtureShape(node);
+    }
     const expression = ts.isVariableDeclaration(node) ? node.initializer : ts.isExpression(node) ? node : undefined;
     if (!expression) {
       return false;
     }
     const value = unwrapExpression(expression);
-    if (
-      ts.isArrowFunction(value) ||
-      ts.isFunctionExpression(value) ||
-      ts.isClassExpression(value)
-    ) {
+    if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) {
+      return functionReturnsFixtureShape(value);
+    }
+    if (ts.isClassExpression(value)) {
       return false;
     }
     return containsFixtureShape(value);
   }
 
   for (const statement of source.statements) {
+    if (
+      ts.isFunctionDeclaration(statement) &&
+      hasExportModifier(statement) &&
+      exportedValueContainsFixture(statement)
+    ) {
+      return true;
+    }
     if (ts.isExportAssignment(statement) && exportedValueContainsFixture(statement.expression)) {
       return true;
     }
@@ -2489,7 +2802,7 @@ function presentationComponentNames(
   file: SourceFile,
   filesByPath: ReadonlyMap<string, SourceFile>,
 ): ReadonlySet<string> {
-  const components = productionComponents(file);
+  const components = productionComponentsWithReExports(file, filesByPath);
   if (components.length === 0 || componentPropsViolation(file, filesByPath) !== null) {
     return new Set();
   }
@@ -2627,7 +2940,6 @@ function environmentImportViolation(
         ? []
         : transportReferences(current.file, clientMethods, {
             skipExportedHookBodies: true,
-            includeTransportTypes: false,
           });
     const ownsTransport = isTransportOwner(current.file.path);
     if (references.length > 0 && (endToEnd || !ownsTransport)) {
@@ -2914,6 +3226,14 @@ describe("browser transport boundaries", () => {
         source: "interface Props { title: string } export function DestructuredDocumentEventRoom({ title }: Props) { const { defaultView: view } = document; if (view) void new view.EventSource('/events'); return <main>{title}</main>; }",
       },
       {
+        path: "src/components/ReturnedDocumentViewRoom.tsx",
+        source: "interface Props { title: string } function currentView() { return document.defaultView; } export function ReturnedDocumentViewRoom({ title }: Props) { currentView()?.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
+        path: "src/components/TransportAliasChainRoom.tsx",
+        source: "interface Props { transport: { subscribe(roomId: string): void } } export function TransportAliasChainRoom({ transport }: Props) { const channel = transport; const { subscribe: open } = channel; open('room_one'); return <main />; }",
+      },
+      {
         path: "src/components/AssignedBrowserRoom.tsx",
         source: "interface Props { title: string } export function AssignedBrowserRoom({ title }: Props) { Object.assign({}, window).fetch('/rooms'); return <main>{title}</main>; }",
       },
@@ -3106,6 +3426,14 @@ describe("browser transport boundaries", () => {
       path: "src/features/HiddenRoom.tsx",
       source: "import { Component } from 'react'; export const HiddenRoom = class extends Component<any> { render() { const room = { id: 'room_hidden', title: 'Hidden' }; return <article>{room.title}</article>; } };",
     };
+    const lowercaseCrossFileComponent = {
+      path: "src/features/lowercaseRoom.tsx",
+      source: "interface Props { selected: boolean } function room({ selected }: Props) { const copy = { room_id: 'room_hidden', title: 'Hidden' }; return <article>{selected ? copy.title : ''}</article>; } export { room };",
+    };
+    const aliasedCrossFileComponent = {
+      path: "src/components/TypedRoomAlias.ts",
+      source: "export { room as TypedRoomAlias } from '../features/lowercaseRoom';",
+    };
     const graph = fileGraph([
       ...files,
       typedComponent,
@@ -3139,6 +3467,8 @@ describe("browser transport boundaries", () => {
       nestedUntypedComponent,
       neutralFixtureComponent,
       classExpressionComponent,
+      lowercaseCrossFileComponent,
+      aliasedCrossFileComponent,
     ]);
 
     expect(componentPropsViolation(typedComponent, graph)).toBeNull();
@@ -3165,6 +3495,7 @@ describe("browser transport boundaries", () => {
     expect(componentPropsViolation(nestedUntypedComponent, graph)).toContain("NestedRoom");
     expect(componentPropsViolation(neutralFixtureComponent, graph)).toContain("embeds fixture data");
     expect(componentPropsViolation(classExpressionComponent, graph)).toContain("explicit any");
+    expect(componentPropsViolation(aliasedCrossFileComponent, graph)).toContain("embeds fixture data");
   });
 
   it("rejects direct and wrapped API ownership outside hooks", () => {
@@ -3211,6 +3542,14 @@ describe("browser transport boundaries", () => {
       path: "src/features/NeutralFixtureRoom.tsx",
       source: "import { value } from '../presentation/roomCopy'; interface Props { selected: boolean } export function NeutralFixtureRoom(props: Props) { return <article>{props.selected ? value.title : ''}</article>; }",
     };
+    const exportedFixtureFunctionModule = {
+      path: "src/presentation/createRoomCopy.ts",
+      source: "function roomCopy() { return { room_id: 'room_seed', title: 'Seed room' }; } export { roomCopy };",
+    };
+    const exportedFixtureFunctionConsumer = {
+      path: "src/features/FunctionFixtureRoom.tsx",
+      source: "import { roomCopy } from '../presentation/createRoomCopy'; interface Props { selected: boolean } export function FunctionFixtureRoom(props: Props) { const room = roomCopy(); return <article>{props.selected ? room.title : ''}</article>; }",
+    };
     const purePresentationHelper = {
       path: "src/presentation/formatRoomTitle.ts",
       source: "export function formatRoomTitle(title: string) { return title.trim(); }",
@@ -3251,6 +3590,8 @@ describe("browser transport boundaries", () => {
       disguisedFixtureConsumer,
       exportedNeutralFixtureModule,
       exportedNeutralFixtureConsumer,
+      exportedFixtureFunctionModule,
+      exportedFixtureFunctionConsumer,
       purePresentationHelper,
       browserPresentationHelper,
       browserHelperConsumer,
@@ -3266,6 +3607,9 @@ describe("browser transport boundaries", () => {
       "fixture-shaped exports",
     );
     expect(componentOwnershipViolation(exportedNeutralFixtureConsumer, graph, clientMethods)).toContain(
+      "fixture-shaped exports",
+    );
+    expect(componentOwnershipViolation(exportedFixtureFunctionConsumer, graph, clientMethods)).toContain(
       "fixture-shaped exports",
     );
     expect(componentOwnershipViolation(browserHelperConsumer, graph, clientMethods)).toContain(
@@ -3400,6 +3744,14 @@ describe("browser transport boundaries", () => {
       path: "vite.config.ts",
       source: "import { defineConfig } from 'vite'; import mock from 'vite-plugin-mock'; export default defineConfig({ plugins: [mock()] });",
     };
+    const emittedBannerTransport = {
+      path: "vite.config.ts",
+      source: "import { defineConfig } from 'vite'; import react from '@vitejs/plugin-react'; export default defineConfig({ plugins: [react()], server: { host: '127.0.0.1', strictPort: true }, preview: { host: '127.0.0.1', strictPort: true }, build: { rollupOptions: { output: { banner: 'fetch(\\\"/rooms\\\")' } } } });",
+    };
+    const developmentBuildInput = {
+      path: "vite.config.ts",
+      source: "import { defineConfig } from 'vite'; import react from '@vitejs/plugin-react'; export default defineConfig({ plugins: [react()], server: { host: '127.0.0.1', strictPort: true }, preview: { host: '127.0.0.1', strictPort: true }, build: { rollupOptions: { input: ['index.html', 'src/dev/mockApi.ts'] } } });",
+    };
     const graph = fileGraph([...files, mockPlugin]);
 
     expect(environmentImportViolation(safeConfig, filesByPath, clientMethods)).toBeNull();
@@ -3408,6 +3760,12 @@ describe("browser transport boundaries", () => {
     expect(environmentImportViolation(aliasedDevelopmentRuntime, graph, clientMethods)).toContain("config alias");
     expect(environmentImportViolation(unreviewedPlugin, graph, clientMethods)).toContain("config plugin");
     expect(environmentImportViolation(externalPlugin, graph, clientMethods)).toContain("vite-plugin-mock");
+    expect(environmentImportViolation(emittedBannerTransport, graph, clientMethods)).toContain(
+      "not in the reviewed exact config",
+    );
+    expect(environmentImportViolation(developmentBuildInput, graph, clientMethods)).toContain(
+      "not in the reviewed exact config",
+    );
   });
 
   it("treats index.html script references and inline executable attributes as production imports", () => {
@@ -3663,12 +4021,23 @@ describe("browser transport boundaries", () => {
     );
   });
 
-  it("keeps Vite configuration inside the TypeScript qualification gate", () => {
-    const config = JSON.parse(readFileSync(resolve(WEB_ROOT, "tsconfig.json"), "utf8")) as {
+  it("keeps production browser types isolated from Node-only test and Vite types", () => {
+    const productionConfig = JSON.parse(readFileSync(resolve(WEB_ROOT, "tsconfig.json"), "utf8")) as {
+      compilerOptions?: { types?: unknown };
       include?: unknown;
     };
-    expect(config.include).toBeInstanceOf(Array);
-    expect(config.include).toContain("vite.config.ts");
+    const toolsConfig = JSON.parse(
+      readFileSync(resolve(WEB_ROOT, "tsconfig.tools.json"), "utf8"),
+    ) as {
+      compilerOptions?: { types?: unknown };
+      include?: unknown;
+    };
+
+    expect(productionConfig.compilerOptions?.types).toEqual(["vite/client"]);
+    expect(productionConfig.include).toEqual(["src"]);
+    expect(toolsConfig.compilerOptions?.types).toContain("node");
+    expect(toolsConfig.include).toContain("vite.config.ts");
+    expect(toolsConfig.include).toContain("tests");
   });
 
   it("rejects component and non-component test helpers that transitively reach MSW", () => {
