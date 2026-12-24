@@ -173,9 +173,20 @@ impl PreferenceStore {
         Self { pool }
     }
 
-    /// Applies forward-only SQLx migrations and rejects incompatible histories.
+    /// Applies the canonical SQLx migrations unless the application lifecycle
+    /// already installed the complete versioned schema and its own ledger.
     pub async fn initialize(&self) -> Result<(), PreferenceError> {
-        MIGRATOR.run(&self.pool).await?;
+        let application_managed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name = 'terminalq_schema_migrations'
+             )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !application_managed {
+            MIGRATOR.run(&self.pool).await?;
+        }
         Ok(())
     }
 

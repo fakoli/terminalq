@@ -873,6 +873,14 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
         "detached coordinated pool clone must keep maintenance lease"
     );
     detached_clone.close().await.unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
+        assert!(
+            !sidecar.exists(),
+            "coordinated close left sidecar {sidecar:?} with metadata {:?}",
+            std::fs::symlink_metadata(&sidecar).ok()
+        );
+    }
 
     restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
         .await
@@ -1165,6 +1173,293 @@ async fn failed_restore_preserves_non_wal_destination_journal_state() {
         .expect("read destination mode after failed maintenance");
     assert_eq!(persisted_mode.to_ascii_lowercase(), "delete");
     reopened.close().await;
+}
+
+#[tokio::test]
+async fn verified_backup_restores_over_damaged_or_uninitialized_destinations() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let expected = recovery_snapshot(&source).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore source");
+    source.close().await;
+
+    for case in ["corrupt", "empty", "version-zero", "history-inconsistent"] {
+        let destination_path = directory.path().join(format!("{case}.sqlite3"));
+        match case {
+            "corrupt" => std::fs::write(&destination_path, b"not a sqlite database").unwrap(),
+            "empty" => std::fs::write(&destination_path, []).unwrap(),
+            "version-zero" => {
+                let options = SqliteConnectOptions::new()
+                    .filename(&destination_path)
+                    .create_if_missing(true)
+                    .foreign_keys(true);
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(options)
+                    .await
+                    .unwrap();
+                sqlx::query("VACUUM").execute(&pool).await.unwrap();
+                pool.close().await;
+                assert!(std::fs::metadata(&destination_path).unwrap().len() > 0);
+            }
+            "history-inconsistent" => {
+                let pool = seed_v1(&destination_path).await;
+                sqlx::query(
+                    "UPDATE resource_states SET revision = 1 WHERE resource_id = 'res_brief'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(mode, "delete");
+                pool.close().await;
+            }
+            _ => unreachable!(),
+        }
+        let damaged_sha = sha256(&destination_path);
+        let damaged_bytes = std::fs::metadata(&destination_path).unwrap().len();
+
+        let restored = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
+            .await
+            .unwrap_or_else(|error| panic!("restore over {case} destination failed: {error}"));
+
+        let recovery = restored
+            .recovery
+            .expect("existing damaged destination must retain a raw recovery artifact");
+        assert_eq!(recovery.sha256, damaged_sha);
+        assert_eq!(recovery.bytes, damaged_bytes);
+        assert!(recovery.path.is_file());
+        assert_eq!(sha256(&recovery.path), damaged_sha);
+        let reopened = connect_read_only(&destination_path).await;
+        assert_eq!(recovery_snapshot(&reopened).await, expected);
+        reopened.close().await;
+    }
+}
+
+#[tokio::test]
+async fn migration_damage_is_restored_from_the_verified_pre_upgrade_backup() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let source = seed_v1(&store_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&source)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let before = recovery_snapshot(&source).await;
+    source.close().await;
+
+    let parent = directory.path().to_path_buf();
+    let store_for_damage = store_path.clone();
+    let damager = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let recovery_exists = std::fs::read_dir(&parent).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("store.sqlite3.pre-upgrade-v1-")
+            });
+            if recovery_exists {
+                std::fs::write(&store_for_damage, b"migration damaged this store").unwrap();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        false
+    });
+
+    let error = initialize_application_store(&store_path)
+        .await
+        .expect_err("damaged migration target must trigger verified recovery");
+    assert!(
+        damager.join().unwrap(),
+        "damage probe missed the upgrade window"
+    );
+    assert!(
+        matches!(error, StoreInitializationError::MigrationRecovered { .. }),
+        "verified recovery did not restore migration damage: {error}"
+    );
+    let reopened = connect_read_only(&store_path).await;
+    assert_eq!(inspect(&reopened).await.unwrap().version, 1);
+    assert_eq!(recovery_snapshot(&reopened).await, before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_verification_is_read_only_and_creates_no_maintenance_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted backup");
+    source.close().await;
+    let lock_path = directory
+        .path()
+        .join(".source.backup.sqlite3.terminalq-maintenance.lock");
+    if lock_path.exists() {
+        std::fs::remove_file(&lock_path).unwrap();
+    }
+
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let verification = verify_backup(&backup_path).await;
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(verification.unwrap(), trusted);
+    assert!(
+        !lock_path.exists(),
+        "standalone verification created a permanent maintenance file"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_maintenance_files_are_private_single_link_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let source = seed_v1(&store_path).await;
+    source.close().await;
+    let options = SqliteConnectOptions::new()
+        .filename(&store_path)
+        .create_if_missing(false)
+        .foreign_keys(true);
+    let pool = open_coordinated_pool(options).await.unwrap();
+    let lock_path = directory
+        .path()
+        .join(".store.sqlite3.terminalq-maintenance.lock");
+    let metadata = std::fs::symlink_metadata(&lock_path).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(metadata.nlink(), 1);
+    pool.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn initialization_is_exclusive_for_current_and_version_zero_stores() {
+    let directory = TestDirectory::new();
+    for case in ["current", "version-zero"] {
+        let store_path = directory.path().join(format!("{case}.sqlite3"));
+        if case == "current" {
+            let pool = seed_v1(&store_path).await;
+            migrate(&pool).await.unwrap();
+            pool.close().await;
+        } else {
+            let pool = connect(&store_path, true).await;
+            sqlx::query("VACUUM").execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+        let options = SqliteConnectOptions::new()
+            .filename(&store_path)
+            .create_if_missing(false)
+            .foreign_keys(true);
+        let lease = open_coordinated_pool(options).await.unwrap();
+
+        let error = initialize_application_store(&store_path)
+            .await
+            .expect_err("initialization must not bypass an active shared maintenance lease")
+            .to_string();
+        assert!(
+            error.contains("maintenance") || error.contains("closed"),
+            "unexpected {case} initialization error: {error}"
+        );
+        lease.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn initialization_is_exclusive_even_before_a_fresh_store_exists() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("fresh-blocked.sqlite3");
+    let lock_path = directory
+        .path()
+        .join(".fresh-blocked.sqlite3.terminalq-maintenance.lock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(&lock_path)
+        .create_if_missing(false);
+    let lock_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let mut reader = lock_pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
+    sqlx::query("SELECT COUNT(*) FROM sqlite_schema")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+
+    let error = initialize_application_store(&store_path)
+        .await
+        .expect_err("fresh initialization must acquire the exclusive maintenance protocol")
+        .to_string();
+    assert!(
+        error.contains("maintenance") || error.contains("closed"),
+        "unexpected fresh initialization error: {error}"
+    );
+    assert!(!store_path.exists());
+    sqlx::query("ROLLBACK").execute(&mut *reader).await.unwrap();
+    drop(reader);
+    lock_pool.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_fresh_initialization_serializes_and_creates_a_private_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("fresh.sqlite3");
+    let (left, right) = tokio::join!(
+        initialize_application_store(&store_path),
+        initialize_application_store(&store_path)
+    );
+    left.expect("first initializer");
+    right.expect("second initializer");
+    assert_eq!(
+        std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let reopened = connect_read_only(&store_path).await;
+    assert_eq!(inspect(&reopened).await.unwrap().version, 2);
 }
 
 #[tokio::test]

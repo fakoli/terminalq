@@ -5,10 +5,12 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::fmt;
+use std::future::Future;
 use std::str::FromStr;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
-const VERSIONED_MIGRATION: &str = include_str!("../migrations/0002_versioned_migrations.sql");
+const PREFERENCES_MIGRATION: &str = include_str!("../migrations/0002_preferences.sql");
+const VERSIONED_MIGRATION: &str = include_str!("../schema/0002_versioned_migrations.sql");
 
 #[derive(Clone, Copy)]
 struct Migration {
@@ -113,16 +115,39 @@ struct SchemaObject {
 
 struct ExpectedSchemas {
     version_one: Vec<SchemaObject>,
+    version_one_with_preferences: Vec<SchemaObject>,
     version_two: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
 pub async fn inspect(pool: &SqlitePool) -> Result<SchemaInspection, MigrationError> {
+    inspect_with_interleaving(pool, || async {}).await
+}
+
+async fn inspect_with_interleaving<F, Fut>(
+    pool: &SqlitePool,
+    interleave: F,
+) -> Result<SchemaInspection, MigrationError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
     let expected = expected_schemas().await?;
     let mut connection = pool.acquire().await?;
-    let version = detect_version(&mut connection, &expected).await?;
-    validate_integrity(&mut connection, version).await?;
-    Ok(SchemaInspection { version })
+    sqlx::query("BEGIN").execute(&mut *connection).await?;
+    let inspection = async {
+        let version = detect_version(&mut connection, &expected).await?;
+        interleave().await;
+        validate_integrity(&mut connection, version).await?;
+        Ok::<_, MigrationError>(SchemaInspection { version })
+    }
+    .await;
+    let rollback = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+    match (inspection, rollback) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(MigrationError::Storage(error)),
+        (Ok(inspection), Ok(_)) => Ok(inspection),
+    }
 }
 
 /// Applies every pending migration in one `BEGIN IMMEDIATE` transaction.
@@ -138,8 +163,18 @@ pub async fn migrate(pool: &SqlitePool) -> Result<MigrationReport, MigrationErro
     let mut applied_versions = Vec::new();
     for migration in MIGRATIONS
         .iter()
+        .copied()
         .filter(|migration| migration.version > from_version)
     {
+        if migration.version == 2 && !table_exists(&mut transaction, "user_preferences").await? {
+            sqlx::raw_sql(PREFERENCES_MIGRATION)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|source| MigrationError::MigrationFailed {
+                    version: migration.version,
+                    source,
+                })?;
+        }
         sqlx::raw_sql(migration.sql)
             .execute(&mut *transaction)
             .await
@@ -151,8 +186,9 @@ pub async fn migrate(pool: &SqlitePool) -> Result<MigrationReport, MigrationErro
     }
 
     if from_version < STORE_SCHEMA_VERSION {
-        record_migration_history(&mut transaction).await?;
-        sqlx::query("PRAGMA user_version = 2")
+        record_pending_migration_history(&mut transaction).await?;
+        let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
+        sqlx::query(&user_version)
             .execute(&mut *transaction)
             .await
             .map_err(|source| MigrationError::MigrationFailed {
@@ -172,8 +208,22 @@ pub async fn migrate(pool: &SqlitePool) -> Result<MigrationReport, MigrationErro
     })
 }
 
-async fn record_migration_history(connection: &mut SqliteConnection) -> Result<(), MigrationError> {
-    for migration in MIGRATIONS {
+async fn record_pending_migration_history(
+    connection: &mut SqliteConnection,
+) -> Result<(), MigrationError> {
+    let recorded: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM terminalq_schema_migrations ORDER BY version")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(|source| MigrationError::MigrationFailed {
+                version: STORE_SCHEMA_VERSION,
+                source,
+            })?;
+    for migration in MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| !recorded.contains(&i64::from(migration.version)))
+    {
         let checksum = Sha256::digest(migration.sql.as_bytes());
         sqlx::query(
             "INSERT INTO terminalq_schema_migrations (version, name, checksum)
@@ -190,6 +240,19 @@ async fn record_migration_history(connection: &mut SqliteConnection) -> Result<(
         })?;
     }
     Ok(())
+}
+
+async fn table_exists(
+    connection: &mut SqliteConnection,
+    table: &str,
+) -> Result<bool, MigrationError> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_one(&mut *connection)
+    .await?
+        == 1)
 }
 
 async fn detect_version(
@@ -218,13 +281,13 @@ async fn detect_version(
         };
     }
 
-    if actual == expected.version_one {
+    if actual == expected.version_one || actual == expected.version_one_with_preferences {
         return if declared == 0 || declared == 1 {
             Ok(1)
         } else {
             Err(incompatible(
                 declared,
-                "schema objects match version 1 but the declared version does not",
+                "schema objects match a compatible version 1 layout but the declared version does not",
             ))
         };
     }
@@ -321,12 +384,17 @@ async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
     sqlx::raw_sql(INITIAL_MIGRATION).execute(&pool).await?;
     let mut connection = pool.acquire().await?;
     let version_one = schema_objects(&mut connection).await?;
+    sqlx::raw_sql(PREFERENCES_MIGRATION)
+        .execute(&mut *connection)
+        .await?;
+    let version_one_with_preferences = schema_objects(&mut connection).await?;
     sqlx::raw_sql(VERSIONED_MIGRATION)
         .execute(&mut *connection)
         .await?;
     let version_two = schema_objects(&mut connection).await?;
     Ok(ExpectedSchemas {
         version_one,
+        version_one_with_preferences,
         version_two,
     })
 }
@@ -359,5 +427,60 @@ fn incompatible(found_version: i64, detail: impl Into<String>) -> MigrationError
     MigrationError::IncompatibleSchema {
         found_version,
         detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
+
+    #[tokio::test]
+    async fn inspection_uses_one_read_snapshot_across_detection_and_integrity_checks() {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "terminalq-inspect-snapshot-{}-{sequence}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::raw_sql(INITIAL_MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let writer = pool.clone();
+
+        let inspection = inspect_with_interleaving(&pool, || async move {
+            sqlx::query("PRAGMA user_version = 99")
+                .execute(&writer)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("inspection must remain on the pre-change snapshot");
+
+        assert_eq!(inspection.version, 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            99,
+            "writer must commit during the inspection probe"
+        );
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
     }
 }
