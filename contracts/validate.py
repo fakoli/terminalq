@@ -206,6 +206,7 @@ FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "secretkey",
     "privatekey",
     "tqsession",
+    "authorizationtoken",
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -532,6 +533,7 @@ def _is_credential_name(name: Any) -> bool:
         "clientsecret",
         "sessiontoken",
         "tqsession",
+        "authorizationtoken",
         "authtoken",
         "credential",
         "secret",
@@ -994,8 +996,8 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             effective_request_body: Any = request_body
             if isinstance(request_body.get("$ref"), str):
                 raw_request_bodies = (
-                    components.get("requestBodies")
-                    if isinstance(components.get("requestBodies"), dict)
+                    preview_components.get("requestBodies")
+                    if isinstance(preview_components.get("requestBodies"), dict)
                     else {}
                 )
                 effective_request_body = raw_request_bodies.get(
@@ -1007,7 +1009,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: {method.upper()} {path} request body",
                     errors,
                     preview_schemas,
-                    EXEMPT_SECRET_REQUEST_SCHEMAS,
+                    EXEMPT_SECRET_REQUEST_SCHEMAS if op_id == "sessionBootstrap" else set(),
                 )
         op_responses = operation.get("responses")
         if isinstance(op_responses, dict):
@@ -1135,12 +1137,27 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         else {}
     ).items():
         if isinstance(request_body_component, dict):
+            content_schemas = [
+                media.get("schema")
+                for media in (
+                    request_body_component.get("content", {}).values()
+                    if isinstance(request_body_component.get("content"), dict)
+                    else []
+                )
+                if isinstance(media, dict)
+            ]
+            bootstrap_only = bool(content_schemas) and all(
+                isinstance(schema, dict)
+                and isinstance(schema.get("$ref"), str)
+                and schema["$ref"].rsplit("/", 1)[-1] == "BootstrapRequest"
+                for schema in content_schemas
+            )
             _scan_credential_fields(
                 request_body_component,
                 f"openapi.yaml: requestBodies component {request_body_name!r}",
                 errors,
                 preview_schemas,
-                EXEMPT_SECRET_REQUEST_SCHEMAS,
+                EXEMPT_SECRET_REQUEST_SCHEMAS if bootstrap_only else set(),
             )
     for response_component_name, response_component in (
         components.get("responses") if isinstance(components.get("responses"), dict) else {}
