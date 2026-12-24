@@ -284,4 +284,35 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         replace_via_update.is_err(),
         "UPDATE OR REPLACE must not demote the room owner membership"
     );
+    let rename_resource =
+        sqlx::query("UPDATE resources SET id = 'res_renamed' WHERE id = 'res_private_01'")
+            .execute(&pool)
+            .await;
+    assert!(rename_resource.is_err(), "resource identity is immutable");
+    let replace_resource = sqlx::query(
+        "UPDATE OR REPLACE resources SET id = 'res_private_02' WHERE id = 'res_private_01'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        replace_resource.is_err(),
+        "UPDATE OR REPLACE resource id collision is rejected"
+    );
+    let rename_principal =
+        sqlx::query("UPDATE principals SET id = 'prn_renamed' WHERE id = 'prn_other'")
+            .execute(&pool)
+            .await;
+    assert!(rename_principal.is_err(), "principal identity is immutable");
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_bot_two', 'bot', 'Second Bot', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("seed second bot principal");
+    let replace_principal =
+        sqlx::query("UPDATE OR REPLACE principals SET id = 'prn_bot_two' WHERE id = 'prn_human'")
+            .execute(&pool)
+            .await;
+    assert!(
+        replace_principal.is_err(),
+        "UPDATE OR REPLACE principal id collision is rejected"
+    );
 }

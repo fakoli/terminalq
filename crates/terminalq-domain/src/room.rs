@@ -109,6 +109,6 @@ impl Room {
 
     /// Reports whether a principal is allowed into this room.
     pub fn has_member(&self, principal: &PrincipalId) -> bool {
-        self.members.contains(principal)
+        self.members.contains(principal) || &self.owner == principal
     }
 }

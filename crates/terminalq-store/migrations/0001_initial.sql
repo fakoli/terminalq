@@ -133,6 +133,13 @@ BEGIN
     SELECT RAISE(ABORT, 'principal kind is immutable');
 END;
 
+CREATE TRIGGER principals_id_immutable_update
+BEFORE UPDATE OF id ON principals
+WHEN NEW.id IS NOT OLD.id
+BEGIN
+    SELECT RAISE(ABORT, 'principal identity is immutable');
+END;
+
 CREATE TRIGGER principals_no_replace_kind_mutation
 BEFORE INSERT ON principals
 WHEN EXISTS (SELECT 1 FROM principals WHERE id = NEW.id)
@@ -190,4 +197,11 @@ WHEN NEW.owner_principal_id IS NOT OLD.owner_principal_id
     OR NEW.room_id IS NOT OLD.room_id
 BEGIN
     SELECT RAISE(ABORT, 'resource ownership or room scope is immutable');
+END;
+
+CREATE TRIGGER resources_id_immutable_update
+BEFORE UPDATE OF id ON resources
+WHEN NEW.id IS NOT OLD.id
+BEGIN
+    SELECT RAISE(ABORT, 'resource identity is immutable');
 END;
