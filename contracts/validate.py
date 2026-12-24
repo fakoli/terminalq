@@ -26,8 +26,9 @@ Validates, with exit code 0 for success and 1 for any discrepancy:
   breaking schema, event, authorization or behavioral changes are rejected
   unless the contract declares a new major interface version.
 * Every golden payload under ``contracts/examples/*.json`` against the
-  OpenAPI schema named by ``EXAMPLE_SCHEMA_MAP``. Unknown, malformed or
-  non-conforming examples are reported by filename and never accepted.
+  OpenAPI schema named by ``EXAMPLE_SCHEMA_MAP``. Unknown, malformed,
+  non-conforming, unsupported or nested example files are reported by
+  filename and never silently skipped.
 * ``contracts/examples/events.stream.txt`` when present — SSE framing,
   identifiers, strictly increasing room sequences, envelope and payload
   schemas, heartbeat framing and reset behavior.
@@ -42,6 +43,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -467,12 +469,56 @@ def optional_mapping(
     return value
 
 
-def load_yaml_file(path: Path, errors: list[str]) -> Any | None:
-    if not path.is_file():
-        _error(errors, f"missing required file: {path}")
+def _contained_artifact(
+    root: Path,
+    candidate: Path,
+    label: str,
+    errors: list[str],
+    *,
+    directory: bool = False,
+    allow_missing: bool = False,
+) -> Path | None:
+    """Return a lexical in-repository artifact without following symlinks."""
+    root_path = Path(os.path.abspath(root))
+    candidate_path = Path(os.path.abspath(candidate))
+    try:
+        relative = candidate_path.relative_to(root_path)
+    except ValueError:
+        _error(errors, f"{label}: path escapes repository root")
+        return None
+    current = root_path
+    if current.is_symlink():
+        _error(errors, f"{label}: repository root must not be a symbolic link")
+        return None
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            _error(errors, f"{label}: symbolic link path components are forbidden")
+            return None
+    if not candidate_path.exists():
+        if allow_missing:
+            return candidate_path
+        _error(errors, f"{label}: missing required contract artifact")
+        return None
+    if directory:
+        if not candidate_path.is_dir():
+            _error(errors, f"{label}: must be a directory")
+            return None
+    elif not candidate_path.is_file():
+        _error(errors, f"{label}: must be a contained regular file")
+        return None
+    return candidate_path
+
+
+def load_yaml_file(root: Path, path: Path, errors: list[str]) -> Any | None:
+    source = _contained_artifact(root, path, f"contracts/{path.name}", errors)
+    if source is None:
         return None
     try:
-        document = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader)
+        document = yaml.load(source.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader)
+    except (OSError, UnicodeError) as exc:
+        _error(errors, f"cannot read {path.name}: {exc.__class__.__name__}")
+        return None
     except yaml.YAMLError as exc:
         _error(errors, f"invalid YAML in {path.name}: {safe_yaml_error(exc)}")
         return None
@@ -2659,14 +2705,19 @@ def validate_baseline_compatibility(
 ) -> None:
     baseline_path = contract_root / BASELINE_FILE
     summary["baseline"] = "missing"
-    if not baseline_path.is_file():
-        _error(
-            errors,
-            f"missing required compatibility baseline: contracts/{BASELINE_FILE}",
-        )
+    baseline_source = _contained_artifact(
+        contract_root.parent,
+        baseline_path,
+        f"contracts/{BASELINE_FILE}",
+        errors,
+    )
+    if baseline_source is None:
         return
     try:
-        baseline = strict_json_loads(baseline_path.read_text(encoding="utf-8"))
+        baseline = strict_json_loads(baseline_source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        _error(errors, f"contracts/{BASELINE_FILE}: cannot read baseline: {exc.__class__.__name__}")
+        return
     except ValueError as exc:
         _error(errors, f"contracts/{BASELINE_FILE}: invalid or ambiguous JSON: {exc}")
         return
@@ -3109,19 +3160,83 @@ def validate_baseline_compatibility(
 # ---------------------------------------------------------------------------
 
 
+def _example_entries_without_symlink_traversal(
+    directory: Path, errors: list[str]
+) -> list[Path] | None:
+    entries: list[Path] = []
+    pending = [directory]
+    while pending:
+        current = pending.pop()
+        try:
+            children = sorted(current.iterdir(), reverse=True)
+        except OSError as exc:
+            _error(
+                errors,
+                f"contracts/examples: cannot enumerate directory: {exc.__class__.__name__}",
+            )
+            return None
+        for path in children:
+            entries.append(path)
+            if not path.is_symlink() and path.is_dir():
+                pending.append(path)
+    return sorted(entries)
+
+
 def validate_examples(
     contract_root: Path, openapi_doc: dict[str, Any], errors: list[str], summary: dict[str, Any]
 ) -> None:
     examples_dir = contract_root / "examples"
     summary.setdefault("examples", 0)
-    if not examples_dir.is_dir():
+    examples_source = _contained_artifact(
+        contract_root.parent,
+        examples_dir,
+        "contracts/examples",
+        errors,
+        directory=True,
+    )
+    if examples_source is None:
         return
+    entries = _example_entries_without_symlink_traversal(examples_source, errors)
+    if entries is None:
+        return
+    if not entries:
+        _error(errors, "contracts/examples: must contain at least one recognized contract example")
+        return
+    for example_path in entries:
+        relative = example_path.relative_to(contract_root).as_posix()
+        if example_path.is_symlink():
+            _error(errors, f"{relative}: symbolic links are forbidden for contract examples")
+            continue
+        is_top_level_payload = (
+            example_path.parent == examples_dir
+            and example_path.is_file()
+            and example_path.suffix == ".json"
+        )
+        is_transcript = (
+            example_path.parent == examples_dir
+            and example_path.is_file()
+            and example_path.name == "events.stream.txt"
+        )
+        if not (is_top_level_payload or is_transcript):
+            _error(
+                errors,
+                f"{relative}: is not a recognized contract example; use a mapped top-level JSON "
+                "payload or examples/events.stream.txt",
+            )
     registry = _build_registry(openapi_doc)
     components = openapi_doc.get("components")
     components = components if isinstance(components, dict) else {}
     schemas = components.get("schemas")
     schemas = schemas if isinstance(schemas, dict) else {}
-    for example_path in sorted(examples_dir.glob("*.json")):
+    mapped_examples = sorted(
+        path
+        for path in entries
+        if path.parent == examples_dir and path.suffix == ".json" and not path.is_symlink()
+    )
+    for example_path in mapped_examples:
+        if not example_path.is_file():
+            _error(errors, f"examples/{example_path.name}: mapped example must be a regular file")
+            continue
         stem = example_path.stem
         schema_name = EXAMPLE_SCHEMA_MAP.get(stem)
         if schema_name is None:
@@ -3139,6 +3254,12 @@ def validate_examples(
             continue
         try:
             payload = strict_json_loads(example_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            _error(
+                errors,
+                f"examples/{example_path.name}: cannot read mapped example: {exc.__class__.__name__}",
+            )
+            continue
         except ValueError as exc:
             _error(errors, f"examples/{example_path.name}: invalid or ambiguous JSON: {exc}")
             continue
@@ -3181,10 +3302,19 @@ def validate_transcript(
 ) -> None:
     transcript_path = contract_root / "examples" / "events.stream.txt"
     summary["transcript"] = "absent"
+    if transcript_path.parent.is_symlink() or transcript_path.is_symlink():
+        return
     if not transcript_path.is_file():
         return
     summary["transcript"] = "present"
-    text = transcript_path.read_text(encoding="utf-8")
+    try:
+        text = transcript_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        _error(
+            errors,
+            f"events.stream.txt: cannot read transcript: {exc.__class__.__name__}",
+        )
+        return
     normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized_text.endswith("\n\n"):
         _error(
@@ -3397,9 +3527,12 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
         "transcript": "absent",
         "baseline": "missing",
     }
+    root = Path(os.path.abspath(root))
     contract_root = root / "contracts"
+    if _contained_artifact(root, contract_root, "contracts", errors, directory=True) is None:
+        return errors, summary
 
-    openapi_doc = load_yaml_file(contract_root / "openapi.yaml", errors)
+    openapi_doc = load_yaml_file(root, contract_root / "openapi.yaml", errors)
     openapi_major = "1"
     if isinstance(openapi_doc, dict):
         info = openapi_doc.get("info")
@@ -3413,7 +3546,7 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
     elif openapi_doc is not None:
         _error(errors, "openapi.yaml: document root must be a mapping")
 
-    events_doc = load_yaml_file(contract_root / "events.yaml", errors)
+    events_doc = load_yaml_file(root, contract_root / "events.yaml", errors)
     if isinstance(events_doc, dict):
         validate_events_structure(events_doc, errors, openapi_major)
         summary["events"] = [
@@ -3431,9 +3564,14 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
 
 def write_baseline(root: Path) -> int:
     errors: list[str] = []
+    root = Path(os.path.abspath(root))
     contract_root = root / "contracts"
-    openapi_doc = load_yaml_file(contract_root / "openapi.yaml", errors)
-    events_doc = load_yaml_file(contract_root / "events.yaml", errors)
+    if _contained_artifact(root, contract_root, "contracts", errors, directory=True) is None:
+        for error in errors:
+            sys.stderr.write(f"contract error: {error}\n")
+        return 1
+    openapi_doc = load_yaml_file(root, contract_root / "openapi.yaml", errors)
+    events_doc = load_yaml_file(root, contract_root / "events.yaml", errors)
     if errors or not isinstance(openapi_doc, dict) or not isinstance(events_doc, dict):
         for error in errors:
             sys.stderr.write(f"contract error: {error}\n")
@@ -3448,7 +3586,16 @@ def write_baseline(root: Path) -> int:
     validate_openapi_structure(openapi_doc, errors)
     validate_events_structure(events_doc, errors, major)
     baseline_path = contract_root / BASELINE_FILE
-    if baseline_path.is_file():
+    baseline_output = _contained_artifact(
+        root,
+        baseline_path,
+        f"contracts/{BASELINE_FILE}",
+        errors,
+        allow_missing=True,
+    )
+    if baseline_output is not None:
+        baseline_path = baseline_output
+    if baseline_output is not None and baseline_path.exists():
         # Refreshing an existing baseline is permitted only for compatible,
         # additive v1 evolution; a breaking candidate cannot rewrite its own
         # frozen baseline.
@@ -3491,7 +3638,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Write contracts/v1-baseline.json from the current contract (maintainer use).",
     )
     args = parser.parse_args(argv)
-    root = args.root.resolve()
+    root = Path(os.path.abspath(args.root))
     if args.write_baseline:
         return write_baseline(root)
     errors, summary = validate_contracts(root)
