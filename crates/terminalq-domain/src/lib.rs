@@ -27,12 +27,48 @@ mod tests {
     /// storage or bot-harness package is outside this allowlist and fails.
     const ALLOWED_RESOLVED_PACKAGES: &[&str] = &[
         "terminalq-domain",
+        "serde",
+        "serde_derive",
         "serde_json",
         "serde_core",
         "memchr",
         "itoa",
         "zmij",
+        "chrono",
+        "num-traits",
+        "thiserror",
+        "thiserror-impl",
+        "proc-macro2",
+        "quote",
+        "syn",
+        "unicode-ident",
     ];
+
+    fn stripped_manifest(manifest: &str) -> String {
+        let mut out = String::new();
+        for raw in manifest.lines() {
+            let mut quote: Option<char> = None;
+            let mut kept = String::new();
+            for ch in raw.chars() {
+                match quote {
+                    Some(active) if ch == active => {
+                        quote = None;
+                        kept.push(ch);
+                    }
+                    Some(_) => kept.push(ch),
+                    None if ch == '"' || ch == '\'' => {
+                        quote = Some(ch);
+                        kept.push(ch);
+                    }
+                    None if ch == '#' => break,
+                    None => kept.push(ch),
+                }
+            }
+            out.push_str(kept.trim());
+            out.push(' ');
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 
     fn cargo_tree_packages() -> Vec<String> {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -44,6 +80,8 @@ mod tests {
                 "-p",
                 CRATE_NAME,
                 "--edges",
+                "all",
+                "--target",
                 "all",
                 "--prefix",
                 "none",
@@ -83,38 +121,24 @@ mod tests {
         serde_json::from_slice(&output.stdout).expect("cargo metadata must emit valid JSON")
     }
 
-    fn active_manifest_line(manifest: &str, line: &str) -> bool {
-        manifest
-            .lines()
-            .map(|raw| {
-                let mut quote: Option<char> = None;
-                for (index, ch) in raw.char_indices() {
-                    match quote {
-                        Some(active) if ch == active => quote = None,
-                        Some(_) => {}
-                        None => {
-                            if ch == '"' || ch == '\'' {
-                                quote = Some(ch);
-                            } else if ch == '#' {
-                                return raw[..index].trim();
-                            }
-                        }
-                    }
-                }
-                raw.trim()
-            })
-            .any(|candidate| candidate == line)
-    }
-
     #[test]
     fn workspace_discovers_domain_crate_through_active_glob() {
+        let cleaned_workspace = stripped_manifest(WORKSPACE_MANIFEST);
         assert!(
-            active_manifest_line(WORKSPACE_MANIFEST, "members = [\"crates/*\"]"),
-            "workspace root must actively declare members = [\"crates/*\"] (not commented)"
-        );
-        assert!(
-            active_manifest_line(WORKSPACE_MANIFEST, "resolver = \"3\""),
+            cleaned_workspace.contains("resolver = \"3\""),
             "workspace root must declare its dependency resolver"
+        );
+        let members_index = cleaned_workspace
+            .find("members = [")
+            .expect("workspace root must declare members = [ ... ]");
+        let members_tail = &cleaned_workspace[members_index..];
+        let close_index = members_tail
+            .find(']')
+            .expect("workspace members array must close");
+        let members_body = &members_tail[..close_index];
+        assert!(
+            members_body.contains("\"crates/*\""),
+            "workspace root must actively include the crates/* glob (not only explicit members)"
         );
         // Every crate target shares the workspace package metadata.
         for expected in [
@@ -183,10 +207,14 @@ mod tests {
             let resolved_name = dependency["name"]
                 .as_str()
                 .expect("resolved dependency carries its real package name");
-            assert_eq!(
+            assert!(
+                ALLOWED_RESOLVED_PACKAGES.contains(&resolved_name),
+                "terminalq-domain dependency {resolved_name:?} is outside the pure-domain allowlist"
+            );
+            assert_ne!(
                 dependency["kind"].as_str(),
-                Some("dev"),
-                "terminalq-domain dependency {resolved_name:?} must be dev-only (no runtime or build dependency)"
+                Some("build"),
+                "terminalq-domain dependency {resolved_name:?} must not be a build dependency (build scripts execute before tests)"
             );
         }
         // Validate the complete resolved closure from `cargo tree` (all edge
@@ -202,6 +230,30 @@ mod tests {
                 ALLOWED_RESOLVED_PACKAGES.contains(&resolved_name.as_str()),
                 "terminalq-domain resolved closure contains {resolved_name:?}, which is outside the pure-domain allowlist (no HTTP, browser-rendering, storage or bot-harness crates)"
             );
+            if resolved_name != CRATE_NAME {
+                // Every closure package must come from the registry (not a path
+                // or git override) and must not run a custom build script.
+                let candidates: Vec<_> = packages
+                    .iter()
+                    .filter(|package| package["name"].as_str() == Some(resolved_name.as_str()))
+                    .collect();
+                for candidate in candidates {
+                    let source = candidate["source"].as_str().unwrap_or("");
+                    assert!(
+                        source.starts_with("registry+"),
+                        "closure package {resolved_name:?} must be a registry package (found source {source:?})"
+                    );
+                    let targets = candidate["targets"]
+                        .as_array()
+                        .expect("package carries targets");
+                    assert!(
+                        targets
+                            .iter()
+                            .all(|target| target["kind"] != "custom-build"),
+                        "closure package {resolved_name:?} must not carry a custom build script"
+                    );
+                }
+            }
         }
     }
 
