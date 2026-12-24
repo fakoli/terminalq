@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod authorization;
+pub mod identity;
+pub mod room;
+
 /// Domain model schema revision used to tag serialized domain records.
 pub const DOMAIN_MODEL_VERSION: u32 = 1;
 
