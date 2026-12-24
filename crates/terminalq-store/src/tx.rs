@@ -1083,7 +1083,10 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
         &mutation.occurred_at,
         &mutation.events,
     )?;
-    validate_final_room_revision_binding(mutation)?;
+    validate_final_room_revision_binding(
+        &mutation.state_json,
+        mutation.final_room_revision_json_pointer.as_deref(),
+    )?;
     let first_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
     validate_event_bindings(
         &mutation.events,
@@ -1099,7 +1102,10 @@ fn validate_update(mutation: &UpdateResourceMutation) -> Result<(), MutationErro
         &mutation.occurred_at,
         &mutation.events,
     )?;
-    validate_update_final_room_revision_binding(mutation)?;
+    validate_final_room_revision_binding(
+        &mutation.state_json,
+        mutation.final_room_revision_json_pointer.as_deref(),
+    )?;
     validate_event_bindings(&mutation.events, &mutation.resource_id, None)
 }
 
@@ -1135,16 +1141,13 @@ fn validate_mutation_body(
     Ok(())
 }
 
-fn validate_update_final_room_revision_binding(
-    mutation: &UpdateResourceMutation,
+fn validate_final_room_revision_binding(
+    state_json: &str,
+    pointer: Option<&str>,
 ) -> Result<(), MutationError> {
-    let Some(pointer) = mutation.final_room_revision_json_pointer.as_deref() else {
+    let Some(pointer) = pointer else {
         return Ok(());
     };
-    validate_revision_pointer(&mutation.state_json, pointer)
-}
-
-fn validate_revision_pointer(state_json: &str, pointer: &str) -> Result<(), MutationError> {
     if !pointer.starts_with('/') {
         return Err(MutationError::InvalidMutation(
             "final room revision JSON pointer must be absolute",
@@ -1161,65 +1164,15 @@ fn validate_revision_pointer(state_json: &str, pointer: &str) -> Result<(), Muta
     Ok(())
 }
 
-fn materialize_update_final_room_revision(
-    mutation: &mut UpdateResourceMutation,
-    revision: Revision,
-) -> Result<(), MutationError> {
-    let Some(pointer) = mutation.final_room_revision_json_pointer.take() else {
-        return Ok(());
-    };
-    materialize_revision_pointer(&mut mutation.state_json, &pointer, revision)
-}
-
-fn materialize_revision_pointer(
-    state_json: &mut String,
-    pointer: &str,
-    revision: Revision,
-) -> Result<(), MutationError> {
-    let mut state: Value = serde_json::from_str(state_json).map_err(|_| {
-        MutationError::InvalidMutation("resource state must be a valid JSON object")
-    })?;
-    let target = state
-        .pointer_mut(pointer)
-        .ok_or(MutationError::InvalidMutation(
-            "final room revision JSON pointer must select an unsigned integer",
-        ))?;
-    *target = Value::from(revision.get());
-    *state_json = serde_json::to_string(&state)
-        .map_err(|_| MutationError::CorruptData("cannot serialize bound resource state"))?;
-    Ok(())
-}
-
-fn validate_final_room_revision_binding(
-    mutation: &CreateResourceMutation,
-) -> Result<(), MutationError> {
-    let Some(pointer) = mutation.final_room_revision_json_pointer.as_deref() else {
-        return Ok(());
-    };
-    if !pointer.starts_with('/') {
-        return Err(MutationError::InvalidMutation(
-            "final room revision JSON pointer must be absolute",
-        ));
-    }
-    let state: Value = serde_json::from_str(&mutation.state_json).map_err(|_| {
-        MutationError::InvalidMutation("resource state must be a valid JSON object")
-    })?;
-    if state.pointer(pointer).and_then(Value::as_u64).is_none() {
-        return Err(MutationError::InvalidMutation(
-            "final room revision JSON pointer must select an unsigned integer",
-        ));
-    }
-    Ok(())
-}
-
 fn materialize_final_room_revision(
-    mutation: &mut CreateResourceMutation,
+    state_json: &mut String,
+    pointer: &mut Option<String>,
     revision: Revision,
 ) -> Result<(), MutationError> {
-    let Some(pointer) = mutation.final_room_revision_json_pointer.take() else {
+    let Some(pointer) = pointer.take() else {
         return Ok(());
     };
-    let mut state: Value = serde_json::from_str(&mutation.state_json).map_err(|_| {
+    let mut state: Value = serde_json::from_str(state_json).map_err(|_| {
         MutationError::InvalidMutation("resource state must be a valid JSON object")
     })?;
     let target = state
@@ -1228,7 +1181,7 @@ fn materialize_final_room_revision(
             "final room revision JSON pointer must select an unsigned integer",
         ))?;
     *target = Value::from(revision.get());
-    mutation.state_json = serde_json::to_string(&state)
+    *state_json = serde_json::to_string(&state)
         .map_err(|_| MutationError::CorruptData("cannot serialize bound resource state"))?;
     Ok(())
 }
@@ -1479,7 +1432,11 @@ async fn create_resources_in_transaction(
                         .ok_or(MutationError::CorruptData(
                             "missing final room revision for atomic batch",
                         ))?;
-                materialize_final_room_revision(mutation, *final_revision)?;
+                materialize_final_room_revision(
+                    &mut mutation.state_json,
+                    &mut mutation.final_room_revision_json_pointer,
+                    *final_revision,
+                )?;
             }
         }
     }
@@ -1521,7 +1478,11 @@ async fn create_resource_in_transaction(
     let entity_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
     let state_json = if mutation.final_room_revision_json_pointer.is_some() {
         let mut materialized = mutation.clone();
-        materialize_final_room_revision(&mut materialized, next_room_revision)?;
+        materialize_final_room_revision(
+            &mut materialized.state_json,
+            &mut materialized.final_room_revision_json_pointer,
+            next_room_revision,
+        )?;
         materialized.state_json
     } else {
         mutation.state_json.clone()
@@ -1643,9 +1604,21 @@ async fn finalize_staged_resource_in_transaction(
     let (current_revision, _) = load_or_create_room_head(connection, &update.room_id).await?;
     ensure_expected_revision(update.expected_room_revision, current_revision)?;
     let final_revision = advance_revision(current_revision, creates.len() + 1)?;
-    materialize_update_final_room_revision(&mut update, final_revision)?;
+    materialize_final_room_revision(
+        &mut update.state_json,
+        &mut update.final_room_revision_json_pointer,
+        final_revision,
+    )?;
+    let mut creates = creates.to_vec();
+    for create in &mut creates {
+        materialize_final_room_revision(
+            &mut create.state_json,
+            &mut create.final_room_revision_json_pointer,
+            final_revision,
+        )?;
+    }
     update_resource_in_transaction(transaction, &update).await?;
-    for create in creates {
+    for create in &creates {
         let outcome = create_resource_in_transaction(transaction, create).await?;
         validate_create_outcome(&outcome, create)?;
     }
@@ -1705,7 +1678,11 @@ async fn update_resource_in_transaction(
     let next_room_revision = next_persisted_revision(room_revision)?;
     let state_json = if mutation.final_room_revision_json_pointer.is_some() {
         let mut materialized = mutation.clone();
-        materialize_update_final_room_revision(&mut materialized, next_room_revision)?;
+        materialize_final_room_revision(
+            &mut materialized.state_json,
+            &mut materialized.final_room_revision_json_pointer,
+            next_room_revision,
+        )?;
         materialized.state_json
     } else {
         mutation.state_json.clone()

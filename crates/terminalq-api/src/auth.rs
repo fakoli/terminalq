@@ -269,9 +269,9 @@ impl AuthState {
 
 fn default_principal() -> SessionPrincipal {
     SessionPrincipal {
-        principal_id: "prn_owner_human",
+        principal_id: LOCAL_OWNER_PRINCIPAL_ID,
         kind: "human",
-        display_name: "Local Owner",
+        display_name: LOCAL_OWNER_DISPLAY_NAME,
         role: "owner",
         owner_principal_id: None,
     }

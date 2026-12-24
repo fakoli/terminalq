@@ -1304,3 +1304,76 @@ async fn authorized_snapshot_binds_metadata_resources_and_watermark_under_concur
     }
     writer.await.expect("writer task");
 }
+
+#[tokio::test]
+async fn staged_finalization_materializes_final_revision_in_every_linked_create() {
+    let database = test_store().await;
+    database
+        .store
+        .create_resource(create_request(
+            "submission_staged",
+            "request:staged01",
+            b"prompt=staged",
+            Revision::zero(),
+            &["evt_staged.active"],
+        ))
+        .await
+        .expect("create staged submission");
+
+    let update = UpdateResourceMutation {
+        actor_principal_id: principal("prn_owner"),
+        room_id: room("room_night_wire"),
+        resource_id: resource("submission_staged"),
+        expected_room_revision: Some(Revision::new(1).unwrap()),
+        final_room_revision_json_pointer: Some("/room_revision".to_string()),
+        state_json: serde_json::json!({"status": "filed", "room_revision": 0}).to_string(),
+        occurred_at: "2026-01-01T00:00:01Z".to_string(),
+        events: vec![event(
+            "evt_staged.complete",
+            "submission_staged",
+            "complete",
+        )],
+    };
+    let mut first = unguarded_create_request(
+        "submission_linked_first",
+        "request:linked01",
+        b"linked=first",
+        "evt_linked.first",
+    );
+    first.final_room_revision_json_pointer = Some("/room_revision".to_string());
+    first.state_json = serde_json::json!({"room_revision": 0}).to_string();
+    let mut second = unguarded_create_request(
+        "submission_linked_second",
+        "request:linked02",
+        b"linked=second",
+        "evt_linked.second",
+    );
+    second.final_room_revision_json_pointer = Some("/room_revision".to_string());
+    second.state_json = serde_json::json!({"room_revision": 0}).to_string();
+
+    let final_revision = database
+        .store
+        .finalize_staged_resource_atomically(update, vec![first, second])
+        .await
+        .expect("finalize staged resource");
+    assert_eq!(final_revision, Revision::new(4).unwrap());
+
+    for resource_id in [
+        "submission_staged",
+        "submission_linked_first",
+        "submission_linked_second",
+    ] {
+        let state = database
+            .store
+            .resource_state(&resource(resource_id))
+            .await
+            .expect("read resource state")
+            .expect("resource exists");
+        let state: serde_json::Value =
+            serde_json::from_str(state.state_json()).expect("valid state JSON");
+        assert_eq!(
+            state["room_revision"], 4,
+            "{resource_id} must bind the final transaction revision"
+        );
+    }
+}

@@ -240,6 +240,9 @@ impl NightWireSubmissionService {
             .authorized_room_revision(&room_id, &actor_principal_id)
             .await
             .map_err(map_mutation_error)?;
+        if command.room_id != fixture.room_id {
+            return Err(SubmissionError::RoomMismatch);
+        }
         let expected_revision = match command.expected_revision {
             Some(value) if value > i64::MAX as u64 => {
                 return Err(SubmissionError::StaleRevision {
@@ -250,9 +253,6 @@ impl NightWireSubmissionService {
             Some(value) => Some(Revision::new(value).map_err(|_| SubmissionError::InvalidRequest)?),
             None => None,
         };
-        if command.room_id != fixture.room_id {
-            return Err(SubmissionError::RoomMismatch);
-        }
 
         let normalized_prompt = normalize_prompt(&command.prompt);
         let fingerprint = request_fingerprint(&command)?;

@@ -430,6 +430,28 @@ async fn route_rejects_unauthorized_principal_and_room_mismatch_without_writes()
 }
 
 #[tokio::test]
+async fn unknown_scripted_room_with_wide_revision_is_still_not_found() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let (status, problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_other",
+        request(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "route-key:wide-room",
+            json!(9_223_372_036_854_775_808_u64),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(problem["code"], "room_not_found");
+    assert_room_unchanged(&test.store, "room_other").await;
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
 async fn route_rejects_stale_revision_and_supported_conflicting_key_reuse_without_writes() {
     let stale_test = authenticated_app(owner(), Mode::Synthetic).await;
     let (status, problem) = submit(
