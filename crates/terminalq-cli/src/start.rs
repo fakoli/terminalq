@@ -88,14 +88,17 @@ fn launch_browser(handoff: &Path) -> Result<(), String> {
     if program.is_empty() {
         return Err("browser launcher is not configured".to_owned());
     }
-    Command::new(program)
+    let mut child = Command::new(program)
         .arg(handoff)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("cannot launch local browser: {error}"))
+        .map_err(|error| format!("cannot launch local browser: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn default_browser_launcher() -> std::ffi::OsString {

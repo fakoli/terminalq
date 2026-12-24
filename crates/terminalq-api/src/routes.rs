@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 const BOOTSTRAP_PATH: &str = "/api/v1/session/bootstrap";
 const SESSION_PATH: &str = "/api/v1/session";
+const UNKNOWN_PATH: &str = "/unknown";
 const COOKIE_NAME: &str = "tq_session";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
 
@@ -51,11 +52,23 @@ pub fn router(auth: AuthState) -> Router {
 
 /// Rejects DNS-rebinding and cross-origin requests before any route reads a body.
 pub async fn enforce_local_request(request: Request, next: Next) -> Response {
-    let instance = request.uri().path().to_owned();
+    let instance = safe_problem_instance(request.uri().path());
     if let Err(code) = trusted_request(request.headers(), request.method().as_str() != "GET") {
-        return forbidden(code, &instance);
+        return forbidden(code, instance);
     }
     next.run(request).await
+}
+
+fn safe_problem_instance(path: &str) -> &'static str {
+    match path {
+        "/" => "/",
+        "/api/v1/health" => "/api/v1/health",
+        "/api/v1/diagnostics" => "/api/v1/diagnostics",
+        "/api/v1/mode" => "/api/v1/mode",
+        BOOTSTRAP_PATH => BOOTSTRAP_PATH,
+        SESSION_PATH => SESSION_PATH,
+        _ => UNKNOWN_PATH,
+    }
 }
 
 async fn bootstrap(
@@ -314,7 +327,16 @@ fn named_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str
     for header in headers.get_all(COOKIE) {
         let header = header.to_str().ok()?;
         for part in header.split(';') {
-            let (name, value) = part.trim().split_once('=')?;
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((name, value)) = part.split_once('=') else {
+                if part == cookie_name {
+                    return None;
+                }
+                continue;
+            };
             if name == cookie_name {
                 if found.is_some() || value.is_empty() {
                     return None;

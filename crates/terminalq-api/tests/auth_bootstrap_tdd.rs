@@ -204,6 +204,64 @@ async fn bootstrap_is_one_time_and_issues_only_the_canonical_cookie() {
 }
 
 #[tokio::test]
+async fn problem_instances_never_echo_untrusted_request_paths() {
+    let server = start_server("problem-instance-test-secret").await;
+
+    let long_path = format!("/{}", "a".repeat(241));
+    for target in ["/unsafe@credential-marker", long_path.as_str()] {
+        let response = request(
+            server.addr,
+            get(target, "terminalq.attacker.invalid", None, None),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        let body = response_body(&response);
+        assert!(body.contains("\"instance\":\"/unknown\""), "{body}");
+        assert!(
+            !body.contains(target),
+            "untrusted path echoed by problem: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_cookie_parser_ignores_unrelated_valueless_segments_but_fails_closed() {
+    let server = start_server("cookie-parser-test-secret").await;
+    let established = exchange(&server, "cookie-parser-test-secret").await;
+    let credential = header_values(&established, "set-cookie")[0]
+        .split(';')
+        .next()
+        .and_then(|pair| pair.strip_prefix("tq_session="))
+        .expect("session credential");
+    let authority = server.addr.to_string();
+
+    let accepted = request(
+        server.addr,
+        get(
+            "/api/v1/session",
+            &authority,
+            None,
+            Some(&format!("unrelated; tq_session={credential};")),
+        ),
+    )
+    .await;
+    assert!(accepted.starts_with("HTTP/1.1 200"), "{accepted}");
+
+    for cookie in [
+        format!("tq_session={credential}; tq_session={credential}"),
+        "tq_session=".to_owned(),
+        "tq_session; unrelated=ok".to_owned(),
+    ] {
+        let rejected = request(
+            server.addr,
+            get("/api/v1/session", &authority, None, Some(&cookie)),
+        )
+        .await;
+        assert!(rejected.starts_with("HTTP/1.1 401"), "{rejected}");
+    }
+}
+
+#[tokio::test]
 async fn disallowed_host_origin_and_session_fail_closed_without_consuming_secret() {
     let secret = "host-origin-guard-test-secret";
     let server = start_server(secret).await;

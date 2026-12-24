@@ -62,6 +62,23 @@ fn header_values<'a>(response: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+fn process_has_child(parent: u32, child: u32) -> bool {
+    let tasks = match std::fs::read_dir(format!("/proc/{parent}/task")) {
+        Ok(tasks) => tasks,
+        Err(_) => return false,
+    };
+    tasks.filter_map(Result::ok).any(|task| {
+        std::fs::read_to_string(task.path().join("children"))
+            .map(|children| {
+                children
+                    .split_whitespace()
+                    .any(|pid| pid.parse::<u32>() == Ok(child))
+            })
+            .unwrap_or(false)
+    })
+}
+
 #[test]
 fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let home = scratch_home("setup");
@@ -132,7 +149,7 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     let browser_launcher = home.join("fake-browser");
     std::fs::write(
         &browser_launcher,
-        "#!/bin/sh\nprintf '%s' \"$1\" > \"$TERMINALQ_BROWSER_CAPTURE\"\n",
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$$\" > \"$TERMINALQ_BROWSER_CAPTURE\"\n",
     )
     .expect("write fake browser launcher");
     std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
@@ -176,11 +193,36 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     while !browser_capture.is_file() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let browser_capture_text = std::fs::read_to_string(&browser_capture)
+        .expect("launcher records private handoff path and process id");
+    let mut browser_capture_lines = browser_capture_text.lines();
     let handoff_path = PathBuf::from(
-        std::fs::read_to_string(&browser_capture)
-            .expect("launcher receives private handoff path")
-            .trim(),
+        browser_capture_lines
+            .next()
+            .expect("launcher receives private handoff path"),
     );
+    let browser_launcher_pid = browser_capture_lines
+        .next()
+        .expect("launcher records its process id")
+        .parse::<u32>()
+        .expect("launcher process id is numeric");
+    assert!(
+        browser_capture_lines.next().is_none(),
+        "launcher capture contains only path and process id"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while process_has_child(child_guard.0.id(), browser_launcher_pid)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !process_has_child(child_guard.0.id(), browser_launcher_pid),
+            "short-lived browser launcher child was not reaped"
+        );
+    }
     assert_eq!(
         handoff_path.parent(),
         Some(home.join("synthetic/runtime").as_path())
@@ -371,6 +413,7 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     assert!(help_text.contains("tq diagnose"));
     assert!(help_text.contains("Defaults:"));
     assert!(help_text.contains("mode: synthetic"));
+    assert!(help_text.contains("TERMINALQ_BROWSER"));
 
     let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(setup.status.success());
