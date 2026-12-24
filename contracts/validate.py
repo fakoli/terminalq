@@ -212,10 +212,14 @@ def load_yaml_file(path: Path, errors: list[str]) -> Any | None:
         _error(errors, f"missing required file: {path}")
         return None
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         _error(errors, f"invalid YAML in {path.name}: {safe_yaml_error(exc)}")
         return None
+    if document is None:
+        _error(errors, f"{path.name}: document is empty or null")
+        return None
+    return document
 
 
 def safe_yaml_error(exc: Exception) -> str:
@@ -1621,6 +1625,7 @@ def validate_transcript(
             _error(errors, f"{label}: unknown event name {event_name!r}")
             continue
         durable_count += 1
+        frame_seq: int | None = None
         if "id" not in fields:
             _error(errors, f"{label}: durable event {event_name!r} must carry an id")
         else:
@@ -1642,22 +1647,18 @@ def validate_transcript(
                 f"{label}: event field {event_name!r} does not match envelope event_type "
                 f"{payload.get('event_type')!r}",
             )
-        if "id" in fields and re.match(r"^[0-9]+$", fields["id"]):
-            if payload.get("room_seq") != int(fields["id"]):
-                _error(errors, f"{label}: frame id does not match envelope room_seq")
+        if frame_seq is not None and payload.get("room_seq") != frame_seq:
+            _error(errors, f"{label}: frame id does not match envelope room_seq")
         room_id = payload.get("room_id")
         if isinstance(room_id, str):
             if transcript_room is None:
                 transcript_room = room_id
             elif room_id != transcript_room:
                 _error(errors, f"{label}: event room_id {room_id!r} differs from transcript room")
-        payload_validator = event_payload_validators.get(event_name)
-        if payload_validator is not None:
-            inner = payload.get("payload")
-            for problem in _jsonschema_errors(payload_validator, inner):
-                _error(errors, f"{label}: {event_name} payload invalid: {problem}")
-        else:
-            _error(errors, f"{label}: event {event_name!r} has no payload schema")
+        payload_validator = event_payload_validators[event_name]
+        inner = payload.get("payload")
+        for problem in _jsonschema_errors(payload_validator, inner):
+            _error(errors, f"{label}: {event_name} payload invalid: {problem}")
 
     if durable_count == 0:
         _error(errors, "events.stream.txt: transcript must include at least one durable event frame")
