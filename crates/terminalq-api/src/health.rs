@@ -77,7 +77,7 @@ impl HealthReport {
                     None
                 } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
-                        "Run `tq setup` to replace symlinked or unsafe state paths with real private directories and files."
+                        "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again."
                             .to_owned(),
                     )
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
@@ -111,7 +111,7 @@ impl HealthReport {
                         None
                     } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                         Some(
-                            "Run `tq setup` to replace symlinked or unsafe state paths with real private directories and files."
+                            "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again."
                                 .to_owned(),
                         )
                     } else if !isolated
