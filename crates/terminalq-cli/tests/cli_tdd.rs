@@ -407,6 +407,35 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     let _ = std::fs::remove_dir_all(&target_home);
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("leaf-symlink");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let cache = home.join("synthetic").join("cache");
+    let outside = scratch_home("leaf-outside");
+    std::fs::remove_dir_all(&cache).expect("remove cache dir");
+    symlink(&outside, &cache).expect("symlink managed cache leaf");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose leaf symlink");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(!text.contains("remediation: none"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn unconfigured_live_start_reports_shared_unconfigured_state() {
     let home = scratch_home("live-unconfigured");

@@ -151,6 +151,28 @@ impl AppConfig {
                 .map(|m| !m.file_type().is_symlink() && m.is_dir())
                 .unwrap_or(false)
         });
+        let managed_dirs_safe = [&self.synthetic_root, &self.live_root].iter().all(|root| {
+            ["data", "cache", "runtime"].iter().all(|leaf| {
+                std::fs::symlink_metadata(root.join(leaf))
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false)
+            })
+        });
+        let environment_safe = std::fs::symlink_metadata(self.home.join("environment.json"))
+            .map(|m| {
+                !m.file_type().is_symlink() && m.is_file() && {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        m.nlink() == 1
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+            })
+            .unwrap_or(false);
         let active_root = self.active_root();
         let config_metadata = std::fs::symlink_metadata(&self.config_path).ok();
         let config_safe = config_metadata
@@ -186,7 +208,12 @@ impl AppConfig {
             }
             _ => false,
         };
-        home_safe && roots_safe && config_safe && containment
+        home_safe
+            && roots_safe
+            && managed_dirs_safe
+            && environment_safe
+            && config_safe
+            && containment
     }
 }
 

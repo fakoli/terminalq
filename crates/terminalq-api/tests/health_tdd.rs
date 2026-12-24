@@ -12,6 +12,16 @@ fn scratch_home(label: &str) -> std::path::PathBuf {
     path
 }
 
+fn seed_managed_layout(config: &AppConfig) {
+    for root in [&config.synthetic_root, &config.live_root] {
+        std::fs::create_dir_all(root).expect("mode root");
+        for leaf in ["data", "cache", "runtime"] {
+            std::fs::create_dir_all(root.join(leaf)).expect("managed leaf");
+        }
+    }
+    std::fs::write(config.home.join("environment.json"), "{}\n").expect("environment marker");
+}
+
 #[test]
 fn synthetic_is_default_and_modes_have_disjoint_configuration() {
     assert_eq!(Mode::parse("synthetic").unwrap(), Mode::Synthetic);
@@ -37,6 +47,7 @@ fn synthetic_is_default_and_modes_have_disjoint_configuration() {
 fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     let home = scratch_home("health");
     let synthetic = AppConfig::new(&home, Mode::Synthetic);
+    seed_managed_layout(&synthetic);
     std::fs::create_dir_all(&synthetic.synthetic_root).expect("synthetic root");
     std::fs::create_dir_all(&synthetic.live_root).expect("live root");
     std::fs::write(&synthetic.config_path, "mode = \"synthetic\"\n").expect("synthetic config");
@@ -49,6 +60,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     assert!(synthetic_report.remediation.is_none());
 
     let live = AppConfig::new(&home, Mode::Live);
+    seed_managed_layout(&live);
     std::fs::create_dir_all(&live.live_root).expect("live root");
     std::fs::create_dir_all(&live.synthetic_root).expect("synthetic root");
     let live_report = HealthReport::for_config(&live, &LiveDependencies::default());
@@ -83,6 +95,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
 async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() {
     let home = scratch_home("server");
     let config = AppConfig::new(&home, Mode::Synthetic);
+    seed_managed_layout(&config);
     std::fs::create_dir_all(config.active_root()).expect("active root");
     std::fs::create_dir_all(&config.live_root).expect("live root");
     std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("config");
@@ -159,6 +172,7 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
 async fn configured_live_server_reports_ready_health_matching_chrome() {
     let home = scratch_home("live-server");
     let config = AppConfig::new(&home, Mode::Live);
+    seed_managed_layout(&config);
     std::fs::create_dir_all(config.active_root()).expect("live root");
     std::fs::create_dir_all(&config.synthetic_root).expect("synthetic root");
     std::fs::write(&config.config_path, "mode = \"live\"\n").expect("live config");
