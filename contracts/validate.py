@@ -686,23 +686,6 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             )
 
 
-def is_problem_schema(schema: Any, schemas: dict[str, Any] | None = None) -> bool:
-    """True when a response schema is RFC 9457 Problem or a named problem variant."""
-    if not isinstance(schema, dict):
-        return False
-    ref_name = schema_ref_name(schema)
-    if ref_name is not None:
-        if ref_name == "Problem":
-            return True
-        if schemas is not None and ref_name in PROBLEM_SCHEMA_SPECS:
-            return isinstance(schemas.get(ref_name), dict)
-        return ref_name.endswith("Problem")
-    required = schema.get("required")
-    if not isinstance(required, list):
-        return False
-    return REQUIRED_PROBLEM_FIELDS.issubset({str(field) for field in required})
-
-
 # ---------------------------------------------------------------------------
 # SSE event definitions validation
 # ---------------------------------------------------------------------------
