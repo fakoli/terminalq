@@ -33,7 +33,7 @@ pub struct DiagnoseReport {
     pub remediation: Option<String>,
 }
 
-fn running_terminalq_is_ready(port: u16, mode: &str) -> bool {
+fn running_terminalq_is_ready(port: u16, mode: &str, instance_id: &str) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(100),
@@ -62,14 +62,18 @@ fn running_terminalq_is_ready(port: u16, mode: &str) -> bool {
         }
     }
     let response = String::from_utf8_lossy(&response);
-    response.contains("\"status\":\"ready\"") && response.contains(&format!("\"mode\":\"{mode}\""))
+    response.contains("\"status\":\"ready\"")
+        && response.contains(&format!("\"mode\":\"{mode}\""))
+        && response.contains(&format!("\"instance_id\":\"{instance_id}\""))
 }
 
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies, port: u16) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
     let port_available = TcpListener::bind(("127.0.0.1", port)).is_ok();
-    let running = !port_available && running_terminalq_is_ready(port, config.mode.as_str());
+    let instance_id = terminalq_api::health::instance_identity(config);
+    let running =
+        !port_available && running_terminalq_is_ready(port, config.mode.as_str(), &instance_id);
     let stage = if report.status == HealthStatus::Ready && (port_available || running) {
         StartupStage::Prepared
     } else {

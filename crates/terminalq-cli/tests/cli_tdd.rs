@@ -815,6 +815,59 @@ fn diagnose_reports_running_terminalq_as_prepared() {
     let text = String::from_utf8_lossy(&diagnose.stdout);
     assert!(text.contains("startup_stage: prepared"));
     assert!(text.contains("already running"));
+    let other_home = scratch_home("running-server-other");
+    let other_arg = other_home.to_string_lossy().to_string();
+    let other_setup = run_tq(&["setup", "--home", &other_arg, "--mode", "synthetic"]);
+    assert!(other_setup.status.success());
+    let wrong_home = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &other_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose other home on occupied port");
+    assert!(wrong_home.status.success());
+    let wrong_text = String::from_utf8_lossy(&wrong_home.stdout);
+    assert!(wrong_text.contains("startup_stage: unconfigured"));
+    assert!(!wrong_text.contains("already running"));
+    let _ = std::fs::remove_dir_all(&other_home);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_mode_config_drift_as_unconfigured() {
+    let home = scratch_home("config-drift");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let config_path = home.join("synthetic").join("config.toml");
+    std::fs::write(&config_path, "mode = \"live\"\n").expect("drift config mode");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose drifted config");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("Configuration drift"));
     let _ = std::fs::remove_dir_all(&home);
 }
 

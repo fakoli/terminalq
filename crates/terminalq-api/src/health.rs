@@ -39,12 +39,51 @@ pub struct LiveDependencies {
 pub struct HealthReport {
     pub status: HealthStatus,
     pub mode: Mode,
+    pub instance_id: String,
     pub application_version: &'static str,
     pub schema_version: u32,
     pub domain_model_version: u32,
     pub store_configured: bool,
     pub synthetic_isolated: bool,
     pub remediation: Option<String>,
+}
+
+/// Returns an opaque stable identifier for this terminalq home.
+pub fn instance_identity(config: &AppConfig) -> String {
+    let canonical = std::fs::canonicalize(&config.home).unwrap_or_else(|_| config.home.clone());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn selected_config_matches_mode(config: &AppConfig) -> bool {
+    let path = match config.mode {
+        Mode::Synthetic => config.synthetic_root.join("config.toml"),
+        Mode::Live => config.live_root.join("config.toml"),
+    };
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let expected = config.mode.as_str();
+    let mut found = 0;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("mode") {
+            let rest = rest.trim_start();
+            let Some(value) = rest.strip_prefix('=') else {
+                continue;
+            };
+            found += 1;
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            if value != expected {
+                return false;
+            }
+        }
+    }
+    found == 1
 }
 
 /// Returns true when the local live smoke endpoint accepts a TCP connection.
@@ -84,7 +123,9 @@ impl HealthReport {
         let isolated =
             config.modes_are_isolated() && roots_real && config.modes_are_physically_isolated();
         let safe = config.state_paths_are_safe();
-        let configured = isolated && safe;
+        let config_matches = selected_config_matches_mode(config);
+        let configured = isolated && safe && config_matches;
+        let instance_id = instance_identity(config);
         match config.mode {
             Mode::Synthetic => Self {
                 status: if configured {
@@ -93,6 +134,7 @@ impl HealthReport {
                     HealthStatus::Unconfigured
                 },
                 mode: config.mode,
+                instance_id,
                 application_version: APPLICATION_VERSION,
                 schema_version: STORE_SCHEMA_VERSION,
                 domain_model_version: DOMAIN_MODEL_VERSION,
@@ -105,6 +147,11 @@ impl HealthReport {
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
                         "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
+                            .to_owned(),
+                    )
+                } else if !config_matches {
+                    Some(
+                        "Configuration drift: the selected mode config.toml does not match the requested mode; restore its mode value or choose the matching --mode."
                             .to_owned(),
                     )
                 } else {
@@ -121,8 +168,12 @@ impl HealthReport {
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
                     .is_some_and(live_endpoint_available);
-                let configured =
-                    isolated && safe && live.opt_in && endpoint_present && endpoint_available;
+                let configured = isolated
+                    && safe
+                    && config_matches
+                    && live.opt_in
+                    && endpoint_present
+                    && endpoint_available;
                 Self {
                     status: if configured {
                         HealthStatus::Ready
@@ -130,6 +181,7 @@ impl HealthReport {
                         HealthStatus::Unconfigured
                     },
                     mode: config.mode,
+                    instance_id,
                     application_version: APPLICATION_VERSION,
                     schema_version: STORE_SCHEMA_VERSION,
                     domain_model_version: DOMAIN_MODEL_VERSION,
@@ -149,6 +201,11 @@ impl HealthReport {
                         )
                     } else if !config.synthetic_root.is_dir() || !config.live_root.is_dir() {
                         Some("Run `tq setup` to prepare the live environment.".to_owned())
+                    } else if !config_matches {
+                        Some(
+                            "Configuration drift: the selected mode config.toml does not match the requested mode; restore its mode value or choose the matching --mode."
+                                .to_owned(),
+                        )
                     } else if live.opt_in && endpoint_present && !endpoint_available {
                         Some(
                             "Live endpoint is unavailable; start the local Anvil smoke adapter or use `--mode synthetic`."
