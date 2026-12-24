@@ -11,7 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use terminalq_api::auth::{AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret};
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
-use terminalq_api::server::{ServerError, bind, serve_on_with_auth};
+use terminalq_api::server::{
+    ServerError, bind, initialize_services, serve_on_with_auth_and_services,
+};
 
 static HANDOFF_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HANDOFF_FILE_LIFETIME: std::time::Duration = BOOTSTRAP_LIFETIME;
@@ -124,6 +126,9 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        let services = initialize_services(config)
+            .await
+            .map_err(|error| error.to_string())?;
         let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
             .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)
@@ -141,11 +146,12 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             cleanup_auth.expire_bootstrap();
             let _ = fs::remove_file(cleanup_path);
         });
-        let server = tokio::spawn(serve_on_with_auth(
+        let server = tokio::spawn(serve_on_with_auth_and_services(
             listener,
             config.clone(),
             live.clone(),
             auth,
+            services,
         ));
         if let Err(error) = launch_browser(&handoff.path) {
             server.abort();

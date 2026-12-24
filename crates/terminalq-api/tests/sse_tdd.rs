@@ -15,6 +15,7 @@ use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeErr
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
 use terminalq_store::events::{EventStore, EventStoreError};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{AtomicMutationStore, CreateResourceMutation, NewEvent};
@@ -660,12 +661,109 @@ async fn older_overflow_ack_cannot_clear_a_newer_subscriber_generation() {
 }
 
 #[tokio::test]
+async fn independently_overflowed_subscribers_keep_distinct_unacked_resets() {
+    let context = context().await;
+    let mut first = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("first slow subscriber");
+    let mut second = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("second slow subscriber");
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_multi_overflow",
+        1,
+        65,
+    )
+    .await;
+    let events = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("overflow events");
+    assert!(events.into_iter().any(|event| {
+        context.service.publish_committed(event) == PublishDisposition::QueueOverflow
+    }));
+
+    let first_reset = first.next_frame().await.expect("first reset");
+    assert_eq!(first_reset.data()["reason"], "queue_overflow");
+    drop(first);
+    let second_reset = second.next_frame().await.expect("second reset");
+    assert_eq!(second_reset.data()["reason"], "queue_overflow");
+    assert!(
+        second.next_frame().await.is_none(),
+        "second reset is acknowledged"
+    );
+
+    let mut reconnect = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("reconnect");
+    let pending = reconnect
+        .next_frame()
+        .await
+        .expect("first reset remains pending");
+    assert_eq!(pending.event(), "reset");
+    assert_eq!(pending.data()["reason"], "queue_overflow");
+}
+
+#[tokio::test]
+async fn empty_replay_page_still_enforces_room_existence_and_authorization() {
+    let context = context().await;
+    let store = EventStore::new(context.pool.clone());
+    let limits = terminalq_store::events::ReplayLimits {
+        event_cap: 1,
+        byte_cap: 1_000,
+    };
+    let denied = store
+        .replay_page(
+            &principal("prn_other_human"),
+            &room("room_night_wire"),
+            0,
+            0,
+            limits,
+        )
+        .await;
+    assert!(matches!(denied, Err(EventStoreError::Unauthorized)));
+    let missing = store
+        .replay_page(
+            &principal("prn_owner_human"),
+            &room("room_missing"),
+            0,
+            0,
+            limits,
+        )
+        .await;
+    assert!(matches!(missing, Err(EventStoreError::RoomNotFound)));
+}
+
+#[tokio::test]
 async fn committed_mutation_publishes_without_a_manual_hub_call() {
     let context = context().await;
-    let publishing_mutations = AtomicMutationStore::with_publisher(
+    let dispatcher = EventDispatcher::start(
         context.pool.clone(),
         Arc::new(context.service.clone()),
+        Duration::from_millis(5),
     );
+    let publishing_mutations =
+        AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
     publishing_mutations
         .initialize()
         .await
@@ -690,12 +788,136 @@ async fn committed_mutation_publishes_without_a_manual_hub_call() {
     )
     .await;
 
-    let event = tokio::time::timeout(Duration::from_millis(100), stream.next_frame())
+    let event = tokio::time::timeout(Duration::from_millis(250), stream.next_frame())
         .await
         .expect("committed event is published promptly")
         .expect("committed event frame");
     assert_eq!(event.id(), Some(1));
     assert_eq!(event.event(), "submission.filing");
+}
+
+fn unguarded_create(resource_id: &str, event_number: usize) -> CreateResourceMutation {
+    CreateResourceMutation {
+        actor_principal_id: principal("prn_owner_human"),
+        operation: "room_submission_create".to_owned(),
+        idempotency_key: IdempotencyKey::parse(format!("request:{resource_id}"))
+            .expect("valid idempotency key"),
+        request_fingerprint: RequestFingerprint::from_bytes(resource_id.as_bytes()),
+        room_id: room("room_night_wire"),
+        resource_id: ResourceId::parse(resource_id).expect("valid resource id"),
+        expected_room_revision: None,
+        state_json: r#"{"status":"filed"}"#.to_owned(),
+        occurred_at: "2026-01-01T00:00:00Z".to_owned(),
+        events: vec![
+            NewEvent::new(
+                EventId::parse(format!("evt_{resource_id}.{event_number:04}"))
+                    .expect("valid event id"),
+                "submission.filing",
+                serde_json::json!({
+                    "submission_id": resource_id,
+                    "step_id": format!("step_{event_number:04}"),
+                    "label": format!("Step {event_number}"),
+                    "status": "complete",
+                })
+                .to_string(),
+                format!("2026-01-01T00:00:{:02}Z", event_number % 60),
+            )
+            .expect("valid event"),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn concurrent_commits_are_dispatched_in_durable_room_sequence_order() {
+    let context = context().await;
+    let faults = DispatchFaultInjector::default();
+    faults.fail_next_reads(1);
+    let dispatcher = EventDispatcher::start_with_faults(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_millis(5),
+        faults,
+    );
+    let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("subscription");
+
+    let first_store = mutations.clone();
+    let second_store = mutations.clone();
+    let first = tokio::spawn(async move {
+        first_store
+            .create_resource(unguarded_create("submission_concurrent_one", 1))
+            .await
+    });
+    let second = tokio::spawn(async move {
+        second_store
+            .create_resource(unguarded_create("submission_concurrent_two", 2))
+            .await
+    });
+    first.await.expect("first task").expect("first commit");
+    second.await.expect("second task").expect("second commit");
+
+    let first = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("first ordered delivery")
+        .expect("first event");
+    let second = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("second ordered delivery")
+        .expect("second event");
+    assert_eq!((first.id(), second.id()), (Some(1), Some(2)));
+    assert_ne!(first.event(), "reset");
+    assert_ne!(second.event(), "reset");
+}
+
+#[tokio::test]
+async fn post_commit_read_failure_retries_from_the_durable_dispatch_cursor() {
+    let context = context().await;
+    let faults = DispatchFaultInjector::default();
+    faults.fail_next_reads(1);
+    let _dispatcher = EventDispatcher::start_with_faults(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_millis(5),
+        faults.clone(),
+    );
+    // Deliberately omit the wake handle: periodic durable polling must recover
+    // even if a request is cancelled immediately after SQLite commits.
+    let mutations = AtomicMutationStore::new(context.pool.clone());
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("subscription");
+
+    mutations
+        .create_resource(unguarded_create("submission_retry_dispatch", 1))
+        .await
+        .expect("commit is independent of publication read");
+    let frame = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("dispatcher retries durable read")
+        .expect("event frame");
+    assert_eq!(frame.id(), Some(1));
+    assert_eq!(faults.remaining_reads(), 0);
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT last_dispatched_sequence FROM event_dispatch_cursors WHERE room_id = 'room_night_wire'",
+    )
+    .fetch_one(&context.pool)
+    .await
+    .expect("durable dispatch cursor");
+    assert_eq!(cursor, 1);
 }
 
 #[tokio::test]

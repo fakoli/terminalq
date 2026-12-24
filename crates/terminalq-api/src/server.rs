@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::dispatch::{DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatcher};
 use terminalq_store::events::EventStore;
 use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
@@ -65,6 +66,46 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+/// Fully initialized production services retained for the server lifetime.
+#[derive(Debug, Clone)]
+pub struct ServerServices {
+    sse: crate::sse::SseService,
+    mutations: AtomicMutationStore,
+    dispatcher: Arc<EventDispatcher>,
+}
+
+/// Opens and validates the store and starts durable publication before the
+/// listener is advertised or a browser is launched.
+pub async fn initialize_services(config: &AppConfig) -> Result<ServerServices, ServerError> {
+    let pool = terminalq_store::startup::open_local(
+        &config.store_path(),
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
+    let schema_probe = AtomicMutationStore::new(pool.clone());
+    schema_probe
+        .initialize()
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
+    let dispatcher = Arc::new(EventDispatcher::start(
+        pool.clone(),
+        Arc::new(sse.clone()),
+        DEFAULT_DISPATCH_RETRY_INTERVAL,
+    ));
+    let mutations = AtomicMutationStore::with_dispatcher(pool, dispatcher.handle());
+    Ok(ServerServices {
+        sse,
+        mutations,
+        dispatcher,
+    })
+}
+
 async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
     let mode = config.mode;
     let instance_id = crate::health::instance_identity(&config);
@@ -113,10 +154,16 @@ pub fn router_with_auth_and_services(
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
-    sse: crate::sse::SseService,
-    mutations: AtomicMutationStore,
+    services: ServerServices,
 ) -> Router {
-    router_with_optional_sse(config, live, auth, Some(sse)).layer(Extension(mutations))
+    let ServerServices {
+        sse,
+        mutations,
+        dispatcher,
+    } = services;
+    router_with_optional_sse(config, live, auth, Some(sse))
+        .layer(Extension(mutations))
+        .layer(Extension(dispatcher))
 }
 
 fn router_with_optional_sse(
@@ -243,25 +290,21 @@ pub async fn serve_on_with_auth(
     live: LiveDependencies,
     auth: AuthState,
 ) -> Result<(), ServerError> {
-    let pool = terminalq_store::startup::open_local(
-        &config.store_path(),
-        matches!(config.mode, crate::config::Mode::Synthetic),
-    )
-    .await
-    .map_err(|error| ServerError::Store {
-        message: error.to_string(),
-    })?;
-    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
-    let mutations = AtomicMutationStore::with_publisher(pool, Arc::new(sse.clone()));
-    mutations
-        .initialize()
-        .await
-        .map_err(|error| ServerError::Store {
-            message: error.to_string(),
-        })?;
+    let services = initialize_services(&config).await?;
+    serve_on_with_auth_and_services(listener, config, live, auth, services).await
+}
+
+/// Serves with services that were fully initialized before startup readiness.
+pub async fn serve_on_with_auth_and_services(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+) -> Result<(), ServerError> {
     axum::serve(
         listener,
-        router_with_auth_and_services(config, live, auth, sse, mutations),
+        router_with_auth_and_services(config, live, auth, services),
     )
     .await
     .map_err(|error| ServerError::Serve {

@@ -1481,6 +1481,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde_json",
+ "sqlx",
  "terminalq-api",
  "terminalq-domain",
  "terminalq-runtime",
@@ -1522,6 +1523,7 @@ name = "terminalq-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

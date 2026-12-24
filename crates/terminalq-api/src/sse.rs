@@ -22,7 +22,7 @@ use terminalq_store::events::{
     DurableEvent, EventStore, EventStoreError, ReplayCursor, ReplayDecision, ReplayLimits,
     ReplayPageDecision, ReplayReset,
 };
-use terminalq_store::tx::CommittedEventPublisher;
+use terminalq_store::tx::{CommittedEventPublisher, DispatchPublishResult};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -360,7 +360,7 @@ struct HubInner {
     next_id: u64,
     next_overflow_generation: u64,
     subscribers: HashMap<u64, Subscriber>,
-    pending_overflow: HashMap<SubscriptionKey, u64>,
+    pending_overflow: HashMap<SubscriptionKey, VecDeque<u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -430,7 +430,12 @@ impl EventHub {
         if inner.subscribers.len() >= self.subscriber_cap {
             return Err(SubscribeError::SubscriberLimit);
         }
-        if let Some(generation) = inner.pending_overflow.get(&key).copied() {
+        if let Some(generation) = inner
+            .pending_overflow
+            .get(&key)
+            .and_then(|generations| generations.front())
+            .copied()
+        {
             overflow_generation.store(generation, Ordering::Release);
             reset_signal.store(ResetReason::QueueOverflow.signal_code(), Ordering::Release);
         }
@@ -461,10 +466,21 @@ impl EventHub {
     }
 
     fn acknowledge_pending_overflow(&self, key: &SubscriptionKey, generation: u64) {
-        if let Ok(mut inner) = self.inner.lock()
-            && inner.pending_overflow.get(key).copied() == Some(generation)
-        {
-            inner.pending_overflow.remove(key);
+        if let Ok(mut inner) = self.inner.lock() {
+            let remove_key = if let Some(generations) = inner.pending_overflow.get_mut(key) {
+                if let Some(position) = generations
+                    .iter()
+                    .position(|pending| *pending == generation)
+                {
+                    generations.remove(position);
+                }
+                generations.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                inner.pending_overflow.remove(key);
+            }
         }
     }
 
@@ -525,7 +541,11 @@ impl EventHub {
         inner.next_overflow_generation = next_generation;
         let had_overflow = !overflowed.is_empty();
         for (key, generation) in overflowed {
-            inner.pending_overflow.insert(key, generation);
+            inner
+                .pending_overflow
+                .entry(key)
+                .or_default()
+                .push_back(generation);
         }
         if had_overflow {
             PublishDisposition::QueueOverflow
@@ -691,8 +711,13 @@ impl SseService {
 }
 
 impl CommittedEventPublisher for SseService {
-    fn publish_committed(&self, event: DurableEvent) {
-        let _ = SseService::publish_committed(self, event);
+    fn publish_committed(&self, event: DurableEvent) -> DispatchPublishResult {
+        match SseService::publish_committed(self, event) {
+            PublishDisposition::DeliveryUnavailable => DispatchPublishResult::Retry,
+            PublishDisposition::NoSubscribers
+            | PublishDisposition::Delivered
+            | PublishDisposition::QueueOverflow => DispatchPublishResult::Accepted,
+        }
     }
 }
 
@@ -874,13 +899,13 @@ impl RoomEventStream {
         overflow_generation: Option<u64>,
     ) -> SseFrame {
         self.close();
-        if reason == ResetReason::QueueOverflow
-            && let Some(generation) = overflow_generation
-        {
-            // A later poll means the transport accepted this frame. The token
-            // prevents an older stream from acknowledging a newer overflow.
-            self.closed = false;
-            self.overflow_ack_pending = Some(generation);
+        if reason == ResetReason::QueueOverflow {
+            if let Some(generation) = overflow_generation {
+                // A later poll means the transport accepted this frame. The token
+                // prevents an older stream from acknowledging a newer overflow.
+                self.closed = false;
+                self.overflow_ack_pending = Some(generation);
+            }
         }
         SseFrame::reset(&self.room_id, reason)
     }

@@ -358,11 +358,6 @@ impl EventStore {
         {
             return Err(EventStoreError::InvalidCursor);
         }
-        if after_sequence == through_sequence {
-            return Ok(ReplayPageDecision::Events(ReplayPage {
-                events: Vec::new(),
-            }));
-        }
 
         let mut transaction = self.pool.begin().await?;
         let room_exists: bool =
@@ -384,6 +379,12 @@ impl EventStore {
         .await?;
         if !authorized {
             return Err(EventStoreError::Unauthorized);
+        }
+        if after_sequence == through_sequence {
+            transaction.commit().await?;
+            return Ok(ReplayPageDecision::Events(ReplayPage {
+                events: Vec::new(),
+            }));
         }
 
         let expected_first = after_sequence

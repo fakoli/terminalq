@@ -36,6 +36,33 @@ fn run_tq(args: &[&str]) -> std::process::Output {
         .expect("run tq")
 }
 
+const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+
+fn create_sqlite(path: &std::path::Path, sql: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        use sqlx::ConnectOptions;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .disable_statement_logging();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("create test sqlite store");
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("prepare test sqlite store");
+        pool.close().await;
+    });
+}
+
 fn http_request(address: &str, request: &str) -> String {
     let mut stream = TcpStream::connect(address).expect("connect tq server");
     stream
@@ -357,6 +384,100 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(!stderr_text.contains(bootstrap_secret));
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn start_fails_before_browser_or_readiness_for_invalid_store_shapes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for shape in ["corrupt", "partial", "incompatible"] {
+        let home = scratch_home(&format!("start-invalid-{shape}"));
+        let home_arg = home.to_string_lossy().to_string();
+        let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+        assert!(setup.status.success(), "setup for {shape}");
+        let store = home.join("synthetic/store.sqlite3");
+        match shape {
+            "corrupt" => {
+                std::fs::write(&store, b"not a sqlite database").expect("write corrupt database")
+            }
+            "partial" => create_sqlite(
+                &store,
+                "PRAGMA user_version = 1; CREATE TABLE principals (id TEXT PRIMARY KEY);",
+            ),
+            "incompatible" => {
+                create_sqlite(&store, INITIAL_MIGRATION);
+                create_sqlite(&store, "PRAGMA user_version = 99;");
+            }
+            _ => unreachable!(),
+        }
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600))
+            .expect("private store permissions");
+
+        let browser_marker = home.join("browser-launched");
+        let browser_launcher = home.join("invalid-store-browser");
+        std::fs::write(
+            &browser_launcher,
+            "#!/bin/sh\nprintf launched > \"$TERMINALQ_BROWSER_MARKER\"\n",
+        )
+        .expect("write browser launcher");
+        std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+            .expect("make browser launcher executable");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tq"))
+            .args([
+                "start",
+                "--home",
+                &home_arg,
+                "--mode",
+                "synthetic",
+                "--port",
+                "0",
+            ])
+            .env("TERMINALQ_BROWSER", &browser_launcher)
+            .env("TERMINALQ_BROWSER_MARKER", &browser_marker)
+            .env_remove("TERMINALQ_MODE")
+            .env_remove("TERMINALQ_PORT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn invalid-store start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let exited = loop {
+            if child
+                .try_wait()
+                .expect("poll invalid-store start")
+                .is_some()
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().expect("stop falsely-ready server");
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let output = child
+            .wait_with_output()
+            .expect("collect invalid-store start");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(exited, "{shape} store left tq start running: {stdout}");
+        assert!(
+            !output.status.success(),
+            "{shape} store unexpectedly started"
+        );
+        assert!(!stdout.contains("status=ready"), "{shape}: {stdout}");
+        assert!(!stdout.contains("TerminalQ ready"), "{shape}: {stdout}");
+        assert!(
+            stderr.contains("cannot initialize local store"),
+            "{shape} startup error was not explicit: {stderr}"
+        );
+        assert!(
+            !browser_marker.exists(),
+            "{shape} store launched a browser before service initialization"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 #[test]

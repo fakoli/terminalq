@@ -1,5 +1,6 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
+use crate::dispatch::EventDispatchHandle;
 pub use crate::events::DurableEvent;
 use crate::events::{EventStore, EventStoreError};
 use crate::idempotency::{
@@ -11,7 +12,6 @@ use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
@@ -504,9 +504,16 @@ impl From<sqlx::Error> for MutationError {
     }
 }
 
-/// Non-blocking sink notified only after durable mutation commit succeeds.
+/// Whether the live publication sink accepted an outbox event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchPublishResult {
+    Accepted,
+    Retry,
+}
+
+/// Non-blocking sink called by the single durable event dispatcher.
 pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
-    fn publish_committed(&self, event: DurableEvent);
+    fn publish_committed(&self, event: DurableEvent) -> DispatchPublishResult;
 }
 
 /// Cloneable store handle. `BEGIN IMMEDIATE` acquires SQLite's single-writer
@@ -514,21 +521,21 @@ pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct AtomicMutationStore {
     pool: SqlitePool,
-    publisher: Option<Arc<dyn CommittedEventPublisher>>,
+    dispatcher: Option<EventDispatchHandle>,
 }
 
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
-            publisher: None,
+            dispatcher: None,
         }
     }
 
-    pub fn with_publisher(pool: SqlitePool, publisher: Arc<dyn CommittedEventPublisher>) -> Self {
+    pub fn with_dispatcher(pool: SqlitePool, dispatcher: EventDispatchHandle) -> Self {
         Self {
             pool,
-            publisher: Some(publisher),
+            dispatcher: Some(dispatcher),
         }
     }
 
@@ -540,6 +547,7 @@ impl AtomicMutationStore {
              WHERE type = 'table' \
                AND name IN ( \
                    'room_mutation_heads', \
+                   'event_dispatch_cursors', \
                    'resource_states', \
                    'durable_events', \
                    'idempotency_records' \
@@ -547,7 +555,7 @@ impl AtomicMutationStore {
         )
         .fetch_one(&self.pool)
         .await?;
-        if table_count == 4 {
+        if table_count == 5 {
             Ok(())
         } else {
             Err(MutationError::CorruptData(
@@ -593,8 +601,9 @@ impl AtomicMutationStore {
         let result = create_resource_in_transaction(&mut transaction, &mutation).await;
         let outcome = finish_transaction(transaction, result).await?;
         if !outcome.replayed() {
-            self.publish_receipt(&mutation.room_id, outcome.receipt())
-                .await;
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
         }
         Ok(outcome)
     }
@@ -627,27 +636,10 @@ impl AtomicMutationStore {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = update_resource_in_transaction(&mut transaction, &mutation).await;
         let receipt = finish_transaction(transaction, result).await?;
-        self.publish_receipt(&mutation.room_id, &receipt).await;
-        Ok(receipt)
-    }
-
-    async fn publish_receipt(&self, room_id: &RoomId, receipt: &MutationReceipt) {
-        let Some(publisher) = &self.publisher else {
-            return;
-        };
-        let events = self
-            .event_store()
-            .committed_range(
-                room_id,
-                receipt.first_event_sequence(),
-                receipt.last_event_sequence(),
-            )
-            .await;
-        if let Ok(events) = events {
-            for event in events {
-                publisher.publish_committed(event);
-            }
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wake();
         }
+        Ok(receipt)
     }
 
     pub async fn resource_state(
