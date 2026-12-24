@@ -25,6 +25,8 @@ use terminalq_store::tx::{AtomicMutationStore, CreateResourceMutation, NewEvent}
 use tower::ServiceExt;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+const DISPATCH_MIGRATION: &str =
+    include_str!("../../terminalq-store/migrations/0003_event_dispatch_cursors.sql");
 
 #[derive(Debug)]
 struct FixedClock;
@@ -56,6 +58,10 @@ async fn context() -> TestContext {
         .execute(&pool)
         .await
         .expect("apply initial migration");
+    sqlx::raw_sql(DISPATCH_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply dispatch migration");
     for (id, name) in [
         ("prn_owner_human", "Local Owner"),
         ("prn_other_human", "Other Owner"),
@@ -1515,7 +1521,7 @@ async fn corrupt_event_in_one_room_does_not_starve_other_room_dispatch() {
         )
         .await
         .expect("second room live stream");
-    commit_events(&context, "room_night_wire", "submission_corrupt_room", 1, 1).await;
+    commit_events(&context, "room_night_wire", "submission_corrupt_room", 1, 2).await;
     commit_events(&context, "room_other", "submission_healthy_room", 1, 1).await;
     sqlx::query("PRAGMA ignore_check_constraints = ON")
         .execute(&context.pool)
@@ -1554,6 +1560,85 @@ async fn corrupt_event_in_one_room_does_not_starve_other_room_dispatch() {
     };
     assert_eq!(healthy.id(), Some(1));
     assert_eq!(healthy.data()["room_id"], "room_other");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let cursor: Option<i64> = sqlx::query_scalar(
+            "SELECT last_dispatched_sequence FROM event_dispatch_cursors \
+             WHERE room_id = 'room_night_wire'",
+        )
+        .fetch_optional(&context.pool)
+        .await
+        .expect("read quarantined room cursor");
+        if cursor == Some(2) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "corrupt outbox event repeated instead of releasing later events: {cursor:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_labels_internal_missing_sequence_as_sequence_gap() {
+    let context = context().await;
+    commit_events(&context, "room_night_wire", "submission_dispatch_gap", 1, 3).await;
+    sqlx::query(
+        "INSERT INTO event_dispatch_cursors (room_id, last_dispatched_sequence) \
+         VALUES ('room_night_wire', 1)",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("seed durable dispatcher cursor");
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("3"),
+        )
+        .await
+        .expect("live stream at current event watermark");
+    sqlx::query(
+        "DELETE FROM durable_events \
+         WHERE room_id = 'room_night_wire' AND room_sequence = 2",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("inject internal durable sequence gap");
+
+    let _dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_millis(5),
+    );
+    let reset = tokio::time::timeout(Duration::from_millis(250), stream.next_frame())
+        .await
+        .expect("internal gap reset is dispatched")
+        .expect("internal gap reset frame");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "sequence_gap");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let cursor: i64 = sqlx::query_scalar(
+            "SELECT last_dispatched_sequence FROM event_dispatch_cursors \
+             WHERE room_id = 'room_night_wire'",
+        )
+        .fetch_one(&context.pool)
+        .await
+        .expect("read recovered gap cursor");
+        if cursor == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "internal gap did not converge: {cursor}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -2065,4 +2150,86 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
             .expect("reset UTF-8")
             .contains("\"reason\":\"queue_overflow\"")
     );
+}
+
+#[tokio::test]
+async fn public_http_sse_maps_store_and_corrupt_replay_failures_to_503() {
+    let context = context().await;
+    commit_events(&context, "room_night_wire", "submission_http_corrupt", 1, 1).await;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&context.pool)
+        .await
+        .expect("enable corruption fixture");
+    sqlx::query(
+        "UPDATE room_mutation_heads SET last_event_sequence = -1 \
+         WHERE room_id = 'room_night_wire'",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("corrupt replay watermark");
+
+    let secret = "b".repeat(64);
+    let auth = AuthState::from_bootstrap_secret(&secret, Mode::Synthetic);
+    let app = router_with_auth_and_sse(
+        production_config("http-store-unavailable"),
+        LiveDependencies::default(),
+        auth,
+        SseService::with_timing(
+            EventStore::new(context.pool.clone()),
+            Duration::from_millis(50),
+            Arc::new(FixedClock),
+        ),
+    );
+    let bootstrap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"secret":"{secret}"}}"#)))
+                .expect("bootstrap request"),
+        )
+        .await
+        .expect("bootstrap response");
+    let cookie = bootstrap
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("ASCII cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/events")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, cookie)
+                .header("last-event-id", "0")
+                .body(Body::empty())
+                .expect("SSE request"),
+        )
+        .await
+        .expect("SSE problem response");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let problem: serde_json::Value = serde_json::from_slice(
+        &response
+            .into_body()
+            .collect()
+            .await
+            .expect("problem body")
+            .to_bytes(),
+    )
+    .expect("UnavailableProblem JSON");
+    assert_eq!(problem["status"], 503);
+    assert_eq!(problem["code"], "store_unavailable");
+    assert_eq!(problem["instance"], "/api/v1/rooms/events");
+    assert_eq!(problem["detail"], "The store is temporarily unavailable.");
+    assert!(problem.get("errors").is_none());
 }

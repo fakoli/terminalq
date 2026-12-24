@@ -172,9 +172,12 @@ async fn dispatch_pending(
                 Err(_) => continue 'rooms,
             };
             if next_retained != Some(expected_sequence) {
-                if publisher.reset_room(&room_id, ReplayReset::ReplayExpired)
-                    == DispatchPublishResult::Retry
-                {
+                let reason = if cursor == 0 {
+                    ReplayReset::ReplayExpired
+                } else {
+                    ReplayReset::SequenceGap
+                };
+                if publisher.reset_room(&room_id, reason) == DispatchPublishResult::Retry {
                     continue 'rooms;
                 }
                 let skip_to = next_retained
@@ -208,8 +211,16 @@ async fn dispatch_pending(
                 {
                     Ok(events) => events,
                     Err(EventStoreError::CorruptData(_)) => {
-                        let _ = publisher.reset_room(&room_id, ReplayReset::SequenceGap);
-                        continue 'rooms;
+                        if publisher.reset_room(&room_id, ReplayReset::SequenceGap)
+                            == DispatchPublishResult::Retry
+                        {
+                            continue 'rooms;
+                        }
+                        if !advance_cursor(pool, &room_id, expected_sequence).await {
+                            continue 'rooms;
+                        }
+                        cursor = expected_sequence;
+                        continue;
                     }
                     Err(_) => continue 'rooms,
                 },

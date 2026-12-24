@@ -17,7 +17,7 @@ pub mod tx;
 pub const CRATE_NAME: &str = "terminalq-store";
 
 /// Store schema revision expected by this build.
-pub const STORE_SCHEMA_VERSION: u32 = 2;
+pub const STORE_SCHEMA_VERSION: u32 = 3;
 
 /// Startup probe used by lifecycle commands and the readiness report.
 pub const fn startup_ready() -> bool {
@@ -47,7 +47,7 @@ mod tests {
     #[test]
     fn startup_reports_store_readiness() {
         assert_eq!(CRATE_NAME, "terminalq-store");
-        assert_eq!(STORE_SCHEMA_VERSION, 2);
+        assert_eq!(STORE_SCHEMA_VERSION, 3);
         assert!(startup_ready());
     }
 

@@ -65,11 +65,6 @@ CREATE TABLE room_mutation_heads (
     last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= 0)
 );
 
-CREATE TABLE event_dispatch_cursors (
-    room_id TEXT NOT NULL PRIMARY KEY REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    last_dispatched_sequence INTEGER NOT NULL CHECK (last_dispatched_sequence >= 0)
-);
-
 CREATE TABLE resource_states (
     resource_id TEXT NOT NULL PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
@@ -271,5 +266,3 @@ WHEN NEW.id IS NOT OLD.id
 BEGIN
     SELECT RAISE(ABORT, 'resource identity is immutable');
 END;
-
-PRAGMA user_version = 1;

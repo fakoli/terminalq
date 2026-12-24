@@ -192,3 +192,278 @@ async fn missing_required_trigger_or_unique_index_is_rejected() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[tokio::test]
+async fn prior_v0_and_v1_schema_images_upgrade_without_losing_data() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    const PRIOR_INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+    assert!(
+        !PRIOR_INITIAL_MIGRATION.contains("event_dispatch_cursors"),
+        "migration 0001 is an immutable prior-release image"
+    );
+    assert!(
+        !PRIOR_INITIAL_MIGRATION.contains("PRAGMA user_version"),
+        "migration 0001 must not be rewritten to manage startup metadata"
+    );
+
+    for version in [0_i64, 1_i64] {
+        let root = scratch(&format!("legacy-v{version}"));
+        let store = root.join("store.sqlite3");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&store)
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .expect("create prior database image");
+        sqlx::raw_sql(PRIOR_INITIAL_MIGRATION)
+            .execute(&pool)
+            .await
+            .expect("apply prior initial migration image");
+        sqlx::query(
+            "INSERT INTO principals (id, kind, display_name, created_at) \
+             VALUES ('prn_legacy', 'human', 'Legacy Owner', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy principal");
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at) \
+             VALUES ('room_legacy', 'prn_legacy', 'Preserved Room', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy room");
+        sqlx::query(
+            "INSERT INTO resources (id, owner_principal_id, room_id, created_at) \
+             VALUES ('res_legacy', NULL, 'room_legacy', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy resource");
+        sqlx::query(&format!("PRAGMA user_version = {version}"))
+            .execute(&pool)
+            .await
+            .expect("set legacy schema marker");
+        pool.close().await;
+
+        let upgraded = terminalq_store::startup::open_local(&store, false)
+            .await
+            .expect("recognized legacy store must upgrade");
+        let title: String = sqlx::query_scalar("SELECT title FROM rooms WHERE id = 'room_legacy'")
+            .fetch_one(&upgraded)
+            .await
+            .expect("preserved room");
+        assert_eq!(title, "Preserved Room");
+        let resource_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE id = 'res_legacy'")
+                .fetch_one(&upgraded)
+                .await
+                .expect("preserved resource");
+        assert_eq!(resource_count, 1);
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&upgraded)
+            .await
+            .expect("current schema marker");
+        assert_eq!(version, i64::from(terminalq_store::STORE_SCHEMA_VERSION));
+        let migrations: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&upgraded)
+                .await
+                .expect("migration ledger");
+        assert_eq!(migrations, vec![1, 2, 3]);
+        let dispatch_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' AND name = 'event_dispatch_cursors'",
+        )
+        .fetch_one(&upgraded)
+        .await
+        .expect("dispatch table");
+        assert_eq!(dispatch_table, 1);
+        upgraded.close().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn managed_v2_store_applies_forward_dispatch_migration_and_preserves_data() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let root = scratch("managed-v2");
+    let store = root.join("store.sqlite3");
+    let initialized = terminalq_store::startup::open_local(&store, true)
+        .await
+        .expect("initialize current store");
+    sqlx::query("UPDATE rooms SET title = 'Preserved V2' WHERE id = 'room_night_wire'")
+        .execute(&initialized)
+        .await
+        .expect("seed preserved value");
+    initialized.close().await;
+
+    let downgrade = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&store)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("open v2 fixture");
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
+        .execute(&downgrade)
+        .await
+        .expect("remove future migration marker");
+    sqlx::query("DROP TABLE event_dispatch_cursors")
+        .execute(&downgrade)
+        .await
+        .expect("restore v2 schema image");
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&downgrade)
+        .await
+        .expect("restore v2 version");
+    downgrade.close().await;
+
+    let upgraded = terminalq_store::startup::open_local(&store, false)
+        .await
+        .expect("supported v2 store must upgrade");
+    let title: String = sqlx::query_scalar("SELECT title FROM rooms WHERE id = 'room_night_wire'")
+        .fetch_one(&upgraded)
+        .await
+        .expect("preserved v2 room");
+    assert_eq!(title, "Preserved V2");
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&upgraded)
+            .await
+            .expect("upgraded ledger");
+    assert_eq!(versions, vec![1, 2, 3]);
+    upgraded.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn same_named_but_redefined_trigger_and_index_are_rejected() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    for (label, tamper_sql) in [
+        (
+            "redefined-trigger",
+            "DROP TRIGGER rooms_owner_is_human; \
+             CREATE TRIGGER rooms_owner_is_human BEFORE INSERT ON rooms \
+             BEGIN SELECT 1; END;",
+        ),
+        (
+            "redefined-index",
+            "DROP INDEX resources_id_room_scope_idx; \
+             CREATE UNIQUE INDEX resources_id_room_scope_idx ON resources(id, room_id) \
+             WHERE room_id IS NOT NULL;",
+        ),
+    ] {
+        let root = scratch(label);
+        let store = root.join("store.sqlite3");
+        let initialized = terminalq_store::startup::open_local(&store, true)
+            .await
+            .expect("initialize current store");
+        initialized.close().await;
+        let tamper = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&store))
+            .await
+            .expect("open tamper fixture");
+        sqlx::raw_sql(tamper_sql)
+            .execute(&tamper)
+            .await
+            .expect("replace required schema object");
+        tamper.close().await;
+
+        terminalq_store::startup::open_local(&store, false)
+            .await
+            .expect_err("same-named schema replacement must fail readiness");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn migration_ledger_absence_or_checksum_tamper_fails_before_wal_without_repair() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    for (label, tamper_sql, expected_ledger) in [
+        ("missing-ledger", "DROP TABLE _sqlx_migrations", false),
+        (
+            "bad-checksum",
+            "UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1",
+            true,
+        ),
+    ] {
+        let root = scratch(label);
+        let store = root.join("store.sqlite3");
+        let initialized = terminalq_store::startup::open_local(&store, true)
+            .await
+            .expect("initialize current store");
+        initialized.close().await;
+
+        let options = SqliteConnectOptions::new().filename(&store);
+        let tamper = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("open ledger fixture");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&tamper)
+            .await
+            .expect("return fixture to rollback journal");
+        assert_eq!(mode, "delete");
+        sqlx::query(tamper_sql)
+            .execute(&tamper)
+            .await
+            .expect("tamper migration ledger");
+        tamper.close().await;
+        let original_bytes = std::fs::read(&store).expect("read tampered image");
+
+        terminalq_store::startup::open_local(&store, false)
+            .await
+            .expect_err("invalid migration metadata must fail closed");
+
+        let verify = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("reopen rejected ledger fixture");
+        let preserved_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&verify)
+            .await
+            .expect("preserved journal mode");
+        assert_eq!(preserved_mode, "delete");
+        let ledger_exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_one(&verify)
+        .await
+        .expect("ledger presence");
+        assert_eq!(ledger_exists == 1, expected_ledger);
+        if expected_ledger {
+            let checksum: Vec<u8> =
+                sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = 1")
+                    .fetch_one(&verify)
+                    .await
+                    .expect("tampered checksum");
+            assert_eq!(checksum, vec![0]);
+        }
+        verify.close().await;
+        assert_eq!(
+            std::fs::read(&store).expect("read rejected image"),
+            original_bytes,
+            "pre-WAL ledger inspection must not rewrite the database"
+        );
+        assert!(
+            !store.with_extension("sqlite3-wal").exists(),
+            "rejected ledger must not create a WAL sidecar"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

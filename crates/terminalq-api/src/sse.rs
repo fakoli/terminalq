@@ -300,7 +300,14 @@ async fn room_events(
             );
         }
         Err(SubscribeError::Store(_)) => {
-            return crate::routes::internal_problem(ROOM_EVENTS_PROBLEM_INSTANCE);
+            return crate::routes::problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://terminalq.local/problems/unavailable",
+                "Service unavailable",
+                "The store is temporarily unavailable.",
+                "store_unavailable",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+            );
         }
     };
 
@@ -1138,6 +1145,12 @@ mod tests {
         .execute(&pool)
         .await
         .expect("apply migration");
+        sqlx::raw_sql(include_str!(
+            "../../terminalq-store/migrations/0003_event_dispatch_cursors.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply dispatch migration");
         sqlx::query(
             "INSERT INTO principals (id, kind, display_name, created_at) \
              VALUES (?, 'human', 'Cancellation Reader', '2026-01-01T00:00:00Z')",

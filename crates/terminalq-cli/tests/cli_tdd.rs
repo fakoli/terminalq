@@ -115,7 +115,7 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let before_text = String::from_utf8_lossy(&before.stdout);
     assert!(before_text.contains("startup_stage: unconfigured"));
     assert!(before_text.contains("application_version: 0.1.0"));
-    assert!(before_text.contains("schema_version: 2"));
+    assert!(before_text.contains("schema_version: 3"));
     assert!(before_text.contains("mode: synthetic"));
     assert!(before_text.contains("remediation: Run `tq setup`"));
 
@@ -145,7 +145,7 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let after_text = String::from_utf8_lossy(&after.stdout);
     assert!(after_text.contains("startup_stage: prepared"));
     assert!(after_text.contains("application_version: 0.1.0"));
-    assert!(after_text.contains("schema_version: 2"));
+    assert!(after_text.contains("schema_version: 3"));
     assert!(after_text.contains("mode: synthetic"));
     assert!(after_text.contains("remediation: none"));
     assert!(!after_text.contains("SECRET-PRIVATE-MARKER"));
@@ -367,7 +367,7 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(health.starts_with("HTTP/1.1 200"));
     assert!(health.contains("\"status\":\"ready\""));
     assert!(health.contains("\"mode\":\"synthetic\""));
-    assert!(health.contains("\"schema_version\":2"));
+    assert!(health.contains("\"schema_version\":3"));
     assert!(!health.contains(bootstrap_secret));
     assert!(
         health
