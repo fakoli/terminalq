@@ -1407,6 +1407,11 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                         f"openapi.yaml: protected operation {method.upper()} {path} must declare failure response {required_status}",
                     )
         for status, response in op_responses.items():
+            if str(status).startswith("3"):
+                _error(
+                    errors,
+                    f"openapi.yaml: {method.upper()} {path} must not declare redirect status {status}; redirects are incompatible with no-store-only private responses",
+                )
             _check_failure_response(op_id, f"{method.upper()} {path}", str(status), response)
         for status, success in op_responses.items():
             if str(status).startswith("2"):
