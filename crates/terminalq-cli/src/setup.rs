@@ -16,8 +16,29 @@ pub struct SetupReport {
     pub existing_state_preserved: bool,
 }
 
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
 fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
         Ok(mut file) => {
             file.write_all(contents.as_bytes())?;
             Ok(true)
@@ -32,11 +53,11 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
 /// Repeating setup never overwrites configuration or application data.
 pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
-    fs::create_dir_all(&config.home)?;
+    create_private_dir(&config.home)?;
     for root in [&config.synthetic_root, &config.live_root] {
-        fs::create_dir_all(root.join("data"))?;
-        fs::create_dir_all(root.join("cache"))?;
-        fs::create_dir_all(root.join("runtime"))?;
+        create_private_dir(&root.join("data"))?;
+        create_private_dir(&root.join("cache"))?;
+        create_private_dir(&root.join("runtime"))?;
     }
     let synthetic_config = "mode = \"synthetic\"\n";
     let live_config = "mode = \"live\"\n";

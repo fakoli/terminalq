@@ -64,9 +64,7 @@ impl AppConfig {
     ///
     /// Recognised variables: `TERMINALQ_HOME`, `TERMINALQ_MODE`.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let home = std::env::var_os("TERMINALQ_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(default_home);
+        let home = env_home();
         let mode = match std::env::var("TERMINALQ_MODE") {
             Ok(value) if !value.trim().is_empty() => Mode::parse(&value)?,
             _ => Mode::Synthetic,
@@ -123,7 +121,11 @@ impl AppConfig {
     }
 }
 
-fn default_home() -> PathBuf {
+/// Resolves the default home from `TERMINALQ_HOME` or `HOME`.
+pub fn env_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("TERMINALQ_HOME") {
+        return PathBuf::from(home);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join(".terminalq-standalone");
     }

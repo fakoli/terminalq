@@ -3,10 +3,11 @@
 use crate::setup;
 use std::io::{self, Write};
 use terminalq_api::config::AppConfig;
+use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{ServerError, bind, serve_on};
 
 /// Starts the local application, printing one readiness line before serving.
-pub fn run_blocking(config: &AppConfig, port: u16) -> Result<(), String> {
+pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -26,7 +27,7 @@ pub fn run_blocking(config: &AppConfig, port: u16) -> Result<(), String> {
         stdout
             .flush()
             .map_err(|error| format!("cannot flush readiness: {error}"))?;
-        serve_on(listener, config.clone())
+        serve_on(listener, config.clone(), live.clone())
             .await
             .map_err(|error| error.to_string())?;
         Ok::<(), String>(())

@@ -81,7 +81,7 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     let config = AppConfig::new(&home, Mode::Synthetic);
     std::fs::create_dir_all(config.active_root()).expect("active root");
     let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
-    let app = router(config);
+    let app = router(config, LiveDependencies::default());
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve router");
     });
@@ -122,6 +122,10 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(text.starts_with("HTTP/1.1 200"));
     assert!(text.contains("data-mode=\"synthetic\""));
     assert!(text.contains("Mode: synthetic"));
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
 
     let mut stream = TcpStream::connect(addr).await.expect("connect server");
     stream
@@ -139,6 +143,45 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(text.contains("\"mode\":\"synthetic\""));
     assert!(text.contains("\"status\":\"ready\""));
 
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn configured_live_server_reports_ready_health_matching_chrome() {
+    let home = scratch_home("live-server");
+    let config = AppConfig::new(&home, Mode::Live);
+    std::fs::create_dir_all(config.active_root()).expect("live root");
+    let live = LiveDependencies {
+        opt_in: true,
+        endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),
+    };
+    let report = HealthReport::for_config(&config, &live);
+    assert_eq!(report.status, HealthStatus::Ready);
+    assert_eq!(report.chrome_mode_label(), "live");
+    let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
+    let app = router(config, live);
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve router");
+    });
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("\"status\":\"ready\""));
+    assert!(text.contains("\"mode\":\"live\""));
+    assert!(text.contains("\"store_configured\":true"));
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);
 }

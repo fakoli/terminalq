@@ -47,13 +47,18 @@ impl CliConfig {
         mode: Option<&str>,
         port: Option<&str>,
     ) -> Result<Self, CliConfigError> {
-        let env_config = AppConfig::from_env()?;
-        let resolved_home = home.unwrap_or(env_config.home);
-        let resolved_mode = match mode {
-            Some(value) => Mode::parse(value)?,
-            None => env_config.mode,
+        let app = match mode {
+            Some(value) => {
+                let resolved_mode = Mode::parse(value)?;
+                let resolved_home = home.unwrap_or_else(terminalq_api::config::env_home);
+                AppConfig::new(resolved_home, resolved_mode)
+            }
+            None => {
+                let env_config = AppConfig::from_env()?;
+                let resolved_home = home.unwrap_or(env_config.home);
+                AppConfig::new(resolved_home, env_config.mode)
+            }
         };
-        let app = AppConfig::new(resolved_home, resolved_mode);
         let port = match port {
             Some(value) => parse_port(value)?,
             None => match std::env::var("TERMINALQ_PORT") {

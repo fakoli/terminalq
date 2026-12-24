@@ -31,8 +31,8 @@ impl std::fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 /// Builds the local router serving chrome and public readiness endpoints.
-pub fn router(config: AppConfig) -> Router {
-    let report = HealthReport::for_config(&config, &LiveDependencies::default());
+pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
+    let report = HealthReport::for_config(&config, &live);
     let mode_label = report.chrome_mode_label();
     let health_body =
         serde_json::to_string(&report).unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
@@ -42,10 +42,13 @@ pub fn router(config: AppConfig) -> Router {
     let index = move || {
         let report = Arc::clone(&index_report);
         async move {
-            Html(format!(
-                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\">Mode: {mode}</p><p>Local browser application scaffold.</p></main></body></html>",
-                mode = report.chrome_mode_label()
-            ))
+            (
+                [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
+                Html(format!(
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\">Mode: {mode}</p><p>Local browser application scaffold.</p></main></body></html>",
+                    mode = report.chrome_mode_label()
+                )),
+            )
         }
     };
 
@@ -125,9 +128,13 @@ pub async fn bind(port: u16) -> Result<(TcpListener, SocketAddr), ServerError> {
 }
 
 /// Binds and serves the local application until cancelled.
-pub async fn serve(config: AppConfig, port: u16) -> Result<SocketAddr, ServerError> {
+pub async fn serve(
+    config: AppConfig,
+    live: LiveDependencies,
+    port: u16,
+) -> Result<SocketAddr, ServerError> {
     let (listener, local) = bind(port).await?;
-    let app = router(config);
+    let app = router(config, live);
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
             eprintln!("terminalq server error: {error}");
@@ -137,8 +144,12 @@ pub async fn serve(config: AppConfig, port: u16) -> Result<SocketAddr, ServerErr
 }
 
 /// Serves the local application on an already-bound listener until shutdown.
-pub async fn serve_on(listener: TcpListener, config: AppConfig) -> Result<(), ServerError> {
-    axum::serve(listener, router(config))
+pub async fn serve_on(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router(config, live))
         .await
         .map_err(|error| ServerError::Serve {
             message: error.to_string(),

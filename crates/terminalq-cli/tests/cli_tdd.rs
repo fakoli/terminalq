@@ -15,6 +15,15 @@ fn scratch_home(label: &str) -> PathBuf {
     path
 }
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_tq(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_tq"))
         .args(args)
@@ -90,7 +99,7 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
 fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     let home = scratch_home("start");
     let home_arg = home.to_string_lossy().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tq"))
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
             "start",
             "--home",
@@ -107,7 +116,8 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn tq start");
-    let stdout = child.stdout.take().expect("stdout pipe");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
     let mut reader = BufReader::new(stdout);
     let mut ready_line = String::new();
     reader.read_line(&mut ready_line).expect("read readiness");
@@ -149,7 +159,125 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
             .contains("cache-control: no-store")
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
+    let home = scratch_home("mode");
+    let home_arg = home.to_string_lossy().to_string();
+    let overridden = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_MODE", "bogus")
+        .output()
+        .expect("run diagnose with bad env and explicit mode");
+    assert!(
+        overridden.status.success(),
+        "explicit mode overrides bad env"
+    );
+    let text = String::from_utf8_lossy(&overridden.stdout);
+    assert!(text.contains("mode: synthetic"));
+    assert!(!text.contains("bogus"));
+
+    let help = run_tq(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("Usage:"));
+    assert!(help_text.contains("tq setup"));
+    assert!(help_text.contains("tq start"));
+    assert!(help_text.contains("tq diagnose"));
+    assert!(help_text.contains("Defaults:"));
+    assert!(help_text.contains("mode: synthetic"));
+
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(dir_mode(&home.join("synthetic").join("data")), 0o700);
+        assert_eq!(dir_mode(&home.join("synthetic").join("cache")), 0o700);
+        assert_eq!(dir_mode(&home.join("live").join("runtime")), 0o700);
+        assert_eq!(
+            std::fs::metadata(home.join("synthetic").join("config.toml"))
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(home.join("environment.json"))
+                .expect("marker metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn configured_live_mode_agrees_across_start_health_and_diagnose() {
+    let home = scratch_home("live");
+    let home_arg = home.to_string_lossy().to_string();
+    let endpoint = "http://127.0.0.1:9/smoke";
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
+    assert!(setup.status.success());
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose configured live");
+    assert!(diagnose.status.success());
+    let diagnose_text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(diagnose_text.contains("startup_stage: prepared"));
+    assert!(diagnose_text.contains("mode: live"));
+    assert!(diagnose_text.contains("remediation: none"));
+    assert!(!diagnose_text.contains(endpoint));
+
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start live");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let child = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read readiness");
+    assert!(ready_line.contains("mode=live"), "ready line: {ready_line}");
+    let url = ready_line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("ready URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let mut stream = TcpStream::connect(address).expect("connect live health");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write health request");
+    let mut health = String::new();
+    stream.read_to_string(&mut health).expect("read health");
+    assert!(health.contains("\"status\":\"ready\""));
+    assert!(health.contains("\"mode\":\"live\""));
+    assert!(health.contains("\"store_configured\":true"));
+    drop(child);
     let _ = std::fs::remove_dir_all(&home);
 }
