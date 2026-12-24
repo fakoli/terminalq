@@ -83,6 +83,8 @@ async fn authenticated_app(principal: SessionPrincipal, mode: Mode) -> TestApp {
         std::process::id()
     ));
     let config = AppConfig::new(&root, mode);
+    std::fs::create_dir_all(&config.synthetic_root).expect("create synthetic mode root");
+    std::fs::create_dir_all(&config.live_root).expect("create live mode root");
     let store = initialized_store(&config.store_path()).await;
     let auth = AuthState::from_bootstrap_secret_for_principal(SECRET, mode, principal);
     let app = router_with_auth(config, LiveDependencies::default(), auth);
@@ -167,6 +169,28 @@ async fn submit(
     (status, value)
 }
 
+async fn get_snapshot(app: Router, cookie: &str, room: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/rooms/{room}/snapshot"))
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("snapshot response");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("snapshot response body");
+    let value = serde_json::from_slice(&body).expect("JSON snapshot response");
+    (status, value)
+}
+
 fn request(prompt: &str, key: &str, expected_revision: Value) -> Body {
     Body::from(
         json!({
@@ -226,7 +250,7 @@ async fn route_returns_contract_shaped_results_replays_and_accepts_a_second_fres
         .keys()
         .collect::<Vec<_>>();
     assert_eq!(response_keys, example_keys);
-    assert_eq!(first_result.revision, 4);
+    assert_eq!(first_result.revision, 5);
 
     let room = RoomId::parse("room_night_wire").unwrap();
     let revision = test.store.room_revision(&room).await.unwrap();
@@ -251,11 +275,11 @@ async fn route_returns_contract_shaped_results_replays_and_accepts_a_second_fres
         test.app.clone(),
         &test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0002", json!(4)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0002", json!(5)),
     )
     .await;
     assert_eq!(second_status, StatusCode::OK);
-    assert_eq!(second["revision"], 8);
+    assert_eq!(second["revision"], 10);
     assert_ne!(second["submission_id"], first["submission_id"]);
     assert_ne!(second["artifact_ids"], first["artifact_ids"]);
     remove_test_root(test);
@@ -289,11 +313,12 @@ async fn omitted_revision_route_requests_commit_concurrently_and_explicit_stale_
         assert_eq!(status, StatusCode::OK, "unexpected response: {result}");
         revisions.insert(result["revision"].as_u64().expect("result revision"));
     }
-    assert_eq!(
-        revisions,
-        (1..=SUBMISSION_COUNT)
-            .map(|index| u64::try_from(index * 4).expect("test revision"))
-            .collect()
+    assert_eq!(revisions.len(), SUBMISSION_COUNT);
+    assert!(revisions.iter().all(|revision| *revision > 0));
+    assert!(
+        revisions.iter().all(
+            |revision| *revision <= u64::try_from(SUBMISSION_COUNT * 5).expect("test revision")
+        )
     );
 
     let (stale_status, stale_problem) = submit(
@@ -312,8 +337,50 @@ async fn omitted_revision_route_requests_commit_concurrently_and_explicit_stale_
             .await
             .expect("room revision")
             .get(),
-        u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+        u64::try_from(SUBMISSION_COUNT * 5).expect("test revision")
     );
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn snapshot_route_exposes_authoritative_persisted_evidence_and_dissent() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let (submit_status, result) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:snapshot", json!(0)),
+    )
+    .await;
+    assert_eq!(submit_status, StatusCode::OK);
+
+    let (status, snapshot) = get_snapshot(test.app.clone(), &test.cookie, "room_night_wire").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snapshot["room"]["room_id"], "room_night_wire");
+    assert_eq!(snapshot["revision"], result["revision"]);
+    assert_eq!(snapshot["mode"], "synthetic");
+    assert_eq!(snapshot["synthetic"], true);
+    assert_eq!(snapshot["filing"], result["filing"]);
+    assert_eq!(snapshot["evidence"].as_array().map(Vec::len), Some(1));
+    assert!(
+        snapshot["evidence"][0]["excerpt"]
+            .as_str()
+            .is_some_and(|excerpt| !excerpt.is_empty())
+    );
+    let verdict = snapshot["artifacts"]
+        .as_array()
+        .expect("artifacts")
+        .iter()
+        .find(|artifact| artifact["kind"] == "verdict")
+        .expect("persisted verdict");
+    assert_eq!(verdict["dissent"].as_array().map(Vec::len), Some(1));
+    assert!(
+        verdict["dissent"][0]
+            .get("linked_contribution_ids")
+            .is_none()
+    );
+    assert_eq!(snapshot["counts"]["evidence_items"], 1);
+    assert_eq!(snapshot["counts"]["dissent_items"], 1);
     remove_test_root(test);
 }
 

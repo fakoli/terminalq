@@ -224,7 +224,6 @@
               "label": "challenge",
               "position": "Review the cap before increasing the synthetic position.",
               "rationale": "The demonstration position is within the cap but has limited headroom.",
-              "linked_contribution_ids": ["ctb_0002"],
               "evidence_ids": ["evd_synthetic_filing_001"]
             }
           ],

@@ -6,7 +6,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
@@ -141,17 +141,21 @@ fn valid_idempotency_key(value: &str) -> bool {
         })
 }
 
-fn safe_submission_instance(room_id: &str) -> String {
-    const FALLBACK: &str = "/api/v1/rooms/_/submissions";
+fn safe_room_instance(room_id: &str, operation: &str) -> String {
+    let fallback = format!("/api/v1/rooms/_/{operation}");
     if RoomId::parse(room_id).is_err() {
-        return FALLBACK.to_string();
+        return fallback;
     }
-    let candidate = format!("/api/v1/rooms/{room_id}/submissions");
+    let candidate = format!("/api/v1/rooms/{room_id}/{operation}");
     if candidate.len() <= 240 {
         candidate
     } else {
-        FALLBACK.to_string()
+        fallback
     }
+}
+
+fn safe_submission_instance(room_id: &str) -> String {
+    safe_room_instance(room_id, "submissions")
 }
 
 #[derive(Clone)]
@@ -163,7 +167,39 @@ struct SubmissionRouteState {
 pub(crate) fn router(auth: AuthState, service: Option<NightWireSubmissionService>) -> Router {
     Router::new()
         .route("/api/v1/rooms/{room_id}/submissions", post(submit))
+        .route("/api/v1/rooms/{room_id}/snapshot", get(snapshot))
         .with_state(SubmissionRouteState { auth, service })
+}
+
+async fn snapshot(
+    State(state): State<SubmissionRouteState>,
+    Path(room_id): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let instance = safe_room_instance(&room_id, "snapshot");
+    let instance = instance.as_str();
+    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
+        return routes::unauthorized(instance);
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    let Some(service) = state.service.as_ref() else {
+        return submission_problem(instance, SubmissionError::SyntheticModeRequired);
+    };
+    match service
+        .room_snapshot(&room_id, session.principal.principal_id)
+        .await
+    {
+        Ok(snapshot) => routes::json_response(StatusCode::OK, snapshot),
+        Err(error) => submission_problem(instance, error),
+    }
 }
 
 async fn submit(

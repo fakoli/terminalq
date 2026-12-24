@@ -9,11 +9,14 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::idempotency::RequestFingerprint;
-use terminalq_store::tx::{AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent};
+use terminalq_store::tx::{
+    AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, UpdateResourceMutation,
+};
 
 use crate::fixture::{NightWireSubmissionFixture, night_wire_submission_fixture};
 use crate::night_wire::{
-    DispatchSummary, DurableNightWireState, FilingProgress, NightWireSnapshot, SubmissionResult,
+    DispatchSummary, DurableNightWireState, FilingProgress, NightWireSnapshot, RoomDescriptor,
+    RoomSnapshot, SnapshotArtifact, SnapshotCounts, SnapshotWatermark, SubmissionResult,
     SubmissionStatus,
 };
 use crate::synthetic::SyntheticError;
@@ -22,6 +25,8 @@ pub const NIGHT_WIRE_STARTER_PROMPT: &str =
     "Review the synthetic book against the mandate and highlight dissent.";
 pub const UNSUPPORTED_SCOPE_EXPLANATION: &str = "The synthetic mode supports only the deterministic Night Wire demonstration prompt. It does not provide live market or trading analysis.";
 const SUBMIT_OPERATION: &str = "night_wire.submit";
+const SYNTHETIC_PROGRESS_OBSERVATION_WINDOW: std::time::Duration =
+    std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionCommand {
@@ -93,28 +98,114 @@ impl From<SyntheticError> for SubmissionError {
 
 /// Opaque capability for the synthetic mode's configured store path.
 ///
-/// The capability cannot be formed from a `live/store.sqlite3` path, so callers
-/// cannot pair an arbitrary store with a caller-asserted submission mode.
+/// Construction validates the selected store against both configured mode
+/// paths. The store and its mode root must be real paths, and the store must
+/// not be a symlink, a hard link, or an alias of the live store.
 #[derive(Debug, Clone)]
 pub struct SyntheticSubmissionStore {
     store: AtomicMutationStore,
 }
 
 impl SyntheticSubmissionStore {
-    pub fn from_configured_path(path: impl AsRef<Path>) -> Result<Self, SubmissionError> {
-        let path = path.as_ref();
-        let is_synthetic_store = path.file_name() == Some(OsStr::new("store.sqlite3"))
-            && path
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|component| component == OsStr::new("synthetic"));
-        if !is_synthetic_store {
+    pub fn from_isolated_paths(
+        synthetic_path: impl AsRef<Path>,
+        live_path: impl AsRef<Path>,
+    ) -> Result<Self, SubmissionError> {
+        let synthetic_path = synthetic_path.as_ref();
+        let live_path = live_path.as_ref();
+        if !is_mode_store_path(synthetic_path, "synthetic")
+            || !is_mode_store_path(live_path, "live")
+        {
             return Err(SubmissionError::SyntheticModeRequired);
         }
+
+        let synthetic_root = validated_real_root(synthetic_path)?;
+        let live_root = validated_real_root(live_path)?;
+        if synthetic_root == live_root
+            || synthetic_root.starts_with(&live_root)
+            || live_root.starts_with(&synthetic_root)
+        {
+            return Err(SubmissionError::SyntheticModeRequired);
+        }
+        let synthetic_metadata = validated_store_metadata(synthetic_path, &synthetic_root)?;
+        if let Ok(live_metadata) = std::fs::symlink_metadata(live_path) {
+            validate_store_metadata(live_path, &live_root, &live_metadata)?;
+            if same_file(&synthetic_metadata, &live_metadata)
+                || std::fs::canonicalize(synthetic_path).ok()
+                    == std::fs::canonicalize(live_path).ok()
+            {
+                return Err(SubmissionError::SyntheticModeRequired);
+            }
+        }
+
         Ok(Self {
-            store: AtomicMutationStore::connect_lazy(path),
+            store: AtomicMutationStore::connect_lazy(synthetic_path),
         })
     }
+}
+
+fn is_mode_store_path(path: &Path, mode: &str) -> bool {
+    path.file_name() == Some(OsStr::new("store.sqlite3"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|component| component == OsStr::new(mode))
+}
+
+fn validated_real_root(store_path: &Path) -> Result<std::path::PathBuf, SubmissionError> {
+    let root = store_path
+        .parent()
+        .ok_or(SubmissionError::SyntheticModeRequired)?;
+    let metadata =
+        std::fs::symlink_metadata(root).map_err(|_| SubmissionError::SyntheticModeRequired)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(SubmissionError::SyntheticModeRequired);
+    }
+    std::fs::canonicalize(root).map_err(|_| SubmissionError::SyntheticModeRequired)
+}
+
+fn validated_store_metadata(
+    path: &Path,
+    canonical_root: &Path,
+) -> Result<std::fs::Metadata, SubmissionError> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|_| SubmissionError::SyntheticModeRequired)?;
+    validate_store_metadata(path, canonical_root, &metadata)?;
+    Ok(metadata)
+}
+
+fn validate_store_metadata(
+    path: &Path,
+    canonical_root: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), SubmissionError> {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(SubmissionError::SyntheticModeRequired);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(SubmissionError::SyntheticModeRequired);
+        }
+    }
+    let canonical =
+        std::fs::canonicalize(path).map_err(|_| SubmissionError::SyntheticModeRequired)?;
+    if canonical.parent() != Some(canonical_root) {
+        return Err(SubmissionError::SyntheticModeRequired);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Executes the checked-in Night Wire script through one atomic durable batch.
@@ -167,8 +258,8 @@ impl NightWireSubmissionService {
             .supported_prompts
             .iter()
             .any(|candidate| normalize_prompt(candidate) == normalized_prompt);
-        let requests = if supported {
-            supported_requests(
+        let committed_revision = if supported {
+            let (progress, final_update, linked_creates) = supported_stages(
                 &fixture,
                 &identifiers,
                 &room_id,
@@ -176,30 +267,51 @@ impl NightWireSubmissionService {
                 &idempotency_key,
                 &fingerprint,
                 expected_revision,
-            )?
+            )?;
+            let progress_outcome = self
+                .store
+                .create_resource(progress)
+                .await
+                .map_err(map_mutation_error)?;
+            if progress_outcome.replayed() {
+                match self
+                    .submission_result(
+                        &command.room_id,
+                        &command.actor_principal_id,
+                        &identifiers.submission_id,
+                    )
+                    .await
+                {
+                    Ok(result) => return Ok(result),
+                    Err(SubmissionError::SnapshotNotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+
+            // The progress events are durable before finalization begins. Keep a
+            // deterministic synthetic window so R013/SSE readers can observe
+            // pending/active work in order before the completed snapshot lands.
+            tokio::time::sleep(SYNTHETIC_PROGRESS_OBSERVATION_WINDOW).await;
+            self.store
+                .finalize_staged_resource_atomically(final_update, linked_creates)
+                .await
+                .map_err(map_mutation_error)?
         } else {
-            vec![unsupported_request(
-                &fixture,
-                &identifiers,
-                &room_id,
-                &actor_principal_id,
-                &idempotency_key,
-                &fingerprint,
-                expected_revision,
-            )?]
+            self.store
+                .create_resource(unsupported_request(
+                    &fixture,
+                    &identifiers,
+                    &room_id,
+                    &actor_principal_id,
+                    &idempotency_key,
+                    &fingerprint,
+                    expected_revision,
+                )?)
+                .await
+                .map_err(map_mutation_error)?
+                .receipt()
+                .room_revision()
         };
-        let outcomes = self
-            .store
-            .create_resources_atomically(requests)
-            .await
-            .map_err(map_mutation_error)?;
-        let committed_revision = outcomes
-            .iter()
-            .map(|outcome| outcome.receipt().room_revision())
-            .max()
-            .ok_or_else(|| {
-                SubmissionError::Script("submission batch had no receipt".to_string())
-            })?;
         let result = self
             .submission_result(
                 &command.room_id,
@@ -209,10 +321,69 @@ impl NightWireSubmissionService {
             .await?;
         if result.revision != committed_revision.get() {
             return Err(SubmissionError::Script(
-                "persisted submission revision does not match its final batch receipt".to_string(),
+                "persisted submission revision does not match its final transaction receipt"
+                    .to_string(),
             ));
         }
         Ok(result)
+    }
+
+    /// Reconstructs the latest filed submission as the contracted room snapshot.
+    pub async fn room_snapshot(
+        &self,
+        room_id: &str,
+        actor_principal_id: &str,
+    ) -> Result<RoomSnapshot, SubmissionError> {
+        let parsed_room = RoomId::parse(room_id).map_err(|_| SubmissionError::InvalidRequest)?;
+        let parsed_actor =
+            PrincipalId::parse(actor_principal_id).map_err(|_| SubmissionError::InvalidRequest)?;
+        let metadata = self
+            .store
+            .authorized_room_metadata(&parsed_room, &parsed_actor)
+            .await
+            .map_err(map_mutation_error)?;
+        let snapshot = self.snapshot(room_id, actor_principal_id).await?;
+        let dissent_items = snapshot.verdict.dissent.len();
+        let evidence_items = snapshot.evidence.len();
+        let filing = snapshot.result.filing.clone();
+        let generated_at = snapshot.result.generated_at.clone();
+        Ok(RoomSnapshot {
+            room: RoomDescriptor {
+                room_id: metadata.room_id().to_string(),
+                title: metadata.title().to_string(),
+                profile: "night_wire".to_string(),
+                owner_principal_id: metadata.owner_principal_id().to_string(),
+                revision: metadata.revision().get(),
+                created_at: metadata.created_at().to_string(),
+            },
+            mode: "synthetic".to_string(),
+            synthetic: true,
+            revision: metadata.revision().get(),
+            watermark: SnapshotWatermark {
+                event_seq: metadata.last_event_sequence(),
+                captured_at: generated_at.clone(),
+            },
+            participants: Vec::new(),
+            contributions: Vec::new(),
+            artifacts: vec![
+                SnapshotArtifact::Briefing(snapshot.briefing),
+                SnapshotArtifact::Verdict(snapshot.verdict),
+            ],
+            evidence: snapshot.evidence,
+            counts: SnapshotCounts {
+                participants: 0,
+                human_participants: 0,
+                bot_participants: 0,
+                contributions: 0,
+                messages: 0,
+                dispatches: 0,
+                syntheses: 0,
+                evidence_items,
+                dissent_items,
+            },
+            filing,
+            generated_at,
+        })
     }
 
     /// Reconstructs the newest complete filed Night Wire snapshot from durable resources.
@@ -426,6 +597,74 @@ impl SubmissionIdentifiers {
             _ => None,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supported_stages(
+    fixture: &NightWireSubmissionFixture,
+    identifiers: &SubmissionIdentifiers,
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    idempotency_key: &IdempotencyKey,
+    fingerprint: &RequestFingerprint,
+    expected_revision: Option<Revision>,
+) -> Result<
+    (
+        CreateResourceMutation,
+        UpdateResourceMutation,
+        Vec<CreateResourceMutation>,
+    ),
+    SubmissionError,
+> {
+    let mut requests = supported_requests(
+        fixture,
+        identifiers,
+        room_id,
+        actor_principal_id,
+        idempotency_key,
+        fingerprint,
+        expected_revision,
+    )?;
+    if requests.len() != 4 {
+        return Err(SubmissionError::Script(
+            "Night Wire staged fixture must contain four resources".to_string(),
+        ));
+    }
+    let mut progress = requests.remove(0);
+    let final_state = progress.state_json.clone();
+    let mut active_events = Vec::new();
+    let mut completion_events = Vec::new();
+    for event in std::mem::take(&mut progress.events) {
+        if active_events.len() < 2 {
+            active_events.push(event);
+        } else {
+            completion_events.push(event);
+        }
+    }
+    progress.events = active_events;
+    progress.final_room_revision_json_pointer = None;
+    progress.state_json = json!({
+        "kind": "submission_progress",
+        "submission_id": identifiers.submission_id,
+        "filing": {
+            "status": "active",
+            "observable_event_count": progress.events.len(),
+        },
+    })
+    .to_string();
+
+    let final_update = UpdateResourceMutation {
+        actor_principal_id: actor_principal_id.clone(),
+        room_id: room_id.clone(),
+        resource_id: ResourceId::parse(&identifiers.submission_id)
+            .map_err(|_| SubmissionError::InvalidRequest)?,
+        expected_room_revision: None,
+        final_room_revision_json_pointer: Some("/result/revision".to_string()),
+        state_json: final_state,
+        occurred_at: fixture.capture_timestamp.clone(),
+        events: completion_events,
+    };
+    Ok((progress, final_update, requests))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,17 +887,11 @@ fn validate_snapshot(
             .collect::<Vec<_>>()
             == evidence_ids
         && snapshot.verdict.dissent.iter().all(|item| {
-            item.linked_contribution_ids
+            item.evidence_ids
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
-                == contribution_ids
-                && item
-                    .evidence_ids
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    == evidence_ids
+                == evidence_ids
         });
     if valid {
         Ok(())

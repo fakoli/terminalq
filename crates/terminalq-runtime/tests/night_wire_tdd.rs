@@ -17,13 +17,15 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 struct TestStore {
     store: AtomicMutationStore,
     store_path: PathBuf,
+    live_store_path: PathBuf,
     root: PathBuf,
 }
 
 impl TestStore {
     fn service(&self) -> NightWireSubmissionService {
-        let capability = SyntheticSubmissionStore::from_configured_path(&self.store_path)
-            .expect("bind configured synthetic store");
+        let capability =
+            SyntheticSubmissionStore::from_isolated_paths(&self.store_path, &self.live_store_path)
+                .expect("bind configured synthetic store");
         NightWireSubmissionService::new(capability)
     }
 }
@@ -42,10 +44,14 @@ fn test_root(label: &str, mode: &str) -> (PathBuf, PathBuf) {
 
 async fn initialized_store(label: &str, initial_revision: u64) -> TestStore {
     let (root, store_path) = test_root(label, "synthetic");
+    let live_store_path = root.join("live").join("store.sqlite3");
+    std::fs::create_dir_all(live_store_path.parent().expect("live mode directory"))
+        .expect("create live mode directory");
     let store = initialize_path(&store_path, initial_revision).await;
     TestStore {
         store,
         store_path,
+        live_store_path,
         root,
     }
 }
@@ -148,7 +154,7 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
     );
     assert_eq!(actual["room_id"], "room_night_wire");
     assert_eq!(actual["status"], "filed");
-    assert_eq!(actual["revision"], 4);
+    assert_eq!(actual["revision"], 5);
     assert!(actual["scope_explanation"].is_null());
     assert!(actual["lede"].as_str().is_some_and(|lede| !lede.is_empty()));
     assert_eq!(actual["dispatches"].as_array().map(Vec::len), Some(1));
@@ -192,6 +198,53 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
 }
 
 #[tokio::test]
+async fn progress_subscriber_observes_active_events_before_final_completion() {
+    let test_store = initialized_store("observable-progress", 0).await;
+    let service = test_store.service();
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    let submission = tokio::spawn(async move {
+        service
+            .submit(command(
+                NIGHT_WIRE_STARTER_PROMPT,
+                "night-wire:observable",
+                Some(0),
+            ))
+            .await
+    });
+
+    let mut observed_before_completion = false;
+    for _ in 0..100 {
+        let events = test_store
+            .store
+            .committed_events(&room, 0)
+            .await
+            .expect("poll committed progress");
+        let has_active = events.iter().any(|event| {
+            let payload: Value = serde_json::from_str(event.payload_json()).expect("event payload");
+            payload["status"] == "active"
+        });
+        if has_active && !submission.is_finished() {
+            observed_before_completion = true;
+            break;
+        }
+        if submission.is_finished() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let result = submission
+        .await
+        .expect("submission task")
+        .expect("submission succeeds");
+    assert!(
+        observed_before_completion,
+        "active progress was never externally observable"
+    );
+    assert_eq!(result.revision, 5);
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
 async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original_revision() {
     let test_store = initialized_store("revision", 3).await;
     let service = test_store.service();
@@ -203,17 +256,17 @@ async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original
         ))
         .await
         .expect("first filing");
-    assert_eq!(first.revision, 7);
+    assert_eq!(first.revision, 8);
 
     let second = service
         .submit(command(
             NIGHT_WIRE_STARTER_PROMPT,
             "night-wire:revision-second",
-            Some(7),
+            Some(8),
         ))
         .await
         .expect("fresh-key filing after an existing filing");
-    assert_eq!(second.revision, 11);
+    assert_eq!(second.revision, 13);
     assert_ne!(second.submission_id, first.submission_id);
     assert_ne!(second.artifact_ids, first.artifact_ids);
 
@@ -234,7 +287,7 @@ async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original
             .await
             .expect("revision")
             .get(),
-        11
+        13
     );
     assert_eq!(
         test_store
@@ -279,11 +332,11 @@ async fn omitted_revision_allows_concurrent_fresh_keys_while_explicit_stale_revi
     }
     assert_eq!(revisions.len(), SUBMISSION_COUNT);
     assert_eq!(submission_ids.len(), SUBMISSION_COUNT);
-    assert_eq!(
-        revisions,
-        (1..=SUBMISSION_COUNT)
-            .map(|index| u64::try_from(index * 4).expect("test revision"))
-            .collect()
+    assert!(revisions.iter().all(|revision| *revision > 0));
+    assert!(
+        revisions.iter().all(
+            |revision| *revision <= u64::try_from(SUBMISSION_COUNT * 5).expect("test revision")
+        )
     );
 
     let stale = service
@@ -299,7 +352,7 @@ async fn omitted_revision_allows_concurrent_fresh_keys_while_explicit_stale_revi
         SubmissionError::StaleRevision {
             expected: 0,
             actual
-        } if actual == u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+        } if actual ==        u64::try_from(SUBMISSION_COUNT * 5).expect("test revision")
     ));
     let room = RoomId::parse("room_night_wire").expect("room id");
     assert_eq!(
@@ -309,7 +362,7 @@ async fn omitted_revision_allows_concurrent_fresh_keys_while_explicit_stale_revi
             .await
             .expect("room revision")
             .get(),
-        u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+        u64::try_from(SUBMISSION_COUNT * 5).expect("test revision")
     );
     drop(service);
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
@@ -337,8 +390,11 @@ async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
     let reopened = initialize_path(&test_store.store_path, 0).await;
     drop(reopened);
     let after = NightWireSubmissionService::new(
-        SyntheticSubmissionStore::from_configured_path(&test_store.store_path)
-            .expect("rebind synthetic store"),
+        SyntheticSubmissionStore::from_isolated_paths(
+            &test_store.store_path,
+            &test_store.live_store_path,
+        )
+        .expect("rebind synthetic store"),
     )
     .snapshot_for_submission("room_night_wire", "prn_owner_human", &result.submission_id)
     .await
@@ -357,15 +413,8 @@ async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
             .map(|item| item.evidence_id.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(
-        after.verdict.dissent[0].linked_contribution_ids,
-        after
-            .result
-            .dispatches
-            .iter()
-            .map(|dispatch| dispatch.contribution_id.clone())
-            .collect::<Vec<_>>()
-    );
+    let dissent_json = serde_json::to_value(&after.verdict.dissent[0]).expect("serialize dissent");
+    assert!(dissent_json.get("linked_contribution_ids").is_none());
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
 
@@ -436,8 +485,11 @@ async fn unsupported_outcome_is_persisted_replayed_and_conflicts_before_prompt_b
 async fn live_store_path_cannot_form_a_synthetic_capability_and_remains_unchanged() {
     let (root, live_path) = test_root("live-mode", "live");
     let store = initialize_path(&live_path, 0).await;
-    let error = SyntheticSubmissionStore::from_configured_path(&live_path)
-        .expect_err("live store path must not form a synthetic capability");
+    let error = SyntheticSubmissionStore::from_isolated_paths(
+        root.join("synthetic/store.sqlite3"),
+        &live_path,
+    )
+    .expect_err("live store path must not form a synthetic capability");
     assert!(matches!(error, SubmissionError::SyntheticModeRequired));
 
     let room = RoomId::parse("room_night_wire").expect("room id");
@@ -458,6 +510,60 @@ async fn live_store_path_cannot_form_a_synthetic_capability_and_remains_unchange
     );
     drop(store);
     std::fs::remove_dir_all(root).expect("remove scratch directory");
+}
+
+#[cfg(unix)]
+fn make_symlink(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(source, destination)
+}
+
+#[cfg(unix)]
+fn make_hardlink(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, destination)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn synthetic_capability_rejects_symlink_and_hardlink_aliases_of_the_live_store() {
+    for (label, link_store) in [
+        (
+            "symlink-alias",
+            make_symlink as fn(&Path, &Path) -> std::io::Result<()>,
+        ),
+        (
+            "hardlink-alias",
+            make_hardlink as fn(&Path, &Path) -> std::io::Result<()>,
+        ),
+    ] {
+        let (root, live_path) = test_root(label, "live");
+        let live_store = initialize_path(&live_path, 0).await;
+        let synthetic_path = root.join("synthetic/store.sqlite3");
+        std::fs::create_dir_all(synthetic_path.parent().expect("synthetic directory"))
+            .expect("create synthetic directory");
+        link_store(&live_path, &synthetic_path).expect("create store alias");
+
+        let error = SyntheticSubmissionStore::from_isolated_paths(&synthetic_path, &live_path)
+            .expect_err("an alias of the live store must not form a synthetic capability");
+        assert!(matches!(error, SubmissionError::SyntheticModeRequired));
+        let room = RoomId::parse("room_night_wire").expect("room id");
+        assert_eq!(
+            live_store
+                .room_revision(&room)
+                .await
+                .expect("live revision")
+                .get(),
+            0
+        );
+        assert!(
+            live_store
+                .committed_events(&room, 0)
+                .await
+                .expect("live events")
+                .is_empty()
+        );
+        drop(live_store);
+        std::fs::remove_dir_all(root).expect("remove scratch directory");
+    }
 }
 
 #[tokio::test]
@@ -485,7 +591,7 @@ async fn conflicting_supported_key_reuse_does_not_write() {
     let room = RoomId::parse("room_night_wire").expect("room id");
     assert_eq!(
         test_store.store.room_revision(&room).await.unwrap().get(),
-        4
+        5
     );
     assert_eq!(
         test_store

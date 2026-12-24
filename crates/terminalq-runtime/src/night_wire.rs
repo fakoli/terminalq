@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,7 +88,6 @@ pub struct DurableDissentItem {
     pub label: String,
     pub position: String,
     pub rationale: String,
-    pub linked_contribution_ids: Vec<String>,
     pub evidence_ids: Vec<String>,
 }
 
@@ -121,6 +121,63 @@ pub struct VerdictArtifact {
     pub confidence_label: String,
     pub dissent: Vec<DurableDissentItem>,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomDescriptor {
+    pub room_id: String,
+    pub title: String,
+    pub profile: String,
+    pub owner_principal_id: String,
+    pub revision: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotWatermark {
+    pub event_seq: i64,
+    pub captured_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCounts {
+    pub participants: usize,
+    pub human_participants: usize,
+    pub bot_participants: usize,
+    pub contributions: usize,
+    pub messages: usize,
+    pub dispatches: usize,
+    pub syntheses: usize,
+    pub evidence_items: usize,
+    pub dissent_items: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SnapshotArtifact {
+    Briefing(BriefingArtifact),
+    Verdict(VerdictArtifact),
+}
+
+/// Contract-shaped authoritative room snapshot exposed by roomSnapshotGet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomSnapshot {
+    pub room: RoomDescriptor,
+    pub mode: String,
+    pub synthetic: bool,
+    pub revision: u64,
+    pub watermark: SnapshotWatermark,
+    pub participants: Vec<Value>,
+    pub contributions: Vec<Value>,
+    pub artifacts: Vec<SnapshotArtifact>,
+    pub evidence: Vec<EvidenceArtifact>,
+    pub counts: SnapshotCounts,
+    pub filing: FilingProgress,
+    pub generated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

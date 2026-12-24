@@ -239,6 +239,21 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
     Ok(created)
 }
 
+/// Provisions the deterministic synthetic store after [`prepare`] establishes
+/// safe mode roots. Live mode is never initialized implicitly.
+pub async fn provision_selected_store(config: &AppConfig) -> io::Result<()> {
+    if config.mode != Mode::Synthetic {
+        return Ok(());
+    }
+    let store = config.store_path();
+    reject_unsafe_file(&store)?;
+    terminalq_store::provision::provision_night_wire_store(&store)
+        .await
+        .map_err(|error| io::Error::other(format!("cannot provision synthetic store: {error}")))?;
+    reject_unsafe_file(&store)?;
+    tighten_file_permissions(&store)
+}
+
 /// Prepares isolated synthetic and live directories and default configuration.
 ///
 /// Repeating setup never overwrites configuration or application data.

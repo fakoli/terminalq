@@ -168,6 +168,10 @@ impl NewEvent {
         })
     }
 
+    pub fn payload_json(&self) -> &str {
+        &self.payload_json
+    }
+
     fn validate_binding(
         &self,
         resource_id: &ResourceId,
@@ -370,7 +374,11 @@ pub struct UpdateResourceMutation {
     pub actor_principal_id: PrincipalId,
     pub room_id: RoomId,
     pub resource_id: ResourceId,
-    pub expected_room_revision: Revision,
+    /// Optional compare-and-swap guard against the current room revision.
+    pub expected_room_revision: Option<Revision>,
+    /// Optional JSON pointer whose integer value is replaced, inside the
+    /// serialized transaction, with the final revision of the whole batch.
+    pub final_room_revision_json_pointer: Option<String>,
     pub state_json: String,
     pub occurred_at: String,
     pub events: Vec<NewEvent>,
@@ -466,6 +474,43 @@ impl RoomResourceState {
 
     pub const fn revision(&self) -> Revision {
         self.revision
+    }
+}
+
+/// Authoritative room metadata read after an authorization check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomMetadata {
+    room_id: RoomId,
+    title: String,
+    owner_principal_id: PrincipalId,
+    created_at: String,
+    revision: Revision,
+    last_event_sequence: i64,
+}
+
+impl AuthorizedRoomMetadata {
+    pub fn room_id(&self) -> &RoomId {
+        &self.room_id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn owner_principal_id(&self) -> &PrincipalId {
+        &self.owner_principal_id
+    }
+
+    pub fn created_at(&self) -> &str {
+        &self.created_at
+    }
+
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    pub const fn last_event_sequence(&self) -> i64 {
+        self.last_event_sequence
     }
 }
 
@@ -672,6 +717,39 @@ impl AtomicMutationStore {
         finish_transaction(transaction, result).await
     }
 
+    /// Finalizes a staged resource by updating it and creating all linked
+    /// resources in one writer transaction. If every linked create already has
+    /// a matching idempotency receipt, the committed finalization is replayed
+    /// without applying the update again.
+    pub async fn finalize_staged_resource_atomically(
+        &self,
+        update: UpdateResourceMutation,
+        creates: Vec<CreateResourceMutation>,
+    ) -> Result<Revision, MutationError> {
+        if creates.is_empty() {
+            return Err(MutationError::InvalidMutation(
+                "staged finalization create batch must not be empty",
+            ));
+        }
+        validate_update(&update)?;
+        for create in &creates {
+            validate_create(create)?;
+            if create.room_id != update.room_id
+                || create.actor_principal_id != update.actor_principal_id
+                || create.occurred_at != update.occurred_at
+            {
+                return Err(MutationError::InvalidMutation(
+                    "staged finalization must share one room, actor, and capture timestamp",
+                ));
+            }
+        }
+        validate_atomic_create_batch(&creates)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result =
+            finalize_staged_resource_in_transaction(&mut transaction, update, &creates).await;
+        finish_transaction(transaction, result).await
+    }
+
     pub async fn update_resource(
         &self,
         mutation: UpdateResourceMutation,
@@ -716,6 +794,42 @@ impl AtomicMutationStore {
                 .fetch_optional(&mut *connection)
                 .await?;
         revision.map_or(Ok(Revision::zero()), persisted_revision)
+    }
+
+    /// Reads authoritative room metadata after checking room visibility.
+    pub async fn authorized_room_metadata(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<AuthorizedRoomMetadata, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let (title, owner, created_at, revision, last_event_sequence): (
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT rooms.title, rooms.owner_principal_id, rooms.created_at, \
+                    room_mutation_heads.revision, room_mutation_heads.last_event_sequence \
+             FROM rooms \
+             LEFT JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id \
+             WHERE rooms.id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+        Ok(AuthorizedRoomMetadata {
+            room_id: room_id.clone(),
+            title,
+            owner_principal_id: PrincipalId::parse(owner)
+                .map_err(|_| MutationError::CorruptData("invalid room owner principal id"))?,
+            created_at,
+            revision: revision.map_or(Ok(Revision::zero()), persisted_revision)?,
+            last_event_sequence: last_event_sequence.unwrap_or(0),
+        })
     }
 
     /// Reads every persisted resource in an authorized room in stable id order.
@@ -832,6 +946,7 @@ fn validate_update(mutation: &UpdateResourceMutation) -> Result<(), MutationErro
         &mutation.occurred_at,
         &mutation.events,
     )?;
+    validate_update_final_room_revision_binding(mutation)?;
     validate_event_bindings(&mutation.events, &mutation.resource_id, None)
 }
 
@@ -864,6 +979,61 @@ fn validate_mutation_body(
             "durable mutation must emit at least one event",
         ));
     }
+    Ok(())
+}
+
+fn validate_update_final_room_revision_binding(
+    mutation: &UpdateResourceMutation,
+) -> Result<(), MutationError> {
+    let Some(pointer) = mutation.final_room_revision_json_pointer.as_deref() else {
+        return Ok(());
+    };
+    validate_revision_pointer(&mutation.state_json, pointer)
+}
+
+fn validate_revision_pointer(state_json: &str, pointer: &str) -> Result<(), MutationError> {
+    if !pointer.starts_with('/') {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must be absolute",
+        ));
+    }
+    let state: Value = serde_json::from_str(state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    if state.pointer(pointer).and_then(Value::as_u64).is_none() {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ));
+    }
+    Ok(())
+}
+
+fn materialize_update_final_room_revision(
+    mutation: &mut UpdateResourceMutation,
+    revision: Revision,
+) -> Result<(), MutationError> {
+    let Some(pointer) = mutation.final_room_revision_json_pointer.take() else {
+        return Ok(());
+    };
+    materialize_revision_pointer(&mut mutation.state_json, &pointer, revision)
+}
+
+fn materialize_revision_pointer(
+    state_json: &mut String,
+    pointer: &str,
+    revision: Revision,
+) -> Result<(), MutationError> {
+    let mut state: Value = serde_json::from_str(state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    let target = state
+        .pointer_mut(pointer)
+        .ok_or(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ))?;
+    *target = Value::from(revision.get());
+    *state_json = serde_json::to_string(&state)
+        .map_err(|_| MutationError::CorruptData("cannot serialize bound resource state"))?;
     Ok(())
 }
 
@@ -1275,6 +1445,60 @@ async fn create_resource_in_transaction(
     })
 }
 
+async fn finalize_staged_resource_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    mut update: UpdateResourceMutation,
+    creates: &[CreateResourceMutation],
+) -> Result<Revision, MutationError> {
+    let connection = &mut **transaction;
+    ensure_room_exists(connection, &update.room_id).await?;
+    authorize_actor(connection, &update.room_id, &update.actor_principal_id).await?;
+
+    let mut replayed = Vec::with_capacity(creates.len());
+    for create in creates {
+        let outcome = load_record(
+            connection,
+            &create.actor_principal_id,
+            &create.operation,
+            &create.idempotency_key,
+        )
+        .await?
+        .map(|stored| replayed_create_outcome(stored, create))
+        .transpose()?;
+        if let Some(outcome) = &outcome {
+            validate_create_outcome(outcome, create)?;
+        }
+        replayed.push(outcome);
+    }
+    let replay_count = replayed.iter().filter(|outcome| outcome.is_some()).count();
+    if replay_count == creates.len() {
+        return replayed
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|outcome| outcome.receipt().room_revision())
+            .max()
+            .ok_or(MutationError::CorruptData(
+                "staged finalization replay has no receipt",
+            ));
+    }
+    if replay_count != 0 {
+        return Err(MutationError::CorruptData(
+            "staged finalization has a partially committed create batch",
+        ));
+    }
+
+    let (current_revision, _) = load_or_create_room_head(connection, &update.room_id).await?;
+    ensure_expected_revision(update.expected_room_revision, current_revision)?;
+    let final_revision = advance_revision(current_revision, creates.len() + 1)?;
+    materialize_update_final_room_revision(&mut update, final_revision)?;
+    update_resource_in_transaction(transaction, &update).await?;
+    for create in creates {
+        let outcome = create_resource_in_transaction(transaction, create).await?;
+        validate_create_outcome(&outcome, create)?;
+    }
+    Ok(final_revision)
+}
+
 async fn update_resource_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     mutation: &UpdateResourceMutation,
@@ -1324,8 +1548,15 @@ async fn update_resource_in_transaction(
     )?;
     let (room_revision, last_event_sequence) =
         load_or_create_room_head(connection, &mutation.room_id).await?;
-    ensure_expected_revision(Some(mutation.expected_room_revision), room_revision)?;
+    ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
+    let state_json = if mutation.final_room_revision_json_pointer.is_some() {
+        let mut materialized = mutation.clone();
+        materialize_update_final_room_revision(&mut materialized, next_room_revision)?;
+        materialized.state_json
+    } else {
+        mutation.state_json.clone()
+    };
 
     let updated = sqlx::query(
         "UPDATE resource_states \
@@ -1333,7 +1564,7 @@ async fn update_resource_in_transaction(
          WHERE resource_id = ? AND revision = ?",
     )
     .bind(next_entity_revision.as_i64())
-    .bind(&mutation.state_json)
+    .bind(&state_json)
     .bind(&mutation.occurred_at)
     .bind(mutation.resource_id.as_str())
     .bind(entity_revision.as_i64())

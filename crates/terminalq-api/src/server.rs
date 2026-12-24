@@ -88,11 +88,12 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
     let submission = match config.mode {
-        crate::config::Mode::Synthetic => {
-            SyntheticSubmissionStore::from_configured_path(config.store_path())
-                .ok()
-                .map(NightWireSubmissionService::new)
-        }
+        crate::config::Mode::Synthetic => SyntheticSubmissionStore::from_isolated_paths(
+            config.store_path(),
+            config.live_root.join("store.sqlite3"),
+        )
+        .ok()
+        .map(NightWireSubmissionService::new),
         crate::config::Mode::Live => None,
     };
     router_with_components(config, live, auth, submission)

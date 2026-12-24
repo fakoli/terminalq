@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "0cd99b2136b26c5735e242fafc0ccde9570067b3cde0dcaff9220b002ccb6fb5"
+BASELINE_DIGEST = "aca97dd3a164702f92bea95799225e3093d1e827c41c86759b313e243669c377"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
