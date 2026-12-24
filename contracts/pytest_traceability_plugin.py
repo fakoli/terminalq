@@ -8,6 +8,7 @@ exact primary scenario and controlled rejection result supplied by the gate.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -25,14 +26,90 @@ _CONTROLLED_RESULTS_ENV = "TERMINALQ_PYTEST_CONTROLLED_RESULTS"
 _TARGETS_ENV = "TERMINALQ_PYTEST_TARGET_NODEIDS"
 
 
+class _TrackedValue:
+    """Proxy a field value and record behavioral checks, not mere reads."""
+
+    def __init__(self, owner: "_TrackedMapping", key: str, value: Any) -> None:
+        self._owner = owner
+        self._key = key
+        self._value = value
+
+    @staticmethod
+    def _unwrap(value: Any) -> Any:
+        return value._value if isinstance(value, _TrackedValue) else value
+
+    def _verify(self, other: Any | None = None) -> None:
+        if (
+            isinstance(other, _TrackedValue)
+            and other._owner is self._owner
+            and other._key == self._key
+        ):
+            return
+        frame = inspect.currentframe()
+        caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+        line = caller.f_lineno if caller is not None else -1
+        self._owner.verified.add(self._key)
+        self._owner.verification_lines.setdefault(self._key, set()).add(line)
+        if isinstance(other, _TrackedValue):
+            other._owner.verified.add(other._key)
+            other._owner.verification_lines.setdefault(other._key, set()).add(line)
+
+    def __bool__(self) -> bool:
+        self._verify()
+        return bool(self._value)
+
+    def __eq__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value == self._unwrap(other)
+
+    def __ne__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value != self._unwrap(other)
+
+    def __lt__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value < self._unwrap(other)
+
+    def __le__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value <= self._unwrap(other)
+
+    def __gt__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value > self._unwrap(other)
+
+    def __ge__(self, other: object) -> bool:
+        self._verify(other)
+        return self._value >= self._unwrap(other)
+
+    def __contains__(self, item: object) -> bool:
+        self._verify(item)
+        return self._unwrap(item) in self._value
+
+    def __getitem__(self, key: Any) -> "_TrackedValue":
+        return _TrackedValue(self._owner, self._key, self._value[key])
+
+    def __len__(self) -> int:
+        self._verify()
+        return len(self._value)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self._value)
+
+    def __repr__(self) -> str:
+        return repr(self._value)
+
+
 class _TrackedMapping(Mapping[str, Any]):
     def __init__(self, value: dict[str, Any]) -> None:
         self._value = value
         self.accessed: set[str] = set()
+        self.verified: set[str] = set()
+        self.verification_lines: dict[str, set[int]] = {}
 
-    def __getitem__(self, key: str) -> Any:
+    def __getitem__(self, key: str) -> _TrackedValue:
         self.accessed.add(key)
-        return self._value[key]
+        return _TrackedValue(self, key, self._value[key])
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._value)
@@ -164,9 +241,12 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Run only mapped nodes after normal discovery has honored collect-ignore rules."""
+    """Run only mapped nodes when the traceability gate supplies targets."""
+    raw_target_text = os.environ.get(_TARGETS_ENV)
+    if raw_target_text is None:
+        return
     try:
-        raw_targets = json.loads(os.environ.get(_TARGETS_ENV, "[]"))
+        raw_targets = json.loads(raw_target_text)
     except ValueError:
         items.clear()
         return
@@ -215,6 +295,10 @@ def traceability_scenario(request: pytest.FixtureRequest) -> Iterator[_TrackedMa
     request.config._terminalq_scenario_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
         "reference": reference,
         "consumed_fields": sorted(tracked.accessed),
+        "verified_fields": sorted(tracked.verified),
+        "verified_lines": {
+            key: sorted(lines) for key, lines in tracked.verification_lines.items()
+        },
     }
 
 
@@ -236,6 +320,10 @@ def traceability_rejection(request: pytest.FixtureRequest) -> Iterator[_TrackedM
     request.config._terminalq_controlled_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
         "reference": reference,
         "consumed_fields": sorted(tracked.accessed),
+        "verified_fields": sorted(tracked.verified),
+        "verified_lines": {
+            key: sorted(lines) for key, lines in tracked.verification_lines.items()
+        },
     }
 
 
