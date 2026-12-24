@@ -64,7 +64,6 @@ mod tests {
         let mut declared = Vec::new();
         let mut section = String::new();
         let mut in_dependencies_table = false;
-        let mut table_dependency: Option<String> = None;
 
         for raw_line in manifest.lines() {
             let line = strip_comment(raw_line).trim();
@@ -79,21 +78,24 @@ mod tests {
                     || section.ends_with(".dependencies")
                     || section.ends_with(".dev-dependencies")
                     || section.ends_with(".build-dependencies");
-                table_dependency = None;
-                // `[dependencies.axum]` style dependency table.
+                let mut table_dependency: Option<String> = None;
                 for prefix in [
                     "dependencies.",
                     "dev-dependencies.",
                     "build-dependencies.",
                 ] {
-                    for marker in [format!("{prefix}"), format!(".{prefix}")] {
-                        if let Some(name) = section.strip_prefix(&marker) {
-                            table_dependency = Some(name.trim().to_string());
-                        }
+                    if let Some(name) = section.strip_prefix(prefix) {
+                        table_dependency = Some(name.trim().to_string());
+                        break;
+                    }
+                    let nested = format!(".{prefix}");
+                    if let Some(name) = section.strip_prefix(&nested) {
+                        table_dependency = Some(name.trim().to_string());
+                        break;
                     }
                 }
-                if let Some(name) = table_dependency.clone() {
-                    declared.push(name);
+                if let Some(name) = &table_dependency {
+                    declared.push(name.clone());
                 }
                 continue;
             }
