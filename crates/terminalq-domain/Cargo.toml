@@ -5,8 +5,3 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 description = "TerminalQ domain model: identity, ownership, rooms, authorization and ids, independent of HTTP, browser rendering and bot harnesses."
-
-[dependencies]
-chrono = { workspace = true }
-serde = { workspace = true }
-thiserror = { workspace = true }

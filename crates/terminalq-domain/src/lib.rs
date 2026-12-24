@@ -16,12 +16,14 @@ pub const CRATE_NAME: &str = "terminalq-domain";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     const DOMAIN_MANIFEST: &str = include_str!("../Cargo.toml");
     const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
     /// Dependencies that would couple the domain crate to HTTP, browser
-    /// rendering or a bot harness. The domain crate must not declare any.
+    /// rendering or a bot harness. The domain crate must not declare any,
+    /// directly, under any dependency table, or through a package alias.
     const FORBIDDEN_DEPENDENCIES: &[&str] = &[
         "axum",
         "hyper",
@@ -46,6 +48,94 @@ mod tests {
         "sqlite",
     ];
 
+    fn forbidden_match(name: &str) -> bool {
+        let lowered = name.trim().trim_matches('"').to_ascii_lowercase();
+        FORBIDDEN_DEPENDENCIES.iter().any(|forbidden| {
+            lowered == *forbidden || lowered.starts_with(&format!("{forbidden}-"))
+        })
+    }
+
+    /// Extract every declared dependency name from a Cargo manifest, covering
+    /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+    /// target-specific `[...dependencies]` tables, `[dependencies.<name>]`
+    /// tables, dotted keys (`axum.workspace = true`) and `package = "<name>"`
+    /// aliases.
+    fn declared_dependencies(manifest: &str) -> Vec<String> {
+        let mut declared = Vec::new();
+        let mut section = String::new();
+        let mut in_dependencies_table = false;
+        let mut table_dependency: Option<String> = None;
+
+        for raw_line in manifest.lines() {
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                section = header.trim().to_string();
+                in_dependencies_table = section == "dependencies"
+                    || section == "dev-dependencies"
+                    || section == "build-dependencies"
+                    || section.ends_with(".dependencies")
+                    || section.ends_with(".dev-dependencies")
+                    || section.ends_with(".build-dependencies");
+                table_dependency = None;
+                // `[dependencies.axum]` style dependency table.
+                for prefix in [
+                    "dependencies.",
+                    "dev-dependencies.",
+                    "build-dependencies.",
+                ] {
+                    for marker in [format!("{prefix}"), format!(".{prefix}")] {
+                        if let Some(name) = section.strip_prefix(&marker) {
+                            table_dependency = Some(name.trim().to_string());
+                        }
+                    }
+                }
+                if let Some(name) = table_dependency.clone() {
+                    declared.push(name);
+                }
+                continue;
+            }
+            if !in_dependencies_table {
+                continue;
+            }
+            // Dependency assignment line.
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                let key = lhs.trim().trim_matches('"').to_string();
+                let name = key.split('.').next().unwrap_or("").trim().to_string();
+                if !name.is_empty() {
+                    declared.push(name);
+                }
+                // Inline tables may alias the real package: `x = { package = "axum" }`.
+                if let Some(alias) = extract_package_alias(rhs) {
+                    declared.push(alias);
+                }
+            }
+        }
+        declared
+    }
+
+    fn strip_comment(line: &str) -> &str {
+        // Manifests here use simple `#` comments without embedded `#` in strings.
+        match line.find('#') {
+            Some(index) => &line[..index],
+            None => line,
+        }
+    }
+
+    fn extract_package_alias(value: &str) -> Option<String> {
+        let trimmed = value.trim();
+        let without_braces = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+        for entry in without_braces.split(',') {
+            let (key, val) = entry.split_once('=')?;
+            if key.trim() == "package" {
+                return Some(val.trim().trim_matches('"').to_string());
+            }
+        }
+        None
+    }
+
     #[test]
     fn workspace_discovers_domain_crate_through_glob() {
         assert!(
@@ -63,32 +153,48 @@ mod tests {
 
     #[test]
     fn domain_crate_has_no_http_browser_or_harness_dependency() {
-        let dependency_section = DOMAIN_MANIFEST
-            .split("[dependencies]")
-            .nth(1)
-            .unwrap_or_else(|| panic!("domain manifest must declare a [dependencies] section"));
-        for line in dependency_section.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed.starts_with('[') {
-                break;
-            }
-            let name = trimmed
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .to_ascii_lowercase();
-            assert!(!name.is_empty(), "malformed dependency line: {trimmed}");
-            for forbidden in FORBIDDEN_DEPENDENCIES {
-                assert!(
-                    name != *forbidden && !name.starts_with(&format!("{forbidden}-")),
-                    "domain crate must not depend on {forbidden} (found {name})"
-                );
-            }
+        let declared: BTreeSet<String> = declared_dependencies(DOMAIN_MANIFEST)
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        for name in &declared {
+            assert!(
+                !forbidden_match(name),
+                "domain crate must not depend on {name} (HTTP, browser rendering or bot harness)"
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_scanner_detects_bypass_attempts() {
+        let synthetic_manifest = r#"
+[package]
+name = "x"
+
+[dependencies]
+safe = "1"
+
+[dev-dependencies]
+hyper = "1"
+
+[build-dependencies]
+aliased = { package = "axum", version = "0.8" }
+
+[target.'cfg(unix)'.dependencies]
+tokio.workspace = true
+
+[dependencies.reqwest]
+features = []
+"#;
+        let declared: BTreeSet<String> = declared_dependencies(synthetic_manifest)
+            .into_iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        for forbidden in ["hyper", "axum", "tokio", "reqwest"] {
+            assert!(
+                declared.contains(forbidden),
+                "scanner must detect {forbidden} regardless of dependency table or alias"
+            );
         }
     }
 
