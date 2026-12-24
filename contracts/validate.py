@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "dcad7f9c32fa691b93bdb8c377e038e5a6a29d881a4d443f2abd5a3ec78dae48"
+BASELINE_DIGEST = "e925ec272af4284fd178f7a99423f62146e353b23e24df4c7ba6b5cede8a0779"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -175,19 +175,6 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "Unavailable": (503, "UnavailableProblem"),
 }
 PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap"}
-FORBIDDEN_CREDENTIAL_PROPERTIES = {
-    "access_token",
-    "refresh_token",
-    "bearer_token",
-    "bearer",
-    "token",
-    "session_cookie",
-    "cookie_value",
-    "password",
-    "credential",
-    "credentials",
-    "secret",
-}
 FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "accesstoken",
     "refreshtoken",
@@ -342,15 +329,46 @@ _UniqueKeySafeLoader.add_constructor(
 )
 
 
-COMPOSITION_SCHEMA_KEYS = {"allOf", "oneOf", "anyOf", "if", "then", "else", "not"}
-
-
 def _cookie_path_is_exact(description: str, major: str) -> bool:
     expected = f"Path=/api/v{major}"
     if not re.search(re.escape(expected) + r"(?=[\s,;.)]|$)", description):
         return False
     all_paths = set(re.findall(r"Path=/api/v[0-9]+(?=[/\s,;.)]|$)", description))
     return all_paths == {expected}
+
+
+def _cookie_description_is_safe(description: str, major: str) -> bool:
+    lowered = description.lower()
+    forbidden_phrases = (
+        "not httponly",
+        "not samesite",
+        "without httponly",
+        "without samesite",
+        "no httponly",
+        "no samesite",
+        "optional",
+        "may be omitted",
+        "not required",
+        "permitted",
+        "cross-site",
+        "same-site=lax",
+        "same-site=none",
+        "samesite=lax",
+        "samesite=none",
+        "javascript",
+        "may instead use",
+        "may expose",
+        "path=/api/v1/session",
+        "path=/api/v1/rooms",
+        "path=/api/v1/preferences",
+        "path=/api/v1/events",
+        "path=/;",
+    )
+    return (
+        "HttpOnly, SameSite=Strict" in description
+        and _cookie_path_is_exact(description, major)
+        and not any(phrase in lowered for phrase in forbidden_phrases)
+    )
 
 
 def strict_json_loads(text: str) -> Any:
@@ -1016,48 +1034,36 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         if cookie.get("name") != "tq_session":
             _error(errors, "openapi.yaml: cookieAuth cookie name must be tq_session")
         description = str(cookie.get("description", ""))
-        lowered = description.lower()
-        forbidden_cookie_phrases = (
-            "not httponly",
-            "not samesite",
-            "without httponly",
-            "without samesite",
-            "no httponly",
-            "no samesite",
-            "optional",
-            "may be omitted",
-            "not required",
-            "permitted",
-            "cross-site",
-            "same-site=lax",
-            "same-site=none",
-            "samesite=lax",
-            "samesite=none",
-            "javascript",
-            "may instead use",
-            "may expose",
-            "path=/api/v1/session",
-            "path=/api/v1/rooms",
-            "path=/api/v1/preferences",
-            "path=/api/v1/events",
-            "path=/;",
-        )
-        if (
-            "HttpOnly, SameSite=Strict" not in description
-            or not _cookie_path_is_exact(description, major)
-            or any(phrase in lowered for phrase in forbidden_cookie_phrases)
-        ):
+        if not _cookie_description_is_safe(description, major):
             _error(
                 errors,
                 "openapi.yaml: cookieAuth description must state HttpOnly, SameSite=Strict "
-                "without negation",
+                "with exact Path=/api/v{major} scope and no contradiction",
             )
 
     # Output schemas must not carry credential-like fields anywhere in their
     # reachable graph; request schemas may accept an input secret only in
     # BootstrapRequest.
     for schema_name, schema in schemas.items():
-        if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS or not isinstance(schema, dict):
+        if not isinstance(schema, dict):
+            continue
+        if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS:
+            _require_closed_objects(schema, f"openapi.yaml: schema {schema_name}", errors)
+            bootstrap_props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            if set(bootstrap_props) != {"secret"}:
+                _error(
+                    errors,
+                    "openapi.yaml: BootstrapRequest may declare only its one-time secret input field",
+                )
+            if set(_required_fields(schema, f"openapi.yaml: schema {schema_name}", errors)) != {"secret"}:
+                _error(errors, "openapi.yaml: BootstrapRequest must require only secret")
+            secret_prop = bootstrap_props.get("secret")
+            if (
+                not isinstance(secret_prop, dict)
+                or secret_prop.get("type") != "string"
+                or not is_integer(secret_prop.get("maxLength"))
+            ):
+                _error(errors, "openapi.yaml: BootstrapRequest.secret must be a bounded string")
             continue
         _scan_credential_fields(
             schema, f"openapi.yaml: schema {schema_name}", errors, schemas
@@ -1299,41 +1305,11 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         headers = success.get("headers") if isinstance(success, dict) else None
         cookie_header = headers.get("Set-Cookie") if isinstance(headers, dict) else None
         description = str(cookie_header.get("description", "")) if isinstance(cookie_header, dict) else ""
-        lowered_cookie = description.lower()
-        forbidden_cookie_phrases = (
-            "not httponly",
-            "not samesite",
-            "without httponly",
-            "without samesite",
-            "no httponly",
-            "no samesite",
-            "optional",
-            "may be omitted",
-            "not required",
-            "permitted",
-            "cross-site",
-            "same-site=lax",
-            "same-site=none",
-            "samesite=lax",
-            "samesite=none",
-            "javascript",
-            "may instead use",
-            "may expose",
-            "path=/api/v1/session",
-            "path=/api/v1/rooms",
-            "path=/api/v1/preferences",
-            "path=/api/v1/events",
-            "path=/;",
-        )
-        if (
-            "HttpOnly, SameSite=Strict" not in description
-            or not _cookie_path_is_exact(description, major)
-            or any(phrase in lowered_cookie for phrase in forbidden_cookie_phrases)
-        ):
+        if not _cookie_description_is_safe(description, major):
             _error(
                 errors,
                 "openapi.yaml: sessionBootstrap 200 Set-Cookie header must describe "
-                "HttpOnly, SameSite=Strict without negation",
+                "HttpOnly, SameSite=Strict with exact Path=/api/v{major} scope and no contradiction",
             )
 
     sse_operation = operations.get("roomEventsStream")
@@ -1596,7 +1572,6 @@ def validate_events_structure(
         _error(errors, "events.yaml: reset.id_field must be absent")
     if reset.get("requires_snapshot_before_resume") is not True:
         _error(errors, "events.yaml: reset must require a fresh snapshot before resuming")
-    authorization_rule = str(reset.get("authorization_change_rule", ""))
     authorization_lower = " ".join(str(reset.get("authorization_change_rule", "")).lower().split())
     if (
         "authorization_changed" not in authorization_lower
@@ -1652,16 +1627,18 @@ def validate_events_structure(
         if not isinstance(reason_enum, list) or {str(r) for r in reason_enum} != SSE_RESET_REASONS:
             _error(errors, "events.yaml: reset.data_schema.reason enum must match reset reasons exactly")
         snapshot_prop = props.get("snapshot_url")
+        expected_snapshot_pattern = (
+            f"^/api/v{major}/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$"
+        )
         if (
             not isinstance(snapshot_prop, dict)
             or snapshot_prop.get("type") != "string"
-            or not isinstance(snapshot_prop.get("pattern"), str)
-            or "/snapshot$" not in snapshot_prop["pattern"]
-            or f"/api/v{major}/rooms/" not in snapshot_prop["pattern"]
+            or snapshot_prop.get("pattern") != expected_snapshot_pattern
         ):
             _error(
                 errors,
-                "events.yaml: reset.data_schema.snapshot_url must be a string bound to the active major room snapshot path",
+                "events.yaml: reset.data_schema.snapshot_url must use the exact anchored "
+                f"pattern {expected_snapshot_pattern}",
             )
 
     queues = optional_mapping(events_doc, "bounded_queues", "events.yaml", errors)
@@ -2024,24 +2001,35 @@ def _normalize_parameters(raw_parameters: Any) -> list[dict[str, Any]]:
     parameters: list[dict[str, Any]] = []
     if not isinstance(raw_parameters, list):
         return parameters
+    def parameter_wire_fields(parameter: dict[str, Any]) -> dict[str, Any]:
+        style = parameter.get(
+            "style", "simple" if parameter.get("in") in ("path", "header") else "form"
+        )
+        return {
+            "style": style,
+            "explode": bool(parameter.get("explode", style == "form")),
+            "allowReserved": bool(parameter.get("allowReserved", False)),
+            "allowEmptyValue": bool(parameter.get("allowEmptyValue", False)),
+            "deprecated": bool(parameter.get("deprecated", False)),
+        }
+
     for parameter in raw_parameters:
         if not isinstance(parameter, dict):
             continue
         if isinstance(parameter.get("$ref"), str):
             parameters.append({"ref": str(parameter["$ref"]).rsplit("/", 1)[-1]})
         else:
+            wire_fields = parameter_wire_fields(parameter)
             parameters.append(
                 {
                     "name": parameter.get("name"),
                     "in": parameter.get("in"),
                     "required": bool(parameter.get("required", False)),
-                    "style": parameter.get(
-                        "style", "simple" if parameter.get("in") == "path" else "form"
-                    ),
-                    "explode": bool(parameter.get("explode", False)),
-                    "allowReserved": bool(parameter.get("allowReserved", False)),
-                    "allowEmptyValue": bool(parameter.get("allowEmptyValue", False)),
-                    "deprecated": bool(parameter.get("deprecated", False)),
+                    "style": wire_fields["style"],
+                    "explode": wire_fields["explode"],
+                    "allowReserved": wire_fields["allowReserved"],
+                    "allowEmptyValue": wire_fields["allowEmptyValue"],
+                    "deprecated": wire_fields["deprecated"],
                     "schema": normalize_schema(parameter.get("schema")),
                 }
             )
@@ -2130,18 +2118,28 @@ def build_baseline_snapshot(
         if isinstance(header, dict)
     }
     raw_parameters = components.get("parameters") if isinstance(components.get("parameters"), dict) else {}
+    def component_parameter_wire_fields(parameter: dict[str, Any]) -> dict[str, Any]:
+        style = parameter.get(
+            "style", "simple" if parameter.get("in") in ("path", "header") else "form"
+        )
+        return {
+            "style": style,
+            "explode": bool(parameter.get("explode", style == "form")),
+            "allowReserved": bool(parameter.get("allowReserved", False)),
+            "allowEmptyValue": bool(parameter.get("allowEmptyValue", False)),
+            "deprecated": bool(parameter.get("deprecated", False)),
+        }
+
     parameter_components = {
         str(name): {
             "name": parameter.get("name"),
             "in": parameter.get("in"),
             "required": bool(parameter.get("required", False)),
-            "style": parameter.get(
-                "style", "simple" if parameter.get("in") == "path" else "form"
-            ),
-            "explode": bool(parameter.get("explode", False)),
-            "allowReserved": bool(parameter.get("allowReserved", False)),
-            "allowEmptyValue": bool(parameter.get("allowEmptyValue", False)),
-            "deprecated": bool(parameter.get("deprecated", False)),
+            "style": component_parameter_wire_fields(parameter)["style"],
+            "explode": component_parameter_wire_fields(parameter)["explode"],
+            "allowReserved": component_parameter_wire_fields(parameter)["allowReserved"],
+            "allowEmptyValue": component_parameter_wire_fields(parameter)["allowEmptyValue"],
+            "deprecated": component_parameter_wire_fields(parameter)["deprecated"],
             "schema": normalize_schema(parameter.get("schema")),
         }
         for name, parameter in raw_parameters.items()
@@ -2458,7 +2456,7 @@ def validate_baseline_compatibility(
             f"contracts/{BASELINE_FILE}: digest does not match baseline payload "
             "(baseline tampered or regenerated without updating the digest)",
         )
-    if BASELINE_DIGEST == "PENDING_BASELINE_DIGEST" or computed_digest != BASELINE_DIGEST:
+    if computed_digest != BASELINE_DIGEST:
         _error(
             errors,
             f"contracts/{BASELINE_FILE}: baseline digest {computed_digest} is not the reviewed "

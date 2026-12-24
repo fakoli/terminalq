@@ -536,7 +536,7 @@ components:
           type: string
           minLength: 1
           maxLength: 240
-          pattern: '^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]).*$'
+          pattern: '^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$'
           description: Safe explanation that never echoes submitted values, 
             credentials or sensitive input.
           example: prompt is required
@@ -561,7 +561,7 @@ components:
           minLength: 1
           maxLength: 120
           pattern: 
-            ^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]).*$
+            ^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$
         status:
           type: integer
           minimum: 400
@@ -576,7 +576,7 @@ components:
           minLength: 1
           maxLength: 240
           pattern: 
-            ^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]).*$
+            ^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$
         code:
           type: string
           pattern: '^[a-z][a-z0-9_.]*$'

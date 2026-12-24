@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "dcad7f9c32fa691b93bdb8c377e038e5a6a29d881a4d443f2abd5a3ec78dae48",
+  "digest": "e925ec272af4284fd178f7a99423f62146e353b23e24df4c7ba6b5cede8a0779",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -594,7 +594,7 @@
             "pattern": "^[0-9]+$",
             "type": "string"
           },
-          "style": "form"
+          "style": "simple"
         }
       ],
       "path": "/api/v1/rooms/{room_id}/events",
@@ -2369,7 +2369,7 @@
           "description": "Safe explanatory text with no sensitive input that never echoes submitted values or credentials.",
           "maxLength": 240,
           "minLength": 1,
-          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
           "type": "string"
         },
         "errors": {
@@ -2396,7 +2396,7 @@
           "description": "Short human-readable summary of the problem class.",
           "maxLength": 120,
           "minLength": 1,
-          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]).*$",
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
           "type": "string"
         },
         "type": {
@@ -2434,7 +2434,7 @@
           "description": "Safe explanation that never echoes submitted values, credentials or sensitive input.",
           "maxLength": 240,
           "minLength": 1,
-          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
           "type": "string"
         }
       },
