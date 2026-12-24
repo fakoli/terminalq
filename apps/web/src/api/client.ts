@@ -135,7 +135,7 @@ const ROOM_SUMMARY_KEYS = [
   "updated_at",
 ] as const;
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
-const UTC_TIMESTAMP_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -148,6 +148,35 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isUtcTimestamp(value: string): boolean {
+  const match = UTC_TIMESTAMP_PATTERN.exec(value);
+  if (!match) {
+    return false;
+  }
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return (
+    month >= 1 &&
+    month <= 12 &&
+    day >= 1 &&
+    day <= (daysInMonth[month - 1] ?? 0) &&
+    hour <= 23 &&
+    minute <= 59 &&
+    second <= 59
+  );
+}
+
+function isAbortError(error: unknown): boolean {
+  return isRecord(error) && error.name === "AbortError";
 }
 
 function isRoomSummary(value: unknown): value is RoomSummary {
@@ -165,7 +194,7 @@ function isRoomSummary(value: unknown): value is RoomSummary {
     isNonNegativeInteger(value.contribution_count) &&
     typeof value.last_selected === "boolean" &&
     typeof value.updated_at === "string" &&
-    UTC_TIMESTAMP_PATTERN.test(value.updated_at)
+    isUtcTimestamp(value.updated_at)
   );
 }
 
@@ -204,7 +233,10 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       let payload: unknown;
       try {
         payload = await response.json();
-      } catch {
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
         throw new ApiPayloadError();
       }
       return parseRoomList(payload);

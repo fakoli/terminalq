@@ -135,6 +135,33 @@ describe("typed component contracts", () => {
     await expect(result).rejects.not.toThrow("do-not-report");
   });
 
+  it("rejects calendar-invalid RFC3339-shaped timestamps", async () => {
+    server.use(
+      http.get("http://terminalq.test/api/v1/rooms", () =>
+        HttpResponse.json({ rooms: [{ ...roomFixture, updated_at: "2026-02-30T12:00:00Z" }] }),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
+  it("preserves AbortError cancellation while parsing a successful response", async () => {
+    const abortError = new DOMException("The operation was aborted", "AbortError");
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw abortError;
+          },
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms()).rejects.toBe(abortError);
+  });
+
   it("keeps subscription setup and cleanup inside the room hook", async () => {
     const close = vi.fn();
     const transport: RoomStreamTransport = {
