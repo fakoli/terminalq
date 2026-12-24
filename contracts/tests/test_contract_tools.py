@@ -27,6 +27,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import yaml
 
 CONTRACTS_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = CONTRACTS_DIR.parent
@@ -1102,6 +1103,50 @@ scope:
         self.assertEqual(1, result)
         self.assertIn("duplicate mapping key 'scenario_id'", stderr)
 
+    def test_runtime_loader_accepts_yaml_scenarios_with_id_or_name_identity(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        original_scenario = json.loads(
+            (self.root / "scenarios" / "health.json").read_text(encoding="utf-8")
+        )
+        original_test = (self.root / "tests" / "test_health.py").read_text(encoding="utf-8")
+        original_rejection = (self.root / "tests" / "test_rejection_evidence.py").read_text(
+            encoding="utf-8"
+        )
+        original_matrix = (self.root / "contracts" / "contract-matrix.md").read_text(
+            encoding="utf-8"
+        )
+
+        for identity_key in ("id", "name"):
+            with self.subTest(identity_key=identity_key):
+                scenario = dict(original_scenario)
+                scenario.pop("scenario_id")
+                scenario[identity_key] = "health-yaml"
+                (self.root / "scenarios" / "health.yaml").write_text(
+                    yaml.safe_dump({"scenarios": [scenario]}, sort_keys=False), encoding="utf-8"
+                )
+                yaml_reference = "scenarios/health.yaml#health-yaml"
+                (self.root / "contracts" / "contract-matrix.md").write_text(
+                    original_matrix.replace("scenarios/health.json#health-ok", yaml_reference),
+                    encoding="utf-8",
+                )
+                (self.root / "tests" / "test_health.py").write_text(
+                    original_test.replace("scenarios/health.json#health-ok", yaml_reference),
+                    encoding="utf-8",
+                )
+                (self.root / "tests" / "test_rejection_evidence.py").write_text(
+                    original_rejection.replace("scenarios/health.json#health-ok", yaml_reference),
+                    encoding="utf-8",
+                )
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(0, result, stderr)
+
     def test_rejects_nested_payload_id_as_scenario_identity(self) -> None:
         fixture = self.root / "scenarios" / "nested.json"
         fixture.write_text(
@@ -1493,6 +1538,48 @@ class TestHealth(unittest.IsolatedAsyncioTestCase):
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
                 "scenarios/health.json#health-ok | "
                 "tests/test_health.py::TestHealth::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_accepts_diamond_inherited_pytest_class(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """class SharedMixin:
+    pass
+
+class LeftMixin(SharedMixin):
+    pass
+
+class RightMixin(SharedMixin):
+    pass
+
+class TestHealth(LeftMixin, RightMixin):
+    def test_health_contract(self):
+        assert True
+""",
+            encoding="utf-8",
+        )
+        reference = "tests/test_health.py::TestHealth::test_health_contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_accepts_dot_prefixed_python_test_reference(self) -> None:
+        reference = "./tests/test_health.py::test_health_contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
             ]
         )
 
@@ -2065,6 +2152,69 @@ fn health_contract() {
         result, _, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
+
+    def test_accepts_typescript_without_deno_when_node_parser_is_available(self) -> None:
+        self.write_typescript_test_target()
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+
+        with mock.patch.object(
+            check_traceability.shutil,
+            "which",
+            side_effect=lambda executable: node if executable == "node" else None,
+        ):
+            result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_broken_deno_shim_does_not_crash_node_typescript_validation(self) -> None:
+        self.write_typescript_test_target()
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+        node = shutil.which("node")
+        self.assertIsNotNone(node)
+
+        with mock.patch.object(
+            check_traceability.shutil,
+            "which",
+            side_effect=(
+                lambda executable: node
+                if executable == "node"
+                else "/missing/broken-deno-shim"
+                if executable == "deno"
+                else None
+            ),
+        ):
+            result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_typescript_parser_unavailable_is_a_structured_discrepancy(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        with mock.patch.object(check_traceability.shutil, "which", return_value=None):
+            result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript parser unavailable", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
 
     def test_accepts_typescript_test_after_division_expression(self) -> None:
         self.write_typescript_test_target()

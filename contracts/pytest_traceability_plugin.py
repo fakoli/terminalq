@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
 _REPORT_ENV = "TERMINALQ_PYTEST_COLLECTION_REPORT"
@@ -109,14 +110,39 @@ def _scenario_from_reference(reference: str) -> dict[str, Any]:
         path.relative_to(root)
     except ValueError as exc:
         raise pytest.UsageError("traceability scenario escapes repository root") from exc
-    document = json.loads(path.read_text(encoding="utf-8"))
-    candidates = document if isinstance(document, list) else document.get("scenarios", [document])
+    try:
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".json":
+            document = json.loads(text)
+        elif path.suffix in {".yaml", ".yml"}:
+            document = yaml.safe_load(text)
+        else:
+            raise pytest.UsageError("traceability scenario must be JSON or YAML")
+    except pytest.UsageError:
+        raise
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
+        raise pytest.UsageError("traceability scenario cannot be loaded") from exc
+    if isinstance(document, list):
+        candidates = document
+    elif isinstance(document, dict):
+        listed = document.get("scenarios")
+        candidates = listed if isinstance(listed, list) else [document]
+    else:
+        candidates = []
     if not isinstance(candidates, list):
         raise pytest.UsageError("traceability scenario document has no scenarios")
+
+    def identity(value: dict[str, Any]) -> str | None:
+        for key in ("scenario_id", "id", "name"):
+            candidate = value.get(key)
+            if isinstance(candidate, str):
+                return candidate
+        return None
+
     matches = [
         value
         for value in candidates
-        if isinstance(value, dict) and value.get("scenario_id") == scenario_id
+        if isinstance(value, dict) and identity(value) == scenario_id
     ]
     if len(matches) != 1:
         raise pytest.UsageError(f"traceability scenario {reference!r} is not unique")

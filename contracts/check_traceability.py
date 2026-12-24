@@ -1192,16 +1192,16 @@ def _python_class_inherits(
     targets: set[str],
     seen: set[str] | None = None,
 ) -> bool:
-    visited = set() if seen is None else seen
-    if node.name in visited:
+    path = frozenset() if seen is None else frozenset(seen)
+    if node.name in path:
         return False
-    visited.add(node.name)
+    next_path = path | {node.name}
     base_names = _python_local_base_names(node)
     if base_names & targets:
         return True
     return any(
         base_name in classes
-        and _python_class_inherits(classes[base_name], classes, targets, visited)
+        and _python_class_inherits(classes[base_name], classes, targets, set(next_path))
         for base_name in base_names
     )
 
@@ -1213,14 +1213,16 @@ def _python_class_is_active(
     classes: dict[str, ast.ClassDef],
     seen: set[str] | None = None,
 ) -> bool:
-    visited = set() if seen is None else seen
-    if node.name in visited:
+    path = frozenset() if seen is None else frozenset(seen)
+    if node.name in path:
         return False
-    visited.add(node.name)
+    next_path = path | {node.name}
     if not _python_node_is_active(node, module, bindings):
         return False
     return all(
-        _python_class_is_active(classes[base_name], module, bindings, classes, visited)
+        _python_class_is_active(
+            classes[base_name], module, bindings, classes, set(next_path)
+        )
         for base_name in _python_local_base_names(node)
         if base_name in classes
     )
@@ -1231,17 +1233,17 @@ def _python_class_has_init(
     classes: dict[str, ast.ClassDef],
     seen: set[str] | None = None,
 ) -> bool:
-    visited = set() if seen is None else seen
-    if node.name in visited:
+    path = frozenset() if seen is None else frozenset(seen)
+    if node.name in path:
         return True
-    visited.add(node.name)
+    next_path = path | {node.name}
     if any(
         isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__"
         for child in node.body
     ):
         return True
     return any(
-        _python_class_has_init(classes[base_name], classes, visited)
+        _python_class_has_init(classes[base_name], classes, set(next_path))
         for base_name in _python_local_base_names(node)
         if base_name in classes
     )
@@ -1457,7 +1459,18 @@ def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -
     if active is None:
         active = _run_python_evidence(root, [reference])
     statuses = active.get("active") if isinstance(active, dict) else None
-    return bool(isinstance(statuses, dict) and statuses.get(reference))
+    if not isinstance(statuses, dict):
+        return False
+    if statuses.get(reference):
+        return True
+    nodeids = active.get("nodeids") if isinstance(active, dict) else None
+    return bool(
+        isinstance(nodeids, dict)
+        and any(
+            nodeid == reference and statuses.get(source_reference)
+            for source_reference, nodeid in nodeids.items()
+        )
+    )
 
 
 def _python_evidence_for_reference(
@@ -1697,43 +1710,58 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
 
 TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
 
+_TYPESCRIPT_NODE_PARSER = """import { stripTypeScriptTypes } from "node:module";
+let source = "";
+for await (const chunk of process.stdin) source += chunk;
+try {
+  process.stdout.write(stripTypeScriptTypes(source, { mode: "transform", sourceMap: false }));
+} catch (error) {
+  const message = error instanceof Error ? error.message : "TypeScript parse failure";
+  process.stderr.write(message + "\\n");
+  process.exitCode = 1;
+}
+"""
 
-def _typescript_parser_output(path: Path, text: str) -> str | None:
-    """Parse and normalize TypeScript with Deno, failing closed without a TS parser."""
+_SIMPLE_SELF_CLOSING_JSX = re.compile(
+    r"<[A-Za-z_$][\w$.-]*(?:\s+[A-Za-z_$][\w$.-]*"
+    r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|\{[^{}]*\}))?)*\s*/>"
+)
+
+
+def _typescript_parser_output(path: Path, text: str) -> tuple[str | None, str | None]:
+    """Validate and normalize JS/TS with Node's built-in TypeScript compiler parser."""
     extension = path.suffix.lstrip(".")
     if extension not in {"js", "jsx", "ts", "tsx"}:
-        return None
-    environment = os.environ.copy()
-    environment["DENO_NO_UPDATE_CHECK"] = "1"
-    deno = shutil.which("deno")
-    if deno is not None:
+        return None, f"unsupported TypeScript source extension .{extension}"
+    node = shutil.which("node")
+    if node is None:
+        return None, "TypeScript parser unavailable: node executable not found"
+
+    parser_input = text
+    if extension in {"jsx", "tsx"}:
+        # Node's TypeScript transform deliberately excludes JSX.  Replace the
+        # small, side-effect-free self-closing form this strict evidence
+        # subset supports, then let the compiler parser validate everything
+        # else. Unsupported JSX fails closed in the parser below.
+        parser_input = _SIMPLE_SELF_CLOSING_JSX.sub("undefined", parser_input)
+
+    with tempfile.TemporaryDirectory(prefix="terminalq-typescript-parser-") as directory:
+        helper = Path(directory) / "parse.mjs"
         try:
+            helper.write_text(_TYPESCRIPT_NODE_PARSER, encoding="utf-8")
             completed = subprocess.run(
-                [deno, "fmt", "-", "--ext", extension],
-                input=text,
+                [node, "--no-warnings", str(helper)],
+                input=parser_input,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=30,
                 check=False,
-                env=environment,
             )
-        except subprocess.SubprocessError:
-            return None
-        return completed.stdout if completed.returncode == 0 else None
-    if extension not in {"js"}:
-        return None
-    try:
-        completed = subprocess.run(
-            ["node", "--check", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            env=environment,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return text if completed.returncode == 0 else None
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return None, f"TypeScript parser failed to start for {path.name}"
+    if completed.returncode != 0:
+        return None, f"TypeScript parser rejected {path.name}"
+    return completed.stdout, None
 
 
 
@@ -2267,19 +2295,19 @@ def _typescript_dead_branch_ranges(
     return list(dict.fromkeys(ranges)), True
 
 
-def _typescript_test_names(path: Path) -> set[str]:
+def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]:
     if path.suffix not in TYPESCRIPT_SUFFIXES or re.search(r"\.(?:test|spec)\.[^.]+$", path.name) is None:
-        return set()
+        return set(), None
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        return set()
-    parsed_text = _typescript_parser_output(path, text)
+        return set(), f"cannot read TypeScript test source {path.name}"
+    parsed_text, parser_error = _typescript_parser_output(path, text)
     if parsed_text is None:
-        return set()
+        return set(), parser_error
     tokens = _typescript_tokens(parsed_text)
     if tokens is None:
-        return set()
+        return set(), f"TypeScript tokenization failed for {path.name}"
     test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
     shadowed_ranges = _typescript_shadowed_function_ranges(
         tokens, test_bindings | suite_bindings
@@ -2295,7 +2323,7 @@ def _typescript_test_names(path: Path) -> set[str]:
         tokens, runtime_callable_ranges
     )
     if not control_flow_resolved:
-        return set()
+        return set(), f"TypeScript registration control flow is unresolved for {path.name}"
     disabled_ranges.extend(dead_branch_ranges)
     registrations: list[tuple[str, bool]] = []
     index = 0
@@ -2338,15 +2366,27 @@ def _typescript_test_names(path: Path) -> set[str]:
                 registrations.append((name, focused_test or inside_focused_suite))
         index += 1
     focus_active = bool(focused_suite_ranges) or any(focused for _, focused in registrations)
-    return {
+    names = {
         name
         for name, focused in registrations
         if focused or not focus_active
     }
+    return names, None
+
+
+def _typescript_test_names(path: Path) -> set[str]:
+    names, _ = _typescript_test_names_resolution(path)
+    return names
+
+
+def _typescript_test_selector_resolution(path: Path, selector: str) -> tuple[bool, str | None]:
+    names, error = _typescript_test_names_resolution(path)
+    return selector in names, error
 
 
 def _typescript_test_selector_exists(path: Path, selector: str) -> bool:
-    return selector in _typescript_test_names(path)
+    resolved, _ = _typescript_test_selector_resolution(path, selector)
+    return resolved
 
 
 def _safe_file(root: Path, base: Path, reference: str) -> Path | None:
@@ -2630,32 +2670,32 @@ def _npm_test_script_is_runner(script: str) -> bool:
     return False
 
 
-def _npm_command_resolves(root: Path, reference: str) -> bool:
+def _npm_command_resolution(root: Path, reference: str) -> tuple[bool, str | None]:
     try:
         tokens = shlex.split(reference)
     except ValueError:
-        return False
+        return False, None
     if len(tokens) < 6 or tokens[:2] != ["npm", "--prefix"]:
-        return False
+        return False, None
     prefix = tokens[2]
     if tokens[3:5] == ["run", "test"]:
         remainder = tokens[5:]
     elif tokens[3] == "test":
         remainder = tokens[4:]
     else:
-        return False
+        return False, None
     if len(remainder) < 2 or remainder[0] != "--":
-        return False
+        return False, None
     target_reference = remainder[1]
     selector: str | None = None
     if len(remainder) == 4 and remainder[2] in {"-t", "--testNamePattern", "--test-name-pattern"}:
         selector = remainder[3]
     elif len(remainder) != 2:
-        return False
+        return False, None
 
     package_json = _safe_file(root, root, str(Path(prefix) / "package.json"))
     if package_json is None:
-        return False
+        return False, None
     try:
         package_document = json.loads(
             package_json.read_text(encoding="utf-8"),
@@ -2663,18 +2703,24 @@ def _npm_command_resolves(root: Path, reference: str) -> bool:
             parse_constant=_reject_json_constant,
         )
     except (OSError, UnicodeError, ValueError):
-        return False
+        return False, None
     scripts = package_document.get("scripts") if isinstance(package_document, dict) else None
     test_script = scripts.get("test") if isinstance(scripts, dict) else None
     if not isinstance(test_script, str) or not _npm_test_script_is_runner(test_script):
-        return False
+        return False, None
     source = _safe_file(root, package_json.parent, target_reference)
     if source is None or source.suffix not in TYPESCRIPT_SUFFIXES:
-        return False
+        return False, None
     if re.search(r"\.(?:test|spec)\.[^.]+$", source.name) is None:
-        return False
-    test_names = _typescript_test_names(source)
-    return selector in test_names if selector is not None else bool(test_names)
+        return False, None
+    test_names, parser_error = _typescript_test_names_resolution(source)
+    resolved = selector in test_names if selector is not None else bool(test_names)
+    return resolved, parser_error
+
+
+def _npm_command_resolves(root: Path, reference: str) -> bool:
+    resolved, _ = _npm_command_resolution(root, reference)
+    return resolved
 
 
 def _validate_test(root: Path, reference: str, errors: list[str], row_label: str) -> None:
@@ -2682,7 +2728,7 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
     if reference.startswith("cargo "):
         resolved, resolution_error = _cargo_command_resolution(root, reference)
     elif reference.startswith("npm "):
-        resolved = _npm_command_resolves(root, reference)
+        resolved, resolution_error = _npm_command_resolution(root, reference)
     elif "::" in reference:
         path = _inside_root(root, reference, f"{row_label} test {reference}", errors)
         if path is None:
@@ -2705,7 +2751,12 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
                 else:
                     resolved = False
             elif path.suffix in TYPESCRIPT_SUFFIXES:
-                resolved = len(selectors) == 1 and _typescript_test_selector_exists(path, selectors[0])
+                if len(selectors) == 1:
+                    resolved, resolution_error = _typescript_test_selector_resolution(
+                        path, selectors[0]
+                    )
+                else:
+                    resolved = False
             else:
                 resolved = False
     else:
