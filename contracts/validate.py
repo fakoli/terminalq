@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "e925ec272af4284fd178f7a99423f62146e353b23e24df4c7ba6b5cede8a0779"
+BASELINE_DIGEST = "c914e0301736025c18e0409297cf7e055862f1117a9cff31e00bdb79e46e4360"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -148,6 +148,17 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
+PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
+    "ValidationProblem": "https://terminalq.local/problems/validation-error",
+    "UnauthorizedProblem": "https://terminalq.local/problems/unauthorized",
+    "BootstrapUnauthorizedProblem": "https://terminalq.local/problems/bootstrap-unauthorized",
+    "ForbiddenProblem": "https://terminalq.local/problems/forbidden",
+    "NotFoundProblem": "https://terminalq.local/problems/not-found",
+    "SubmissionConflictProblem": "https://terminalq.local/problems/submission-conflict",
+    "StaleRevisionConflictProblem": "https://terminalq.local/problems/stale-revision-conflict",
+    "InternalProblem": "https://terminalq.local/problems/internal-error",
+    "UnavailableProblem": "https://terminalq.local/problems/unavailable",
+}
 PROBLEM_SAFE_TITLES: dict[str, str] = {
     "ValidationProblem": "Validation failed",
     "UnauthorizedProblem": "Unauthorized",
@@ -194,6 +205,7 @@ FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "accesskey",
     "secretkey",
     "privatekey",
+    "tqsession",
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -335,10 +347,15 @@ _UniqueKeySafeLoader.add_constructor(
 
 def _cookie_path_is_exact(description: str, major: str) -> bool:
     expected = f"/api/v{major}"
-    if not re.search(re.escape(f"Path={expected}") + r"(?=[\s,;.)]|$)", description):
+    if not re.search(
+        re.escape(f"Path={expected}") + r"(?=[\s,;.)]|$)", description, flags=re.IGNORECASE
+    ):
         return False
-    mention_paths = set(re.findall(r"Path=([^\s,;.)`]+)", description))
-    return mention_paths == {expected}
+    mention_paths = {
+        value.lower()
+        for value in re.findall(r"Path=([^\s,;.)`]+)", description, flags=re.IGNORECASE)
+    }
+    return mention_paths == {expected.lower()}
 
 
 def _cookie_description_is_safe(description: str, major: str) -> bool:
@@ -509,6 +526,12 @@ def _is_credential_name(name: Any) -> bool:
         "password",
         "apikey",
         "apitoken",
+        "accesskey",
+        "privatekey",
+        "secretkey",
+        "clientsecret",
+        "sessiontoken",
+        "tqsession",
         "authtoken",
         "credential",
         "secret",
@@ -596,6 +619,7 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
     codes: list[Any] = []
     details: list[Any] = []
     titles: list[Any] = []
+    types: list[Any] = []
     forbids_errors = False
     errors_required = False
     errors_min: int | None = None
@@ -625,6 +649,9 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
         title_prop = props.get("title")
         if isinstance(title_prop, dict) and "const" in title_prop:
             titles.append(title_prop["const"])
+        type_prop = props.get("type")
+        if isinstance(type_prop, dict) and "const" in type_prop:
+            types.append(type_prop["const"])
         not_schema = branch.get("not")
         if isinstance(not_schema, dict) and not_schema.get("required") == ["errors"]:
             forbids_errors = True
@@ -639,6 +666,7 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
         "codes": codes,
         "details": details,
         "titles": titles,
+        "types": types,
         "forbids_errors": forbids_errors,
         "errors_required": errors_required,
         "errors_min": errors_min,
@@ -809,6 +837,13 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 errors,
                 f"openapi.yaml: {schema_name} must fix title to the safe constant {safe_title!r} "
                 f"(found {summary['titles']!r})",
+            )
+        safe_type = PROBLEM_SAFE_TYPE_URIS.get(schema_name)
+        if safe_type is not None and summary["types"] != [safe_type]:
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} must fix RFC 9457 type to {safe_type!r} "
+                f"(found {summary['types']!r})",
             )
         if not errors_required and not summary["forbids_errors"]:
             _error(
@@ -1353,6 +1388,21 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 errors,
                 "openapi.yaml: shared header components must not declare Set-Cookie",
             )
+    response_components_check = (
+        components.get("responses") if isinstance(components.get("responses"), dict) else {}
+    )
+    for response_name, response_component in response_components_check.items():
+        response_headers = (
+            response_component.get("headers")
+            if isinstance(response_component, dict) and isinstance(response_component.get("headers"), dict)
+            else {}
+        )
+        for header_name in response_headers:
+            if isinstance(header_name, str) and header_name.lower() == "set-cookie":
+                _error(
+                    errors,
+                    f"openapi.yaml: component response {response_name!r} must not declare Set-Cookie",
+                )
 
     bootstrap = operations.get("sessionBootstrap")
     if bootstrap is not None:
@@ -2288,12 +2338,17 @@ def baseline_digest(snapshot: dict[str, Any]) -> str:
 
 def _compatible_branch(base: dict[str, Any], current: dict[str, Any]) -> bool:
     temp: list[str] = []
-    _compat_shape(base, current, "", temp, 0)
+    _compat_shape(base, current, "", temp, 0, allow_additions=False)
     return not temp
 
 
 def _compat_shape(
-    base: dict[str, Any], current: Any, label: str, errors: list[str], depth: int
+    base: dict[str, Any],
+    current: Any,
+    label: str,
+    errors: list[str],
+    depth: int,
+    allow_additions: bool = True,
 ) -> None:
     if depth > 40 or not isinstance(base, dict) or not base:
         return
@@ -2360,7 +2415,20 @@ def _compat_shape(
         if prop_name not in current_props:
             _error(errors, f"{label}: breaking removed property {prop_name!r}")
             continue
-        _compat_shape(base_props[prop_name], current_props[prop_name], f"{label}.{prop_name}", errors, depth + 1)
+        _compat_shape(
+            base_props[prop_name],
+            current_props[prop_name],
+            f"{label}.{prop_name}",
+            errors,
+            depth + 1,
+            allow_additions=allow_additions,
+        )
+    if not allow_additions:
+        for prop_name in sorted(set(current_props) - set(base_props)):
+            _error(
+                errors,
+                f"{label}: breaking added constraint on composed property {prop_name!r}",
+            )
 
     if "items" in base:
         if "items" not in current:

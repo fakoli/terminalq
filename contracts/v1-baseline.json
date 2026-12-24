@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "e925ec272af4284fd178f7a99423f62146e353b23e24df4c7ba6b5cede8a0779",
+  "digest": "c914e0301736025c18e0409297cf7e055862f1117a9cff31e00bdb79e46e4360",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -1175,6 +1175,9 @@
             },
             "title": {
               "const": "Unauthorized"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/bootstrap-unauthorized"
             }
           },
           "type": "object"
@@ -1642,6 +1645,9 @@
             },
             "title": {
               "const": "Forbidden"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/forbidden"
             }
           },
           "type": "object"
@@ -1752,6 +1758,9 @@
             },
             "title": {
               "const": "Internal error"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/internal-error"
             }
           },
           "type": "object"
@@ -1987,6 +1996,9 @@
             },
             "title": {
               "const": "Not found"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/not-found"
             }
           },
           "type": "object"
@@ -2747,6 +2759,9 @@
             },
             "title": {
               "const": "Conflict"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/stale-revision-conflict"
             }
           },
           "type": "object"
@@ -2780,6 +2795,9 @@
             },
             "title": {
               "const": "Conflict"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/submission-conflict"
             }
           },
           "type": "object"
@@ -3006,6 +3024,9 @@
             },
             "title": {
               "const": "Unauthorized"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/unauthorized"
             }
           },
           "type": "object"
@@ -3038,6 +3059,9 @@
             },
             "title": {
               "const": "Service unavailable"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/unavailable"
             }
           },
           "type": "object"
@@ -3070,6 +3094,9 @@
             },
             "title": {
               "const": "Validation failed"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/validation-error"
             }
           },
           "required": [

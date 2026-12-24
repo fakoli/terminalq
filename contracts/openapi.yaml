@@ -625,6 +625,8 @@ components:
               $ref: '#/components/schemas/ProblemFieldError'
           title:
             const: Validation failed
+          type:
+            const: https://terminalq.local/problems/validation-error
     UnauthorizedProblem:
       description: RFC 9457 authentication failure for protected operations 
         (HTTP 401).
@@ -640,6 +642,8 @@ components:
             const: A valid application session is required.
           title:
             const: Unauthorized
+          type:
+            const: https://terminalq.local/problems/unauthorized
         not:
           required:
           - errors
@@ -658,6 +662,8 @@ components:
             const: Bootstrap exchange failed; no credential was issued.
           title:
             const: Unauthorized
+          type:
+            const: https://terminalq.local/problems/bootstrap-unauthorized
         not:
           required:
           - errors
@@ -675,6 +681,8 @@ components:
             const: Request host, origin or authorization is not permitted.
           title:
             const: Forbidden
+          type:
+            const: https://terminalq.local/problems/forbidden
         not:
           required:
           - errors
@@ -692,6 +700,8 @@ components:
             const: The requested resource is not available.
           title:
             const: Not found
+          type:
+            const: https://terminalq.local/problems/not-found
         not:
           required:
           - errors
@@ -710,6 +720,8 @@ components:
             const: The submission could not be accepted because of a conflict.
           title:
             const: Conflict
+          type:
+            const: https://terminalq.local/problems/submission-conflict
         not:
           required:
           - errors
@@ -727,6 +739,8 @@ components:
             const: The preferences revision is stale.
           title:
             const: Conflict
+          type:
+            const: https://terminalq.local/problems/stale-revision-conflict
         not:
           required:
           - errors
@@ -744,6 +758,8 @@ components:
             const: An internal error occurred.
           title:
             const: Internal error
+          type:
+            const: https://terminalq.local/problems/internal-error
         not:
           required:
           - errors
@@ -761,6 +777,8 @@ components:
             const: The store is temporarily unavailable.
           title:
             const: Service unavailable
+          type:
+            const: https://terminalq.local/problems/unavailable
         not:
           required:
           - errors
