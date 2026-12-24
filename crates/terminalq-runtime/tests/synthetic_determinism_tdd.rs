@@ -3,10 +3,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_runtime::adapters::ScriptedAdapter;
 use terminalq_runtime::clock::ScriptedClock;
 use terminalq_runtime::fixture::night_wire_scenario;
 use terminalq_runtime::ids::ScriptedIdentifiers;
-use terminalq_runtime::synthetic::{ScriptedScheduler, SyntheticRuntime};
+use terminalq_runtime::synthetic::{
+    ScriptedScheduler, SyntheticEventType, SyntheticJob, SyntheticPlan, SyntheticRuntime,
+};
 use terminalq_store::tx::{AtomicMutationStore, NewEvent, UpdateResourceMutation};
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
@@ -65,6 +68,39 @@ async fn run_fixture() -> terminalq_runtime::synthetic::SyntheticRun {
     .run(scenario.plan)
     .await
     .expect("synthetic operation succeeds")
+}
+
+async fn seed_file_submission_prefix(
+    store: AtomicMutationStore,
+) -> terminalq_runtime::synthetic::SyntheticRun {
+    SyntheticRuntime::new(
+        store,
+        ScriptedClock::new(["2026-01-15T14:29:00Z", "2026-01-15T14:30:00Z"]),
+        ScriptedIdentifiers::new(
+            ["submission_synthetic_001"],
+            ["evt_synthetic.0001"],
+            ["synthetic:0001"],
+        ),
+        ScriptedScheduler::new(["file_submission"]),
+        ScriptedAdapter::new([(
+            "file_submission",
+            json!({
+                "step_id": "step_route_001",
+                "label": "Routing to attributed contributors",
+                "status": "complete"
+            }),
+        )]),
+    )
+    .run(SyntheticPlan {
+        room_id: "room_night_wire".to_string(),
+        actor_principal_id: "prn_owner_human".to_string(),
+        jobs: vec![SyntheticJob {
+            key: "file_submission".to_string(),
+            event_type: SyntheticEventType::SubmissionFiling,
+        }],
+    })
+    .await
+    .expect("seed the committed synthetic prefix")
 }
 
 #[tokio::test]
@@ -285,6 +321,142 @@ async fn retry_with_changed_clock_returns_byte_identical_original_run() {
     let room = RoomId::parse("room_night_wire").unwrap();
     assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
     assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn retrying_a_committed_prefix_with_a_changed_clock_fails_before_new_writes() {
+    let store = initialized_store(true).await;
+    let prefix = seed_file_submission_prefix(store.clone()).await;
+    assert_eq!(prefix.snapshot.revision, 1);
+    assert_eq!(prefix.snapshot.captured_at, "2026-01-15T14:30:00Z");
+    let room = RoomId::parse("room_night_wire").unwrap();
+    let committed_prefix_events = store.committed_events(&room, 0).await.unwrap();
+
+    let mut retry = night_wire_scenario().expect("embedded fixture is valid");
+    retry.clock = ScriptedClock::new([
+        "2031-04-05T06:07:08Z",
+        "2031-04-05T06:07:09Z",
+        "2031-04-05T06:07:10Z",
+        "2031-04-05T06:07:11Z",
+    ]);
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        retry.clock,
+        retry.ids,
+        retry.scheduler,
+        retry.adapter,
+    )
+    .run(retry.plan)
+    .await
+    .expect_err("a changed capture time cannot extend a committed prefix");
+
+    assert!(error.to_string().contains("capture timestamp"));
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 1);
+    assert_eq!(
+        store.committed_events(&room, 0).await.unwrap(),
+        committed_prefix_events
+    );
+}
+
+#[tokio::test]
+async fn duplicate_scripted_resource_ids_are_rejected_before_any_write() {
+    let store = initialized_store(true).await;
+    let mut scenario = night_wire_scenario().expect("embedded fixture is valid");
+    scenario.ids = ScriptedIdentifiers::new(
+        [
+            "resource_duplicate",
+            "resource_duplicate",
+            "briefing_synthetic_001",
+        ],
+        [
+            "evt_synthetic.0001",
+            "evt_synthetic.0002",
+            "evt_synthetic.0003",
+        ],
+        ["synthetic:0001", "synthetic:0002", "synthetic:0003"],
+    );
+
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        scenario.clock,
+        scenario.ids,
+        scenario.scheduler,
+        scenario.adapter,
+    )
+    .run(scenario.plan)
+    .await
+    .expect_err("duplicate resource ids must fail in preflight");
+
+    assert!(error.to_string().contains("duplicate resource"));
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 0);
+    assert!(store.committed_events(&room, 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn duplicate_scripted_event_ids_are_rejected_before_any_write() {
+    let store = initialized_store(true).await;
+    let mut scenario = night_wire_scenario().expect("embedded fixture is valid");
+    scenario.ids = ScriptedIdentifiers::new(
+        [
+            "submission_synthetic_001",
+            "contribution_synthetic_001",
+            "briefing_synthetic_001",
+        ],
+        [
+            "evt_duplicate.0001",
+            "evt_duplicate.0001",
+            "evt_synthetic.0003",
+        ],
+        ["synthetic:0001", "synthetic:0002", "synthetic:0003"],
+    );
+
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        scenario.clock,
+        scenario.ids,
+        scenario.scheduler,
+        scenario.adapter,
+    )
+    .run(scenario.plan)
+    .await
+    .expect_err("duplicate event ids must fail in preflight");
+
+    assert!(error.to_string().contains("duplicate event"));
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 0);
+    assert!(store.committed_events(&room, 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn artifact_revision_binding_is_validated_before_any_write() {
+    let store = initialized_store(true).await;
+    let mut scenario = night_wire_scenario().expect("embedded fixture is valid");
+    scenario.adapter.replace_response(
+        "publish_briefing",
+        json!({
+            "artifact_kind": "briefing",
+            "revision": 2,
+            "version": 1,
+            "status": "current"
+        }),
+    );
+
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        scenario.clock,
+        scenario.ids,
+        scenario.scheduler,
+        scenario.adapter,
+    )
+    .run(scenario.plan)
+    .await
+    .expect_err("create-time artifact revision mismatch must fail in preflight");
+
+    assert!(error.to_string().contains("revision must match"));
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 0);
+    assert!(store.committed_events(&room, 0).await.unwrap().is_empty());
 }
 
 #[tokio::test]

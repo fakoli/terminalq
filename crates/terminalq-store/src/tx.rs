@@ -1,6 +1,8 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
-use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record, load_record};
+use crate::idempotency::{
+    NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
+};
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
@@ -571,6 +573,34 @@ impl AtomicMutationStore {
         }
     }
 
+    /// Validates a create and returns its immutable replay receipt when one
+    /// already exists. This read-only preflight never creates room heads,
+    /// resources, events, or idempotency records.
+    pub async fn preflight_create_resource(
+        &self,
+        mutation: &CreateResourceMutation,
+    ) -> Result<Option<CreateResourceOutcome>, MutationError> {
+        validate_create(mutation)?;
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, &mutation.room_id).await?;
+        authorize_actor(
+            &mut connection,
+            &mutation.room_id,
+            &mutation.actor_principal_id,
+        )
+        .await?;
+        let stored = load_record(
+            &mut connection,
+            &mutation.actor_principal_id,
+            &mutation.operation,
+            &mutation.idempotency_key,
+        )
+        .await?;
+        stored
+            .map(|record| replayed_create_outcome(record, mutation))
+            .transpose()
+    }
+
     pub async fn create_resource(
         &self,
         mutation: CreateResourceMutation,
@@ -786,6 +816,29 @@ fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
     }
 }
 
+fn replayed_create_outcome(
+    stored: StoredIdempotencyRecord,
+    mutation: &CreateResourceMutation,
+) -> Result<CreateResourceOutcome, MutationError> {
+    if stored.room_id != mutation.room_id.as_str()
+        || stored.request_fingerprint != mutation.request_fingerprint.as_bytes().as_slice()
+    {
+        return Err(MutationError::IdempotencyConflict);
+    }
+    Ok(CreateResourceOutcome {
+        receipt: MutationReceipt {
+            resource_id: ResourceId::parse(stored.resource_id)
+                .map_err(|_| MutationError::CorruptData("invalid replay resource id"))?,
+            room_revision: persisted_revision(stored.room_revision)?,
+            entity_revision: persisted_revision(stored.entity_revision)?,
+            first_event_sequence: stored.first_event_sequence,
+            last_event_sequence: stored.last_event_sequence,
+            occurred_at: stored.created_at,
+        },
+        replayed: true,
+    })
+}
+
 async fn create_resource_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     mutation: &CreateResourceMutation,
@@ -803,23 +856,7 @@ async fn create_resource_in_transaction(
     )
     .await?
     {
-        if stored.room_id != mutation.room_id.as_str()
-            || stored.request_fingerprint != mutation.request_fingerprint.as_bytes().as_slice()
-        {
-            return Err(MutationError::IdempotencyConflict);
-        }
-        return Ok(CreateResourceOutcome {
-            receipt: MutationReceipt {
-                resource_id: ResourceId::parse(stored.resource_id)
-                    .map_err(|_| MutationError::CorruptData("invalid replay resource id"))?,
-                room_revision: persisted_revision(stored.room_revision)?,
-                entity_revision: persisted_revision(stored.entity_revision)?,
-                first_event_sequence: stored.first_event_sequence,
-                last_event_sequence: stored.last_event_sequence,
-                occurred_at: stored.created_at,
-            },
-            replayed: true,
-        });
+        return replayed_create_outcome(stored, mutation);
     }
 
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;

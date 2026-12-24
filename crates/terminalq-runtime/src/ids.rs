@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::synthetic::SyntheticError;
 
@@ -24,6 +24,11 @@ impl ScriptedIdentifiers {
         }
     }
 
+    pub(crate) fn ensure_unique(&self) -> Result<(), SyntheticError> {
+        ensure_unique_values(&self.resources, "resource")?;
+        ensure_unique_values(&self.events, "event")
+    }
+
     pub(crate) fn next_resource(&mut self) -> Result<String, SyntheticError> {
         next(&mut self.resources, "resource")
     }
@@ -45,6 +50,17 @@ impl ScriptedIdentifiers {
                 "scripted identifiers have {remaining} unused values"
             )))
         }
+    }
+}
+
+fn ensure_unique_values(values: &VecDeque<String>, kind: &str) -> Result<(), SyntheticError> {
+    let unique: BTreeSet<&str> = values.iter().map(String::as_str).collect();
+    if unique.len() == values.len() {
+        Ok(())
+    } else {
+        Err(SyntheticError::Script(format!(
+            "scripted identifiers contain a duplicate {kind} identifier"
+        )))
     }
 }
 
