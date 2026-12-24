@@ -3,8 +3,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
-    BackupOutcome, create_verified_backup, open_coordinated_pool, restore_verified_backup,
-    verify_backup,
+    BackupError, BackupOutcome, create_verified_backup, open_coordinated_pool,
+    restore_verified_backup, verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -239,7 +239,7 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
     .unwrap();
     upgraded.close().await;
 
-    let error = restore_verified_backup(&backup_path, &store_path)
+    let error = restore_verified_backup(&backup_path, &backup.sha256, &store_path)
         .await
         .unwrap_err()
         .to_string();
@@ -292,11 +292,14 @@ async fn corrupt_or_unverified_backup_never_replaces_the_existing_store() {
     let current = seed_v1(&store_path).await;
     let expected = recovery_snapshot(&current).await;
     assert_ownership_membership_and_idempotency(&expected);
+    let trusted = create_verified_backup(&store_path, &corrupt_path)
+        .await
+        .expect("create trusted backup before corruption");
     current.close().await;
-    std::fs::write(&corrupt_path, b"not a sqlite backup").expect("write corrupt backup");
+    std::fs::write(&corrupt_path, b"not a sqlite backup").expect("corrupt trusted backup");
 
     assert!(
-        restore_verified_backup(&corrupt_path, &store_path)
+        restore_verified_backup(&corrupt_path, &trusted.sha256, &store_path)
             .await
             .is_err()
     );
@@ -313,6 +316,125 @@ async fn corrupt_or_unverified_backup_never_replaces_the_existing_store() {
 }
 
 #[tokio::test]
+async fn truncated_or_digest_mismatched_artifacts_never_replace_the_store() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let truncated_path = directory.path().join("truncated.backup.sqlite3");
+    let tampered_path = directory.path().join("tampered.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let truncated_receipt = create_verified_backup(&source_path, &truncated_path)
+        .await
+        .expect("create trusted history backup");
+    let tampered_receipt = create_verified_backup(&source_path, &tampered_path)
+        .await
+        .expect("create trusted digest backup");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let destination_before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    let rollback_options = SqliteConnectOptions::new()
+        .filename(&truncated_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Delete);
+    let truncated = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(rollback_options)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DELETE FROM idempotency_records; DELETE FROM durable_events;")
+        .execute(&truncated)
+        .await
+        .expect("truncate durable history while retaining a valid schema");
+    truncated.close().await;
+
+    let history_error = verify_backup(&truncated_path)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        history_error.contains("durable history"),
+        "unexpected error: {history_error}"
+    );
+    assert!(
+        restore_verified_backup(
+            &truncated_path,
+            &truncated_receipt.sha256,
+            &destination_path,
+        )
+        .await
+        .is_err()
+    );
+
+    let tampered_options = SqliteConnectOptions::new()
+        .filename(&tampered_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Delete);
+    let tampered = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(tampered_options)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE principals SET display_name = 'Altered Owner' WHERE id = 'prn_owner'")
+        .execute(&tampered)
+        .await
+        .expect("tamper with structurally valid backup content");
+    tampered.close().await;
+    let fresh = verify_backup(&tampered_path)
+        .await
+        .expect("tampered artifact remains structurally consistent");
+    assert_ne!(fresh.sha256, tampered_receipt.sha256);
+    let digest_error =
+        restore_verified_backup(&tampered_path, &tampered_receipt.sha256, &destination_path)
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(
+        digest_error.contains("digest"),
+        "unexpected error: {digest_error}"
+    );
+
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, destination_before);
+}
+
+#[tokio::test]
+async fn same_path_restore_is_rejected_before_maintenance_lock_acquisition() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted backup");
+    source.close().await;
+
+    let options = SqliteConnectOptions::new()
+        .filename(&backup_path)
+        .create_if_missing(false)
+        .foreign_keys(true);
+    let lease = open_coordinated_pool(options)
+        .await
+        .expect("hold backup maintenance lease");
+    let error = restore_verified_backup(&backup_path, &trusted.sha256, &backup_path)
+        .await
+        .unwrap_err();
+    match error {
+        BackupError::UnsafePath(message) => assert_eq!(
+            message,
+            "backup and restore destination must be different files"
+        ),
+        other => panic!("expected explicit same-path error before lock acquisition, got {other}"),
+    }
+    lease.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn backup_with_committed_wal_sidecar_is_rejected_without_replacing_destination() {
     let directory = TestDirectory::new();
     let source_path = directory.path().join("source.sqlite3");
@@ -320,7 +442,7 @@ async fn backup_with_committed_wal_sidecar_is_rejected_without_replacing_destina
     let destination_path = directory.path().join("destination.sqlite3");
 
     let source = seed_v1(&source_path).await;
-    create_verified_backup(&source_path, &backup_path)
+    let trusted = create_verified_backup(&source_path, &backup_path)
         .await
         .expect("create official backup artifact");
     source.close().await;
@@ -349,7 +471,7 @@ async fn backup_with_committed_wal_sidecar_is_rejected_without_replacing_destina
 
     assert!(verify_backup(&backup_path).await.is_err());
     assert!(
-        restore_verified_backup(&backup_path, &destination_path)
+        restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
             .await
             .is_err()
     );
@@ -364,9 +486,16 @@ async fn empty_and_uninitialized_files_are_never_verified_or_restored() {
     let directory = TestDirectory::new();
     let empty_path = directory.path().join("empty.sqlite3");
     let uninitialized_path = directory.path().join("uninitialized.sqlite3");
+    let trusted_source_path = directory.path().join("trusted-source.sqlite3");
+    let trusted_path = directory.path().join("trusted.backup.sqlite3");
     std::fs::write(&empty_path, []).unwrap();
     let uninitialized = connect(&uninitialized_path, true).await;
     uninitialized.close().await;
+    let trusted_source = seed_v1(&trusted_source_path).await;
+    let trusted = create_verified_backup(&trusted_source_path, &trusted_path)
+        .await
+        .expect("create trusted expectation");
+    trusted_source.close().await;
 
     for (index, artifact) in [empty_path, uninitialized_path].iter().enumerate() {
         assert!(verify_backup(artifact).await.is_err());
@@ -377,7 +506,7 @@ async fn empty_and_uninitialized_files_are_never_verified_or_restored() {
         let before = recovery_snapshot(&destination).await;
         destination.close().await;
         assert!(
-            restore_verified_backup(artifact, &destination_path)
+            restore_verified_backup(artifact, &trusted.sha256, &destination_path)
                 .await
                 .is_err()
         );
@@ -394,7 +523,7 @@ async fn every_sqlite_sidecar_is_rejected_for_artifacts_and_restore_destinations
     let backup_path = directory.path().join("sidecar.backup.sqlite3");
     let destination_path = directory.path().join("destination.sqlite3");
     let source = seed_v1(&source_path).await;
-    create_verified_backup(&source_path, &backup_path)
+    let trusted = create_verified_backup(&source_path, &backup_path)
         .await
         .expect("create official backup artifact");
     source.close().await;
@@ -411,7 +540,7 @@ async fn every_sqlite_sidecar_is_rejected_for_artifacts_and_restore_destinations
 
         let destination_sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
         std::fs::write(&destination_sidecar, b"sidecar").unwrap();
-        let error = restore_verified_backup(&backup_path, &destination_path)
+        let error = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
             .await
             .unwrap_err()
             .to_string();
@@ -430,7 +559,7 @@ async fn restore_refuses_an_open_rollback_journal_store_without_switching_files(
     let backup_path = directory.path().join("source.backup.sqlite3");
     let destination_path = directory.path().join("destination.sqlite3");
     let source = seed_v1(&source_path).await;
-    create_verified_backup(&source_path, &backup_path)
+    let trusted = create_verified_backup(&source_path, &backup_path)
         .await
         .expect("create restore source");
     source.close().await;
@@ -463,7 +592,7 @@ async fn restore_refuses_an_open_rollback_journal_store_without_switching_files(
         .unwrap();
 
     assert!(
-        restore_verified_backup(&backup_path, &destination_path)
+        restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
             .await
             .is_err()
     );
@@ -485,7 +614,7 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
     let destination_path = directory.path().join("destination.sqlite3");
 
     let source = seed_v1(&source_path).await;
-    create_verified_backup(&source_path, &backup_path)
+    let trusted = create_verified_backup(&source_path, &backup_path)
         .await
         .expect("create restore source");
     source.close().await;
@@ -521,7 +650,7 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
         coordinated_pool.close().await.is_err(),
         "closing one clone must not release another clone's lease"
     );
-    let error = restore_verified_backup(&backup_path, &destination_path)
+    let error = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
         .await
         .unwrap_err()
         .to_string();
@@ -539,14 +668,14 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
     drop(detached_connection);
 
     assert!(
-        restore_verified_backup(&backup_path, &destination_path)
+        restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
             .await
             .is_err(),
         "detached coordinated pool clone must keep maintenance lease"
     );
     detached_clone.close().await.unwrap();
 
-    restore_verified_backup(&backup_path, &destination_path)
+    restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
         .await
         .expect("restore after every coordinated pool is closed");
     let fresh = connect(&destination_path, false).await;
@@ -598,7 +727,7 @@ async fn bare_relative_backup_paths_are_supported() {
     if std::env::var_os(CHILD).is_some() {
         let source = seed_v1(Path::new("relative-source.sqlite3")).await;
         let expected = recovery_snapshot(&source).await;
-        create_verified_backup(
+        let trusted = create_verified_backup(
             Path::new("relative-source.sqlite3"),
             Path::new("relative.backup.sqlite3"),
         )
@@ -607,6 +736,7 @@ async fn bare_relative_backup_paths_are_supported() {
         source.close().await;
         restore_verified_backup(
             Path::new("relative.backup.sqlite3"),
+            &trusted.sha256,
             Path::new("relative-restored.sqlite3"),
         )
         .await
@@ -703,7 +833,7 @@ async fn failed_restore_preserves_non_wal_destination_journal_state() {
     let backup_path = directory.path().join("source.backup.sqlite3");
     let destination_path = directory.path().join("destination.sqlite3");
     let source = seed_v1(&source_path).await;
-    create_verified_backup(&source_path, &backup_path)
+    let trusted = create_verified_backup(&source_path, &backup_path)
         .await
         .expect("create restore source");
     source.close().await;
@@ -740,7 +870,7 @@ async fn failed_restore_preserves_non_wal_destination_journal_state() {
         .unwrap();
 
     assert!(
-        restore_verified_backup(&backup_path, &destination_path)
+        restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
             .await
             .is_err()
     );
@@ -752,6 +882,15 @@ async fn failed_restore_preserves_non_wal_destination_journal_state() {
     sqlx::query("ROLLBACK").execute(&mut *reader).await.unwrap();
     drop(reader);
     assert_eq!(recovery_snapshot(&rollback_pool).await, before);
+    rollback_pool.close().await;
+
+    let reopened = connect_read_only(&destination_path).await;
+    let persisted_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&reopened)
+        .await
+        .expect("read destination mode after failed maintenance");
+    assert_eq!(persisted_mode.to_ascii_lowercase(), "delete");
+    reopened.close().await;
 }
 
 #[tokio::test]

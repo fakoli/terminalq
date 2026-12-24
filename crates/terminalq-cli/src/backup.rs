@@ -440,6 +440,9 @@ async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupErro
     reject_sqlite_sidecars(path, "backup artifact")?;
     let pool = open_read_only_pool(path).await?;
     let schema = inspect(&pool).await?;
+    if schema.version != 0 {
+        validate_durable_history(&pool).await?;
+    }
     pool.close().await;
     if schema.version == 0 {
         return Err(BackupError::Verification(
@@ -463,15 +466,19 @@ async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupErro
     })
 }
 
-/// Restores a verified artifact. Existing stores are switched only while an
+/// Restores an artifact only when its digest matches a trusted digest retained
+/// from `create_verified_backup`. Existing stores are switched only while an
 /// exclusive SQLite maintenance lock is held, after a durable recovery copy is
 /// retained. No fallible post-switch step is reported as a pre-switch failure.
 pub async fn restore_verified_backup(
     backup: &Path,
+    expected_sha256: &str,
     destination: &Path,
 ) -> Result<RestoreReceipt, BackupError> {
+    validate_expected_digest(expected_sha256)?;
+    reject_same_restore_path(backup, destination)?;
     let maintenance = StoreMaintenanceLock::exclusive(destination).await?;
-    let result = restore_verified_backup_locked(backup, destination).await;
+    let result = restore_verified_backup_locked(backup, expected_sha256, destination).await;
     let release = maintenance.release().await;
     match (result, release) {
         (Ok(mut receipt), Err(error)) => {
@@ -487,25 +494,26 @@ pub async fn restore_verified_backup(
 
 async fn restore_verified_backup_locked(
     backup: &Path,
+    expected_sha256: &str,
     destination: &Path,
 ) -> Result<RestoreReceipt, BackupError> {
-    let expected = verify_backup(backup).await?;
-    require_restore_destination(destination)?;
-    if destination.exists() && fs::canonicalize(backup)? == fs::canonicalize(destination)? {
-        return Err(BackupError::UnsafePath(
-            "backup and restore destination must be different files".to_owned(),
+    let verified = verify_backup(backup).await?;
+    if verified.sha256 != expected_sha256 {
+        return Err(BackupError::Verification(
+            "backup digest does not match the trusted creation receipt".to_owned(),
         ));
     }
+    require_restore_destination(destination)?;
     reject_sqlite_sidecars(destination, "restore destination")?;
     if destination.exists() {
         let pool = open_read_only_pool(destination).await?;
         let current_schema = inspect(&pool).await;
         pool.close().await;
         let current_schema = current_schema?;
-        if expected.schema_version < current_schema.version {
+        if verified.schema_version < current_schema.version {
             return Err(BackupError::Verification(format!(
                 "older schema version {} cannot replace existing schema version {}",
-                expected.schema_version, current_schema.version
+                verified.schema_version, current_schema.version
             )));
         }
     }
@@ -516,7 +524,7 @@ async fn restore_verified_backup_locked(
     make_private_and_durable(&replacement)?;
     reject_sqlite_sidecars(backup, "backup artifact")?;
     let copied = verify_backup(&replacement).await?;
-    if !same_artifact(&copied, &expected) {
+    if !same_artifact(&copied, &verified) {
         return Err(BackupError::Verification(
             "backup changed while it was being restored".to_owned(),
         ));
@@ -536,9 +544,9 @@ async fn restore_verified_backup_locked(
 
     let restored = BackupReceipt {
         path: destination.to_path_buf(),
-        sha256: expected.sha256,
-        bytes: expected.bytes,
-        schema_version: expected.schema_version,
+        sha256: verified.sha256,
+        bytes: verified.bytes,
+        schema_version: verified.schema_version,
         outcome: BackupOutcome::VerifiedDurable,
     };
     let mut warnings = publication_warning.into_iter().collect::<Vec<_>>();
@@ -560,10 +568,17 @@ async fn replace_existing_with_recovery(
     expected_replacement: &BackupReceipt,
 ) -> Result<BackupReceipt, BackupError> {
     let locked_identity = file_identity(destination)?;
+    let original_journal = read_journal_mode(destination).await?;
     let pool = open_maintenance_pool(destination).await?;
-    let original_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+    let maintenance_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&pool)
         .await?;
+    if !maintenance_journal.eq_ignore_ascii_case(&original_journal) {
+        pool.close().await;
+        return Err(BackupError::Verification(format!(
+            "maintenance connection changed journal mode from {original_journal} to {maintenance_journal}"
+        )));
+    }
     let changed_from_wal = original_journal.eq_ignore_ascii_case("wal");
     if changed_from_wal {
         let delete_journal: String = match sqlx::query_scalar("PRAGMA journal_mode = DELETE")
@@ -680,6 +695,96 @@ async fn post_commit_outcome(
     }
 }
 
+async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> {
+    let (head_count, event_count, idempotency_count, violation_count): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "WITH event_stats AS (
+                 SELECT room_id,
+                        COUNT(*) AS event_count,
+                        MIN(room_sequence) AS min_sequence,
+                        MAX(room_sequence) AS max_sequence
+                 FROM durable_events
+                 GROUP BY room_id
+             ),
+             head_violations AS (
+                 SELECT heads.room_id
+                 FROM room_mutation_heads AS heads
+                 LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
+                 WHERE (heads.last_event_sequence = 0
+                            AND COALESCE(event_stats.event_count, 0) <> 0)
+                    OR (heads.last_event_sequence > 0
+                            AND (event_stats.event_count IS NULL
+                                 OR event_stats.max_sequence <> heads.last_event_sequence))
+                    OR (event_stats.event_count IS NOT NULL
+                            AND event_stats.event_count
+                                <> event_stats.max_sequence - event_stats.min_sequence + 1)
+             ),
+             event_violations AS (
+                 SELECT events.event_id
+                 FROM durable_events AS events
+                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = events.room_id
+                 WHERE heads.room_id IS NULL
+                    OR events.room_sequence > heads.last_event_sequence
+                    OR events.entity_revision > heads.revision
+             ),
+             state_violations AS (
+                 SELECT states.resource_id
+                 FROM resource_states AS states
+                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = states.room_id
+                 WHERE heads.room_id IS NULL OR states.revision > heads.revision
+             ),
+             idempotency_violations AS (
+                 SELECT records.idempotency_key
+                 FROM idempotency_records AS records
+                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = records.room_id
+                 WHERE heads.room_id IS NULL
+                    OR records.room_revision > heads.revision
+                    OR records.last_event_sequence > heads.last_event_sequence
+                    OR (SELECT COUNT(*)
+                        FROM durable_events AS events
+                        WHERE events.room_id = records.room_id
+                          AND events.room_sequence BETWEEN records.first_event_sequence
+                                                       AND records.last_event_sequence)
+                       <> records.last_event_sequence - records.first_event_sequence + 1
+             ),
+             ownership_violations AS (
+                 SELECT rooms.id
+                 FROM rooms
+                 LEFT JOIN room_members AS membership
+                   ON membership.room_id = rooms.id
+                  AND membership.principal_id = rooms.owner_principal_id
+                  AND membership.role = 'owner'
+                 WHERE membership.room_id IS NULL
+             )
+             SELECT (SELECT COUNT(*) FROM room_mutation_heads),
+                    (SELECT COUNT(*) FROM durable_events),
+                    (SELECT COUNT(*) FROM idempotency_records),
+                    (SELECT COUNT(*) FROM head_violations)
+                      + (SELECT COUNT(*) FROM event_violations)
+                      + (SELECT COUNT(*) FROM state_violations)
+                      + (SELECT COUNT(*) FROM idempotency_violations)
+                      + (SELECT COUNT(*) FROM ownership_violations)",
+        )
+        .fetch_one(pool)
+        .await?;
+    if violation_count != 0 {
+        return Err(BackupError::Verification(format!(
+            "backup durable history is inconsistent: heads={head_count}, events={event_count}, \
+             idempotency_records={idempotency_count}, violations={violation_count}"
+        )));
+    }
+    Ok(())
+}
+
+async fn read_journal_mode(path: &Path) -> Result<String, BackupError> {
+    let pool = open_read_only_pool(path).await?;
+    let mode = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await;
+    pool.close().await;
+    Ok(mode?)
+}
+
 async fn open_maintenance_pool(path: &Path) -> Result<SqlitePool, BackupError> {
     // Deliberately omit journal_mode: SQLx then preserves the existing mode.
     // Restore changes WAL to DELETE only in the explicit maintenance transition.
@@ -711,6 +816,31 @@ async fn restore_wal_mode_if_changed(pool: &SqlitePool, changed_from_wal: bool) 
     if changed_from_wal {
         let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(pool).await;
     }
+}
+
+fn validate_expected_digest(expected_sha256: &str) -> Result<(), BackupError> {
+    if expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(BackupError::Verification(
+            "trusted backup digest must be 64 lowercase hexadecimal characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_same_restore_path(backup: &Path, destination: &Path) -> Result<(), BackupError> {
+    require_regular_file(backup, "backup")?;
+    let same_path = backup == destination
+        || (destination.exists() && fs::canonicalize(backup)? == fs::canonicalize(destination)?);
+    if same_path {
+        return Err(BackupError::UnsafePath(
+            "backup and restore destination must be different files".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn require_new_destination(path: &Path) -> Result<(), BackupError> {

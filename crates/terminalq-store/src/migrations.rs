@@ -55,7 +55,7 @@ pub enum MigrationError {
 impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Storage(error) => write!(f, "cannot inspect store schema: {error}"),
+            Self::Storage(error) => write!(f, "store schema operation failed: {error}"),
             Self::IncompatibleSchema {
                 found_version,
                 detail,
