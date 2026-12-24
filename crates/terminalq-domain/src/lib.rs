@@ -62,7 +62,6 @@ mod tests {
     /// aliases.
     fn declared_dependencies(manifest: &str) -> Vec<String> {
         let mut declared = Vec::new();
-        let mut section = String::new();
         let mut in_dependencies_table = false;
 
         for raw_line in manifest.lines() {
@@ -71,7 +70,7 @@ mod tests {
                 continue;
             }
             if let Some(header) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-                section = header.trim().to_string();
+                let section = header.trim();
                 in_dependencies_table = section == "dependencies"
                     || section == "dev-dependencies"
                     || section == "build-dependencies"
