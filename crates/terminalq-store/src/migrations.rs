@@ -11,6 +11,7 @@ use std::str::FromStr;
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PREFERENCES_MIGRATION: &str = include_str!("../migrations/0002_preferences.sql");
 const VERSIONED_MIGRATION: &str = include_str!("../schema/0002_versioned_migrations.sql");
+static SQLX_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 
 #[derive(Clone, Copy)]
 struct Migration {
@@ -120,17 +121,36 @@ struct ExpectedSchemas {
 }
 
 /// Validates a supported schema without migrating or writing to it.
-pub async fn inspect(pool: &SqlitePool) -> Result<SchemaInspection, MigrationError> {
-    inspect_with_interleaving(pool, || async {}).await
+pub fn inspect(
+    pool: &SqlitePool,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<SchemaInspection, MigrationError>> + Send + '_>> {
+    Box::pin(async move {
+        let expected = expected_schemas().await?;
+        let mut connection = pool.acquire().await?;
+        sqlx::query("BEGIN").execute(&mut *connection).await?;
+        let inspection = match detect_version(&mut connection, &expected).await {
+            Ok(version) => validate_integrity(&mut connection, version)
+                .await
+                .map(|()| SchemaInspection { version }),
+            Err(error) => Err(error),
+        };
+        let rollback = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+        match (inspection, rollback) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(MigrationError::Storage(error)),
+            (Ok(inspection), Ok(_)) => Ok(inspection),
+        }
+    })
 }
 
+#[cfg(test)]
 async fn inspect_with_interleaving<F, Fut>(
     pool: &SqlitePool,
     interleave: F,
 ) -> Result<SchemaInspection, MigrationError>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ()>,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
 {
     let expected = expected_schemas().await?;
     let mut connection = pool.acquire().await?;
@@ -148,6 +168,51 @@ where
         (Ok(_), Err(error)) => Err(MigrationError::Storage(error)),
         (Ok(inspection), Ok(_)) => Ok(inspection),
     }
+}
+
+/// Initializes an empty pool through SQLx's embedded migrations, then installs
+/// and validates the application migration ledger. Existing stores are refused.
+pub(crate) fn initialize_fresh(
+    pool: &SqlitePool,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<MigrationReport, MigrationError>> + Send + '_>> {
+    Box::pin(async move {
+        let inspection = inspect(pool).await?;
+        if inspection.version != 0 {
+            return Err(incompatible(
+                i64::from(inspection.version),
+                "fresh initialization requires an empty store",
+            ));
+        }
+
+        SQLX_MIGRATOR
+            .run(pool)
+            .await
+            .map_err(|error| MigrationError::Storage(sqlx::Error::Protocol(error.to_string())))?;
+        sqlx::query(VERSIONED_MIGRATION).execute(pool).await?;
+        for migration in MIGRATIONS {
+            let checksum = Sha256::digest(migration.sql.as_bytes());
+            sqlx::query(
+                "INSERT INTO terminalq_schema_migrations (version, name, checksum)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(i64::from(migration.version))
+            .bind(migration.name)
+            .bind(checksum.as_slice())
+            .execute(pool)
+            .await?;
+        }
+        let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
+        sqlx::query(&user_version).execute(pool).await?;
+        let final_version = inspect(pool).await?.version;
+        Ok(MigrationReport {
+            from_version: 0,
+            to_version: final_version,
+            applied_versions: MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .collect(),
+        })
+    })
 }
 
 /// Applies every pending migration in one `BEGIN IMMEDIATE` transaction.
@@ -381,14 +446,23 @@ async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .max_connections(1)
         .connect_with(options)
         .await?;
-    sqlx::raw_sql(INITIAL_MIGRATION).execute(&pool).await?;
+    SQLX_MIGRATOR
+        .run(&pool)
+        .await
+        .map_err(|error| MigrationError::Storage(sqlx::Error::Protocol(error.to_string())))?;
     let mut connection = pool.acquire().await?;
-    let version_one = schema_objects(&mut connection).await?;
-    sqlx::raw_sql(PREFERENCES_MIGRATION)
-        .execute(&mut *connection)
-        .await?;
     let version_one_with_preferences = schema_objects(&mut connection).await?;
-    sqlx::raw_sql(VERSIONED_MIGRATION)
+    let version_one = version_one_with_preferences
+        .iter()
+        .filter(|object| {
+            !matches!(
+                object.table_name.as_str(),
+                "user_preferences" | "room_snapshots"
+            )
+        })
+        .cloned()
+        .collect();
+    sqlx::query(VERSIONED_MIGRATION)
         .execute(&mut *connection)
         .await?;
     let version_two = schema_objects(&mut connection).await?;

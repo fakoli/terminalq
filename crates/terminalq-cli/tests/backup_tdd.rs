@@ -78,6 +78,44 @@ fn sha256(path: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn recovery_artifacts(directory: &Path, destination: &Path) -> Vec<PathBuf> {
+    let prefix = format!(
+        ".{}.recovery-",
+        destination
+            .file_name()
+            .expect("destination file name")
+            .to_string_lossy()
+    );
+    std::fs::read_dir(directory)
+        .expect("read test directory")
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&prefix)
+                .then(|| entry.path())
+        })
+        .collect()
+}
+
+fn restore_workspace_has_file(directory: &Path, destination: &Path, file: &str) -> bool {
+    let prefix = format!(
+        ".{}.restore-",
+        destination
+            .file_name()
+            .expect("destination file name")
+            .to_string_lossy()
+    );
+    std::fs::read_dir(directory)
+        .expect("read test directory")
+        .flatten()
+        .any(|entry| {
+            entry.file_name().to_string_lossy().starts_with(&prefix)
+                && entry.path().join(file).is_file()
+        })
+}
+
 async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
     let pool = connect(path, true).await;
     sqlx::raw_sql(INITIAL_MIGRATION)
@@ -92,14 +130,14 @@ async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
          INSERT INTO resources (id, owner_principal_id, room_id, created_at)
              VALUES ('res_brief', NULL, 'room_wire', '2026-01-01T00:00:00Z');
          INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence)
-             VALUES ('room_wire', 3, 5);
+             VALUES ('room_wire', 3, 1);
          INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at)
              VALUES ('res_brief', 'room_wire', 3, '{\"status\":\"before-upgrade\"}', '2026-01-01T00:00:03Z');
          INSERT INTO durable_events (
              event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
              cause_kind, actor_principal_id, occurred_at, payload_json
          ) VALUES (
-             'evt_before', 'room_wire', 5, 'brief.updated', 'res_brief', 3,
+             'evt_before', 'room_wire', 1, 'brief.updated', 'res_brief', 3,
              'mutation', 'prn_owner', '2026-01-01T00:00:03Z', '{\"status\":\"before-upgrade\"}'
          );
          INSERT INTO idempotency_records (
@@ -108,7 +146,7 @@ async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
              last_event_sequence, created_at
          ) VALUES (
              'prn_owner', 'room_wire', 'brief.update', 'request-0001', zeroblob(32),
-             'res_brief', 3, 3, 5, 5, '2026-01-01T00:00:03Z'
+             'res_brief', 3, 3, 1, 1, '2026-01-01T00:00:03Z'
          );",
     )
     .execute(&pool)
@@ -198,8 +236,8 @@ fn assert_ownership_membership_and_idempotency(snapshot: &RecoverySnapshot) {
     assert_eq!(snapshot.request_fingerprint, vec![0; 32]);
     assert_eq!(snapshot.idempotency_room_revision, 3);
     assert_eq!(snapshot.idempotency_entity_revision, 3);
-    assert_eq!(snapshot.first_event_sequence, 5);
-    assert_eq!(snapshot.last_event_sequence, 5);
+    assert_eq!(snapshot.first_event_sequence, 1);
+    assert_eq!(snapshot.last_event_sequence, 1);
 }
 
 #[tokio::test]
@@ -309,12 +347,12 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
         "UPDATE resource_states
              SET state_json = '{\"status\":\"after-upgrade\"}', revision = 4,
                  updated_at = '2026-01-01T00:00:04Z';
-         UPDATE room_mutation_heads SET revision = 4, last_event_sequence = 6;
+         UPDATE room_mutation_heads SET revision = 4, last_event_sequence = 2;
          INSERT INTO durable_events (
              event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
              cause_kind, actor_principal_id, occurred_at, payload_json
          ) VALUES (
-             'evt_after', 'room_wire', 6, 'brief.updated', 'res_brief', 4,
+             'evt_after', 'room_wire', 2, 'brief.updated', 'res_brief', 4,
              'mutation', 'prn_owner', '2026-01-01T00:00:04Z', '{\"status\":\"after-upgrade\"}'
          );
          INSERT INTO idempotency_records (
@@ -323,7 +361,7 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
              last_event_sequence, created_at
          ) VALUES (
              'prn_owner', 'room_wire', 'brief.update', 'request-0002', zeroblob(32),
-             'res_brief', 4, 4, 6, 6, '2026-01-01T00:00:04Z'
+             'res_brief', 4, 4, 2, 2, '2026-01-01T00:00:04Z'
          );",
     )
     .execute(&upgraded)
@@ -364,8 +402,8 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
              WHERE idempotency_key = 'request-0002'
                AND room_revision = 4
                AND entity_revision = 4
-               AND first_event_sequence = 6
-               AND last_event_sequence = 6",
+               AND first_event_sequence = 2
+               AND last_event_sequence = 2",
         )
         .fetch_one(&unchanged)
         .await
@@ -479,6 +517,18 @@ async fn event_and_receipt_revisions_cannot_exceed_the_resource_state_revision()
 async fn idempotency_room_revision_cannot_precede_its_entity_revision() {
     assert_history_corruption_is_not_verified_or_restored(
         "UPDATE idempotency_records SET room_revision = 1 WHERE resource_id = 'res_brief'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn durable_history_must_begin_at_sequence_one_without_a_retention_floor() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE durable_events SET room_sequence = 2 WHERE event_id = 'evt_before';
+         UPDATE room_mutation_heads SET last_event_sequence = 2 WHERE room_id = 'room_wire';
+         UPDATE idempotency_records
+            SET first_event_sequence = 2, last_event_sequence = 2
+          WHERE resource_id = 'res_brief'",
     )
     .await;
 }
@@ -894,6 +944,221 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let displaced_path = directory.path().join("destination.displaced.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    destination.close().await;
+
+    let rollback_options = SqliteConnectOptions::new()
+        .filename(&destination_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Delete);
+    let blocker = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(rollback_options)
+        .await
+        .unwrap();
+    let mut reader = blocker.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
+    sqlx::query("SELECT state_json FROM resource_states")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+
+    let backup_for_restore = backup_path.clone();
+    let destination_for_restore = destination_path.clone();
+    let digest = trusted.sha256.clone();
+    let restore = async move {
+        restore_verified_backup(&backup_for_restore, &digest, &destination_for_restore).await
+    };
+    let replace_destination = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while recovery_artifacts(directory.path(), &destination_path).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restore never published its recovery artifact"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        std::fs::rename(&destination_path, &displaced_path).unwrap();
+        std::fs::write(&destination_path, b"concurrent replacement").unwrap();
+        sqlx::query("ROLLBACK").execute(&mut *reader).await.unwrap();
+        drop(reader);
+        blocker.close().await;
+    };
+
+    let (restore, ()) = tokio::join!(restore, replace_destination);
+
+    assert!(
+        restore.is_err(),
+        "restore must reject a destination inode replaced before the switch"
+    );
+    assert_eq!(
+        std::fs::read(&destination_path).unwrap(),
+        b"concurrent replacement"
+    );
+    assert!(displaced_path.is_file());
+    assert!(
+        recovery_artifacts(directory.path(), &destination_path).is_empty(),
+        "pre-switch failure leaked an owned recovery artifact"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn damaged_destination_pre_switch_failure_removes_published_recovery() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("damaged.sqlite3");
+    let mut sidecar_name = destination_path.as_os_str().to_owned();
+    sidecar_name.push("-wal");
+    let sidecar_path = PathBuf::from(sidecar_name);
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+
+    let damaged = std::fs::File::create(&destination_path).unwrap();
+    damaged.set_len(64 * 1024 * 1024).unwrap();
+    damaged.sync_all().unwrap();
+    let damaged_digest = sha256(&destination_path);
+
+    let parent = directory.path().to_path_buf();
+    let destination_for_probe = destination_path.clone();
+    let sidecar_for_probe = sidecar_path.clone();
+    let probe = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if restore_workspace_has_file(&parent, &destination_for_probe, "recovery.sqlite3") {
+                std::fs::write(&sidecar_for_probe, b"concurrent sidecar").unwrap();
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    });
+
+    let result = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    assert!(
+        probe.join().unwrap(),
+        "damaged restore probe never reached recovery copy creation"
+    );
+    assert!(
+        result.is_err(),
+        "a damaged destination with a concurrent sidecar must fail before switching"
+    );
+    assert_eq!(sha256(&destination_path), damaged_digest);
+    assert!(
+        recovery_artifacts(directory.path(), &destination_path).is_empty(),
+        "damaged pre-switch failure leaked an owned recovery artifact"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recovery_copy_is_bound_to_the_validated_destination_descriptor() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let displaced_path = directory.path().join("destination.displaced.sqlite3");
+    let secret_path = directory.path().join("not-the-destination.txt");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(64 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    destination.close().await;
+    std::fs::write(&secret_path, b"private unrelated bytes").unwrap();
+
+    let parent = directory.path().to_path_buf();
+    let destination_for_swap = destination_path.clone();
+    let displaced_for_swap = displaced_path.clone();
+    let secret_for_swap = secret_path.clone();
+    let destination_for_probe = destination_path.clone();
+    let swapper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if restore_workspace_has_file(&parent, &destination_for_probe, "recovery.sqlite3") {
+                std::fs::rename(&destination_for_swap, &displaced_for_swap).unwrap();
+                symlink(&secret_for_swap, &destination_for_swap).unwrap();
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    });
+
+    let result = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    let swapped = swapper.join().unwrap();
+    assert!(
+        swapped,
+        "restore race probe never swapped the path: {result:?}"
+    );
+    assert!(
+        result.is_err(),
+        "restore must reject a path changed to a symlink after descriptor validation"
+    );
+    assert_eq!(
+        std::fs::read(&secret_path).unwrap(),
+        b"private unrelated bytes"
+    );
+    assert!(
+        std::fs::symlink_metadata(&destination_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        recovery_artifacts(directory.path(), &destination_path).is_empty(),
+        "rejected symlink race leaked a recovery artifact"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restore_rejects_backup_path_replaced_after_validation() {
     use std::os::unix::fs::symlink;
 
@@ -1233,6 +1498,7 @@ async fn verified_backup_restores_over_damaged_or_uninitialized_destinations() {
         let recovery = restored
             .recovery
             .expect("existing damaged destination must retain a raw recovery artifact");
+        assert_eq!(recovery.outcome, BackupOutcome::UnverifiedRecovery);
         assert_eq!(recovery.sha256, damaged_sha);
         assert_eq!(recovery.bytes, damaged_bytes);
         assert!(recovery.path.is_file());

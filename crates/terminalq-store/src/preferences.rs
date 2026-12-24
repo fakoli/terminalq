@@ -1,5 +1,6 @@
 //! Durable per-principal navigation state and authorized room reopen reads.
 
+use crate::migrations::{self, MigrationError};
 use chrono::DateTime;
 use serde_json::Value;
 use sqlx::migrate::MigrateError;
@@ -11,7 +12,6 @@ use std::time::Duration;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
 const NEVER_UPDATED: &str = "1970-01-01T00:00:00Z";
 const UNAVAILABLE_NOTICE: &str = "The previously selected room is unavailable.";
 
@@ -75,6 +75,7 @@ impl Preference {
 pub enum PreferenceError {
     Storage(sqlx::Error),
     Migration(MigrateError),
+    SchemaValidation(String),
     PrivateState(std::io::Error),
     InvalidTimestamp,
     InvalidRoomIdentifier,
@@ -91,6 +92,7 @@ impl fmt::Display for PreferenceError {
         match self {
             Self::Storage(_) => formatter.write_str("preference storage is unavailable"),
             Self::Migration(_) => formatter.write_str("preference schema migration failed"),
+            Self::SchemaValidation(_) => formatter.write_str("preference schema validation failed"),
             Self::PrivateState(_) => formatter.write_str("private store path is unavailable"),
             Self::InvalidTimestamp => {
                 formatter.write_str("preference timestamp must be canonical UTC")
@@ -136,6 +138,12 @@ impl From<MigrateError> for PreferenceError {
     }
 }
 
+impl From<MigrationError> for PreferenceError {
+    fn from(error: MigrationError) -> Self {
+        Self::SchemaValidation(error.to_string())
+    }
+}
+
 impl From<std::io::Error> for PreferenceError {
     fn from(error: std::io::Error) -> Self {
         Self::PrivateState(error)
@@ -173,19 +181,19 @@ impl PreferenceStore {
         Self { pool }
     }
 
-    /// Applies the canonical SQLx migrations unless the application lifecycle
-    /// already installed the complete versioned schema and its own ledger.
+    /// Initializes a fresh store or validates the complete application-managed
+    /// schema, migration ledger, and SQLite integrity state before use.
     pub async fn initialize(&self) -> Result<(), PreferenceError> {
-        let application_managed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1 FROM sqlite_schema
-                 WHERE type = 'table' AND name = 'terminalq_schema_migrations'
-             )",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        if !application_managed {
-            MIGRATOR.run(&self.pool).await?;
+        let inspection = migrations::inspect(&self.pool).await?;
+        if inspection.version > 0 && inspection.version < crate::STORE_SCHEMA_VERSION {
+            return Err(MigrationError::BackupRequired {
+                found_version: inspection.version,
+                target_version: crate::STORE_SCHEMA_VERSION,
+            }
+            .into());
+        }
+        if inspection.version == 0 {
+            migrations::initialize_fresh(&self.pool).await?;
         }
         Ok(())
     }

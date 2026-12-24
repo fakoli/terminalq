@@ -3,6 +3,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_store::migrations::{MigrationError, inspect, migrate};
+use terminalq_store::preferences::PreferenceStore;
 use terminalq_store::tx::AtomicMutationStore;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
@@ -181,6 +182,30 @@ fn assert_ownership_membership_and_idempotency(snapshot: &CommittedSnapshot) {
     assert_eq!(snapshot.idempotency_entity_revision, 4);
     assert_eq!(snapshot.first_event_sequence, 11);
     assert_eq!(snapshot.last_event_sequence, 11);
+}
+
+#[tokio::test]
+async fn preference_store_rejects_an_incomplete_application_migration_ledger() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let pool = connect(&path, true, false).await;
+    migrate(&pool).await.expect("initialize versioned store");
+    sqlx::raw_sql(
+        "DROP TABLE terminalq_schema_migrations;
+         CREATE TABLE terminalq_schema_migrations (
+             version INTEGER NOT NULL PRIMARY KEY,
+             name TEXT NOT NULL,
+             checksum BLOB NOT NULL
+         );",
+    )
+    .execute(&pool)
+    .await
+    .expect("replace migration ledger with an incomplete marker");
+
+    assert!(
+        PreferenceStore::new(pool).initialize().await.is_err(),
+        "ledger table presence alone must not bypass schema and history validation"
+    );
 }
 
 #[tokio::test]

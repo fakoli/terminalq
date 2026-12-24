@@ -19,12 +19,13 @@ const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const SQLITE_PRIMARY_RESULT_MASK: i32 = 0xff;
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_LOCKED: i32 = 6;
+const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Whether a published backup was durably verified or committed with a
-/// post-publication warning that callers must surface.
+/// Verification status of a published backup or raw recovery artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupOutcome {
     VerifiedDurable,
+    UnverifiedRecovery,
     CommittedWithWarning(String),
 }
 
@@ -221,7 +222,7 @@ impl StoreMaintenanceLock {
         let options = SqliteConnectOptions::new()
             .filename(&lock_path)
             .create_if_missing(false)
-            .busy_timeout(Duration::from_millis(100));
+            .busy_timeout(MAINTENANCE_BUSY_TIMEOUT);
         let mut connection = SqliteConnection::connect_with(&options).await?;
         let begin = if exclusive {
             sqlx::query("BEGIN EXCLUSIVE")
@@ -782,6 +783,7 @@ async fn restore_verified_backup_locked(
     let replacement = workspace.file("replacement.sqlite3");
     opened.copy_to(&replacement)?;
     make_private_and_durable(&replacement)?;
+    reject_sqlite_sidecars(backup, "backup artifact")?;
     opened.require_path_unchanged(backup)?;
 
     let verified = verify_backup(&replacement).await?;
@@ -848,14 +850,15 @@ async fn replace_existing_with_recovery(
     expected_replacement: &BackupReceipt,
     destination_was_uninspectable: bool,
 ) -> Result<BackupReceipt, BackupError> {
-    let locked_identity = file_identity(destination)?;
+    reject_sqlite_sidecars(destination, "restore destination")?;
+    let mut opened_destination = OpenedBackup::open_recovery_source(destination)?;
     if destination_was_uninspectable {
         return replace_damaged_with_recovery(
             destination,
             replacement,
             workspace,
             expected_replacement,
-            &locked_identity,
+            opened_destination,
         )
         .await;
     }
@@ -867,15 +870,14 @@ async fn replace_existing_with_recovery(
         replacement,
         workspace,
         expected_replacement,
-        &locked_identity,
+        &mut opened_destination,
     )
     .await?;
-    let switch = switch_inspectable_destination(destination, replacement).await;
+    let switch = switch_inspectable_destination(destination, replacement, opened_destination).await;
     match switch {
         Ok(()) => Ok(recovery),
         Err(error) => {
-            let _ = fs::remove_file(&recovery.path);
-            let _ = sync_parent(&recovery.path);
+            remove_owned_recovery(&recovery.path);
             Err(error)
         }
     }
@@ -884,6 +886,7 @@ async fn replace_existing_with_recovery(
 async fn switch_inspectable_destination(
     destination: &Path,
     replacement: &Path,
+    opened_destination: OpenedBackup,
 ) -> Result<(), BackupError> {
     let original_journal = read_journal_mode(destination).await?;
     let pool = open_maintenance_pool(destination).await?;
@@ -930,6 +933,13 @@ async fn switch_inspectable_destination(
             return Err(BackupError::Sqlite(error));
         }
     };
+    if let Err(error) = opened_destination.require_path_unchanged(destination) {
+        let _ = transaction.rollback().await;
+        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
+        pool.close().await;
+        return Err(error);
+    }
+    drop(opened_destination);
     if let Err(error) = fs::rename(replacement, destination) {
         let _ = transaction.rollback().await;
         restore_wal_mode_if_changed(&pool, changed_from_wal).await;
@@ -949,25 +959,25 @@ async fn replace_damaged_with_recovery(
     replacement: &Path,
     workspace: &PrivateWorkspace,
     expected_replacement: &BackupReceipt,
-    locked_identity: &FileIdentity,
+    mut opened_destination: OpenedBackup,
 ) -> Result<BackupReceipt, BackupError> {
     let recovery = prepare_recovery(
         destination,
         replacement,
         workspace,
         expected_replacement,
-        locked_identity,
+        &mut opened_destination,
     )
     .await?;
-    reject_sqlite_sidecars(destination, "restore destination")?;
-    if file_identity(destination)? != *locked_identity {
-        let _ = fs::remove_file(&recovery.path);
-        return Err(BackupError::UnsafePath(
-            "restore destination changed before the atomic switch".to_owned(),
-        ));
+    if let Err(error) = reject_sqlite_sidecars(destination, "restore destination")
+        .and_then(|()| opened_destination.require_path_unchanged(destination))
+    {
+        remove_owned_recovery(&recovery.path);
+        return Err(error);
     }
+    drop(opened_destination);
     if let Err(error) = fs::rename(replacement, destination) {
-        let _ = fs::remove_file(&recovery.path);
+        remove_owned_recovery(&recovery.path);
         return Err(BackupError::Io(error));
     }
     Ok(recovery)
@@ -978,14 +988,10 @@ async fn prepare_recovery(
     replacement: &Path,
     workspace: &PrivateWorkspace,
     expected_replacement: &BackupReceipt,
-    locked_identity: &FileIdentity,
+    opened_destination: &mut OpenedBackup,
 ) -> Result<BackupReceipt, BackupError> {
     reject_sqlite_sidecars(destination, "restore destination")?;
-    if file_identity(destination)? != *locked_identity {
-        return Err(BackupError::UnsafePath(
-            "restore destination changed before the maintenance lock was acquired".to_owned(),
-        ));
-    }
+    opened_destination.require_path_unchanged(destination)?;
     let replacement_now = verify_backup(replacement).await?;
     if !same_artifact(&replacement_now, expected_replacement) {
         return Err(BackupError::Verification(
@@ -994,7 +1000,8 @@ async fn prepare_recovery(
     }
 
     let recovery_temp = workspace.file("recovery.sqlite3");
-    copy_owned_file(destination, &recovery_temp)?;
+    opened_destination.copy_to(&recovery_temp)?;
+    opened_destination.require_path_unchanged(destination)?;
     make_private_and_durable(&recovery_temp)?;
     let (sha256, bytes) = hash_file(&recovery_temp)?;
     let schema_version = detect_recovery_version(&recovery_temp).await;
@@ -1003,9 +1010,14 @@ async fn prepare_recovery(
         sha256,
         bytes,
         schema_version,
-        outcome: BackupOutcome::VerifiedDurable,
+        outcome: BackupOutcome::UnverifiedRecovery,
     };
     publish_unique_recovery(&recovery_temp, destination, recovery)
+}
+
+fn remove_owned_recovery(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = sync_parent(path);
 }
 
 #[derive(Debug, Default)]
@@ -1096,8 +1108,9 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                             AND (event_stats.event_count IS NULL
                                  OR event_stats.max_sequence <> heads.last_event_sequence))
                     OR (event_stats.event_count IS NOT NULL
-                            AND event_stats.event_count
-                                <> event_stats.max_sequence - event_stats.min_sequence + 1)
+                            AND (event_stats.min_sequence <> 1
+                                 OR event_stats.event_count
+                                    <> event_stats.max_sequence - event_stats.min_sequence + 1))
              ),
              event_violations AS (
                  SELECT events.event_id
@@ -1377,13 +1390,26 @@ struct OpenedBackup {
     source: PathBuf,
     identity: FileIdentity,
     bytes: u64,
+    description: &'static str,
 }
 
 impl OpenedBackup {
     fn open(path: &Path) -> Result<Self, BackupError> {
-        require_real_parent(path)?;
         reject_sqlite_sidecars(path, "backup artifact")?;
-        require_regular_file(path, "backup artifact")?;
+        Self::open_as(path, "backup artifact", true)
+    }
+
+    fn open_recovery_source(path: &Path) -> Result<Self, BackupError> {
+        Self::open_as(path, "restore destination", false)
+    }
+
+    fn open_as(
+        path: &Path,
+        description: &'static str,
+        require_nonempty: bool,
+    ) -> Result<Self, BackupError> {
+        require_real_parent(path)?;
+        require_regular_file(path, description)?;
 
         let mut options = OpenOptions::new();
         options.read(true);
@@ -1394,23 +1420,22 @@ impl OpenedBackup {
         }
         let file = options.open(path)?;
         let metadata = file.metadata()?;
-        validate_regular_metadata(&metadata, path, "backup artifact")?;
-        if metadata.len() == 0 {
-            return Err(BackupError::Verification(
-                "backup artifact is empty".to_owned(),
-            ));
+        validate_regular_metadata(&metadata, path, description)?;
+        if require_nonempty && metadata.len() == 0 {
+            return Err(BackupError::Verification(format!("{description} is empty")));
         }
         let identity = descriptor_identity(path, &metadata)?;
         if file_identity(path)? != identity {
-            return Err(BackupError::UnsafePath(
-                "backup path changed while its descriptor was opened".to_owned(),
-            ));
+            return Err(BackupError::UnsafePath(format!(
+                "{description} path changed while its descriptor was opened"
+            )));
         }
         Ok(Self {
             file,
             source: path.to_path_buf(),
             identity,
             bytes: metadata.len(),
+            description,
         })
     }
 
@@ -1429,25 +1454,32 @@ impl OpenedBackup {
         output.sync_all()?;
 
         let metadata = self.file.metadata()?;
-        validate_regular_metadata(&metadata, &self.source, "opened backup descriptor")?;
+        validate_regular_metadata(&metadata, &self.source, self.description)?;
         if descriptor_identity(&self.source, &metadata)? != self.identity
             || metadata.len() != self.bytes
             || copied != self.bytes
         {
-            return Err(BackupError::Verification(
-                "opened backup changed while it was being staged".to_owned(),
-            ));
+            return Err(BackupError::Verification(format!(
+                "opened {} changed while it was being staged",
+                self.description
+            )));
         }
         Ok(())
     }
 
     fn require_path_unchanged(&self, path: &Path) -> Result<(), BackupError> {
-        reject_sqlite_sidecars(path, "backup artifact")?;
-        let metadata = require_regular_file(path, "backup artifact")?;
-        if file_identity(path)? != self.identity || metadata.len() != self.bytes {
-            return Err(BackupError::UnsafePath(
-                "backup path changed after its descriptor was validated".to_owned(),
-            ));
+        let descriptor_metadata = self.file.metadata()?;
+        validate_regular_metadata(&descriptor_metadata, &self.source, self.description)?;
+        let path_metadata = require_regular_file(path, self.description)?;
+        if descriptor_identity(&self.source, &descriptor_metadata)? != self.identity
+            || descriptor_metadata.len() != self.bytes
+            || file_identity(path)? != self.identity
+            || path_metadata.len() != self.bytes
+        {
+            return Err(BackupError::UnsafePath(format!(
+                "{} path changed after its descriptor was validated",
+                self.description
+            )));
         }
         Ok(())
     }
@@ -1491,22 +1523,6 @@ fn descriptor_identity(_path: &Path, metadata: &fs::Metadata) -> Result<FileIden
         let _ = metadata;
         file_identity(_path)
     }
-}
-
-fn copy_owned_file(source: &Path, destination: &Path) -> Result<(), BackupError> {
-    let mut input = OpenOptions::new().read(true).open(source)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut output = options.open(destination)?;
-    io::copy(&mut input, &mut output)?;
-    output.flush()?;
-    output.sync_all()?;
-    Ok(())
 }
 
 fn create_private_store_file(path: &Path) -> Result<(), BackupError> {
@@ -1595,7 +1611,7 @@ fn publish_unique_recovery(
                     sha256: receipt.sha256,
                     bytes: receipt.bytes,
                     schema_version: receipt.schema_version,
-                    outcome: BackupOutcome::VerifiedDurable,
+                    outcome: receipt.outcome,
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1611,6 +1627,9 @@ fn append_backup_warning(receipt: &mut BackupReceipt, warning: String) {
     receipt.outcome = match std::mem::replace(&mut receipt.outcome, BackupOutcome::VerifiedDurable)
     {
         BackupOutcome::VerifiedDurable => BackupOutcome::CommittedWithWarning(warning),
+        BackupOutcome::UnverifiedRecovery => {
+            BackupOutcome::CommittedWithWarning(format!("unverified recovery; {warning}"))
+        }
         BackupOutcome::CommittedWithWarning(existing) => {
             BackupOutcome::CommittedWithWarning(format!("{existing}; {warning}"))
         }
