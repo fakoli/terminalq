@@ -1235,3 +1235,72 @@ async fn concurrent_batches_serialize_and_loser_rolls_back_every_job() {
         .is_some();
     assert_ne!(left_exists, right_exists);
 }
+
+#[tokio::test]
+async fn authorized_snapshot_binds_metadata_resources_and_watermark_under_concurrent_writes() {
+    const WRITE_COUNT: usize = 64;
+    let database = test_store().await;
+    let writer_store = database.store.clone();
+    let writer = tokio::spawn(async move {
+        for index in 0..WRITE_COUNT {
+            let resource_id = format!("snapshot_{index:03}");
+            let mutation = CreateResourceMutation {
+                actor_principal_id: principal("prn_owner"),
+                operation: "snapshot.coherence".to_string(),
+                idempotency_key: key(&format!("snapshot-key:{index:03}")),
+                request_fingerprint: RequestFingerprint::from_bytes(
+                    format!("snapshot={index}").as_bytes(),
+                ),
+                room_id: room("room_night_wire"),
+                resource_id: resource(&resource_id),
+                expected_room_revision: None,
+                final_room_revision_json_pointer: Some("/room_revision".to_string()),
+                state_json: serde_json::json!({"room_revision": 0}).to_string(),
+                occurred_at: "2026-01-01T00:00:01Z".to_string(),
+                events: vec![event(
+                    &format!("evt_snapshot.{index:03}"),
+                    &resource_id,
+                    "complete",
+                )],
+            };
+            writer_store
+                .create_resource(mutation)
+                .await
+                .expect("concurrent snapshot writer");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    loop {
+        let snapshot = database
+            .store
+            .authorized_room_snapshot(&room("room_night_wire"), &principal("prn_owner"))
+            .await
+            .expect("consistent authorized snapshot");
+        let maximum_resource_revision = snapshot
+            .resources()
+            .iter()
+            .map(|resource| {
+                serde_json::from_str::<serde_json::Value>(resource.state_json())
+                    .expect("resource JSON")["room_revision"]
+                    .as_u64()
+                    .expect("bound room revision")
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            maximum_resource_revision,
+            snapshot.metadata().revision().get(),
+            "metadata and resources came from different SQLite snapshots"
+        );
+        assert_eq!(
+            snapshot.metadata().last_event_sequence(),
+            i64::try_from(maximum_resource_revision).expect("event watermark")
+        );
+        if writer.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    writer.await.expect("writer task");
+}

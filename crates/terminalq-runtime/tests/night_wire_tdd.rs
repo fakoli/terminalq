@@ -604,3 +604,132 @@ async fn conflicting_supported_key_reuse_does_not_write() {
     );
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
+
+#[tokio::test]
+async fn fresh_and_unsupported_rooms_return_authoritative_non_filed_snapshots() {
+    let test_store = initialized_store("empty-snapshots", 0).await;
+    let service = test_store.service();
+
+    let fresh = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("fresh existing room has an empty authoritative snapshot");
+    assert_eq!(fresh.revision, 0);
+    assert_eq!(fresh.watermark.event_seq, 0);
+    assert_eq!(fresh.participants.len(), 1);
+    assert_eq!(fresh.participants[0]["principal_id"], "prn_owner_human");
+    assert!(fresh.contributions.is_empty());
+    assert!(fresh.artifacts.is_empty());
+    assert!(fresh.evidence.is_empty());
+    assert_eq!(fresh.counts.participants, 1);
+    assert_eq!(fresh.counts.human_participants, 1);
+    assert_eq!(fresh.counts.bot_participants, 0);
+    assert_eq!(fresh.counts.contributions, 0);
+    assert_eq!(fresh.counts.dispatches, 0);
+    assert!(fresh.filing.is_none());
+
+    let unsupported = service
+        .submit(command(
+            "Give me live investment advice.",
+            "night-wire:empty-unsupported",
+            Some(0),
+        ))
+        .await
+        .expect("unsupported result is persisted");
+    let snapshot = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("unsupported-only room remains readable");
+    assert_eq!(snapshot.revision, unsupported.revision);
+    assert!(snapshot.contributions.is_empty());
+    assert!(snapshot.artifacts.is_empty());
+    assert!(snapshot.evidence.is_empty());
+    assert_eq!(snapshot.counts.contributions, 0);
+    assert_eq!(snapshot.counts.messages, 0);
+    assert_eq!(snapshot.counts.dispatches, 0);
+    assert_eq!(snapshot.counts.syntheses, 0);
+    assert_eq!(snapshot.counts.evidence_items, 0);
+    assert_eq!(snapshot.counts.dissent_items, 0);
+    assert_eq!(snapshot.filing.as_ref(), Some(&unsupported.filing));
+
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
+async fn filed_snapshot_reconstructs_participants_dispatch_and_latest_submission_status() {
+    let test_store = initialized_store("complete-snapshot", 0).await;
+    let service = test_store.service();
+    let filed = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:snapshot-filed",
+            Some(0),
+        ))
+        .await
+        .expect("filed submission");
+
+    let snapshot = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("filed snapshot");
+    assert_eq!(snapshot.revision, filed.revision);
+    assert_eq!(snapshot.participants.len(), 2);
+    assert_eq!(snapshot.counts.participants, 2);
+    assert_eq!(snapshot.counts.human_participants, 1);
+    assert_eq!(snapshot.counts.bot_participants, 1);
+    assert_eq!(snapshot.contributions.len(), 1);
+    assert_eq!(snapshot.contributions[0]["kind"], "dispatch");
+    assert_eq!(
+        snapshot.contributions[0]["contribution_id"],
+        filed.dispatches[0].contribution_id
+    );
+    assert_eq!(snapshot.counts.contributions, 1);
+    assert_eq!(snapshot.counts.messages, 0);
+    assert_eq!(snapshot.counts.dispatches, 1);
+    assert_eq!(snapshot.counts.syntheses, 0);
+    assert_eq!(snapshot.counts.evidence_items, 1);
+    assert_eq!(snapshot.counts.dissent_items, 1);
+    assert_eq!(snapshot.filing.as_ref(), Some(&filed.filing));
+
+    let unsupported = service
+        .submit(command(
+            "Use a live quote instead.",
+            "night-wire:snapshot-latest-unsupported",
+            Some(filed.revision),
+        ))
+        .await
+        .expect("later unsupported result");
+    let after = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("snapshot after unsupported result");
+    assert_eq!(after.revision, unsupported.revision);
+    assert_eq!(after.filing.as_ref(), Some(&unsupported.filing));
+    assert_eq!(after.contributions, snapshot.contributions);
+    assert_eq!(after.artifacts, snapshot.artifacts);
+    assert_eq!(after.evidence, snapshot.evidence);
+
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
+async fn revision_above_sqlite_range_is_a_well_formed_stale_guard() {
+    let test_store = initialized_store("wide-revision", 0).await;
+    let error = test_store
+        .service()
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:wide-revision",
+            Some(9_223_372_036_854_775_808),
+        ))
+        .await
+        .expect_err("an unmatchable wide revision is stale, not invalid");
+    assert!(matches!(
+        error,
+        SubmissionError::StaleRevision {
+            expected: 9_223_372_036_854_775_808,
+            actual: 0
+        }
+    ));
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}

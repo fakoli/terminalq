@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "aca97dd3a164702f92bea95799225e3093d1e827c41c86759b313e243669c377",
+  "digest": "0cd99b2136b26c5735e242fafc0ccde9570067b3cde0dcaff9220b002ccb6fb5",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -2832,7 +2832,6 @@
       "properties": {
         "expected_revision": {
           "description": "Optional compare-and-swap guard against the room revision.",
-          "maximum": 9223372036854775807,
           "minimum": 0,
           "type": "integer"
         },

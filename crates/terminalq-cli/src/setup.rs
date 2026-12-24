@@ -246,12 +246,9 @@ pub async fn provision_selected_store(config: &AppConfig) -> io::Result<()> {
         return Ok(());
     }
     let store = config.store_path();
-    reject_unsafe_file(&store)?;
     terminalq_store::provision::provision_night_wire_store(&store)
         .await
-        .map_err(|error| io::Error::other(format!("cannot provision synthetic store: {error}")))?;
-    reject_unsafe_file(&store)?;
-    tighten_file_permissions(&store)
+        .map_err(|error| io::Error::other(format!("cannot provision synthetic store: {error}")))
 }
 
 /// Prepares isolated synthetic and live directories and default configuration.
@@ -277,6 +274,7 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let canonical_home = fs::canonicalize(&config.home)?;
     for root in [&config.synthetic_root, &config.live_root] {
         let store = root.join("store.sqlite3");
+        let _store_lock = terminalq_store::provision::lock_store_path(&store)?;
         match fs::symlink_metadata(&store) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(metadata) => {

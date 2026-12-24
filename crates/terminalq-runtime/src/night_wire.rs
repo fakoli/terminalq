@@ -50,6 +50,26 @@ pub struct DispatchSummary {
     pub stance: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotContribution {
+    pub contribution_id: String,
+    pub room_id: String,
+    pub order: u64,
+    pub author: PrincipalAttribution,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub body: String,
+    pub status: String,
+    pub stance: Option<String>,
+    pub revision: u64,
+    pub created_at: String,
+    pub evidence_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_contribution_ids: Vec<String>,
+}
+
 /// Exact response model for `components.schemas.SubmissionResult`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,13 +196,15 @@ pub struct RoomSnapshot {
     pub artifacts: Vec<SnapshotArtifact>,
     pub evidence: Vec<EvidenceArtifact>,
     pub counts: SnapshotCounts,
-    pub filing: FilingProgress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filing: Option<FilingProgress>,
     pub generated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NightWireSnapshot {
     pub result: SubmissionResult,
+    pub contributions: Vec<SnapshotContribution>,
     pub briefing: BriefingArtifact,
     pub verdict: VerdictArtifact,
     pub evidence: Vec<EvidenceArtifact>,
@@ -196,6 +218,7 @@ pub(crate) enum DurableNightWireState {
     },
     Dispatch {
         dispatch: DispatchSummary,
+        contribution: Box<SnapshotContribution>,
         evidence_ids: Vec<String>,
     },
     Briefing {

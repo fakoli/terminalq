@@ -10,14 +10,15 @@ use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
-    AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, UpdateResourceMutation,
+    AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, RoomResourceState,
+    UpdateResourceMutation,
 };
 
 use crate::fixture::{NightWireSubmissionFixture, night_wire_submission_fixture};
 use crate::night_wire::{
     DispatchSummary, DurableNightWireState, FilingProgress, NightWireSnapshot, RoomDescriptor,
-    RoomSnapshot, SnapshotArtifact, SnapshotCounts, SnapshotWatermark, SubmissionResult,
-    SubmissionStatus,
+    RoomSnapshot, SnapshotArtifact, SnapshotContribution, SnapshotCounts, SnapshotWatermark,
+    SubmissionResult, SubmissionStatus,
 };
 use crate::synthetic::SyntheticError;
 
@@ -234,15 +235,21 @@ impl NightWireSubmissionService {
             .map_err(|_| SubmissionError::InvalidRequest)?;
         let idempotency_key = IdempotencyKey::parse(&command.idempotency_key)
             .map_err(|_| SubmissionError::InvalidRequest)?;
-        let expected_revision = command
-            .expected_revision
-            .map(Revision::new)
-            .transpose()
-            .map_err(|_| SubmissionError::InvalidRequest)?;
-        self.store
+        let actual_revision = self
+            .store
             .authorized_room_revision(&room_id, &actor_principal_id)
             .await
             .map_err(map_mutation_error)?;
+        let expected_revision = match command.expected_revision {
+            Some(value) if value > i64::MAX as u64 => {
+                return Err(SubmissionError::StaleRevision {
+                    expected: value,
+                    actual: actual_revision.get(),
+                });
+            }
+            Some(value) => Some(Revision::new(value).map_err(|_| SubmissionError::InvalidRequest)?),
+            None => None,
+        };
         if command.room_id != fixture.room_id {
             return Err(SubmissionError::RoomMismatch);
         }
@@ -328,7 +335,7 @@ impl NightWireSubmissionService {
         Ok(result)
     }
 
-    /// Reconstructs the latest filed submission as the contracted room snapshot.
+    /// Reconstructs the authoritative room snapshot from one consistent store read.
     pub async fn room_snapshot(
         &self,
         room_id: &str,
@@ -337,16 +344,113 @@ impl NightWireSubmissionService {
         let parsed_room = RoomId::parse(room_id).map_err(|_| SubmissionError::InvalidRequest)?;
         let parsed_actor =
             PrincipalId::parse(actor_principal_id).map_err(|_| SubmissionError::InvalidRequest)?;
-        let metadata = self
+        let stored = self
             .store
-            .authorized_room_metadata(&parsed_room, &parsed_actor)
+            .authorized_room_snapshot(&parsed_room, &parsed_actor)
             .await
             .map_err(map_mutation_error)?;
-        let snapshot = self.snapshot(room_id, actor_principal_id).await?;
-        let dissent_items = snapshot.verdict.dissent.len();
-        let evidence_items = snapshot.evidence.len();
-        let filing = snapshot.result.filing.clone();
-        let generated_at = snapshot.result.generated_at.clone();
+        let metadata = stored.metadata();
+        let states = durable_states_from_resources(stored.resources())?;
+        let results = states
+            .iter()
+            .filter_map(|(state, _)| match state {
+                DurableNightWireState::Submission { result } => Some(result),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let latest_result = results.iter().copied().max_by_key(|result| result.revision);
+        let latest_filed = results
+            .iter()
+            .copied()
+            .filter(|result| result.status == SubmissionStatus::Filed)
+            .max_by_key(|result| result.revision);
+        let filed_snapshot = latest_filed
+            .map(|result| snapshot_from_states(&states, &result.submission_id))
+            .transpose()?;
+
+        let generated_at = latest_result
+            .map(|result| result.generated_at.clone())
+            .unwrap_or_else(|| metadata.created_at().to_string());
+        let mut participants = stored
+            .participants()
+            .iter()
+            .map(|participant| {
+                json!({
+                    "principal_id": participant.principal_id().as_str(),
+                    "kind": participant.kind(),
+                    "display_name": participant.display_name(),
+                    "role": participant.role(),
+                    "specialty": null,
+                    "status": "active",
+                    "joined_at": participant.joined_at(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut participant_ids = participants
+            .iter()
+            .filter_map(|participant| participant["principal_id"].as_str().map(str::to_string))
+            .collect::<BTreeSet<_>>();
+        let contributions = filed_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.contributions.clone())
+            .unwrap_or_default();
+        for contribution in &contributions {
+            if participant_ids.insert(contribution.author.principal_id.clone()) {
+                let mut participant = json!({
+                    "principal_id": contribution.author.principal_id,
+                    "kind": contribution.author.kind,
+                    "display_name": contribution.author.display_name,
+                    "role": if contribution.author.kind == "bot" { "bot" } else { "member" },
+                    "specialty": null,
+                    "status": "active",
+                    "joined_at": contribution.created_at,
+                });
+                if let Some(handle) = contribution.author.handle.as_ref() {
+                    participant["handle"] = json!(handle);
+                }
+                participants.push(participant);
+            }
+        }
+        let human_participants = participants
+            .iter()
+            .filter(|participant| participant["kind"] == "human")
+            .count();
+        let bot_participants = participants
+            .iter()
+            .filter(|participant| participant["kind"] == "bot")
+            .count();
+        let messages = contributions
+            .iter()
+            .filter(|contribution| contribution.kind == "message")
+            .count();
+        let dispatches = contributions
+            .iter()
+            .filter(|contribution| contribution.kind == "dispatch")
+            .count();
+        let syntheses = contributions
+            .iter()
+            .filter(|contribution| contribution.kind == "synthesis")
+            .count();
+        let contribution_values = contributions
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| SubmissionError::Script(error.to_string()))?;
+        let (artifacts, evidence, dissent_items) = filed_snapshot.map_or_else(
+            || (Vec::new(), Vec::new(), 0),
+            |snapshot| {
+                let dissent_items = snapshot.verdict.dissent.len();
+                (
+                    vec![
+                        SnapshotArtifact::Briefing(snapshot.briefing),
+                        SnapshotArtifact::Verdict(snapshot.verdict),
+                    ],
+                    snapshot.evidence,
+                    dissent_items,
+                )
+            },
+        );
+        let evidence_items = evidence.len();
         Ok(RoomSnapshot {
             room: RoomDescriptor {
                 room_id: metadata.room_id().to_string(),
@@ -363,25 +467,22 @@ impl NightWireSubmissionService {
                 event_seq: metadata.last_event_sequence(),
                 captured_at: generated_at.clone(),
             },
-            participants: Vec::new(),
-            contributions: Vec::new(),
-            artifacts: vec![
-                SnapshotArtifact::Briefing(snapshot.briefing),
-                SnapshotArtifact::Verdict(snapshot.verdict),
-            ],
-            evidence: snapshot.evidence,
             counts: SnapshotCounts {
-                participants: 0,
-                human_participants: 0,
-                bot_participants: 0,
-                contributions: 0,
-                messages: 0,
-                dispatches: 0,
-                syntheses: 0,
+                participants: participants.len(),
+                human_participants,
+                bot_participants,
+                contributions: contribution_values.len(),
+                messages,
+                dispatches,
+                syntheses,
                 evidence_items,
                 dissent_items,
             },
-            filing,
+            participants,
+            contributions: contribution_values,
+            artifacts,
+            evidence,
+            filing: latest_result.map(|result| result.filing.clone()),
             generated_at,
         })
     }
@@ -410,67 +511,10 @@ impl NightWireSubmissionService {
         actor_principal_id: &str,
         submission_id: &str,
     ) -> Result<NightWireSnapshot, SubmissionError> {
-        let states = self.durable_states(room_id, actor_principal_id).await?;
-        let result = states
-            .iter()
-            .find_map(|state| match state {
-                DurableNightWireState::Submission { result }
-                    if result.submission_id == submission_id =>
-                {
-                    Some(result.clone())
-                }
-                _ => None,
-            })
-            .ok_or(SubmissionError::SnapshotNotFound)?;
-        if result.status != SubmissionStatus::Filed {
-            return Err(SubmissionError::SnapshotNotFound);
-        }
-        let contribution_ids = result
-            .dispatches
-            .iter()
-            .map(|dispatch| dispatch.contribution_id.as_str())
-            .collect::<BTreeSet<_>>();
-        let artifact_ids = result
-            .artifact_ids
-            .iter()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>();
-
-        let mut persisted_dispatches = Vec::new();
-        let mut briefing = None;
-        let mut evidence = None;
-        let mut verdict = None;
-        for state in states {
-            match state {
-                DurableNightWireState::Dispatch {
-                    dispatch,
-                    evidence_ids,
-                } if contribution_ids.contains(dispatch.contribution_id.as_str()) => {
-                    persisted_dispatches.push((dispatch, evidence_ids));
-                }
-                DurableNightWireState::Briefing {
-                    briefing: value,
-                    evidence: items,
-                } if artifact_ids.contains(value.artifact_id.as_str()) => {
-                    set_once(&mut briefing, value)?;
-                    set_once(&mut evidence, items)?;
-                }
-                DurableNightWireState::Verdict { verdict: value }
-                    if artifact_ids.contains(value.artifact_id.as_str()) =>
-                {
-                    set_once(&mut verdict, value)?;
-                }
-                _ => {}
-            }
-        }
-        let snapshot = NightWireSnapshot {
-            result,
-            briefing: briefing.ok_or(SubmissionError::SnapshotNotFound)?,
-            verdict: verdict.ok_or(SubmissionError::SnapshotNotFound)?,
-            evidence: evidence.ok_or(SubmissionError::SnapshotNotFound)?,
-        };
-        validate_snapshot(&snapshot, &persisted_dispatches)?;
-        Ok(snapshot)
+        let states = self
+            .durable_states_with_revisions(room_id, actor_principal_id)
+            .await?;
+        snapshot_from_states(&states, submission_id)
     }
 
     async fn submission_result(
@@ -507,6 +551,19 @@ impl NightWireSubmissionService {
         room_id: &str,
         actor_principal_id: &str,
     ) -> Result<Vec<DurableNightWireState>, SubmissionError> {
+        Ok(self
+            .durable_states_with_revisions(room_id, actor_principal_id)
+            .await?
+            .into_iter()
+            .map(|(state, _)| state)
+            .collect())
+    }
+
+    async fn durable_states_with_revisions(
+        &self,
+        room_id: &str,
+        actor_principal_id: &str,
+    ) -> Result<Vec<(DurableNightWireState, Revision)>, SubmissionError> {
         let room_id = RoomId::parse(room_id).map_err(|_| SubmissionError::InvalidRequest)?;
         let actor_principal_id =
             PrincipalId::parse(actor_principal_id).map_err(|_| SubmissionError::InvalidRequest)?;
@@ -515,23 +572,111 @@ impl NightWireSubmissionService {
             .authorized_room_resources(&room_id, &actor_principal_id)
             .await
             .map_err(map_mutation_error)?;
-        let mut states = Vec::new();
-        for resource in resources {
-            let value: Value = serde_json::from_str(resource.state_json())
-                .map_err(|error| SubmissionError::Script(error.to_string()))?;
-            let Some(kind) = value.get("kind").and_then(Value::as_str) else {
-                continue;
-            };
-            if !matches!(kind, "submission" | "dispatch" | "briefing" | "verdict") {
-                continue;
-            }
-            states.push(
-                serde_json::from_value(value)
-                    .map_err(|error| SubmissionError::Script(error.to_string()))?,
-            );
-        }
-        Ok(states)
+        durable_states_from_resources(&resources)
     }
+}
+
+fn durable_states_from_resources(
+    resources: &[RoomResourceState],
+) -> Result<Vec<(DurableNightWireState, Revision)>, SubmissionError> {
+    let mut states = Vec::new();
+    for resource in resources {
+        let value: Value = serde_json::from_str(resource.state_json())
+            .map_err(|error| SubmissionError::Script(error.to_string()))?;
+        let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(kind, "submission" | "dispatch" | "briefing" | "verdict") {
+            continue;
+        }
+        let state = serde_json::from_value(value)
+            .map_err(|error| SubmissionError::Script(error.to_string()))?;
+        states.push((state, resource.revision()));
+    }
+    Ok(states)
+}
+
+fn snapshot_from_states(
+    states: &[(DurableNightWireState, Revision)],
+    submission_id: &str,
+) -> Result<NightWireSnapshot, SubmissionError> {
+    let result = states
+        .iter()
+        .find_map(|(state, _)| match state {
+            DurableNightWireState::Submission { result }
+                if result.submission_id == submission_id =>
+            {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .ok_or(SubmissionError::SnapshotNotFound)?;
+    if result.status != SubmissionStatus::Filed {
+        return Err(SubmissionError::SnapshotNotFound);
+    }
+    let contribution_ids = result
+        .dispatches
+        .iter()
+        .map(|dispatch| dispatch.contribution_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let artifact_ids = result
+        .artifact_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+
+    let mut persisted_dispatches = Vec::new();
+    let mut briefing = None;
+    let mut evidence = None;
+    let mut verdict = None;
+    for (state, _) in states {
+        match state {
+            DurableNightWireState::Dispatch {
+                dispatch,
+                contribution,
+                evidence_ids,
+            } if contribution_ids.contains(dispatch.contribution_id.as_str()) => {
+                persisted_dispatches.push((
+                    dispatch.clone(),
+                    contribution.as_ref().clone(),
+                    evidence_ids.clone(),
+                ));
+            }
+            DurableNightWireState::Briefing {
+                briefing: value,
+                evidence: items,
+            } if artifact_ids.contains(value.artifact_id.as_str()) => {
+                set_once(&mut briefing, value.clone())?;
+                set_once(&mut evidence, items.clone())?;
+            }
+            DurableNightWireState::Verdict { verdict: value }
+                if artifact_ids.contains(value.artifact_id.as_str()) =>
+            {
+                set_once(&mut verdict, value.clone())?;
+            }
+            _ => {}
+        }
+    }
+    let contributions = result
+        .dispatches
+        .iter()
+        .map(|dispatch| {
+            persisted_dispatches
+                .iter()
+                .find(|(persisted, _, _)| persisted.contribution_id == dispatch.contribution_id)
+                .map(|(_, contribution, _)| contribution.clone())
+                .ok_or(SubmissionError::SnapshotNotFound)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let snapshot = NightWireSnapshot {
+        result,
+        contributions,
+        briefing: briefing.ok_or(SubmissionError::SnapshotNotFound)?,
+        verdict: verdict.ok_or(SubmissionError::SnapshotNotFound)?,
+        evidence: evidence.ok_or(SubmissionError::SnapshotNotFound)?,
+    };
+    validate_snapshot(&snapshot, &persisted_dispatches)?;
+    Ok(snapshot)
 }
 
 #[derive(Debug)]
@@ -714,6 +859,46 @@ fn supported_requests(
                 .map_err(map_mutation_error)?,
             );
         }
+        if resource_index == 1 {
+            let event = resource.events.first().ok_or_else(|| {
+                SubmissionError::Script(
+                    "dispatch fixture is missing its creation event".to_string(),
+                )
+            })?;
+            let mut payload = event.payload.clone();
+            replace_identifiers(&mut payload, identifiers);
+            let summary = payload
+                .get("summary")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    SubmissionError::Script("dispatch event is missing its summary".to_string())
+                })?;
+            let evidence_ids = state.get("evidence_ids").cloned().ok_or_else(|| {
+                SubmissionError::Script("dispatch state is missing evidence links".to_string())
+            })?;
+            let contribution = json!({
+                "contribution_id": payload["contribution_id"],
+                "room_id": room_id.as_str(),
+                "order": payload["order"],
+                "author": payload["author"],
+                "kind": payload["contribution_kind"],
+                "title": payload["title"],
+                "summary": summary,
+                "body": summary,
+                "status": payload["status"],
+                "stance": payload.get("stance").cloned().unwrap_or(Value::Null),
+                "revision": 1,
+                "created_at": event.occurred_at,
+                "evidence_ids": evidence_ids,
+                "linked_contribution_ids": [],
+            });
+            state
+                .as_object_mut()
+                .ok_or_else(|| {
+                    SubmissionError::Script("dispatch state must be an object".to_string())
+                })?
+                .insert("contribution".to_string(), contribution);
+        }
         requests.push(CreateResourceMutation {
             actor_principal_id: actor_principal_id.clone(),
             operation: if resource_index == 0 {
@@ -850,7 +1035,7 @@ fn unsupported_result(
 
 fn validate_snapshot(
     snapshot: &NightWireSnapshot,
-    persisted_dispatches: &[(DispatchSummary, Vec<String>)],
+    persisted_dispatches: &[(DispatchSummary, SnapshotContribution, Vec<String>)],
 ) -> Result<(), SubmissionError> {
     let evidence_ids = snapshot
         .evidence
@@ -865,12 +1050,16 @@ fn validate_snapshot(
         .collect::<Vec<_>>();
     let persisted = persisted_dispatches
         .iter()
-        .map(|(dispatch, _)| dispatch)
+        .map(|(dispatch, _, _)| dispatch)
         .collect::<Vec<_>>();
     let valid = persisted == snapshot.result.dispatches.iter().collect::<Vec<_>>()
         && persisted_dispatches
             .iter()
-            .all(|(_, ids)| ids.iter().map(String::as_str).collect::<Vec<_>>() == evidence_ids)
+            .all(|(_, _, ids)| ids.iter().map(String::as_str).collect::<Vec<_>>() == evidence_ids)
+        && persisted_dispatches
+            .iter()
+            .map(|(_, contribution, _)| contribution)
+            .eq(snapshot.contributions.iter())
         && snapshot.result.lede.as_deref() == Some(snapshot.briefing.lede.as_str())
         && snapshot
             .briefing

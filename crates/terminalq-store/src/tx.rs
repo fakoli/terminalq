@@ -514,6 +514,60 @@ impl AuthorizedRoomMetadata {
     }
 }
 
+/// One authorized room participant captured with the room snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomParticipant {
+    principal_id: PrincipalId,
+    kind: String,
+    display_name: String,
+    role: String,
+    joined_at: String,
+}
+
+impl AuthorizedRoomParticipant {
+    pub fn principal_id(&self) -> &PrincipalId {
+        &self.principal_id
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub fn joined_at(&self) -> &str {
+        &self.joined_at
+    }
+}
+
+/// Metadata, participants, and resources from one authorized SQLite snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomSnapshot {
+    metadata: AuthorizedRoomMetadata,
+    participants: Vec<AuthorizedRoomParticipant>,
+    resources: Vec<RoomResourceState>,
+}
+
+impl AuthorizedRoomSnapshot {
+    pub fn metadata(&self) -> &AuthorizedRoomMetadata {
+        &self.metadata
+    }
+
+    pub fn participants(&self) -> &[AuthorizedRoomParticipant] {
+        &self.participants
+    }
+
+    pub fn resources(&self) -> &[RoomResourceState] {
+        &self.resources
+    }
+}
+
 /// A committed event available to replay consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableEvent {
@@ -796,6 +850,105 @@ impl AtomicMutationStore {
         revision.map_or(Ok(Revision::zero()), persisted_revision)
     }
 
+    /// Reads room metadata, membership, and resources from one authorized
+    /// SQLite read transaction so the revision/watermark and payloads share a
+    /// single recovery cursor.
+    pub async fn authorized_room_snapshot(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<AuthorizedRoomSnapshot, MutationError> {
+        let mut transaction = self.pool.begin().await?;
+        ensure_room_exists(&mut transaction, room_id).await?;
+        authorize_actor(&mut transaction, room_id, actor_principal_id).await?;
+
+        let (title, owner, created_at, revision, last_event_sequence): (
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT rooms.title, rooms.owner_principal_id, rooms.created_at, \
+                    room_mutation_heads.revision, room_mutation_heads.last_event_sequence \
+             FROM rooms \
+             LEFT JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id \
+             WHERE rooms.id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        let metadata = AuthorizedRoomMetadata {
+            room_id: room_id.clone(),
+            title,
+            owner_principal_id: PrincipalId::parse(owner)
+                .map_err(|_| MutationError::CorruptData("invalid room owner principal id"))?,
+            created_at,
+            revision: revision.map_or(Ok(Revision::zero()), persisted_revision)?,
+            last_event_sequence: last_event_sequence.unwrap_or(0),
+        };
+
+        let participant_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT principals.id, principals.kind, principals.display_name, \
+                    room_members.role, principals.created_at \
+             FROM room_members \
+             JOIN principals ON principals.id = room_members.principal_id \
+             WHERE room_members.room_id = ? \
+             ORDER BY CASE room_members.role WHEN 'owner' THEN 0 ELSE 1 END, principals.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?;
+        let participants = participant_rows
+            .into_iter()
+            .map(|(principal_id, kind, display_name, role, joined_at)| {
+                if !matches!(kind.as_str(), "human" | "bot") {
+                    return Err(MutationError::CorruptData("invalid participant kind"));
+                }
+                if !matches!(role.as_str(), "owner" | "member") {
+                    return Err(MutationError::CorruptData("invalid participant role"));
+                }
+                Ok(AuthorizedRoomParticipant {
+                    principal_id: PrincipalId::parse(principal_id)
+                        .map_err(|_| MutationError::CorruptData("invalid participant id"))?,
+                    kind,
+                    display_name,
+                    role,
+                    joined_at,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let resource_rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT resources.id, resource_states.state_json, resource_states.revision \
+             FROM resources \
+             JOIN resource_states ON resource_states.resource_id = resources.id \
+             WHERE resources.room_id = ? \
+             ORDER BY resources.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?;
+        let resources = resource_rows
+            .into_iter()
+            .map(|(resource_id, state_json, revision)| {
+                Ok::<RoomResourceState, MutationError>(RoomResourceState {
+                    resource_id: ResourceId::parse(resource_id).map_err(|_| {
+                        MutationError::CorruptData("invalid authorized resource id")
+                    })?,
+                    state_json,
+                    revision: persisted_revision(revision)?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction.commit().await?;
+        Ok(AuthorizedRoomSnapshot {
+            metadata,
+            participants,
+            resources,
+        })
+    }
+
     /// Reads authoritative room metadata after checking room visibility.
     pub async fn authorized_room_metadata(
         &self,
@@ -853,7 +1006,7 @@ impl AtomicMutationStore {
         .await?;
         rows.into_iter()
             .map(|(resource_id, state_json, revision)| {
-                Ok(RoomResourceState {
+                Ok::<RoomResourceState, MutationError>(RoomResourceState {
                     resource_id: ResourceId::parse(resource_id).map_err(|_| {
                         MutationError::CorruptData("invalid authorized resource id")
                     })?,

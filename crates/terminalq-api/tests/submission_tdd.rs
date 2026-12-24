@@ -343,6 +343,21 @@ async fn omitted_revision_route_requests_commit_concurrently_and_explicit_stale_
 }
 
 #[tokio::test]
+async fn fresh_room_snapshot_route_returns_authoritative_empty_state() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let (status, snapshot) = get_snapshot(test.app.clone(), &test.cookie, "room_night_wire").await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {snapshot}");
+    assert_eq!(snapshot["revision"], 0);
+    assert_eq!(snapshot["watermark"]["event_seq"], 0);
+    assert_eq!(snapshot["participants"].as_array().map(Vec::len), Some(1));
+    assert_eq!(snapshot["contributions"].as_array().map(Vec::len), Some(0));
+    assert_eq!(snapshot["artifacts"].as_array().map(Vec::len), Some(0));
+    assert_eq!(snapshot["evidence"].as_array().map(Vec::len), Some(0));
+    assert!(snapshot.get("filing").is_none());
+    remove_test_root(test);
+}
+
+#[tokio::test]
 async fn snapshot_route_exposes_authoritative_persisted_evidence_and_dissent() {
     let test = authenticated_app(owner(), Mode::Synthetic).await;
     let (submit_status, result) = submit(
@@ -538,10 +553,8 @@ async fn invalid_revisions_and_malformed_json_return_safe_typed_validation_probl
         ),
     )
     .await;
-    assert_eq!(range_status, StatusCode::BAD_REQUEST);
-    assert_eq!(range_problem["code"], "validation_error");
-    assert_eq!(range_problem["errors"][0]["field"], "expected_revision");
-    assert_eq!(range_problem["errors"][0]["code"], "invalid_range");
+    assert_eq!(range_status, StatusCode::CONFLICT);
+    assert_eq!(range_problem["code"], "stale_revision");
 
     let (malformed_status, malformed_problem) = submit(
         test.app.clone(),

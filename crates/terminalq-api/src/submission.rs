@@ -95,7 +95,6 @@ where
 pub enum SubmissionRequestError {
     PromptLength,
     IdempotencyKey,
-    RevisionRange,
 }
 
 impl std::fmt::Display for SubmissionRequestError {
@@ -104,9 +103,6 @@ impl std::fmt::Display for SubmissionRequestError {
             Self::PromptLength => formatter.write_str("prompt must contain 1 to 4000 characters"),
             Self::IdempotencyKey => formatter
                 .write_str("idempotency_key must contain 8 to 128 contract-safe characters"),
-            Self::RevisionRange => {
-                formatter.write_str("expected_revision is outside accepted bounds")
-            }
         }
     }
 }
@@ -121,12 +117,6 @@ impl SubmissionRequest {
         }
         if !valid_idempotency_key(&self.idempotency_key) {
             return Err(SubmissionRequestError::IdempotencyKey);
-        }
-        if self
-            .expected_revision
-            .is_some_and(|value| value > i64::MAX as u64)
-        {
-            return Err(SubmissionRequestError::RevisionRange);
         }
         Ok(())
     }
@@ -286,12 +276,6 @@ fn request_validation_problem(instance: &str, error: SubmissionRequestError) -> 
             "idempotency_key",
             "invalid_format",
             "Required value is missing or outside accepted bounds.",
-        ),
-        SubmissionRequestError::RevisionRange => routes::validation(
-            instance,
-            "expected_revision",
-            "invalid_range",
-            "Expected revision must be a non-negative integer when present.",
         ),
     }
 }
