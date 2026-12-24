@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Validate every shipping requirement's contract, fixture and test references.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec uv run --quiet --script "${repo_root}/contracts/check_traceability.py" --root "${repo_root}" "$@"

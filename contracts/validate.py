@@ -26,8 +26,9 @@ Validates, with exit code 0 for success and 1 for any discrepancy:
   breaking schema, event, authorization or behavioral changes are rejected
   unless the contract declares a new major interface version.
 * Every golden payload under ``contracts/examples/*.json`` against the
-  OpenAPI schema named by ``EXAMPLE_SCHEMA_MAP``. Unknown, malformed or
-  non-conforming examples are reported by filename and never accepted.
+  OpenAPI schema named by ``EXAMPLE_SCHEMA_MAP``. Unknown, malformed,
+  non-conforming, unsupported or nested example files are reported by
+  filename and never silently skipped.
 * ``contracts/examples/events.stream.txt`` when present — SSE framing,
   identifiers, strictly increasing room sequences, envelope and payload
   schemas, heartbeat framing and reset behavior.
@@ -3116,12 +3117,24 @@ def validate_examples(
     summary.setdefault("examples", 0)
     if not examples_dir.is_dir():
         return
+    for example_path in sorted(path for path in examples_dir.rglob("*") if path.is_file()):
+        relative = example_path.relative_to(contract_root).as_posix()
+        is_top_level_payload = example_path.parent == examples_dir and example_path.suffix == ".json"
+        is_transcript = example_path.parent == examples_dir and example_path.name == "events.stream.txt"
+        if example_path.is_symlink() or not (is_top_level_payload or is_transcript):
+            _error(
+                errors,
+                f"{relative}: is not a recognized contract example; use a mapped top-level JSON "
+                "payload or examples/events.stream.txt",
+            )
     registry = _build_registry(openapi_doc)
     components = openapi_doc.get("components")
     components = components if isinstance(components, dict) else {}
     schemas = components.get("schemas")
     schemas = schemas if isinstance(schemas, dict) else {}
     for example_path in sorted(examples_dir.glob("*.json")):
+        if example_path.is_symlink():
+            continue
         stem = example_path.stem
         schema_name = EXAMPLE_SCHEMA_MAP.get(stem)
         if schema_name is None:
