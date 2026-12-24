@@ -6,8 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod dispatch;
+pub mod events;
 pub mod idempotency;
 pub mod preferences;
+pub mod startup;
 pub mod tx;
 
 /// Short identifier of the store crate used in diagnostics.
