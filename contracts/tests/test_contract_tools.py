@@ -118,6 +118,45 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("examples/unvalidated.yaml", stderr)
         self.assertIn("is not a recognized contract example", stderr)
 
+    def test_rejects_symlinked_example_file_explicitly(self) -> None:
+        examples = self.root / "contracts" / "examples"
+        examples.mkdir()
+        target = self.root / "health-target.json"
+        target.write_text("{}\n", encoding="utf-8")
+        (examples / "health.json").symlink_to(target)
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("examples/health.json", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_dangling_example_symlink_explicitly(self) -> None:
+        examples = self.root / "contracts" / "examples"
+        examples.mkdir()
+        (examples / "dangling.json").symlink_to(self.root / "missing-target.json")
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("examples/dangling.json", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_example_directory_symlink_without_following_it(self) -> None:
+        examples = self.root / "contracts" / "examples"
+        examples.mkdir()
+        target = self.root / "external-examples"
+        target.mkdir()
+        (target / "ignored.json").write_text("{}\n", encoding="utf-8")
+        (examples / "nested").symlink_to(target, target_is_directory=True)
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("examples/nested", stderr)
+        self.assertIn("symbolic link", stderr)
+        self.assertNotIn("examples/nested/ignored.json", stderr)
+
 
 class TraceabilityGateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -136,13 +175,31 @@ class TraceabilityGateTests(unittest.TestCase):
 
 - R001: The health contract is traceable.
 
+## Features
+
+### F001: Health contract
+
+**Requirements:** R001
+
 ## Tasks
 
 ### T001: Demonstrate health
 
+**Feature:** F001
+
 **Acceptance criteria:**
 
 - When health is requested, then a typed response is returned.
+- When health is unavailable, then a typed problem is returned.
+""",
+            encoding="utf-8",
+        )
+        (prds / "draft.md").write_text(
+            """# Draft PRD
+
+## Requirements
+
+- R001: A future capability that is not yet shipping.
 """,
             encoding="utf-8",
         )
@@ -178,7 +235,7 @@ class TraceabilityGateTests(unittest.TestCase):
     def test_accepts_resolved_requirement_mapping(self) -> None:
         self.write_matrix(
             [
-                "| R001 | demo | T001:1 | operation:healthGet | "
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
                 "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
         )
@@ -188,6 +245,69 @@ class TraceabilityGateTests(unittest.TestCase):
         self.assertEqual(0, result, stderr)
         self.assertIn("traceability valid", stdout)
         self.assertIn("requirements=1", stdout)
+
+    def test_rejects_missing_acceptance_criterion_mapping(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("shipping acceptance criterion demo:T001:2", stderr)
+        self.assertIn("missing from contract-matrix.md", stderr)
+
+    def test_rejects_non_owning_task_criterion(self) -> None:
+        (self.root / "prds" / "demo.md").write_text(
+            """# Demo PRD
+
+## Requirements
+
+- R001: The health contract is traceable.
+
+## Features
+
+### F001: Health contract
+
+**Requirements:** R001
+
+### F002: Unrelated contract
+
+## Tasks
+
+### T001: Demonstrate health
+
+**Feature:** F001
+
+**Acceptance criteria:**
+
+- When health is requested, then a typed response is returned.
+
+### T002: Demonstrate something else
+
+**Feature:** F002
+
+**Acceptance criteria:**
+
+- When another contract is requested, then another response is returned.
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T002:1 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("demo:R001 is owned by F001", stderr)
+        self.assertIn("demo:T002 belongs to F002", stderr)
 
     def test_rejects_missing_requirement_mapping_by_qualified_id(self) -> None:
         self.write_matrix([])
@@ -214,13 +334,61 @@ class TraceabilityGateTests(unittest.TestCase):
         self.assertIn("scenarios/missing.json#case", stderr)
         self.assertIn("tests/missing.py::test_missing", stderr)
 
+    def test_rejects_markdown_token_as_executable_test(self) -> None:
+        (self.root / "README.md").write_text("test_health_contract\n", encoding="utf-8")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json | README.md::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test README.md::test_health_contract", stderr)
+
+    def test_rejects_comment_only_test_selector(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            "# def test_health_contract():\n#     assert True\n", encoding="utf-8"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_unresolved_python_class_selector(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json | "
+                "tests/test_health.py::MissingClass::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test "
+            "tests/test_health.py::MissingClass::test_health_contract",
+            stderr,
+        )
+
     def test_accepts_event_and_documented_invariant_references(self) -> None:
         docs = self.root / "docs"
         docs.mkdir()
         (docs / "invariants.md").write_text("# Invariants\n\n## Local health binding\n", encoding="utf-8")
         self.write_matrix(
             [
-                "| R001 | demo | T001:1 | event:submission.filing; "
+                "| R001 | demo | T001:1; T001:2 | event:submission.filing; "
                 "invariant:docs/invariants.md#local-health-binding | scenarios/health.json | "
                 "tests/test_health.py::test_health_contract |"
             ]

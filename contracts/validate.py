@@ -3110,18 +3110,44 @@ def validate_baseline_compatibility(
 # ---------------------------------------------------------------------------
 
 
+def _example_entries_without_symlink_traversal(directory: Path) -> list[Path]:
+    entries: list[Path] = []
+    pending = [directory]
+    while pending:
+        current = pending.pop()
+        for path in sorted(current.iterdir(), reverse=True):
+            entries.append(path)
+            if not path.is_symlink() and path.is_dir():
+                pending.append(path)
+    return sorted(entries)
+
+
 def validate_examples(
     contract_root: Path, openapi_doc: dict[str, Any], errors: list[str], summary: dict[str, Any]
 ) -> None:
     examples_dir = contract_root / "examples"
     summary.setdefault("examples", 0)
+    if examples_dir.is_symlink():
+        _error(errors, "examples: symbolic links are forbidden for contract examples")
+        return
     if not examples_dir.is_dir():
         return
-    for example_path in sorted(path for path in examples_dir.rglob("*") if path.is_file()):
+    for example_path in _example_entries_without_symlink_traversal(examples_dir):
         relative = example_path.relative_to(contract_root).as_posix()
-        is_top_level_payload = example_path.parent == examples_dir and example_path.suffix == ".json"
-        is_transcript = example_path.parent == examples_dir and example_path.name == "events.stream.txt"
-        if example_path.is_symlink() or not (is_top_level_payload or is_transcript):
+        if example_path.is_symlink():
+            _error(errors, f"{relative}: symbolic links are forbidden for contract examples")
+            continue
+        is_top_level_payload = (
+            example_path.parent == examples_dir
+            and example_path.is_file()
+            and example_path.suffix == ".json"
+        )
+        is_transcript = (
+            example_path.parent == examples_dir
+            and example_path.is_file()
+            and example_path.name == "events.stream.txt"
+        )
+        if not (is_top_level_payload or is_transcript):
             _error(
                 errors,
                 f"{relative}: is not a recognized contract example; use a mapped top-level JSON "
@@ -3194,6 +3220,8 @@ def validate_transcript(
 ) -> None:
     transcript_path = contract_root / "examples" / "events.stream.txt"
     summary["transcript"] = "absent"
+    if transcript_path.parent.is_symlink() or transcript_path.is_symlink():
+        return
     if not transcript_path.is_file():
         return
     summary["transcript"] = "present"
