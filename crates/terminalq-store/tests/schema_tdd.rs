@@ -245,4 +245,25 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         change_owner_kind.is_err(),
         "principal kind must be immutable after room ownership is established"
     );
+    let replace_owner_membership = sqlx::query("INSERT OR REPLACE INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'prn_owner', 'member')")
+        .execute(&pool)
+        .await;
+    assert!(
+        replace_owner_membership.is_err(),
+        "REPLACE must not demote the room owner membership"
+    );
+    let replace_principal_kind = sqlx::query("INSERT OR REPLACE INTO principals (id, kind, display_name, created_at) VALUES ('prn_bot', 'human', 'Wire Bot', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(
+        replace_principal_kind.is_err(),
+        "REPLACE must not change an existing principal kind"
+    );
+    let replace_room_owner = sqlx::query("INSERT OR REPLACE INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_night_wire', 'prn_bot', 'Night Wire', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(
+        replace_room_owner.is_err(),
+        "REPLACE must not change the room owner"
+    );
 }

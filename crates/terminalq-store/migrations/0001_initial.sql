@@ -121,3 +121,54 @@ WHEN NEW.kind IS NOT OLD.kind
 BEGIN
     SELECT RAISE(ABORT, 'principal kind is immutable');
 END;
+
+CREATE TRIGGER principals_no_replace_kind_mutation
+BEFORE INSERT ON principals
+WHEN EXISTS (SELECT 1 FROM principals WHERE id = NEW.id)
+    AND NEW.kind IS NOT (SELECT kind FROM principals WHERE id = NEW.id)
+BEGIN
+    SELECT RAISE(ABORT, 'principal kind is immutable');
+END;
+
+CREATE TRIGGER principals_room_owner_must_be_human_on_insert
+BEFORE INSERT ON principals
+WHEN EXISTS (SELECT 1 FROM rooms WHERE owner_principal_id = NEW.id)
+    AND NEW.kind IS NOT 'human'
+BEGIN
+    SELECT RAISE(ABORT, 'room owner must be a human principal');
+END;
+
+CREATE TRIGGER room_members_owner_role_on_insert
+BEFORE INSERT ON room_members
+WHEN NEW.principal_id IS (
+        SELECT owner_principal_id FROM rooms WHERE id = NEW.room_id
+    )
+    AND NEW.role IS NOT 'owner'
+BEGIN
+    SELECT RAISE(ABORT, 'room owner membership must retain owner role');
+END;
+
+CREATE TRIGGER rooms_no_replace_owner_change
+BEFORE INSERT ON rooms
+WHEN EXISTS (SELECT 1 FROM rooms WHERE id = NEW.id)
+    AND NEW.owner_principal_id IS NOT (
+        SELECT owner_principal_id FROM rooms WHERE id = NEW.id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'room owner is immutable');
+END;
+
+CREATE TRIGGER resources_no_replace_scope_change
+BEFORE INSERT ON resources
+WHEN EXISTS (SELECT 1 FROM resources WHERE id = NEW.id)
+    AND (
+        NEW.owner_principal_id IS NOT (
+            SELECT owner_principal_id FROM resources WHERE id = NEW.id
+        )
+        OR NEW.room_id IS NOT (
+            SELECT room_id FROM resources WHERE id = NEW.id
+        )
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'resource ownership or room scope is immutable');
+END;
