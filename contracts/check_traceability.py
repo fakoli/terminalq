@@ -618,6 +618,32 @@ def _validate_fixture_bindings(
                     f"{row_label}: fixture scenario {reference} is not bound to {label} {required}",
                 )
 
+    verification = scenario.get("verification")
+    valid_verification = (
+        isinstance(verification, dict)
+        and set(verification) == {
+            "mode",
+            "controlled_invalid_fixture",
+            "expected_exit",
+            "expected_diagnostic",
+        }
+        and verification.get("mode") == "acceptance-and-rejection"
+        and isinstance(verification.get("controlled_invalid_fixture"), str)
+        and bool(verification.get("controlled_invalid_fixture"))
+        and isinstance(verification.get("expected_exit"), int)
+        and not isinstance(verification.get("expected_exit"), bool)
+        and verification.get("expected_exit") != 0
+        and isinstance(verification.get("expected_diagnostic"), str)
+        and bool(verification.get("expected_diagnostic"))
+    )
+    if not valid_verification:
+        _error(
+            errors,
+            f"{row_label}: fixture scenario {reference} must declare acceptance-and-rejection "
+            "verification with controlled_invalid_fixture, non-zero expected_exit, and "
+            "expected_diagnostic",
+        )
+
 
 def _validate_fixture(
     root: Path,
@@ -886,6 +912,75 @@ def _python_node_is_active(
     return not _python_runtime_skip(node.body, bindings)
 
 
+def _python_local_base_names(node: ast.ClassDef) -> set[str]:
+    return {
+        name[-1]
+        for base in node.bases
+        if (name := _qualified_ast_name(base))
+    }
+
+
+def _python_class_inherits(
+    node: ast.ClassDef,
+    classes: dict[str, ast.ClassDef],
+    targets: set[str],
+    seen: set[str] | None = None,
+) -> bool:
+    visited = set() if seen is None else seen
+    if node.name in visited:
+        return False
+    visited.add(node.name)
+    base_names = _python_local_base_names(node)
+    if base_names & targets:
+        return True
+    return any(
+        base_name in classes
+        and _python_class_inherits(classes[base_name], classes, targets, visited)
+        for base_name in base_names
+    )
+
+
+def _python_class_is_active(
+    node: ast.ClassDef,
+    module: ast.Module,
+    bindings: dict[str, set[str]],
+    classes: dict[str, ast.ClassDef],
+    seen: set[str] | None = None,
+) -> bool:
+    visited = set() if seen is None else seen
+    if node.name in visited:
+        return False
+    visited.add(node.name)
+    if not _python_node_is_active(node, module, bindings):
+        return False
+    return all(
+        _python_class_is_active(classes[base_name], module, bindings, classes, visited)
+        for base_name in _python_local_base_names(node)
+        if base_name in classes
+    )
+
+
+def _python_class_has_init(
+    node: ast.ClassDef,
+    classes: dict[str, ast.ClassDef],
+    seen: set[str] | None = None,
+) -> bool:
+    visited = set() if seen is None else seen
+    if node.name in visited:
+        return True
+    visited.add(node.name)
+    if any(
+        isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "__init__"
+        for child in node.body
+    ):
+        return True
+    return any(
+        _python_class_has_init(classes[base_name], classes, visited)
+        for base_name in _python_local_base_names(node)
+        if base_name in classes
+    )
+
+
 def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     if path.suffix != ".py" or not (path.name.startswith("test_") or path.name.endswith("_test.py")):
         return False
@@ -896,6 +991,7 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     bindings = _python_skip_bindings(module)
     if _python_module_is_skipped(module, bindings):
         return False
+    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
     selectors = [selector.split("[", 1)[0] for selector in selectors]
     if len(selectors) == 1:
         function = selectors[0]
@@ -913,12 +1009,18 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     for node in module.body:
         if not isinstance(node, ast.ClassDef) or node.name != class_name:
             continue
-        base_names = {_qualified_ast_name(base)[-1] for base in node.bases if _qualified_ast_name(base)}
-        is_asyncio_test_class = "IsolatedAsyncioTestCase" in base_names
-        is_test_class = class_name.startswith("Test") or bool(
-            base_names & {"TestCase", "IsolatedAsyncioTestCase"}
+        is_asyncio_test_class = _python_class_inherits(
+            node, classes, {"IsolatedAsyncioTestCase"}
         )
-        if not is_test_class or not _python_node_is_active(node, module, bindings):
+        is_unittest_class = _python_class_inherits(
+            node, classes, {"TestCase", "IsolatedAsyncioTestCase"}
+        )
+        is_test_class = class_name.startswith("Test") or is_unittest_class
+        if (
+            not is_test_class
+            or not _python_class_is_active(node, module, bindings, classes)
+            or (not is_unittest_class and _python_class_has_init(node, classes))
+        ):
             return False
         return any(
             (
@@ -1075,6 +1177,18 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
                 return None
     if stack:
         return None
+    for index, token in enumerate(tokens[:-1]):
+        if token != ("punctuation", "="):
+            continue
+        following = tokens[index + 1]
+        if following in {
+            ("punctuation", ";"),
+            ("punctuation", ","),
+            ("punctuation", ")"),
+            ("punctuation", "]"),
+            ("punctuation", "}"),
+        }:
+            return None
     if tokens and tokens[-1] in {
         ("punctuation", "="),
         ("punctuation", "."),
@@ -1276,6 +1390,171 @@ def _typescript_shadowed_function_ranges(
     return list(dict.fromkeys(ranges))
 
 
+def _typescript_callable_body_ranges(
+    tokens: list[tuple[str, str]],
+) -> list[tuple[int, int]]:
+    """Return function, method, and arrow bodies that do not execute at registration."""
+    ranges: list[tuple[int, int]] = []
+    control_words = {"catch", "for", "if", "switch", "while", "with"}
+
+    def concise_body_end(start: int) -> int:
+        depths = {"(": 0, "[": 0, "{": 0}
+        closing = {")": "(", "]": "[", "}": "{"}
+        for cursor in range(start, len(tokens)):
+            kind, value = tokens[cursor]
+            if kind != "punctuation":
+                continue
+            if value in depths:
+                depths[value] += 1
+            elif value in closing:
+                opening = closing[value]
+                if depths[opening] == 0:
+                    return cursor - 1
+                depths[opening] -= 1
+            elif value in {",", ";"} and not any(depths.values()):
+                return cursor
+        return len(tokens)
+
+    for index, token in enumerate(tokens):
+        if token == ("identifier", "function"):
+            cursor = index + 1
+            if cursor < len(tokens) and tokens[cursor][0] == "identifier":
+                cursor += 1
+            if cursor >= len(tokens) or tokens[cursor] != ("punctuation", "("):
+                continue
+            close = _matching_typescript_token(tokens, cursor, "(", ")")
+            if close is None or close + 1 >= len(tokens):
+                continue
+            body = close + 1
+            if tokens[body] == ("punctuation", "{"):
+                body_close = _matching_typescript_token(tokens, body, "{", "}")
+                if body_close is not None:
+                    ranges.append((body, body_close))
+            continue
+        if (
+            token == ("punctuation", "=")
+            and index + 2 < len(tokens)
+            and tokens[index + 1] == ("punctuation", ">")
+        ):
+            body_start = index + 2
+            if tokens[body_start] == ("punctuation", "{"):
+                body_close = _matching_typescript_token(tokens, body_start, "{", "}")
+                if body_close is not None:
+                    ranges.append((body_start, body_close))
+            else:
+                ranges.append((index + 1, concise_body_end(body_start)))
+            continue
+        if token != ("punctuation", "(") or index == 0:
+            continue
+        previous = tokens[index - 1]
+        if previous[0] != "identifier" or previous[1] in control_words:
+            continue
+        close = _matching_typescript_token(tokens, index, "(", ")")
+        if close is None or close + 1 >= len(tokens):
+            continue
+        body = close + 1
+        if tokens[body] == ("punctuation", "{"):
+            body_close = _matching_typescript_token(tokens, body, "{", "}")
+            if body_close is not None:
+                ranges.append((body, body_close))
+    return list(dict.fromkeys(ranges))
+
+
+def _typescript_suite_callback_ranges(
+    tokens: list[tuple[str, str]], suite_bindings: set[str]
+) -> list[tuple[int, int]]:
+    """Return callbacks directly invoked by a suite declaration at collection time."""
+    callable_ranges = set(_typescript_callable_body_ranges(tokens))
+    ranges: list[tuple[int, int]] = []
+
+    def callback_origin(body_start: int) -> int | None:
+        if (
+            body_start >= 1
+            and tokens[body_start] == ("punctuation", ">")
+            and tokens[body_start - 1] == ("punctuation", "=")
+        ):
+            return body_start - 1
+        if (
+            body_start >= 2
+            and tokens[body_start - 2 : body_start]
+            == [("punctuation", "="), ("punctuation", ">")]
+        ):
+            return body_start - 2
+        if body_start == 0 or tokens[body_start - 1] != ("punctuation", ")"):
+            return None
+        depth = 0
+        open_index: int | None = None
+        for cursor in range(body_start - 1, -1, -1):
+            if tokens[cursor] == ("punctuation", ")"):
+                depth += 1
+            elif tokens[cursor] == ("punctuation", "("):
+                depth -= 1
+                if depth == 0:
+                    open_index = cursor
+                    break
+        if open_index is None or open_index == 0:
+            return None
+        before = open_index - 1
+        if tokens[before] == ("identifier", "function"):
+            return before
+        if (
+            tokens[before][0] == "identifier"
+            and before > 0
+            and tokens[before - 1] == ("identifier", "function")
+        ):
+            return before - 1
+        return None
+
+    def is_direct_callback(call_open: int, body_start: int) -> bool:
+        origin = callback_origin(body_start)
+        if origin is None or not call_open < origin:
+            return False
+        stack: list[str] = []
+        closing = {")": "(", "]": "[", "}": "{"}
+        for kind, value in tokens[call_open + 1 : origin]:
+            if kind != "punctuation":
+                continue
+            if value in {"(", "[", "{"}:
+                stack.append(value)
+            elif value in closing:
+                if not stack or stack.pop() != closing[value]:
+                    return False
+        return not stack
+
+    for index, token in enumerate(tokens):
+        if token[0] != "identifier" or token[1] not in suite_bindings:
+            continue
+        cursor = index + 1
+        while cursor < len(tokens):
+            if (
+                tokens[cursor] == ("punctuation", ".")
+                and cursor + 1 < len(tokens)
+                and tokens[cursor + 1][0] == "identifier"
+            ):
+                cursor += 2
+                continue
+            if tokens[cursor] != ("punctuation", "("):
+                break
+            close = _matching_typescript_token(tokens, cursor, "(", ")")
+            if close is None:
+                break
+            ranges.extend(
+                body_range
+                for body_range in callable_ranges
+                if cursor < body_range[0] < body_range[1] < close
+                and is_direct_callback(cursor, body_range[0])
+            )
+            following = close + 1
+            if following < len(tokens) and tokens[following] in {
+                ("punctuation", "."),
+                ("punctuation", "("),
+            }:
+                cursor = following
+                continue
+            break
+    return list(dict.fromkeys(ranges))
+
+
 def _typescript_disabled_suite_ranges(
     tokens: list[tuple[str, str]], suite_bindings: set[str]
 ) -> list[tuple[int, int]]:
@@ -1335,7 +1614,48 @@ def _typescript_disabled_suite_ranges(
 def _typescript_dead_branch_ranges(
     tokens: list[tuple[str, str]],
 ) -> tuple[list[tuple[int, int]], bool]:
-    """Resolve literal top-level registration branches and fail closed on dynamic ones."""
+    """Resolve literal registration branches, including braceless else-if chains."""
+
+    def statement_end(start: int) -> int | None:
+        if start >= len(tokens):
+            return None
+        if tokens[start] == ("punctuation", "{"):
+            return _matching_typescript_token(tokens, start, "{", "}")
+        if tokens[start] == ("identifier", "if"):
+            condition_open = start + 1
+            if condition_open >= len(tokens) or tokens[condition_open] != ("punctuation", "("):
+                return None
+            condition_close = _matching_typescript_token(tokens, condition_open, "(", ")")
+            if condition_close is None:
+                return None
+            then_end = statement_end(condition_close + 1)
+            if then_end is None:
+                return None
+            if then_end + 1 < len(tokens) and tokens[then_end + 1] == ("identifier", "else"):
+                return statement_end(then_end + 2)
+            return then_end
+        depths = {"(": 0, "[": 0, "{": 0}
+        closing = {")": "(", "]": "[", "}": "{"}
+        for cursor in range(start, len(tokens)):
+            kind, value = tokens[cursor]
+            if kind != "punctuation":
+                if kind == "identifier" and value == "else" and not any(depths.values()):
+                    return cursor - 1 if cursor > start else None
+                continue
+            if value in depths:
+                depths[value] += 1
+            elif value in closing:
+                opening = closing[value]
+                if depths[opening] == 0:
+                    return cursor - 1 if cursor > start else None
+                depths[opening] -= 1
+            elif value == ";" and not any(depths.values()):
+                return cursor
+        return len(tokens) - 1 if not any(depths.values()) else None
+
+    def dead_range(start: int, end: int) -> tuple[int, int]:
+        return max(-1, start - 1), min(len(tokens), end + 1)
+
     ranges: list[tuple[int, int]] = []
     for index, token in enumerate(tokens):
         if token != ("identifier", "if"):
@@ -1348,26 +1668,24 @@ def _typescript_dead_branch_ranges(
             return [], False
         condition = tokens[condition_open + 1 : condition_close]
         literal = condition[0][1] if len(condition) == 1 and condition[0][0] == "identifier" else None
-        then_open = condition_close + 1
-        if tokens[then_open] != ("punctuation", "{"):
+        if literal not in {"true", "false"}:
             return [], False
-        then_close = _matching_typescript_token(tokens, then_open, "{", "}")
-        if then_close is None:
+        then_start = condition_close + 1
+        then_end = statement_end(then_start)
+        if then_end is None:
             return [], False
-        if literal != "true":
-            ranges.append((then_open, then_close))
-        else_index = then_close + 1
+        if literal == "false":
+            ranges.append(dead_range(then_start, then_end))
+        else_index = then_end + 1
         if else_index >= len(tokens) or tokens[else_index] != ("identifier", "else"):
             continue
-        else_open = else_index + 1
-        if else_open >= len(tokens) or tokens[else_open] != ("punctuation", "{"):
+        else_start = else_index + 1
+        else_end = statement_end(else_start)
+        if else_end is None:
             return [], False
-        else_close = _matching_typescript_token(tokens, else_open, "{", "}")
-        if else_close is None:
-            return [], False
-        if literal != "false":
-            ranges.append((else_open, else_close))
-    return ranges, True
+        if literal == "true":
+            ranges.append(dead_range(else_start, else_end))
+    return list(dict.fromkeys(ranges)), True
 
 
 def _typescript_test_names(path: Path) -> set[str]:
@@ -1385,6 +1703,8 @@ def _typescript_test_names(path: Path) -> set[str]:
     )
     test_bindings -= _typescript_shadowed_bindings(tokens, test_bindings)
     suite_bindings -= _typescript_shadowed_bindings(tokens, suite_bindings)
+    callable_ranges = _typescript_callable_body_ranges(tokens)
+    suite_callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(tokens)
     if not control_flow_resolved:
@@ -1401,6 +1721,14 @@ def _typescript_test_names(path: Path) -> set[str]:
             index += 1
             continue
         if any(start < index < end for _, start, end in shadowed_ranges):
+            index += 1
+            continue
+        containing_callables = {
+            body_range
+            for body_range in callable_ranges
+            if body_range[0] < index < body_range[1]
+        }
+        if containing_callables - suite_callback_ranges:
             index += 1
             continue
         if index > 0 and tokens[index - 1] == ("punctuation", "."):
@@ -1751,7 +2079,11 @@ def _validate_invariant(root: Path, reference: str, errors: list[str], row_label
         _error(errors, f"{row_label}: unresolved documented invariant {reference}")
         return
     anchor = value.split("#", 1)[1]
-    if anchor not in _heading_anchors(path.read_text(encoding="utf-8")):
+    text = _read_utf8(path, f"{row_label} invariant {reference}", errors)
+    if text is None:
+        _error(errors, f"{row_label}: unresolved documented invariant {reference}")
+        return
+    if anchor not in _heading_anchors(text):
         _error(errors, f"{row_label}: unresolved documented invariant {reference}")
 
 

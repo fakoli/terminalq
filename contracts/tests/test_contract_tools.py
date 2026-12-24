@@ -254,6 +254,11 @@ class ContractValidatorTests(unittest.TestCase):
 
 
 class RepositoryTraceabilityTests(unittest.TestCase):
+    T518_INVARIANT = (
+        "invariant:prds/terminalq-05-qualification.md#"
+        "t518-author-contract-validation-and-traceability-gate-scripts"
+    )
+
     @staticmethod
     def _t518_scenario(scenario_id: str) -> dict[str, object]:
         scenario_path = "scenarios/contract-gates-t518.json"
@@ -267,19 +272,135 @@ class RepositoryTraceabilityTests(unittest.TestCase):
     def test_t518_contract_validation_scenario(self) -> None:
         scenario = self._t518_scenario("t518-contract-validation")
         self.assertEqual(["T518:1", "T518:3"], scenario["acceptance_criteria"])
-        self.assertEqual(["operation:healthGet"], scenario["contract_references"])
+        self.assertEqual([self.T518_INVARIANT], scenario["contract_references"])
+        verification = scenario["verification"]
+        self.assertIsInstance(verification, dict)
+        self.assertEqual("acceptance-and-rejection", verification["mode"])
+        self.assertEqual("openapi-version-3.0.3", verification["controlled_invalid_fixture"])
+
         stderr = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
             result = validate.main(["--root", str(REPOSITORY_ROOT)])
         self.assertEqual(0, result, stderr.getvalue())
 
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            contracts = root / "contracts"
+            examples = contracts / "examples"
+            examples.mkdir(parents=True)
+            for name in ("openapi.yaml", "events.yaml", "v1-baseline.json"):
+                shutil.copyfile(CONTRACTS_DIR / name, contracts / name)
+            shutil.copyfile(CONTRACTS_DIR / "examples" / "health.json", examples / "health.json")
+            openapi = contracts / "openapi.yaml"
+            openapi.write_text(
+                openapi.read_text(encoding="utf-8").replace(
+                    "openapi: 3.1.0", "openapi: 3.0.3", 1
+                ),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                result = validate.main(["--root", str(root)])
+
+        self.assertEqual(verification["expected_exit"], result)
+        self.assertNotEqual(0, result)
+        self.assertIn(str(verification["expected_diagnostic"]), stderr.getvalue())
+
     def test_t518_traceability_scenario(self) -> None:
         scenario = self._t518_scenario("t518-traceability")
         self.assertEqual(["T518:2"], scenario["acceptance_criteria"])
-        self.assertEqual(["operation:healthGet"], scenario["contract_references"])
+        self.assertEqual([self.T518_INVARIANT], scenario["contract_references"])
+        verification = scenario["verification"]
+        self.assertIsInstance(verification, dict)
+        self.assertEqual("acceptance-and-rejection", verification["mode"])
+        controlled_fixture = str(verification["controlled_invalid_fixture"])
+        self.assertEqual("missing-contract-reference", controlled_fixture)
+
         errors, summary = check_traceability.check_traceability(REPOSITORY_ROOT)
         self.assertEqual([], errors)
         self.assertEqual(3, summary["criteria"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            contracts = root / "contracts"
+            contracts.mkdir()
+            shutil.copyfile(CONTRACTS_DIR / "openapi.yaml", contracts / "openapi.yaml")
+            shutil.copyfile(CONTRACTS_DIR / "events.yaml", contracts / "events.yaml")
+            (contracts / "traceability-scope.yaml").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "candidate": "controlled-invalid",
+                        "scope": [{"prd": "demo", "tasks": ["T001"]}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            prds = root / "prds"
+            prds.mkdir()
+            (prds / "demo.md").write_text(
+                """# Demo
+
+## Requirements
+
+- R001: Traceability is complete.
+
+## Features
+
+### F001: Contract evidence
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Prove rejection
+
+**Feature:** F001
+**Requirements:** R001
+
+**Acceptance criteria:**
+
+- Invalid references are rejected.
+""",
+                encoding="utf-8",
+            )
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "test_probe.py").write_text(
+                "def test_rejection_probe():\n    assert True\n", encoding="utf-8"
+            )
+            scenarios = root / "scenarios"
+            scenarios.mkdir()
+            fixture = {
+                "scenario_id": controlled_fixture,
+                "acceptance_criteria": ["T001:1"],
+                "contract_references": ["operation:notAnOperation"],
+                "executable_tests": ["tests/test_probe.py::test_rejection_probe"],
+                "verification": {
+                    "mode": "acceptance-and-rejection",
+                    "controlled_invalid_fixture": controlled_fixture,
+                    "expected_exit": 1,
+                    "expected_diagnostic": "unresolved contract reference operation:notAnOperation",
+                },
+            }
+            (scenarios / "probe.json").write_text(json.dumps(fixture) + "\n", encoding="utf-8")
+            (contracts / "contract-matrix.md").write_text(
+                """# Matrix
+
+| Requirement | PRD | Acceptance criterion | Contract reference | Fixture scenario | Executable test |
+|---|---|---|---|---|---|
+| R001 | demo | T001:1 | operation:notAnOperation | scenarios/probe.json#{controlled_fixture} | tests/test_probe.py::test_rejection_probe |
+""".format(controlled_fixture=controlled_fixture),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                result = check_traceability.main(["--root", str(root)])
+
+        self.assertEqual(verification["expected_exit"], result)
+        self.assertNotEqual(0, result)
+        self.assertIn(str(verification["expected_diagnostic"]), stderr.getvalue())
 
     def test_default_candidate_scope_has_resolvable_evidence(self) -> None:
         stdout = io.StringIO()
@@ -456,6 +577,12 @@ class TraceabilityGateTests(unittest.TestCase):
                         "acceptance_criteria": sorted(acceptance),
                         "contract_references": sorted(contracts),
                         "executable_tests": sorted(tests),
+                        "verification": {
+                            "mode": "acceptance-and-rejection",
+                            "controlled_invalid_fixture": "health-contract-invalid",
+                            "expected_exit": 1,
+                            "expected_diagnostic": "controlled invalid fixture rejected",
+                        },
                     }
                 )
                 + "\n",
@@ -1137,6 +1264,57 @@ class TestHealth(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(0, result, stderr)
 
+    def test_rejects_unittest_skip_inherited_from_base_class(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """import unittest
+
+@unittest.skip("disabled base")
+class DisabledHealth(unittest.TestCase):
+    pass
+
+class TestHealth(DisabledHealth):
+    def test_health_contract(self):
+        self.assertTrue(True)
+""",
+            encoding="utf-8",
+        )
+        reference = "tests/test_health.py::TestHealth::test_health_contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_pytest_class_with_init_constructor(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """class TestHealth:
+    def __init__(self):
+        self.ready = True
+
+    def test_health_contract(self):
+        assert self.ready
+""",
+            encoding="utf-8",
+        )
+        reference = "tests/test_health.py::TestHealth::test_health_contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
     def test_rejects_unittest_skip_flag_on_test_class(self) -> None:
         (self.root / "tests" / "test_health.py").write_text(
             """import unittest
@@ -1650,6 +1828,126 @@ void declareDecoy;
             "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
         )
 
+    def test_rejects_vitest_registration_inside_uninvoked_function(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+function registerContractTests() {
+  test("health contract", () => {});
+}
+void registerContractTests;
+""",
+            encoding="utf-8",
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_uninvoked_concise_arrow_registration(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+const registerContractTests = () => test("health contract", () => {});
+void registerContractTests;
+""",
+            encoding="utf-8",
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_accepts_vitest_registration_inside_active_suite_callback(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe("contract suite", () => {
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_uninvoked_registration_function_nested_in_suite(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe("contract suite", () => {
+  function registerContractTests() {
+    test("health contract", () => {});
+  }
+  void registerContractTests;
+});
+""",
+            encoding="utf-8",
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_typescript_empty_assignment_expression(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+test("health contract", () => {});
+const broken = ;
+""",
+            encoding="utf-8",
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
     def test_rejects_syntactically_incomplete_typescript(self) -> None:
         self.write_typescript_test_target()
         (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
@@ -1822,6 +2120,52 @@ if (true) {
         result, _, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
+
+    def test_accepts_typescript_test_under_braceless_else_if_true_branch(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+if (false)
+  test("dead contract", () => {})
+else if (true)
+  test("health contract", () => {})
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_typescript_test_under_braceless_false_branch(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+if (false)
+  test("health contract", () => {});
+""",
+            encoding="utf-8",
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
 
     def test_rejects_typescript_test_declaration_inside_string_literal(self) -> None:
         self.write_typescript_test_target()
@@ -2124,6 +2468,23 @@ void Decoy
         self.assertIn("fixture scenario scenarios/preferences.json#preferences-ok", stderr)
         self.assertIn("is not bound to contract reference operation:healthGet", stderr)
 
+    def test_rejects_scenario_without_acceptance_and_rejection_verification(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        fixture = self.root / "scenarios" / "health.json"
+        scenario = json.loads(fixture.read_text(encoding="utf-8"))
+        scenario.pop("verification")
+        fixture.write_text(json.dumps(scenario) + "\n", encoding="utf-8")
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("must declare acceptance-and-rejection verification", stderr)
+
     def test_rejects_duplicate_prd_feature_ids(self) -> None:
         prd = self.root / "prds" / "demo.md"
         source = prd.read_text(encoding="utf-8")
@@ -2200,6 +2561,27 @@ void Decoy
         self.assertEqual(1, result)
         self.assertIn("out-of-scope requirement demo:R002", stderr)
         self.assertIn("demo:T001 does not declare R002", stderr)
+
+    def test_reports_non_utf8_documented_invariant_as_unresolved(self) -> None:
+        docs = self.root / "docs"
+        docs.mkdir()
+        (docs / "invariants.md").write_bytes(b"\xff\xfe")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | "
+                "invariant:docs/invariants.md#local-health-binding | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("cannot read UTF-8 text", stderr)
+        self.assertIn(
+            "unresolved documented invariant invariant:docs/invariants.md#local-health-binding",
+            stderr,
+        )
 
     def test_accepts_event_and_documented_invariant_references(self) -> None:
         docs = self.root / "docs"
