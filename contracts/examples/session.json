@@ -1,0 +1,14 @@
+{
+  "session_id": "ses_demo_owner_001",
+  "principal": {
+    "principal_id": "prn_owner_human",
+    "kind": "human",
+    "display_name": "Demo Owner",
+    "handle": "@owner",
+    "role": "owner",
+    "owner_principal_id": null
+  },
+  "mode": "synthetic",
+  "issued_at": "2026-01-15T14:00:00Z",
+  "expires_at": "2026-01-15T22:00:00Z"
+}

@@ -1,0 +1,324 @@
+{
+  "room": {
+    "room_id": "room_night_wire",
+    "title": "Night Wire",
+    "profile": "night_wire",
+    "owner_principal_id": "prn_owner_human",
+    "revision": 7,
+    "created_at": "2026-01-10T09:00:00Z"
+  },
+  "mode": "synthetic",
+  "synthetic": true,
+  "revision": 7,
+  "watermark": {
+    "event_seq": 42,
+    "captured_at": "2026-01-15T14:30:00Z"
+  },
+  "participants": [
+    {
+      "principal_id": "prn_owner_human",
+      "kind": "human",
+      "display_name": "Demo Owner",
+      "handle": "@owner",
+      "role": "owner",
+      "specialty": null,
+      "status": "active",
+      "joined_at": "2026-01-10T09:00:00Z"
+    },
+    {
+      "principal_id": "prn_wire_bot",
+      "kind": "bot",
+      "display_name": "Desk Wire",
+      "handle": "@wire",
+      "role": "bot",
+      "specialty": "filings and market context",
+      "status": "active",
+      "joined_at": "2026-01-10T09:05:00Z"
+    },
+    {
+      "principal_id": "prn_risk_bot",
+      "kind": "bot",
+      "display_name": "Risk Desk",
+      "handle": "@risk",
+      "role": "bot",
+      "specialty": "mandate and concentration review",
+      "status": "active",
+      "joined_at": "2026-01-10T09:05:00Z"
+    }
+  ],
+  "contributions": [
+    {
+      "contribution_id": "ctb_0001",
+      "room_id": "room_night_wire",
+      "order": 1,
+      "author": {
+        "principal_id": "prn_owner_human",
+        "kind": "human",
+        "display_name": "Demo Owner",
+        "handle": "@owner"
+      },
+      "kind": "message",
+      "title": "Morning brief request",
+      "summary": "Review the synthetic book against the mandate and highlight dissent.",
+      "body": "Review the synthetic book against the mandate and highlight dissent.",
+      "status": "filed",
+      "stance": null,
+      "revision": 1,
+      "created_at": "2026-01-15T14:28:30Z",
+      "evidence_ids": [],
+      "linked_contribution_ids": []
+    },
+    {
+      "contribution_id": "ctb_0002",
+      "room_id": "room_night_wire",
+      "order": 2,
+      "author": {
+        "principal_id": "prn_wire_bot",
+        "kind": "bot",
+        "display_name": "Desk Wire",
+        "handle": "@wire"
+      },
+      "kind": "dispatch",
+      "title": "Synthetic filing pulse",
+      "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+      "body": "Synthetic revenue and margin observations remain stable; this dispatch is fixture data, not live analysis.",
+      "status": "filed",
+      "stance": "supports",
+      "revision": 1,
+      "created_at": "2026-01-15T14:29:20Z",
+      "evidence_ids": [
+        "evd_filing_001"
+      ],
+      "linked_contribution_ids": [
+        "ctb_0001"
+      ]
+    },
+    {
+      "contribution_id": "ctb_0003",
+      "room_id": "room_night_wire",
+      "order": 3,
+      "author": {
+        "principal_id": "prn_risk_bot",
+        "kind": "bot",
+        "display_name": "Risk Desk",
+        "handle": "@risk"
+      },
+      "kind": "synthesis",
+      "title": "Measured watch posture",
+      "summary": "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
+      "body": "The synthetic book remains within its concentration cap. The dissent record preserves the case for a tighter review threshold.",
+      "status": "filed",
+      "stance": "neutral",
+      "revision": 1,
+      "created_at": "2026-01-15T14:30:00Z",
+      "evidence_ids": [
+        "evd_filing_001"
+      ],
+      "linked_contribution_ids": [
+        "ctb_0001",
+        "ctb_0002"
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "artifact_id": "brief_0001",
+      "room_id": "room_night_wire",
+      "kind": "briefing",
+      "revision": 1,
+      "created_at": "2026-01-15T14:30:00Z",
+      "title": "Night Wire synthetic briefing",
+      "lede": "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
+      "version": 1,
+      "status": "current",
+      "supersedes": null,
+      "contribution_ids": [
+        "ctb_0002",
+        "ctb_0003"
+      ],
+      "evidence_ids": [
+        "evd_filing_001"
+      ]
+    },
+    {
+      "artifact_id": "mandate_0001",
+      "room_id": "room_night_wire",
+      "kind": "mandate",
+      "revision": 1,
+      "created_at": "2026-01-10T09:00:00Z",
+      "mandate_text": "Synthetic demonstration mandate for a balanced watch posture.",
+      "risk_band": "Moderate",
+      "cap": {
+        "max_weight_pct": 20.0,
+        "cap_label": "Single-position cap",
+        "cap_status": "within_cap",
+        "cap_detail": "Largest synthetic position is below the 20.0% cap."
+      },
+      "targets": [
+        {
+          "target_id": "target_equity_001",
+          "label": "Synthetic equity allocation",
+          "target_pct": 60.0,
+          "target_display": "60.0%",
+          "status_label": "On target",
+          "detail": "Synthetic allocation is within the demonstration range."
+        }
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "book_0001",
+      "room_id": "room_night_wire",
+      "kind": "book",
+      "revision": 1,
+      "created_at": "2026-01-15T14:25:00Z",
+      "as_of": "2026-01-15T14:25:00Z",
+      "positions": [
+        {
+          "position_id": "pos_arc_001",
+          "symbol": "ARC",
+          "name": "Arcadia Systems",
+          "weight_pct": 16.5,
+          "weight_display": "16.5%",
+          "market_value": 165000.0,
+          "market_value_display": "$165,000",
+          "status_label": "Within cap"
+        }
+      ],
+      "totals": {
+        "market_value": 1000000.0,
+        "market_value_display": "$1,000,000",
+        "position_count": 1
+      },
+      "warnings": [
+        "Synthetic fixture values are for demonstration only."
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "ledger_0001",
+      "room_id": "room_night_wire",
+      "kind": "ledger",
+      "revision": 1,
+      "created_at": "2026-01-15T14:26:00Z",
+      "entries": [
+        {
+          "entry_id": "entry_demo_001",
+          "recorded_at": "2026-01-15T14:26:00Z",
+          "label": "Synthetic rebalance reserve",
+          "detail": "Demonstration cash reserve retained for the next review.",
+          "status_label": "Recorded",
+          "amount": 25000.0,
+          "amount_display": "$25,000"
+        }
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "verdict_0001",
+      "room_id": "room_night_wire",
+      "kind": "verdict",
+      "revision": 1,
+      "created_at": "2026-01-15T14:30:00Z",
+      "verdict": "Maintain the synthetic watch posture and review concentration after the next fixture update.",
+      "verdict_code": "watch",
+      "confidence_label": "Moderate confidence",
+      "dissent": [
+        {
+          "dissent_id": "dissent_0001",
+          "contributor": {
+            "principal_id": "prn_risk_bot",
+            "kind": "bot",
+            "display_name": "Risk Desk",
+            "handle": "@risk"
+          },
+          "label": "challenge",
+          "position": "Review the cap before increasing the synthetic position.",
+          "rationale": "The demonstration position is within the cap but has limited headroom.",
+          "evidence_ids": [
+            "evd_filing_001"
+          ]
+        }
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "watchlist_0001",
+      "room_id": "room_night_wire",
+      "kind": "watchlist",
+      "revision": 1,
+      "created_at": "2026-01-15T14:30:00Z",
+      "items": [
+        {
+          "item_id": "watch_arc_001",
+          "symbol": "ARC",
+          "label": "Synthetic concentration",
+          "observation_display": "16.5% weight",
+          "status_label": "Watch",
+          "note": "Review after the next deterministic fixture update.",
+          "observation_time": "2026-01-15T14:25:00Z",
+          "evidence_ids": [
+            "evd_filing_001"
+          ]
+        }
+      ],
+      "status": "current"
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "evd_filing_001",
+      "room_id": "room_night_wire",
+      "source_name": "Synthetic filing index",
+      "source_kind": "filing",
+      "title": "Arcadia Systems demonstration filing",
+      "locator": "synthetic://filings/arcadia/2026-q1",
+      "excerpt": "Deterministic fixture excerpt showing stable synthetic revenue and margins.",
+      "observation_time": "2026-01-15T14:20:00Z",
+      "retrieved_at": "2026-01-15T14:29:00Z"
+    }
+  ],
+  "counts": {
+    "participants": 3,
+    "human_participants": 1,
+    "bot_participants": 2,
+    "contributions": 3,
+    "messages": 1,
+    "dispatches": 1,
+    "syntheses": 1,
+    "evidence_items": 1,
+    "dissent_items": 1
+  },
+  "filing": {
+    "submission_id": "sub_demo_001",
+    "room_id": "room_night_wire",
+    "status": "filed",
+    "steps": [
+      {
+        "step_id": "step_route_001",
+        "label": "Routing to attributed contributors",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:00Z",
+        "completed_at": "2026-01-15T14:29:10Z"
+      },
+      {
+        "step_id": "step_evidence_001",
+        "label": "Linking synthetic evidence",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:10Z",
+        "completed_at": "2026-01-15T14:29:30Z"
+      },
+      {
+        "step_id": "step_publish_001",
+        "label": "Publishing briefing",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:30Z",
+        "completed_at": "2026-01-15T14:30:00Z"
+      }
+    ],
+    "started_at": "2026-01-15T14:29:00Z",
+    "completed_at": "2026-01-15T14:30:00Z",
+    "scope_explanation": null
+  },
+  "generated_at": "2026-01-15T14:30:00Z"
+}

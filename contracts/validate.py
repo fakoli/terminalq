@@ -270,7 +270,8 @@ EXAMPLE_SCHEMA_MAP = {
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",
     "submission": "SubmissionResult",
-    "problem": "Problem",
+    "preferences": "Preferences",
+    "problem": "ValidationProblem",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [
