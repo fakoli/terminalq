@@ -41,12 +41,10 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// Resolves configuration from explicit overrides and environment defaults.
-    pub fn resolve(
+    fn resolve_common(
         home: Option<PathBuf>,
         mode: Option<&str>,
-        port: Option<&str>,
-    ) -> Result<Self, CliConfigError> {
+    ) -> Result<(AppConfig, LiveDependencies), CliConfigError> {
         let app = match mode {
             Some(value) => {
                 let resolved_mode = Mode::parse(value)?;
@@ -59,13 +57,6 @@ impl CliConfig {
                 AppConfig::new(resolved_home, env_config.mode)
             }
         };
-        let port = match port {
-            Some(value) => parse_port(value)?,
-            None => match std::env::var("TERMINALQ_PORT") {
-                Ok(value) if !value.trim().is_empty() => parse_port(&value)?,
-                _ => DEFAULT_PORT,
-            },
-        };
         let live = LiveDependencies {
             opt_in: matches!(
                 std::env::var("TERMINALQ_LIVE_OPT_IN").as_deref(),
@@ -74,6 +65,36 @@ impl CliConfig {
             endpoint: std::env::var("TERMINALQ_LIVE_ENDPOINT")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
+        };
+        Ok((app, live))
+    }
+
+    /// Resolves non-server command configuration without reading TERMINALQ_PORT.
+    pub fn resolve_non_server(
+        home: Option<PathBuf>,
+        mode: Option<&str>,
+    ) -> Result<Self, CliConfigError> {
+        let (app, live) = Self::resolve_common(home, mode)?;
+        Ok(Self {
+            app,
+            port: DEFAULT_PORT,
+            live,
+        })
+    }
+
+    /// Resolves configuration from explicit overrides and environment defaults.
+    pub fn resolve(
+        home: Option<PathBuf>,
+        mode: Option<&str>,
+        port: Option<&str>,
+    ) -> Result<Self, CliConfigError> {
+        let (app, live) = Self::resolve_common(home, mode)?;
+        let port = match port {
+            Some(value) => parse_port(value)?,
+            None => match std::env::var("TERMINALQ_PORT") {
+                Ok(value) if !value.trim().is_empty() => parse_port(&value)?,
+                _ => DEFAULT_PORT,
+            },
         };
         Ok(Self { app, port, live })
     }

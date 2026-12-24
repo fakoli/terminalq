@@ -38,6 +38,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     let home = scratch_home("health");
     let synthetic = AppConfig::new(&home, Mode::Synthetic);
     std::fs::create_dir_all(&synthetic.synthetic_root).expect("synthetic root");
+    std::fs::write(&synthetic.config_path, "mode = \"synthetic\"\n").expect("synthetic config");
     let synthetic_report = HealthReport::for_config(&synthetic, &LiveDependencies::default());
     assert_eq!(synthetic_report.status, HealthStatus::Ready);
     assert_eq!(synthetic_report.mode, Mode::Synthetic);
@@ -62,6 +63,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     let remediation = live_report.remediation.expect("live remediation");
     assert!(remediation.contains("Live mode is unconfigured"));
     assert!(!remediation.contains("synthetic store"));
+    std::fs::write(&live.config_path, "mode = \"live\"\n").expect("live config");
 
     let ready_live = HealthReport::for_config(
         &live,
@@ -80,6 +82,7 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     let home = scratch_home("server");
     let config = AppConfig::new(&home, Mode::Synthetic);
     std::fs::create_dir_all(config.active_root()).expect("active root");
+    std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("config");
     let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
     let app = router(config, LiveDependencies::default());
     let server_task = tokio::spawn(async move {
@@ -154,6 +157,7 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
     let home = scratch_home("live-server");
     let config = AppConfig::new(&home, Mode::Live);
     std::fs::create_dir_all(config.active_root()).expect("live root");
+    std::fs::write(&config.config_path, "mode = \"live\"\n").expect("live config");
     let live = LiveDependencies {
         opt_in: true,
         endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),

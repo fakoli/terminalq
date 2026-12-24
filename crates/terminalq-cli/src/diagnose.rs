@@ -1,8 +1,8 @@
 //! `tq diagnose`: readiness, versions, mode and actionable remediation.
 
 use std::fmt;
-use terminalq_api::config::AppConfig;
-use terminalq_api::health::{LiveDependencies, diagnostic_lines};
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 
 /// Startup stage reported by diagnose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,33 +32,29 @@ pub struct DiagnoseReport {
 
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies) -> DiagnoseReport {
-    let line_map = diagnostic_lines(config, live);
-    let status_line = line_map
-        .iter()
-        .find(|line| line.starts_with("status:"))
-        .map(String::as_str)
-        .unwrap_or("status: unconfigured");
+    let report = HealthReport::for_config(config, live);
     let prepared =
         config.home.is_dir() && config.active_root().is_dir() && config.config_path.is_file();
-    let stage = if prepared && status_line.ends_with("ready") {
+    let stage = if prepared && report.status == HealthStatus::Ready {
         StartupStage::Prepared
     } else {
         StartupStage::Unconfigured
     };
-    let remediation = match (stage, &live) {
-        (StartupStage::Prepared, _) => None,
-        (StartupStage::Unconfigured, _) if !config.home.is_dir() => {
-            Some("Run `tq setup` to prepare the local environment.".to_owned())
-        }
-        (StartupStage::Unconfigured, _) if config.mode == terminalq_api::config::Mode::Live => {
-            Some(
-                "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
-                    .to_owned(),
-            )
-        }
-        (StartupStage::Unconfigured, _) => {
-            Some("Run `tq setup` to prepare the selected mode environment.".to_owned())
-        }
+    let remediation = match stage {
+        StartupStage::Prepared => None,
+        StartupStage::Unconfigured if !prepared => Some(
+            "Run `tq setup` to prepare the selected mode environment.".to_owned(),
+        ),
+        StartupStage::Unconfigured => report.remediation.clone().or_else(|| {
+            if config.mode == Mode::Live {
+                Some(
+                    "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
+                        .to_owned(),
+                )
+            } else {
+                Some("Run `tq setup` to prepare the selected mode environment.".to_owned())
+            }
+        }),
     };
     DiagnoseReport {
         stage,

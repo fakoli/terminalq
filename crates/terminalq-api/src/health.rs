@@ -49,24 +49,35 @@ pub struct HealthReport {
 impl HealthReport {
     /// Builds a report for the selected mode without reading private content.
     pub fn for_config(config: &AppConfig, live: &LiveDependencies) -> Self {
+        let configured = config.active_root().is_dir() && config.config_path.is_file();
         match config.mode {
             Mode::Synthetic => Self {
-                status: HealthStatus::Ready,
+                status: if configured {
+                    HealthStatus::Ready
+                } else {
+                    HealthStatus::Unconfigured
+                },
                 mode: config.mode,
                 application_version: APPLICATION_VERSION,
                 schema_version: STORE_SCHEMA_VERSION,
                 domain_model_version: DOMAIN_MODEL_VERSION,
-                store_configured: config.active_root().is_dir(),
+                store_configured: configured,
                 synthetic_isolated: config.modes_are_isolated(),
-                remediation: if config.active_root().is_dir() {
+                remediation: if configured {
                     None
                 } else {
                     Some("Run `tq setup` to prepare the synthetic environment.".to_owned())
                 },
             },
             Mode::Live => {
-                let configured =
-                    config.active_root().is_dir() && live.opt_in && live.endpoint.is_some();
+                let endpoint_present = live
+                    .endpoint
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty());
+                let configured = config.active_root().is_dir()
+                    && config.config_path.is_file()
+                    && live.opt_in
+                    && endpoint_present;
                 Self {
                     status: if configured {
                         HealthStatus::Ready

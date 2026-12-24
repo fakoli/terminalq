@@ -116,18 +116,24 @@ impl AppConfig {
     /// True when the synthetic and live state roots are disjoint siblings.
     pub fn modes_are_isolated(&self) -> bool {
         self.synthetic_root != self.live_root
-            && self.live_root != self.synthetic_root.join("live")
-            && self.synthetic_root != self.live_root.join("synthetic")
+            && self.synthetic_root.parent() == Some(self.home.as_path())
+            && self.live_root.parent() == Some(self.home.as_path())
     }
 }
 
 /// Resolves the default home from `TERMINALQ_HOME` or `HOME`.
 pub fn env_home() -> PathBuf {
     if let Some(home) = std::env::var_os("TERMINALQ_HOME") {
-        return PathBuf::from(home);
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return path;
+        }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".terminalq-standalone");
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return path.join(".terminalq-standalone");
+        }
     }
     PathBuf::from(".terminalq-standalone")
 }

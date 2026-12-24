@@ -72,16 +72,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
     let diagnostics = move || {
         let report = Arc::clone(&diagnostics_report);
         async move {
-            let body = serde_json::to_string(&serde_json::json!({
-                "mode": report.chrome_mode_label(),
-                "status": report.status,
-                "application_version": report.application_version,
-                "schema_version": report.schema_version,
-                "domain_model_version": report.domain_model_version,
-                "store_configured": report.store_configured,
-                "remediation": report.remediation,
-            }))
-            .unwrap_or_else(|_| "{}".to_owned());
+            let body = serde_json::to_string(&*report).unwrap_or_else(|_| "{}".to_owned());
             (
                 [
                     (CONTENT_TYPE, "application/json"),

@@ -45,10 +45,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if command != "start" && port.is_some() {
+        eprintln!("error: --port is only valid for start");
+        std::process::exit(2);
+    }
     match command {
         "setup" => {
             let config =
-                match terminalq_cli::config::CliConfig::resolve(home, mode.as_deref(), None) {
+                match terminalq_cli::config::CliConfig::resolve_non_server(home, mode.as_deref()) {
                     Ok(config) => config,
                     Err(error) => {
                         eprintln!("error: {error}");
@@ -91,7 +95,7 @@ fn main() {
         }
         "diagnose" => {
             let config =
-                match terminalq_cli::config::CliConfig::resolve(home, mode.as_deref(), None) {
+                match terminalq_cli::config::CliConfig::resolve_non_server(home, mode.as_deref()) {
                     Ok(config) => config,
                     Err(error) => {
                         eprintln!("error: {error}");

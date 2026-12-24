@@ -175,6 +175,20 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     let text = String::from_utf8_lossy(&overridden.stdout);
     assert!(text.contains("mode: synthetic"));
     assert!(!text.contains("bogus"));
+    let bad_env_port = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", "not-a-port")
+        .output()
+        .expect("run diagnose with bad port env");
+    assert!(
+        bad_env_port.status.success(),
+        "diagnose ignores TERMINALQ_PORT"
+    );
+    let port_on_setup = run_tq(&["setup", "--home", &home_arg, "--port", "1234"]);
+    assert!(!port_on_setup.status.success());
+    assert!(
+        String::from_utf8_lossy(&port_on_setup.stderr).contains("--port is only valid for start")
+    );
 
     let help = run_tq(&["--help"]);
     assert!(help.status.success());
