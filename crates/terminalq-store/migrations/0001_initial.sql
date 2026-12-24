@@ -57,6 +57,66 @@ CREATE TABLE resources (
 
 CREATE INDEX resources_owner_principal_idx ON resources(owner_principal_id);
 CREATE INDEX resources_room_idx ON resources(room_id);
+CREATE UNIQUE INDEX resources_id_room_scope_idx ON resources(id, room_id);
+
+CREATE TABLE room_mutation_heads (
+    room_id TEXT NOT NULL PRIMARY KEY REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= 0)
+);
+
+CREATE TABLE resource_states (
+    resource_id TEXT NOT NULL PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    state_json TEXT NOT NULL
+        CHECK (json_valid(state_json) AND json_type(state_json) = 'object'),
+    updated_at TEXT NOT NULL CHECK (length(updated_at) > 0),
+    FOREIGN KEY (resource_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE INDEX resource_states_room_idx ON resource_states(room_id);
+
+CREATE TABLE durable_events (
+    event_id TEXT NOT NULL PRIMARY KEY
+        CHECK (
+            event_id GLOB 'evt_[a-z0-9]*'
+            AND event_id NOT GLOB '*[^a-z0-9._-]*'
+        ),
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    room_sequence INTEGER NOT NULL CHECK (room_sequence >= 1),
+    event_type TEXT NOT NULL CHECK (length(event_type) > 0),
+    entity_id TEXT NOT NULL,
+    entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
+    cause_kind TEXT NOT NULL CHECK (cause_kind IN ('submission', 'mutation', 'system')),
+    actor_principal_id TEXT REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    occurred_at TEXT NOT NULL CHECK (length(occurred_at) > 0),
+    payload_json TEXT NOT NULL
+        CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+    UNIQUE (room_id, room_sequence),
+    FOREIGN KEY (entity_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE INDEX durable_events_room_replay_idx ON durable_events(room_id, room_sequence);
+
+CREATE TABLE idempotency_records (
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
+    idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 8 AND 128),
+    request_fingerprint BLOB NOT NULL CHECK (length(request_fingerprint) = 32),
+    resource_id TEXT NOT NULL,
+    room_revision INTEGER NOT NULL CHECK (room_revision >= 1),
+    entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
+    first_event_sequence INTEGER NOT NULL CHECK (first_event_sequence >= 1),
+    last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= first_event_sequence),
+    created_at TEXT NOT NULL CHECK (length(created_at) > 0),
+    PRIMARY KEY (principal_id, operation, idempotency_key),
+    FOREIGN KEY (resource_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+);
 
 CREATE TRIGGER rooms_owner_is_human
 BEFORE INSERT ON rooms

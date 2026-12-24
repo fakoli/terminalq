@@ -144,6 +144,77 @@ fn durable_identifiers_match_the_public_contract() {
 }
 
 #[tokio::test]
+async fn invalid_json_objects_and_non_utc_timestamps_are_rejected_before_writes() {
+    let database = test_store().await;
+
+    assert!(matches!(
+        NewEvent::new(
+            EventId::parse("evt_invalid.payload").unwrap(),
+            "submission.filing",
+            "[]",
+            "2026-01-01T00:00:01Z",
+        ),
+        Err(MutationError::InvalidMutation(_))
+    ));
+    assert!(matches!(
+        NewEvent::new(
+            EventId::parse("evt_invalid.timestamp").unwrap(),
+            "submission.filing",
+            r#"{"status":"complete"}"#,
+            "2026-01-01T01:00:01+01:00",
+        ),
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let mut invalid_json = create_request(
+        "submission_invalid_json",
+        "request:badjson",
+        b"prompt=invalid-json",
+        Revision::zero(),
+        &["evt_invalid.json"],
+    );
+    invalid_json.state_json = "{".to_string();
+    assert!(matches!(
+        database.store.create_resource(invalid_json).await,
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let mut non_object = create_request(
+        "submission_array_json",
+        "request:array01",
+        b"prompt=array-json",
+        Revision::zero(),
+        &["evt_invalid.array"],
+    );
+    non_object.state_json = "[]".to_string();
+    assert!(matches!(
+        database.store.create_resource(non_object).await,
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let mut non_utc = create_request(
+        "submission_non_utc",
+        "request:nonutc1",
+        b"prompt=non-utc",
+        Revision::zero(),
+        &["evt_invalid.nonutc"],
+    );
+    non_utc.occurred_at = "2026-01-01T01:00:01+01:00".to_string();
+    assert!(matches!(
+        database.store.create_resource(non_utc).await,
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM resources), (SELECT COUNT(*) FROM resource_states), (SELECT COUNT(*) FROM durable_events), (SELECT COUNT(*) FROM idempotency_records), (SELECT COUNT(*) FROM room_mutation_heads)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("count invalid mutation rows");
+    assert_eq!(counts, (0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
 async fn one_commit_persists_state_revision_events_and_idempotency_record() {
     let database = test_store().await;
     let outcome = database
@@ -312,6 +383,98 @@ async fn nonexistent_room_is_distinguished_from_existing_room_authorization_deni
     .await
     .expect("count denied mutation rows");
     assert_eq!(counts, (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn authoritative_resource_scope_blocks_cross_room_mutation_and_mismatched_rows() {
+    let database = test_store().await;
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_room_b_owner', 'human', 'Room B Owner', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed room B owner");
+    sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_other', 'prn_room_b_owner', 'Other Room', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed room B");
+
+    database
+        .store
+        .create_resource(create_request(
+            "submission_room_a",
+            "request:rooma01",
+            b"prompt=room-a",
+            Revision::zero(),
+            &["evt_room_a.0001"],
+        ))
+        .await
+        .expect("seed room A resource");
+
+    let cross_room = database
+        .store
+        .update_resource(UpdateResourceMutation {
+            actor_principal_id: principal("prn_room_b_owner"),
+            room_id: room("room_other"),
+            resource_id: resource("submission_room_a"),
+            expected_room_revision: Revision::zero(),
+            state_json: r#"{"status":"cross-room"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:02Z".to_string(),
+            events: vec![event("evt_cross_room.0001", "complete")],
+        })
+        .await
+        .expect_err("room B member cannot mutate room A resource");
+    assert!(matches!(cross_room, MutationError::ActorNotRoomMember));
+
+    let state = database
+        .store
+        .resource_state(&resource("submission_room_a"))
+        .await
+        .expect("read room A state")
+        .expect("room A state exists");
+    assert_eq!(state.state_json(), r#"{"status":"filed"}"#);
+    assert_eq!(state.revision(), Revision::new(1).unwrap());
+    assert_eq!(
+        database
+            .store
+            .committed_events(&room("room_night_wire"), 0)
+            .await
+            .expect("room A events")
+            .len(),
+        1
+    );
+    assert!(
+        database
+            .store
+            .committed_events(&room("room_other"), 0)
+            .await
+            .expect("room B events")
+            .is_empty()
+    );
+
+    sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES ('res_scope_probe', NULL, 'room_night_wire', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed authoritative room A scope");
+    let mismatched_state = sqlx::query("INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) VALUES ('res_scope_probe', 'room_other', 1, '{\"status\":\"bad-scope\"}', '2026-01-01T00:00:02Z')")
+        .execute(&database.pool)
+        .await;
+    let mismatched_event = sqlx::query("INSERT INTO durable_events (event_id, room_id, room_sequence, event_type, entity_id, entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json) VALUES ('evt_scope_probe', 'room_other', 1, 'submission.filing', 'res_scope_probe', 1, 'mutation', 'prn_room_b_owner', '2026-01-01T00:00:02Z', '{\"status\":\"bad-scope\"}')")
+        .execute(&database.pool)
+        .await;
+    let mismatched_idempotency = sqlx::query("INSERT INTO idempotency_records (principal_id, room_id, operation, idempotency_key, request_fingerprint, resource_id, room_revision, entity_revision, first_event_sequence, last_event_sequence, created_at) VALUES ('prn_room_b_owner', 'room_other', 'scope_probe', 'scope001', zeroblob(32), 'res_scope_probe', 1, 1, 1, 1, '2026-01-01T00:00:02Z')")
+        .execute(&database.pool)
+        .await;
+    assert!(
+        mismatched_state.is_err(),
+        "state scope must match resources"
+    );
+    assert!(
+        mismatched_event.is_err(),
+        "event scope must match resources"
+    );
+    assert!(
+        mismatched_idempotency.is_err(),
+        "idempotency scope must match resources"
+    );
 }
 
 #[tokio::test]

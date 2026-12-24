@@ -1,6 +1,8 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
 use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record, load_record};
+use chrono::DateTime;
+use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::fmt;
 use terminalq_domain::identity::PrincipalId;
@@ -8,6 +10,8 @@ use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 
 const ATOMIC_MUTATION_SCHEMA: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS resources_id_room_scope_idx ON resources(id, room_id);
+
 CREATE TABLE IF NOT EXISTS room_mutation_heads (
     room_id TEXT NOT NULL PRIMARY KEY REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     revision INTEGER NOT NULL CHECK (revision >= 0),
@@ -15,11 +19,14 @@ CREATE TABLE IF NOT EXISTS room_mutation_heads (
 );
 
 CREATE TABLE IF NOT EXISTS resource_states (
-    resource_id TEXT NOT NULL PRIMARY KEY REFERENCES resources(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    resource_id TEXT NOT NULL PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     revision INTEGER NOT NULL CHECK (revision >= 1),
-    state_json TEXT NOT NULL CHECK (length(state_json) > 0),
-    updated_at TEXT NOT NULL CHECK (length(updated_at) > 0)
+    state_json TEXT NOT NULL
+        CHECK (json_valid(state_json) AND json_type(state_json) = 'object'),
+    updated_at TEXT NOT NULL CHECK (length(updated_at) > 0),
+    FOREIGN KEY (resource_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS resource_states_room_idx ON resource_states(room_id);
@@ -33,13 +40,16 @@ CREATE TABLE IF NOT EXISTS durable_events (
     room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     room_sequence INTEGER NOT NULL CHECK (room_sequence >= 1),
     event_type TEXT NOT NULL CHECK (length(event_type) > 0),
-    entity_id TEXT NOT NULL REFERENCES resources(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    entity_id TEXT NOT NULL,
     entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
     cause_kind TEXT NOT NULL CHECK (cause_kind IN ('submission', 'mutation', 'system')),
     actor_principal_id TEXT REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     occurred_at TEXT NOT NULL CHECK (length(occurred_at) > 0),
-    payload_json TEXT NOT NULL CHECK (length(payload_json) > 0),
-    UNIQUE (room_id, room_sequence)
+    payload_json TEXT NOT NULL
+        CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+    UNIQUE (room_id, room_sequence),
+    FOREIGN KEY (entity_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS durable_events_room_replay_idx
@@ -51,13 +61,15 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
     idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 8 AND 128),
     request_fingerprint BLOB NOT NULL CHECK (length(request_fingerprint) = 32),
-    resource_id TEXT NOT NULL REFERENCES resources(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+    resource_id TEXT NOT NULL,
     room_revision INTEGER NOT NULL CHECK (room_revision >= 1),
     entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
     first_event_sequence INTEGER NOT NULL CHECK (first_event_sequence >= 1),
     last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= first_event_sequence),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0),
-    PRIMARY KEY (principal_id, operation, idempotency_key)
+    PRIMARY KEY (principal_id, operation, idempotency_key),
+    FOREIGN KEY (resource_id, room_id)
+        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 "#;
 
@@ -85,16 +97,11 @@ impl NewEvent {
                 "event type must contain lowercase alphanumeric dot-separated segments",
             ));
         }
-        if payload_json.is_empty() {
-            return Err(MutationError::InvalidMutation(
-                "event payload must not be empty",
-            ));
-        }
-        if occurred_at.is_empty() {
-            return Err(MutationError::InvalidMutation(
-                "event timestamp must not be empty",
-            ));
-        }
+        validate_json_object(&payload_json, "event payload must be a valid JSON object")?;
+        validate_utc_timestamp(
+            &occurred_at,
+            "event timestamp must be an RFC 3339 UTC timestamp ending in Z",
+        )?;
         Ok(Self {
             event_id,
             event_type,
@@ -443,22 +450,34 @@ fn validate_mutation_body(
     occurred_at: &str,
     events: &[NewEvent],
 ) -> Result<(), MutationError> {
-    if state_json.is_empty() {
-        return Err(MutationError::InvalidMutation(
-            "resource state must not be empty",
-        ));
-    }
-    if occurred_at.is_empty() {
-        return Err(MutationError::InvalidMutation(
-            "mutation timestamp must not be empty",
-        ));
-    }
+    validate_json_object(state_json, "resource state must be a valid JSON object")?;
+    validate_utc_timestamp(
+        occurred_at,
+        "mutation timestamp must be an RFC 3339 UTC timestamp ending in Z",
+    )?;
     if events.is_empty() {
         return Err(MutationError::InvalidMutation(
             "durable mutation must emit at least one event",
         ));
     }
     Ok(())
+}
+
+fn validate_json_object(value: &str, message: &'static str) -> Result<(), MutationError> {
+    match serde_json::from_str::<Value>(value) {
+        Ok(Value::Object(_)) => Ok(()),
+        Ok(_) | Err(_) => Err(MutationError::InvalidMutation(message)),
+    }
+}
+
+fn validate_utc_timestamp(value: &str, message: &'static str) -> Result<(), MutationError> {
+    let parsed =
+        DateTime::parse_from_rfc3339(value).map_err(|_| MutationError::InvalidMutation(message))?;
+    if value.ends_with('Z') && parsed.offset().local_minus_utc() == 0 {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
 }
 
 async fn create_resource_in_transaction(
@@ -577,18 +596,39 @@ async fn update_resource_in_transaction(
     let connection = &mut **transaction;
     let (room_revision, last_event_sequence) =
         load_or_create_room_head(connection, &mutation.room_id).await?;
-    authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
-    ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
 
-    let state: Option<(String, i64)> =
-        sqlx::query_as("SELECT room_id, revision FROM resource_states WHERE resource_id = ?")
-            .bind(mutation.resource_id.as_str())
-            .fetch_optional(&mut *connection)
-            .await?;
-    let (resource_room_id, entity_revision) = state.ok_or(MutationError::ResourceNotFound)?;
-    if resource_room_id != mutation.room_id.as_str() {
+    let state: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT resources.room_id, resource_states.revision \
+         FROM resources \
+         JOIN resource_states ON resource_states.resource_id = resources.id \
+         WHERE resources.id = ?",
+    )
+    .bind(mutation.resource_id.as_str())
+    .fetch_optional(&mut *connection)
+    .await?;
+    let (authoritative_room_id, entity_revision) = match state {
+        Some((Some(room_id), entity_revision)) => (
+            RoomId::parse(room_id)
+                .map_err(|_| MutationError::CorruptData("invalid authoritative room id"))?,
+            entity_revision,
+        ),
+        Some((None, _)) => return Err(MutationError::ResourceRoomMismatch),
+        None => {
+            authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
+            return Err(MutationError::ResourceNotFound);
+        }
+    };
+    authorize_actor(
+        connection,
+        &authoritative_room_id,
+        &mutation.actor_principal_id,
+    )
+    .await?;
+    if authoritative_room_id != mutation.room_id {
         return Err(MutationError::ResourceRoomMismatch);
     }
+    ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
+
     let entity_revision = persisted_revision(entity_revision)?;
     let next_entity_revision = entity_revision
         .checked_next()

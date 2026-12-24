@@ -1490,6 +1490,7 @@ dependencies = [
 name = "terminalq-store"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "serde_json",
  "sha2",
  "sqlx",
