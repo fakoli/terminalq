@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Exact opt-in value required to enable the local smoke gate.
 pub const LOCAL_SMOKE_OPT_IN: &str = "local-anvil-smoke";
@@ -142,7 +142,7 @@ impl ReleaseCapabilityInventory {
         if !document.inventory_complete {
             return Err(CapabilityInventoryError::Incomplete);
         }
-        if !is_safe_identifier(&document.release_id) {
+        if !is_safe_release_identifier(&document.release_id) {
             return Err(CapabilityInventoryError::InvalidReleaseId);
         }
         if document.live_capabilities.is_empty() {
@@ -194,6 +194,18 @@ impl ReleaseCapabilityInventory {
     pub fn manifest_sha256(&self) -> &str {
         &self.manifest_sha256
     }
+}
+
+fn is_safe_release_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'-' | b'.')
+        })
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !bytes.windows(2).any(|pair| pair == b"..")
 }
 
 fn is_safe_identifier(value: &str) -> bool {
@@ -543,6 +555,25 @@ struct LocalAnvilSmokeResponse {
     paid_spend_microunits: u64,
 }
 
+fn remaining_until(deadline: Instant) -> Result<Duration, LocalAnvilHttpAdapterError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))
+}
+
+fn set_remaining_timeouts(
+    stream: &TcpStream,
+    deadline: Instant,
+) -> Result<(), LocalAnvilHttpAdapterError> {
+    stream
+        .set_read_timeout(Some(remaining_until(deadline)?))
+        .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+    stream
+        .set_write_timeout(Some(remaining_until(deadline)?))
+        .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))
+}
+
 impl LocalAnvilSmokeAdapter for LocalAnvilHttpAdapter {
     type Error = LocalAnvilHttpAdapterError;
 
@@ -566,13 +597,11 @@ impl LocalAnvilSmokeAdapter for LocalAnvilHttpAdapter {
             ));
         }
 
+        let deadline = Instant::now() + ADAPTER_TIMEOUT;
         let address = request.destination.address();
-        let mut stream = TcpStream::connect_timeout(&address, ADAPTER_TIMEOUT)
+        let mut stream = TcpStream::connect_timeout(&address, remaining_until(deadline)?)
             .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Connection))?;
-        stream
-            .set_read_timeout(Some(ADAPTER_TIMEOUT))
-            .and_then(|()| stream.set_write_timeout(Some(ADAPTER_TIMEOUT)))
-            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+        set_remaining_timeouts(&stream, deadline)?;
 
         let http_request = format!(
             "POST {LOCAL_ANVIL_SMOKE_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LOCAL_SMOKE_REQUEST_BODY}",
@@ -585,14 +614,23 @@ impl LocalAnvilSmokeAdapter for LocalAnvilHttpAdapter {
             .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
 
         let mut response = Vec::new();
-        stream
-            .take(MAX_RESPONSE_BYTES + 1)
-            .read_to_end(&mut response)
-            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
-        if response.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(LocalAnvilHttpAdapterError::new(
-                AdapterErrorCategory::Protocol,
-            ));
+        let mut chunk = [0_u8; 1024];
+        loop {
+            stream
+                .set_read_timeout(Some(remaining_until(deadline)?))
+                .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+            let read = stream
+                .read(&mut chunk)
+                .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+            if read == 0 {
+                break;
+            }
+            response.extend_from_slice(&chunk[..read]);
+            if response.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err(LocalAnvilHttpAdapterError::new(
+                    AdapterErrorCategory::Protocol,
+                ));
+            }
         }
         let body = parse_http_response(&response)?;
         let parsed: LocalAnvilSmokeResponse = serde_json::from_slice(body)
@@ -624,7 +662,7 @@ fn parse_http_response(response: &[u8]) -> Result<&[u8], LocalAnvilHttpAdapterEr
         ));
     }
 
-    let mut content_type_is_json = false;
+    let mut content_type_is_json = None;
     let mut content_length = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
@@ -633,13 +671,28 @@ fn parse_http_response(response: &[u8]) -> Result<&[u8], LocalAnvilHttpAdapterEr
             ));
         };
         if name.eq_ignore_ascii_case("content-type") {
-            content_type_is_json = value
-                .trim()
-                .split(';')
-                .next()
-                .is_some_and(|media_type| media_type == "application/json");
+            if content_type_is_json.is_some() {
+                return Err(LocalAnvilHttpAdapterError::new(
+                    AdapterErrorCategory::Protocol,
+                ));
+            }
+            content_type_is_json = Some(
+                value
+                    .trim()
+                    .split(';')
+                    .next()
+                    .is_some_and(|media_type| media_type == "application/json"),
+            );
         } else if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.trim().parse::<usize>().ok();
+            if content_length.is_some() {
+                return Err(LocalAnvilHttpAdapterError::new(
+                    AdapterErrorCategory::Protocol,
+                ));
+            }
+            content_length =
+                Some(value.trim().parse::<usize>().map_err(|_| {
+                    LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Protocol)
+                })?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(LocalAnvilHttpAdapterError::new(
                 AdapterErrorCategory::Protocol,
@@ -648,7 +701,7 @@ fn parse_http_response(response: &[u8]) -> Result<&[u8], LocalAnvilHttpAdapterEr
     }
 
     let body = &response[header_end + 4..];
-    if !content_type_is_json || content_length != Some(body.len()) {
+    if content_type_is_json != Some(true) || content_length != Some(body.len()) {
         return Err(LocalAnvilHttpAdapterError::new(
             AdapterErrorCategory::Protocol,
         ));

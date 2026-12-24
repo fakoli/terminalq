@@ -82,12 +82,17 @@ cargo run --locked -p terminalq-qualification --bin terminalq-live-smoke -- \
 The manifest is bounded, closed-schema input and must identify its release,
 assert that its inventory is complete, contain unique safe identifiers, and
 include every entry in the source-controlled
-`REQUIRED_RELEASE_LIVE_CAPABILITIES` configuration. A missing manifest,
-`inventory_complete: false`, or omission of even one configured capability
-fails before any socket opens. The exact manifest bytes are SHA-256-bound into
-the evidence. This prevents an invocation from suppressing an unexercised
-configured capability to emit `unverified=none`; introducing a live capability
-requires updating the source-controlled configuration and release manifest.
+`REQUIRED_RELEASE_LIVE_CAPABILITIES` configuration. Release IDs may use safe
+lowercase ASCII letters, digits, hyphens, and dots, must begin and end with an
+ASCII letter or digit, and cannot contain consecutive dots; dotted semver and
+calver forms such as `v1.2.3`, `2026.12.24`, and the example
+`rc-2026-12-24.1` are accepted. A missing manifest,
+`inventory_complete: false`, unsafe release ID, or omission of even one
+configured capability fails before any socket opens. The exact manifest bytes
+are SHA-256-bound into the evidence. This prevents an invocation from
+suppressing an unexercised configured capability to emit `unverified=none`;
+introducing a live capability requires updating the source-controlled
+configuration and release manifest.
 
 The destination must be the explicitly authorized loopback socket for the local
 Anvil test-book service. The adapter sends one bounded, credential-free `POST`
@@ -97,12 +102,15 @@ to `/v1/qualification/local-test-book-smoke` with the fixed request:
 {"capability":"local-anvil-adapter","data_scope":"local-test-book","cost":"no-paid-spend"}
 ```
 
-The service must return HTTP 200, `Content-Type: application/json`, an exact
-`Content-Length`, and a closed JSON object containing the same capability and
-data scope plus `paid_spend_microunits`. The adapter rejects non-loopback
-addresses, redirects/non-200 responses, chunked or oversized responses, unknown
-JSON fields, mismatched scope/capability, transport failure, and any reported
-paid spend. Timeouts and response-size bounds keep the smoke finite.
+The service must return HTTP 200, exactly one `Content-Type: application/json`,
+exactly one matching `Content-Length`, and a closed JSON object containing the
+same capability and data scope plus `paid_spend_microunits`. The adapter rejects
+non-loopback addresses, redirects/non-200 responses, duplicate framing or
+content-type headers, chunked or oversized responses, unknown JSON fields,
+mismatched scope/capability, transport failure, and any reported paid spend. A
+single end-to-end deadline covers connect, request write, and the complete
+response, so a peer cannot extend the smoke indefinitely by sending one byte
+inside each per-read timeout.
 
 The gate validates every dimension before opening the socket. The CLI does not
 read `TERMINALQ_LIVE_*`, provider-key, or credential variables; the complete
@@ -139,8 +147,9 @@ cargo test --locked -p terminalq-qualification --test live_gate_tdd
 The tests prove that default and malformed opt-ins make zero adapter calls,
 each missing authorization dimension fails closed, nonlocal or paid requests
 are refused before adapter access, adapter diagnostics cannot expose a secret
-marker, incomplete or capability-omitting manifests fail before connection,
-pre-connect child failures cancel the controlled server without hanging, the
-production runner completes the controlled loopback test-book protocol with
-zero paid spend, and every configured unexercised capability remains marked
-unverified.
+marker, safe dotted release IDs match the manifest contract, incomplete or
+capability-omitting manifests fail before connection, duplicate response
+headers and deadline-extending drip responses fail closed, pre-connect child
+failures cancel the controlled server without hanging, the production runner
+completes the controlled loopback test-book protocol with zero paid spend, and
+every configured unexercised capability remains marked unverified.

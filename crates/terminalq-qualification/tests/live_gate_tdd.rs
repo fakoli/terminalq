@@ -63,17 +63,19 @@ fn complete_authorization() -> LiveAuthorization {
         .authorize_cost(CostAuthorization::NoPaidSpend)
 }
 
-fn bound_inventory() -> ReleaseCapabilityInventory {
+fn release_manifest_bytes(release_id: &str) -> Vec<u8> {
     let manifest = serde_json::json!({
         "schema_version": 1,
-        "release_id": "rc-test",
+        "release_id": release_id,
         "inventory_complete": true,
         "live_capabilities": REQUIRED_RELEASE_LIVE_CAPABILITIES,
     });
-    ReleaseCapabilityInventory::from_manifest_bytes(
-        &serde_json::to_vec(&manifest).expect("serialize test release manifest"),
-    )
-    .expect("valid bound release inventory")
+    serde_json::to_vec(&manifest).expect("serialize test release manifest")
+}
+
+fn bound_inventory() -> ReleaseCapabilityInventory {
+    ReleaseCapabilityInventory::from_manifest_bytes(&release_manifest_bytes("rc-test"))
+        .expect("valid bound release inventory")
 }
 
 fn live_smoke_binary() -> OsString {
@@ -133,6 +135,27 @@ fn capability_inventory_must_be_complete_bound_and_include_local_anvil() {
             .expect_err("source-controlled capability omitted from inventory"),
         CapabilityInventoryError::MissingConfiguredCapability
     );
+}
+
+#[test]
+fn release_identifiers_accept_safe_semver_and_calver_forms_only() {
+    for release_id in ["v1.2.3", "1.2.3-rc.1", "2026.12.24", "rc-2026-12-24.1"] {
+        let inventory =
+            ReleaseCapabilityInventory::from_manifest_bytes(&release_manifest_bytes(release_id))
+                .expect("safe dotted release identifier");
+        assert_eq!(inventory.release_id(), release_id);
+    }
+
+    for release_id in [
+        ".rc-1", "rc-1.", "rc..1", "../rc-1", "rc/1.2.3", "rc 1.2.3", "RC-1.2.3",
+    ] {
+        assert_eq!(
+            ReleaseCapabilityInventory::from_manifest_bytes(&release_manifest_bytes(release_id))
+                .expect_err("unsafe release identifier"),
+            CapabilityInventoryError::InvalidReleaseId,
+            "unexpected result for {release_id}"
+        );
+    }
 }
 
 #[test]
@@ -420,6 +443,110 @@ fn accept_with_stop(listener: &TcpListener, stop: &AtomicBool) -> Option<(TcpStr
             Err(error) => panic!("accept release smoke: {error}"),
         }
     }
+}
+
+fn run_production_adapter_with_response(response: Vec<u8>) -> LiveGateError {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind controlled response server");
+    listener
+        .set_nonblocking(true)
+        .expect("make controlled response server nonblocking");
+    let address = listener.local_addr().expect("controlled response address");
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop_server);
+    let server = thread::spawn(move || {
+        let Some((mut stream, _)) = accept_with_stop(&listener, &server_stop) else {
+            return false;
+        };
+        read_controlled_request(&mut stream);
+        stream
+            .write_all(&response)
+            .expect("write controlled malformed response");
+        true
+    });
+
+    let authorization = LiveAuthorization::default()
+        .authorize_capability(Capability::new(LOCAL_ANVIL_CAPABILITY))
+        .authorize_destination(LiveDestination::new(LOCAL_ANVIL_DESTINATION, address))
+        .authorize_data_scope(DataScope::new(LOCAL_TEST_BOOK_SCOPE))
+        .authorize_cost(CostAuthorization::NoPaidSpend);
+    let mut runner = ReleaseSmokeRunner::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
+    let error = runner
+        .run(&authorization, &bound_inventory())
+        .expect_err("malformed response must fail closed");
+
+    stop_server.store(true, Ordering::Release);
+    assert!(server.join().expect("controlled response server"));
+    error
+}
+
+#[test]
+fn production_adapter_rejects_duplicate_framing_and_content_type_headers() {
+    let body = br#"{"capability":"local-anvil-adapter","data_scope":"local-test-book","paid_spend_microunits":0}"#;
+    let duplicate_content_type = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    let duplicate_content_length = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+        body.len()
+    )
+    .into_bytes();
+
+    for mut response in [duplicate_content_type, duplicate_content_length] {
+        response.extend_from_slice(body);
+        assert_eq!(
+            run_production_adapter_with_response(response),
+            LiveGateError::Adapter(AdapterErrorCategory::Protocol)
+        );
+    }
+}
+
+#[test]
+fn production_adapter_enforces_one_end_to_end_response_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind drip response server");
+    listener
+        .set_nonblocking(true)
+        .expect("make drip response server nonblocking");
+    let address = listener.local_addr().expect("drip response address");
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop_server);
+    let server = thread::spawn(move || {
+        let Some((mut stream, _)) = accept_with_stop(&listener, &server_stop) else {
+            return;
+        };
+        read_controlled_request(&mut stream);
+        for _ in 0..12 {
+            if server_stop.load(Ordering::Acquire) || stream.write_all(b"H").is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    });
+
+    let authorization = LiveAuthorization::default()
+        .authorize_capability(Capability::new(LOCAL_ANVIL_CAPABILITY))
+        .authorize_destination(LiveDestination::new(LOCAL_ANVIL_DESTINATION, address))
+        .authorize_data_scope(DataScope::new(LOCAL_TEST_BOOK_SCOPE))
+        .authorize_cost(CostAuthorization::NoPaidSpend);
+    let mut runner = ReleaseSmokeRunner::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
+    let started = Instant::now();
+    let error = runner
+        .run(&authorization, &bound_inventory())
+        .expect_err("drip response must exceed total deadline");
+    let elapsed = started.elapsed();
+
+    stop_server.store(true, Ordering::Release);
+    server.join().expect("drip response server");
+    assert_eq!(
+        error,
+        LiveGateError::Adapter(AdapterErrorCategory::Transport)
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "response deadline reset after each byte: {elapsed:?}"
+    );
 }
 
 #[test]
