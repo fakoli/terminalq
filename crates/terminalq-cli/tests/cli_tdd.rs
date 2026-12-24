@@ -332,7 +332,9 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     assert!(diagnose.status.success());
     let text = String::from_utf8_lossy(&diagnose.stdout);
     assert!(text.contains("startup_stage: unconfigured"));
-    assert!(text.contains("physically isolated"));
+    assert!(
+        text.contains("physically isolated") || text.contains("symlinked or unsafe state paths")
+    );
     let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(!setup.status.success());
     assert!(String::from_utf8_lossy(&setup.stderr).contains("real directory"));

@@ -75,6 +75,11 @@ impl HealthReport {
                 synthetic_isolated: isolated,
                 remediation: if configured {
                     None
+                } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
+                    Some(
+                        "Run `tq setup` to replace symlinked or unsafe state paths with real private directories and files."
+                            .to_owned(),
+                    )
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
                         "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
@@ -104,6 +109,11 @@ impl HealthReport {
                     synthetic_isolated: isolated,
                     remediation: if configured {
                         None
+                    } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
+                        Some(
+                            "Run `tq setup` to replace symlinked or unsafe state paths with real private directories and files."
+                                .to_owned(),
+                        )
                     } else if !isolated
                         && config.synthetic_root.is_dir()
                         && config.live_root.is_dir()
@@ -112,6 +122,8 @@ impl HealthReport {
                             "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
                                 .to_owned(),
                         )
+                    } else if !config.synthetic_root.is_dir() || !config.live_root.is_dir() {
+                        Some("Run `tq setup` to prepare the live environment.".to_owned())
                     } else {
                         Some(
                             "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
