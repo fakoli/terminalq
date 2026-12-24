@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::APPLICATION_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
@@ -75,92 +75,42 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 struct SetupLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl Drop for SetupLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.path.join("owner"));
-        let _ = fs::remove_dir(&self.path);
+        let _ = fs2::FileExt::unlock(&self._file);
     }
-}
-
-fn proc_start_ticks(pid: u32) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    fields.get(19).map(|value| (*value).to_owned())
-}
-
-fn lock_owner_is_alive(lock_path: &Path) -> bool {
-    let owner_path = lock_path.join("owner");
-    let Ok(contents) = fs::read_to_string(&owner_path) else {
-        return true;
-    };
-    let mut parts = contents.split_whitespace();
-    let Some(pid_text) = parts.next() else {
-        return false;
-    };
-    let Some(ticks) = parts.next() else {
-        return false;
-    };
-    let Ok(pid) = pid_text.parse::<u32>() else {
-        return false;
-    };
-    proc_start_ticks(pid).as_deref() == Some(ticks)
 }
 
 fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
     let path = home.join(".setup.lock");
-    for attempt in 0..2000 {
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                tighten_dir_permissions(&path)?;
-                let owner = match proc_start_ticks(std::process::id()) {
-                    Some(ticks) => format!("{} {}\n", std::process::id(), ticks),
-                    None => format!("{} 0\n", std::process::id()),
-                };
-                let owner_path = path.join("owner");
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut owner_file = options.open(&owner_path)?;
-                owner_file.write_all(owner.as_bytes())?;
-                drop(owner_file);
-                tighten_file_permissions(&owner_path)?;
-                return Ok(SetupLock { path });
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if metadata.is_dir() {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let metadata = match fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "setup lock path must be a real directory",
-                    ));
-                }
-                let owner_present = path.join("owner").exists();
-                if owner_present && lock_owner_is_alive(&path) {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                }
-                if !owner_present && attempt < 100 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    continue;
-                }
-                let _ = fs::remove_file(path.join("owner"));
-                match fs::remove_dir(&path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+        }
+    }
+    reject_unsafe_file(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    reject_unsafe_file(&path)?;
+    tighten_file_permissions(&path)?;
+    for _ in 0..2000 {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(SetupLock { _file: file }),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Err(error) => return Err(error),
         }
