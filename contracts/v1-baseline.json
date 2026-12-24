@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "041096330ce8ee5ed5886765912597ec33a1070adb33ac17d85d413e671066b0",
+  "digest": "b74f6d7ca308fb59f22a789d73904cc5750f23033ee09c9733bd44b4288f9bf9",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -1090,6 +1090,7 @@
     "BootstrapRequest": {
       "properties": {
         "secret": {
+          "maxLength": 1024,
           "minLength": 1,
           "type": "string"
         }
@@ -1402,6 +1403,7 @@
       "properties": {
         "completed_at": {
           "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
           "type": [
             "null",
             "string"
@@ -1451,6 +1453,7 @@
       "properties": {
         "completed_at": {
           "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
           "type": [
             "null",
             "string"
@@ -1461,6 +1464,7 @@
         },
         "started_at": {
           "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
           "type": [
             "null",
             "string"

@@ -64,12 +64,11 @@ except ImportError as exc:  # pragma: no cover - environment guard
 FORMAT_CHECKER = FormatChecker()
 
 OPENAPI_BASE_URI = "urn:terminalq:openapi"
-EXPECTED_SSE_INTERFACE = "terminalq-sse-v1"
 EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "041096330ce8ee5ed5886765912597ec33a1070adb33ac17d85d413e671066b0"
+BASELINE_DIGEST = "b74f6d7ca308fb59f22a789d73904cc5750f23033ee09c9733bd44b4288f9bf9"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -1268,6 +1267,8 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
     for key in ("items", "contains", "propertyNames", "not", "if", "then", "else"):
         if isinstance(schema.get(key), dict):
             out[key] = normalize_schema(schema[key])
+        elif isinstance(schema.get(key), bool):
+            out[key] = schema[key]
     for key in ("allOf", "oneOf", "anyOf", "prefixItems"):
         if isinstance(schema.get(key), list):
             out[key] = [normalize_schema(branch) for branch in schema[key]]
@@ -1583,6 +1584,9 @@ def _compat_shape(
     if "items" in base:
         if "items" not in current:
             _error(errors, f"{label}: breaking removed array items schema")
+        elif isinstance(base["items"], bool) or isinstance(current["items"], bool):
+            if _canon(current["items"]) != _canon(base["items"]):
+                _error(errors, f"{label}: breaking items schema change")
         else:
             _compat_shape(base["items"], current["items"], f"{label}.items", errors, depth + 1)
     elif "items" in current:
@@ -1710,9 +1714,12 @@ def validate_baseline_compatibility(
 
     # Operations, parameters, request bodies and responses must retain their
     # baseline wire contract and security requirements.
-    current_operations, collected_path_methods = _collect_operations(openapi_doc)
-    current_path_methods = {path: set(methods) for path, methods in collected_path_methods.items()}
     current_snapshot = build_baseline_snapshot(openapi_doc, events_doc)
+    current_operations = current_snapshot.get("operations") or {}
+    current_path_methods = {
+        path: set(methods) for path, methods in (current_snapshot.get("paths") or {}).items()
+    }
+    current_parameter_components = current_snapshot.get("parameter_components") or {}
 
     def _compat_parameters(
         base_params: Any, current_params: Any, label: str
@@ -1758,7 +1765,14 @@ def validate_baseline_compatibility(
         for key, current_param in current_by_key.items():
             if key in base_keys:
                 continue
-            if "ref" not in current_param and bool(current_param.get("required", False)):
+            if "ref" in current_param:
+                component = current_parameter_components.get(current_param["ref"])
+                if isinstance(component, dict) and bool(component.get("required", False)):
+                    _error(
+                        errors,
+                        f"{label}: breaking added required referenced parameter {key}",
+                    )
+            elif bool(current_param.get("required", False)):
                 _error(errors, f"{label}: breaking added required parameter {key}")
 
     def _compat_content(
@@ -2329,6 +2343,20 @@ def write_baseline(root: Path) -> int:
     if errors or not isinstance(openapi_doc, dict) or not isinstance(events_doc, dict):
         for error in errors:
             sys.stderr.write(f"contract error: {error}\n")
+        return 1
+    info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
+    version = str(info.get("version", ""))
+    major = version.split(".", 1)[0] if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version) else "1"
+    if major != "1":
+        errors.append(
+            f"openapi.yaml: --write-baseline only freezes the v1 baseline (found v{major})"
+        )
+    validate_openapi_structure(openapi_doc, errors)
+    validate_events_structure(events_doc, errors, major)
+    if errors:
+        for error in errors:
+            sys.stderr.write(f"contract error: {error}\n")
+        sys.stderr.write(f"baseline not written: {len(errors)} discrepancy(ies)\n")
         return 1
     snapshot = build_baseline_snapshot(openapi_doc, events_doc)
     baseline_path = contract_root / BASELINE_FILE
