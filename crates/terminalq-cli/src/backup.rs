@@ -15,6 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use terminalq_store::migrations::{MigrationError, inspect};
 
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+const SQLITE_PRIMARY_RESULT_MASK: i32 = 0xff;
+const SQLITE_BUSY: i32 = 5;
+const SQLITE_LOCKED: i32 = 6;
 
 /// Whether a published backup was durably verified or committed with a
 /// post-publication warning that callers must surface.
@@ -100,6 +103,31 @@ impl From<MigrationError> for BackupError {
     }
 }
 
+fn classify_maintenance_begin_error(error: sqlx::Error, exclusive: bool) -> BackupError {
+    if exclusive && is_sqlite_contention(&error) {
+        BackupError::Verification(
+            "store maintenance requires every coordinated pool to be closed".to_owned(),
+        )
+    } else {
+        BackupError::Sqlite(error)
+    }
+}
+
+fn is_sqlite_contention(error: &sqlx::Error) -> bool {
+    let Some(code) = error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+    else {
+        return false;
+    };
+
+    matches!(
+        code & SQLITE_PRIMARY_RESULT_MASK,
+        SQLITE_BUSY | SQLITE_LOCKED
+    )
+}
+
 #[derive(Debug)]
 struct StoreMaintenanceLock {
     connection: Option<SqliteConnection>,
@@ -143,16 +171,7 @@ impl StoreMaintenanceLock {
         };
         if let Err(error) = begin {
             let _ = connection.close().await;
-            let message = if exclusive {
-                "store maintenance requires every coordinated pool to be closed"
-            } else {
-                "store is unavailable while exclusive maintenance is in progress"
-            };
-            return Err(if exclusive {
-                BackupError::Verification(message.to_owned())
-            } else {
-                BackupError::Sqlite(error)
-            });
+            return Err(classify_maintenance_begin_error(error, exclusive));
         }
         if !exclusive {
             if let Err(error) = sqlx::query("SELECT COUNT(*) FROM sqlite_schema")
@@ -1123,6 +1142,23 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+    #[tokio::test]
+    async fn non_contention_begin_failure_preserves_the_sqlite_error() {
+        let options = SqliteConnectOptions::new().in_memory(true);
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        let error = sqlx::query("BEGIN EXCLUSIVE INVALID")
+            .execute(&mut connection)
+            .await
+            .unwrap_err();
+        assert!(!is_sqlite_contention(&error));
+
+        let classified = classify_maintenance_begin_error(error, true);
+        assert!(
+            matches!(classified, BackupError::Sqlite(_)),
+            "non-contention failure was misreported as maintenance contention: {classified}"
+        );
+    }
 
     #[test]
     fn publish_reports_cleanup_failure_after_the_destination_is_committed() {
