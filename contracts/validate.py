@@ -3185,6 +3185,7 @@ def _example_entries_without_symlink_traversal(
 def validate_examples(
     contract_root: Path, openapi_doc: dict[str, Any], errors: list[str], summary: dict[str, Any]
 ) -> None:
+    contract_root = Path(os.path.abspath(contract_root))
     examples_dir = contract_root / "examples"
     summary.setdefault("examples", 0)
     examples_source = _contained_artifact(

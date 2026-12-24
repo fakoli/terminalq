@@ -1483,8 +1483,6 @@ def _run_python_evidence(
             nodeids[reference] = parts[2]
     evidence: dict[str, Any] = {
         "active": {reference: False for reference in references},
-        "scenario_evidence": {},
-        "controlled_evidence": {},
         "controlled_results": controlled_results or {},
     }
     if not nodeids:
@@ -1492,7 +1490,67 @@ def _run_python_evidence(
 
     plugin_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="terminalq-pytest-execution-") as directory:
-        report = Path(directory) / "execution.json"
+        temporary_root = Path(directory)
+        report = temporary_root / "execution.json"
+        execution_lines = temporary_root / "executed-lines.json"
+        isolated_config = temporary_root / "pytest.ini"
+        runner = temporary_root / "run_pytest.py"
+        try:
+            isolated_config.write_text("[pytest]\naddopts =\n", encoding="utf-8")
+            runner.write_text(
+                """import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+root = Path(sys.argv[1]).resolve()
+root_text = os.fspath(root)
+root_prefix = root_text + os.sep
+output = Path(sys.argv[2])
+pytest_args = sys.argv[3:]
+executed = {}
+locations = {}
+
+def relative_source(filename):
+    if filename in locations:
+        return locations[filename]
+    absolute = os.path.abspath(filename)
+    if absolute == root_text:
+        relative = "."
+    elif absolute.startswith(root_prefix):
+        relative = absolute[len(root_prefix):].replace(os.sep, "/")
+    else:
+        relative = None
+    locations[filename] = relative
+    return relative
+
+def trace(frame, event, arg):
+    relative = relative_source(frame.f_code.co_filename)
+    if relative is None:
+        return None
+    if event == "line":
+        executed.setdefault(relative, set()).add(frame.f_lineno)
+    return trace
+
+sys.settrace(trace)
+status = pytest.main(pytest_args)
+sys.settrace(None)
+payload = {path: sorted(lines) for path, lines in executed.items()}
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+fd = os.open(output, flags, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as stream:
+    json.dump(payload, stream, sort_keys=True)
+    stream.write("\\n")
+raise SystemExit(int(status))
+""",
+                encoding="utf-8",
+            )
+        except OSError:
+            return evidence
         environment = os.environ.copy()
         for variable in (
             "PYTEST_ADDOPTS",
@@ -1519,10 +1577,13 @@ def _run_python_evidence(
             completed = subprocess.run(
                 [
                     sys.executable,
-                    "-m",
-                    "pytest",
+                    str(runner),
+                    str(root),
+                    str(execution_lines),
                     "-q",
                     "--disable-warnings",
+                    "-c",
+                    str(isolated_config),
                     "--rootdir",
                     str(root),
                     "--confcutdir",
@@ -1541,7 +1602,7 @@ def _run_python_evidence(
             )
         except (OSError, subprocess.SubprocessError):
             return evidence
-        if not report.is_file():
+        if not report.is_file() or not execution_lines.is_file():
             return evidence
         try:
             document = json.loads(
@@ -1549,17 +1610,24 @@ def _run_python_evidence(
                 object_pairs_hook=_unique_json_object,
                 parse_constant=_reject_json_constant,
             )
+            observed_lines = json.loads(
+                execution_lines.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
         except (OSError, UnicodeError, ValueError):
             return evidence
-    if not isinstance(document, dict) or completed.returncode != 0:
+    if (
+        not isinstance(document, dict)
+        or not isinstance(observed_lines, dict)
+        or completed.returncode != 0
+    ):
         return evidence
     evidence["active"] = {
         reference: _pytest_item_is_active(document, nodeid)
         for reference, nodeid in nodeids.items()
     }
-    for field in ("scenario_evidence", "controlled_evidence"):
-        value = document.get(field)
-        evidence[field] = value if isinstance(value, dict) else {}
+    evidence["executed_lines"] = observed_lines
     evidence["nodeids"] = nodeids
     return evidence
 
@@ -1585,58 +1653,6 @@ def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -
             for source_reference, nodeid in nodeids.items()
         )
     )
-
-
-def _python_evidence_for_reference(
-    evidence_field: str, reference: str
-) -> dict[str, Any] | None:
-    evidence = _ACTIVE_PYTEST_EVIDENCE.get()
-    if not isinstance(evidence, dict):
-        return None
-    nodeids = evidence.get("nodeids")
-    records = evidence.get(evidence_field)
-    if not isinstance(nodeids, dict) or not isinstance(records, dict):
-        return None
-    nodeid = nodeids.get(reference)
-    if not isinstance(nodeid, str):
-        return None
-    matching = [
-        value
-        for item_nodeid, value in records.items()
-        if isinstance(item_nodeid, str)
-        and (item_nodeid == nodeid or item_nodeid.startswith(f"{nodeid}["))
-        and isinstance(value, dict)
-    ]
-    if not matching:
-        return None
-    references = {value.get("reference") for value in matching}
-    if len(references) != 1:
-        return None
-    merged = dict(matching[0])
-    for field in ("consumed_fields", "verified_fields"):
-        field_sets = [
-            set(value.get(field, []))
-            for value in matching
-            if isinstance(value.get(field), list)
-        ]
-        if len(field_sets) != len(matching):
-            return None
-        merged[field] = sorted(set.intersection(*field_sets)) if field_sets else []
-    line_maps = [value.get("verified_lines") for value in matching]
-    if any(not isinstance(value, dict) for value in line_maps):
-        return None
-    verified_lines: dict[str, list[int]] = {}
-    common_fields = set.intersection(*(set(value) for value in line_maps)) if line_maps else set()
-    for field in common_fields:
-        observed = [
-            set(value.get(field, []))
-            for value in line_maps
-            if isinstance(value.get(field), list)
-        ]
-        if len(observed) == len(line_maps):
-            verified_lines[field] = sorted(set.intersection(*observed))
-    merged["verified_lines"] = verified_lines
-    return merged
 
 
 def _python_assertion_evidence(
@@ -1711,27 +1727,86 @@ def _asserts_nonzero_actual_exit(
     return False
 
 
-def _verified_on_assertion_lines(
-    record: dict[str, Any],
+def _python_fixture_marker_reference(
+    root: Path, reference: str, fixture_name: str, marker_name: str
+) -> str | None:
+    parts = _python_reference_parts(root, reference)
+    if parts is None:
+        return None
+    path, selectors, _ = parts
+    try:
+        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return None
+    normalized = [selector.split("[", 1)[0] for selector in selectors]
+    owner_body: list[ast.stmt] = module.body
+    if len(normalized) == 2:
+        owner = next(
+            (
+                node
+                for node in module.body
+                if isinstance(node, ast.ClassDef) and node.name == normalized[0]
+            ),
+            None,
+        )
+        if owner is None:
+            return None
+        owner_body = owner.body
+    function = next(
+        (
+            node
+            for node in owner_body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == normalized[-1]
+        ),
+        None,
+    )
+    if function is None or fixture_name not in {
+        argument.arg for argument in [*function.args.posonlyargs, *function.args.args]
+    }:
+        return None
+    references: list[str] = []
+    for decorator in function.decorator_list:
+        if not isinstance(decorator, ast.Call) or len(decorator.args) != 1:
+            continue
+        function_node = decorator.func
+        if (
+            isinstance(function_node, ast.Attribute)
+            and function_node.attr == marker_name
+            and isinstance(function_node.value, ast.Attribute)
+            and function_node.value.attr == "mark"
+            and isinstance(function_node.value.value, ast.Name)
+            and function_node.value.value.id == "pytest"
+            and isinstance(decorator.args[0], ast.Constant)
+            and isinstance(decorator.args[0].value, str)
+        ):
+            references.append(decorator.args[0].value)
+    return references[0] if len(references) == 1 else None
+
+
+def _assertions_executed_on_runner_lines(
+    root: Path,
+    reference: str,
     required: set[str],
     assertions: list[tuple[set[str], ast.expr, int]],
 ) -> bool:
-    verified_lines = record.get("verified_lines")
-    if not isinstance(verified_lines, dict):
+    evidence = _ACTIVE_PYTEST_EVIDENCE.get()
+    executed = evidence.get("executed_lines") if isinstance(evidence, dict) else None
+    parts = _python_reference_parts(root, reference)
+    if not isinstance(executed, dict) or parts is None:
         return False
-    for field in required:
-        observed = verified_lines.get(field)
-        assertion_lines = {
-            line for fields, _, line in assertions if field in fields
-        }
-        if (
-            not isinstance(observed, list)
-            or not assertion_lines.intersection(
-                line for line in observed if isinstance(line, int)
-            )
-        ):
-            return False
-    return True
+    try:
+        relative = parts[0].relative_to(root).as_posix()
+    except ValueError:
+        return False
+    observed = executed.get(relative)
+    if not isinstance(observed, list) or any(type(line) is not int for line in observed):
+        return False
+    observed_lines = set(observed)
+    return all(
+        any(field in fields and line in observed_lines for fields, _, line in assertions)
+        for field in required
+    )
 
 
 def _python_rejection_test_proves_result(
@@ -1739,10 +1814,11 @@ def _python_rejection_test_proves_result(
     reference: str,
     controlled_fixture: str,
 ) -> bool:
-    record = _python_evidence_for_reference("controlled_evidence", reference)
-    if record is None or record.get("reference") != controlled_fixture:
+    marker_reference = _python_fixture_marker_reference(
+        root, reference, "traceability_rejection", "traceability_rejection"
+    )
+    if marker_reference != controlled_fixture:
         return False
-    verified = record.get("verified_fields")
     required = {
         "actual_exit",
         "actual_diagnostic",
@@ -1750,7 +1826,7 @@ def _python_rejection_test_proves_result(
         "expected_diagnostic",
     }
     assertion_evidence = _python_assertion_evidence(root, reference, "traceability_rejection")
-    if not isinstance(verified, list) or assertion_evidence is None:
+    if assertion_evidence is None:
         return False
     asserted, assertions = assertion_evidence
     linked_exit = any(
@@ -1762,9 +1838,10 @@ def _python_rejection_test_proves_result(
         for fields, _, _ in assertions
     )
     return (
-        required.issubset(set(verified))
-        and required.issubset(asserted)
-        and _verified_on_assertion_lines(record, required, assertions)
+        required.issubset(asserted)
+        and _assertions_executed_on_runner_lines(
+            root, reference, required, assertions
+        )
         and linked_exit
         and linked_diagnostic
         and _asserts_nonzero_actual_exit(assertions)
@@ -1781,10 +1858,14 @@ def _python_primary_scenario_is_consumed(
         "verification",
     }
     for test_reference in test_refs:
-        record = _python_evidence_for_reference("scenario_evidence", test_reference)
-        if record is None or record.get("reference") != reference:
+        marker_reference = _python_fixture_marker_reference(
+            root,
+            test_reference,
+            "traceability_scenario",
+            "traceability_scenario",
+        )
+        if marker_reference != reference:
             continue
-        verified = record.get("verified_fields")
         assertion_evidence = _python_assertion_evidence(
             root, test_reference, "traceability_scenario"
         )
@@ -1792,11 +1873,9 @@ def _python_primary_scenario_is_consumed(
             continue
         asserted, assertions = assertion_evidence
         if (
-            isinstance(verified, list)
-            and required_fields.issubset(set(verified))
-            and required_fields.issubset(asserted)
-            and _verified_on_assertion_lines(
-                record, required_fields, assertions
+            required_fields.issubset(asserted)
+            and _assertions_executed_on_runner_lines(
+                root, test_reference, required_fields, assertions
             )
         ):
             return True
@@ -2833,7 +2912,13 @@ def _typescript_test_selector_resolution(
     if error is not None or selector not in names:
         return False, error
     runner_matches, runner_error = _typescript_package_runner_matches_source(root, path)
-    return runner_matches, runner_error
+    if not runner_matches:
+        return False, runner_error
+    package_runner = _typescript_package_runner(root, path)
+    if package_runner is not None and package_runner[0] == "node:test":
+        if not _typescript_exact_test_passes(root, path, selector, "node:test"):
+            return False, f"TypeScript test did not pass under package runner for {path.name}"
+    return True, None
 
 
 def _typescript_test_selector_exists(root: Path, path: Path, selector: str) -> bool:
@@ -3235,18 +3320,20 @@ def _typescript_runner_modules(tokens: list[tuple[str, str]]) -> set[str]:
 
 
 def _test_script_runner_module(script: str) -> str | None:
+    if re.search(r"(?:&&|\|\||[;|><])", script):
+        return None
     try:
         tokens = shlex.split(script)
     except ValueError:
         return None
-    if not tokens:
+    if not tokens or any(token in {"--help", "-h", "--version", "-v"} for token in tokens[1:]):
         return None
     executable = Path(tokens[0]).name
-    if executable == "vitest":
+    if executable == "vitest" and tokens in (["vitest"], ["vitest", "run"], ["vitest", "--run"]):
         return "vitest"
-    if executable == "jest":
+    if executable == "jest" and tokens == ["jest"]:
         return "@jest/globals"
-    if executable in {"node", "tsx"} and "--test" in tokens[1:]:
+    if executable in {"node", "tsx"} and tokens == [tokens[0], "--test"]:
         return "node:test"
     return None
 
@@ -3407,7 +3494,7 @@ def _fixture_proof_values(fixture_reference: str, required_fields: set[str]) -> 
 def _rust_asserted_fixture_values(
     body: str, fixture_reference: str
 ) -> tuple[set[str], set[str], bool]:
-    """Return assertions over the exact mapped fixture and runtime result sources."""
+    """Return assertions over unambiguous mapped-file and controlled-result reads."""
     fixture_path = fixture_reference.split("#", 1)[0]
     assignment = re.compile(
         r"\blet\s+(?:mut\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
@@ -3415,38 +3502,51 @@ def _rust_asserted_fixture_values(
         re.DOTALL,
     )
     assignments = [
-        (match.group("name"), match.group("expression"))
+        (match.group("name"), match.group("expression").strip())
         for match in assignment.finditer(body)
     ]
-    trusted_paths: set[str] = set()
-    for name, expression in assignments:
-        literals = set(re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression))
-        if fixture_reference in literals or fixture_path in literals:
-            trusted_paths.add(name)
+
+    def exact_string(expression: str) -> str | None:
+        match = re.fullmatch(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression.strip())
+        return match.group(1) if match is not None else None
+
+    reference_variables = {
+        name
+        for name, expression in assignments
+        if exact_string(expression) in {fixture_reference, fixture_path}
+    }
+    path_variables = set(reference_variables)
     changed = True
     while changed:
         changed = False
         for name, expression in assignments:
-            if name in trusted_paths:
+            if name in path_variables:
                 continue
-            identifiers = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expression))
-            if identifiers & trusted_paths:
-                trusted_paths.add(name)
-                changed = True
+            compact = re.sub(r"\s+", "", expression)
+            for trusted in path_variables:
+                trusted_pattern = re.escape(trusted)
+                if re.fullmatch(
+                    rf"(?:[A-Za-z_][A-Za-z0-9_]*\.)?join\({trusted_pattern}\.split\('#'\)\.next\(\)\.unwrap\(\)\)",
+                    compact,
+                ) or re.fullmatch(rf"{trusted_pattern}(?:\.clone\(\))?", compact):
+                    path_variables.add(name)
+                    changed = True
+                    break
 
     file_sources: set[str] = set()
     runtime_sources: set[str] = set()
     for name, expression in assignments:
-        identifiers = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expression))
-        literals = set(re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression))
-        reads_file = re.search(r"\b(?:read_to_string|include_str!)\b", expression) is not None
-        if reads_file and (
-            fixture_path in literals
-            or fixture_reference in literals
-            or bool(identifiers & trusted_paths)
+        compact = re.sub(r"\s+", "", expression)
+        read_match = re.search(r"(?:read_to_string|include_str!)\((?P<argument>[^()]*)\)", compact)
+        if read_match is not None:
+            argument = read_match.group("argument")
+            literal = exact_string(argument)
+            if literal in {fixture_path, fixture_reference} or argument in path_variables:
+                file_sources.add(name)
+        if re.search(
+            r'(?:std::)?env::var\("TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"\)',
+            compact,
         ):
-            file_sources.add(name)
-        if re.search(r"\b(?:std::)?env::var\s*\(", expression):
             runtime_sources.add(name)
 
     file_asserted: set[str] = set()
@@ -3519,35 +3619,76 @@ def _typescript_evidence_sources(
 ) -> tuple[set[str], set[str]]:
     fixture_path = fixture_reference.split("#", 1)[0]
     assignments = _typescript_assignment_expressions(tokens)
-    trusted_paths = {
+    trusted_references = {
         name
         for name, expression in assignments.items()
-        if fixture_reference in {value for kind, value in expression if kind == "string"}
-        or fixture_path in {value for kind, value in expression if kind == "string"}
+        if expression in (
+            [("string", fixture_reference)],
+            [("string", fixture_path)],
+        )
     }
-    changed = True
-    while changed:
-        changed = False
-        for name, expression in assignments.items():
-            if name in trusted_paths:
-                continue
-            identifiers = {value for kind, value in expression if kind == "identifier"}
-            if identifiers & trusted_paths:
-                trusted_paths.add(name)
-                changed = True
+
+    def fixture_argument(argument: list[tuple[str, str]]) -> bool:
+        if argument in (
+            [("string", fixture_reference)],
+            [("string", fixture_path)],
+        ):
+            return True
+        if len(argument) == 1 and argument[0][0] == "identifier":
+            return argument[0][1] in trusted_references
+        expected_suffix = [
+            ("punctuation", "."),
+            ("identifier", "split"),
+            ("punctuation", "("),
+            ("string", "#"),
+            ("punctuation", ")"),
+            ("punctuation", "["),
+            ("number", "0"),
+            ("punctuation", "]"),
+        ]
+        return (
+            len(argument) == 1 + len(expected_suffix)
+            and argument[0][0] == "identifier"
+            and argument[0][1] in trusted_references
+            and argument[1:] == expected_suffix
+        )
 
     file_sources: set[str] = set()
     runtime_sources: set[str] = set()
+    read_names = {"readFile", "readFileSync", "readTextFile"}
     for name, expression in assignments.items():
-        identifiers = {value for kind, value in expression if kind == "identifier"}
-        literals = {value for kind, value in expression if kind == "string"}
-        if identifiers & {"readFile", "readFileSync", "readTextFile"} and (
-            fixture_path in literals
-            or fixture_reference in literals
-            or bool(identifiers & trusted_paths)
+        if (
+            len(expression) >= 2
+            and expression[0][0] == "identifier"
+            and expression[0][1] in read_names
+            and expression[1] == ("punctuation", "(")
         ):
-            file_sources.add(name)
-        if {"process", "env"}.issubset(identifiers):
+            depth = 0
+            argument_end: int | None = None
+            for index, token in enumerate(expression[2:], start=2):
+                if token[0] == "punctuation" and token[1] in {"(", "[", "{"}:
+                    depth += 1
+                elif token[0] == "punctuation" and token[1] in {")",
+                    "]",
+                    "}",
+                }:
+                    if depth == 0:
+                        argument_end = index
+                        break
+                    depth -= 1
+                elif token == ("punctuation", ",") and depth == 0:
+                    argument_end = index
+                    break
+            if argument_end is not None and fixture_argument(expression[2:argument_end]):
+                file_sources.add(name)
+        controlled_prefix = [
+            ("identifier", "process"),
+            ("punctuation", "."),
+            ("identifier", "env"),
+            ("punctuation", "."),
+            ("identifier", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
+        ]
+        if expression[: len(controlled_prefix)] == controlled_prefix:
             runtime_sources.add(name)
     return file_sources, runtime_sources
 
@@ -3718,18 +3859,7 @@ def _cargo_command_resolves(root: Path, reference: str) -> bool:
 
 
 def _npm_test_script_is_runner(script: str) -> bool:
-    try:
-        tokens = shlex.split(script)
-    except ValueError:
-        return False
-    if not tokens:
-        return False
-    executable = Path(tokens[0]).name
-    if executable in {"vitest", "jest"}:
-        return True
-    if executable in {"node", "tsx"} and "--test" in tokens[1:]:
-        return True
-    return False
+    return _test_script_runner_module(script) is not None
 
 
 def _npm_command_resolution(root: Path, reference: str) -> tuple[bool, str | None]:
@@ -3791,6 +3921,15 @@ def _npm_command_resolution(root: Path, reference: str) -> tuple[bool, str | Non
     ):
         return False, source_parser_error
     resolved = selector in test_names if selector is not None else bool(test_names)
+    if resolved and expected_runner == "node:test":
+        selected_names = [selector] if selector is not None else sorted(test_names)
+        resolved = all(
+            isinstance(name, str)
+            and _typescript_exact_test_passes(root, source, name, "node:test")
+            for name in selected_names
+        )
+        if not resolved:
+            return False, f"TypeScript test did not pass under package runner for {source.name}"
     return resolved, parser_error
 
 
