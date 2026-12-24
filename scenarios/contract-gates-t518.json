@@ -9,14 +9,15 @@
       "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
     ],
     "executable_tests": [
-      "contracts/tests/test_contract_tools.py::RepositoryTraceabilityTests::test_t518_contract_validation_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_contract_primary_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence",
       "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example",
       "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy"
     ],
     "verification": {
       "mode": "acceptance-and-rejection",
       "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#invalid-openapi-version",
-      "rejection_test": "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence",
       "expected_exit": 1,
       "expected_diagnostic": "openapi version must be 3.1.x"
     }
@@ -30,14 +31,15 @@
       "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
     ],
     "executable_tests": [
-      "contracts/tests/test_contract_tools.py::RepositoryTraceabilityTests::test_t518_traceability_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_traceability_primary_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence",
       "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping",
       "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference"
     ],
     "verification": {
       "mode": "acceptance-and-rejection",
       "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#missing-contract-reference",
-      "rejection_test": "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence",
       "expected_exit": 1,
       "expected_diagnostic": "unresolved contract reference operation:notAnOperation"
     }

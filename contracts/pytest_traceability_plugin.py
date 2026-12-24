@@ -1,8 +1,9 @@
-"""Pytest collection probe used by the traceability gate.
+"""Runtime pytest probe used by the traceability gate.
 
-The probe runs in an isolated pytest subprocess so repository conftest hooks,
-collection ignores, skip/xfail evaluation, and unittest load_tests semantics
-are applied before an exact selector is accepted as executable evidence.
+The gate executes the exact mapped node IDs with this plugin.  Evidence is
+recorded only after every collection hook has finished and after setup, call,
+and teardown reports are available.  Two tracked fixtures bind tests to the
+exact primary scenario and controlled rejection result supplied by the gate.
 """
 
 from __future__ import annotations
@@ -11,16 +12,35 @@ import json
 import os
 import sys
 import unittest
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import pytest
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
 _REPORT_ENV = "TERMINALQ_PYTEST_COLLECTION_REPORT"
+_CONTROLLED_RESULTS_ENV = "TERMINALQ_PYTEST_CONTROLLED_RESULTS"
+_TARGETS_ENV = "TERMINALQ_PYTEST_TARGET_NODEIDS"
 
 
-def _flatten_suite(suite: Iterable[Any]) -> set[str]:
+class _TrackedMapping(Mapping[str, Any]):
+    def __init__(self, value: dict[str, Any]) -> None:
+        self._value = value
+        self.accessed: set[str] = set()
+
+    def __getitem__(self, key: str) -> Any:
+        self.accessed.add(key)
+        return self._value[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._value)
+
+    def __len__(self) -> int:
+        return len(self._value)
+
+
+def _flatten_suite(suite: Any) -> set[str]:
     identifiers: set[str] = set()
     for test in suite:
         if isinstance(test, unittest.TestSuite):
@@ -49,40 +69,148 @@ def _unittest_load_tests_includes(item: pytest.Item) -> bool:
     return testcase.id() in identifiers
 
 
+def _item_record(item: pytest.Item) -> dict[str, Any]:
+    try:
+        skipped = evaluate_skip_marks(item) is not None
+        xfailed = evaluate_xfail_marks(item) is not None
+    except BaseException:
+        skipped = True
+        xfailed = True
+    testcase = getattr(item, "_testcase", None)
+    test_object = getattr(item, "obj", None)
+    unittest_objects = [test_object]
+    if isinstance(testcase, unittest.TestCase):
+        unittest_objects.extend([testcase, testcase.__class__])
+    skipped = skipped or any(
+        bool(getattr(value, "__unittest_skip__", False))
+        for value in unittest_objects
+        if value is not None
+    )
+    xfailed = xfailed or any(
+        bool(getattr(value, "__unittest_expecting_failure__", False))
+        for value in unittest_objects
+        if value is not None
+    )
+    return {
+        "nodeid": item.nodeid,
+        "skipped": skipped,
+        "xfailed": xfailed,
+        "unittest_loadable": _unittest_load_tests_includes(item),
+    }
+
+
+def _scenario_from_reference(reference: str) -> dict[str, Any]:
+    path_text, separator, scenario_id = reference.partition("#")
+    if not separator or not path_text or not scenario_id:
+        raise pytest.UsageError("traceability scenario marker must use path#scenario-id")
+    root = Path.cwd().resolve()
+    path = (root / path_text.removeprefix("./")).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as exc:
+        raise pytest.UsageError("traceability scenario escapes repository root") from exc
+    document = json.loads(path.read_text(encoding="utf-8"))
+    candidates = document if isinstance(document, list) else document.get("scenarios", [document])
+    if not isinstance(candidates, list):
+        raise pytest.UsageError("traceability scenario document has no scenarios")
+    matches = [
+        value
+        for value in candidates
+        if isinstance(value, dict) and value.get("scenario_id") == scenario_id
+    ]
+    if len(matches) != 1:
+        raise pytest.UsageError(f"traceability scenario {reference!r} is not unique")
+    return matches[0]
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", "traceability_scenario(reference): consume an exact primary scenario"
+    )
+    config.addinivalue_line(
+        "markers", "traceability_rejection(reference): consume a gate-executed rejection result"
+    )
+    config._terminalq_collection_records = []  # type: ignore[attr-defined]
+    config._terminalq_runtime_reports = {}  # type: ignore[attr-defined]
+    config._terminalq_scenario_evidence = {}  # type: ignore[attr-defined]
+    config._terminalq_controlled_evidence = {}  # type: ignore[attr-defined]
+
+
 @pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(session: pytest.Session, items: list[pytest.Item]) -> None:
-    records: list[dict[str, Any]] = []
-    for item in items:
-        try:
-            skipped = evaluate_skip_marks(item) is not None
-            xfailed = evaluate_xfail_marks(item) is not None
-        except BaseException:
-            skipped = True
-            xfailed = True
-        testcase = getattr(item, "_testcase", None)
-        test_object = getattr(item, "obj", None)
-        unittest_objects = [test_object]
-        if isinstance(testcase, unittest.TestCase):
-            unittest_objects.extend([testcase, testcase.__class__])
-        skipped = skipped or any(
-            bool(getattr(value, "__unittest_skip__", False))
-            for value in unittest_objects
-            if value is not None
-        )
-        xfailed = xfailed or any(
-            bool(getattr(value, "__unittest_expecting_failure__", False))
-            for value in unittest_objects
-            if value is not None
-        )
-        records.append(
-            {
-                "nodeid": item.nodeid,
-                "skipped": skipped,
-                "xfailed": xfailed,
-                "unittest_loadable": _unittest_load_tests_includes(item),
-            }
-        )
-    session.config._terminalq_collection_records = records  # type: ignore[attr-defined]
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Run only mapped nodes after normal discovery has honored collect-ignore rules."""
+    try:
+        raw_targets = json.loads(os.environ.get(_TARGETS_ENV, "[]"))
+    except ValueError:
+        items.clear()
+        return
+    if not isinstance(raw_targets, list) or any(not isinstance(value, str) for value in raw_targets):
+        items.clear()
+        return
+    targets = set(raw_targets)
+    items[:] = [
+        item
+        for item in items
+        if item.nodeid in targets or any(item.nodeid.startswith(f"{target}[") for target in targets)
+    ]
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    # This hook runs after every pytest_collection_modifyitems hookwrapper has
+    # resumed, so ``session.items`` is the authoritative final collection.
+    session.config._terminalq_collection_records = [  # type: ignore[attr-defined]
+        _item_record(item) for item in session.items
+    ]
+
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
+    outcome = yield
+    report = outcome.get_result()
+    reports = item.config._terminalq_runtime_reports.setdefault(item.nodeid, {})  # type: ignore[attr-defined]
+    reports[report.when] = {
+        "outcome": report.outcome,
+        "passed": bool(report.passed),
+        "skipped": bool(report.skipped),
+        "failed": bool(report.failed),
+        "wasxfail": bool(getattr(report, "wasxfail", False)),
+    }
+
+
+@pytest.fixture
+def traceability_scenario(request: pytest.FixtureRequest) -> Iterator[_TrackedMapping]:
+    marker = request.node.get_closest_marker("traceability_scenario")
+    if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
+        raise pytest.UsageError("traceability_scenario fixture requires one marker reference")
+    reference = marker.args[0]
+    tracked = _TrackedMapping(_scenario_from_reference(reference))
+    yield tracked
+    request.config._terminalq_scenario_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
+        "reference": reference,
+        "consumed_fields": sorted(tracked.accessed),
+    }
+
+
+@pytest.fixture
+def traceability_rejection(request: pytest.FixtureRequest) -> Iterator[_TrackedMapping]:
+    marker = request.node.get_closest_marker("traceability_rejection")
+    if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
+        raise pytest.UsageError("traceability_rejection fixture requires one marker reference")
+    reference = marker.args[0]
+    try:
+        results = json.loads(os.environ.get(_CONTROLLED_RESULTS_ENV, "{}"))
+    except ValueError as exc:
+        raise pytest.UsageError("controlled rejection result map is invalid") from exc
+    value = results.get(reference) if isinstance(results, dict) else None
+    if not isinstance(value, dict):
+        raise pytest.UsageError(f"no gate-executed result for {reference!r}")
+    tracked = _TrackedMapping(value)
+    yield tracked
+    request.config._terminalq_controlled_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
+        "reference": reference,
+        "consumed_fields": sorted(tracked.accessed),
+    }
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -90,11 +218,14 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not report_text:
         return
     report = Path(report_text)
-    records = getattr(session.config, "_terminalq_collection_records", [])
+    payload = {
+        "exitstatus": exitstatus,
+        "items": getattr(session.config, "_terminalq_collection_records", []),
+        "reports": getattr(session.config, "_terminalq_runtime_reports", {}),
+        "scenario_evidence": getattr(session.config, "_terminalq_scenario_evidence", {}),
+        "controlled_evidence": getattr(session.config, "_terminalq_controlled_evidence", {}),
+    }
     try:
-        report.write_text(
-            json.dumps({"exitstatus": exitstatus, "items": records}) + "\n",
-            encoding="utf-8",
-        )
+        report.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     except OSError:
         pass

@@ -55,15 +55,18 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
+import contextlib
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +78,11 @@ except ImportError as exc:  # pragma: no cover - environment guard
         f"{exc}\nRun through scripts/check-traceability so uv resolves it.\n"
     )
     raise SystemExit(2) from exc
+
+try:
+    from . import validate as contract_validate
+except ImportError:  # direct script/import from contracts/
+    import validate as contract_validate
 
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
@@ -129,9 +137,12 @@ TaskScope = set[tuple[str, str]]
 RequirementKey = tuple[str, str]
 CriterionKey = tuple[str, str, int]
 
-_PYTEST_COLLECTION_CACHE: dict[
-    tuple[str, str, tuple[tuple[str, str], ...], str], dict[str, Any]
-] = {}
+_ACTIVE_PYTEST_EVIDENCE: ContextVar[dict[str, Any] | None] = ContextVar(
+    "terminalq_active_pytest_evidence", default=None
+)
+_CONTROLLED_PROTOCOL_DEPTH: ContextVar[int] = ContextVar(
+    "terminalq_controlled_protocol_depth", default=0
+)
 
 
 def _error(errors: list[str], message: str) -> None:
@@ -597,6 +608,137 @@ def _fixture_scenarios(
     return scenarios, True
 
 
+def _controlled_fixture_scenario(
+    root: Path, reference: str, errors: list[str]
+) -> dict[str, Any] | None:
+    path_text, separator, fragment = reference.partition("#")
+    if not separator or not fragment:
+        return None
+    path = _inside_root(root, reference, f"controlled invalid fixture {reference}", errors)
+    if path is None:
+        return None
+    scenarios, valid = _fixture_scenarios(path, errors, reference)
+    return scenarios.get(fragment) if valid else None
+
+
+def _copy_protocol_directories(root: Path, destination: Path) -> None:
+    for name in ("contracts", "prds", "scenarios", "tests"):
+        source = root / name
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, destination / name, symlinks=True)
+
+
+def _execute_controlled_protocol(
+    root: Path, reference: str, controlled: dict[str, Any]
+) -> dict[str, Any] | None:
+    protocol = controlled.get("protocol")
+    expected_exit = controlled.get("expected_exit")
+    expected_diagnostic = controlled.get("expected_diagnostic")
+    if (
+        not isinstance(protocol, dict)
+        or type(expected_exit) is not int
+        or expected_exit == 0
+        or not isinstance(expected_diagnostic, str)
+        or not expected_diagnostic
+    ):
+        return None
+    protocol_type = protocol.get("type")
+    with tempfile.TemporaryDirectory(prefix="terminalq-controlled-rejection-") as directory:
+        protocol_root = Path(directory)
+        if protocol_type == "contract-validator-replace":
+            if set(protocol) != {"type", "target", "from", "to"}:
+                return None
+            target = protocol.get("target")
+            before = protocol.get("from")
+            after = protocol.get("to")
+            if not all(isinstance(value, str) and value for value in (target, before, after)):
+                return None
+            _copy_protocol_directories(root, protocol_root)
+            target_path = _contained_regular_file(
+                protocol_root, protocol_root / str(target), f"{reference} protocol target"
+            )
+            if target_path is None:
+                return None
+            try:
+                source = target_path.read_text(encoding="utf-8")
+                if source.count(str(before)) != 1:
+                    return None
+                target_path.write_text(source.replace(str(before), str(after), 1), encoding="utf-8")
+            except (OSError, UnicodeError):
+                return None
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                actual_exit = contract_validate.main(["--root", str(protocol_root)])
+            actual_diagnostic = stderr.getvalue()
+        elif protocol_type == "traceability-matrix-row":
+            if set(protocol) != {"type", "matrix_row"}:
+                return None
+            matrix_row = protocol.get("matrix_row")
+            if not isinstance(matrix_row, str) or not matrix_row.strip():
+                return None
+            _copy_protocol_directories(root, protocol_root)
+            contracts = protocol_root / "contracts"
+            contracts.mkdir(exist_ok=True)
+            (contracts / "contract-matrix.md").write_text(
+                "# Controlled traceability matrix\n\n"
+                "| Requirement | PRD | Acceptance criterion | Contract reference | Fixture scenario | Executable test |\n"
+                "|---|---|---|---|---|---|\n"
+                f"{matrix_row.rstrip()}\n",
+                encoding="utf-8",
+            )
+            depth_token = _CONTROLLED_PROTOCOL_DEPTH.set(_CONTROLLED_PROTOCOL_DEPTH.get() + 1)
+            try:
+                discrepancies, _ = check_traceability(protocol_root)
+            finally:
+                _CONTROLLED_PROTOCOL_DEPTH.reset(depth_token)
+            actual_exit = 1 if discrepancies else 0
+            actual_diagnostic = "\n".join(discrepancies)
+        else:
+            return None
+    return {
+        "actual_exit": actual_exit,
+        "actual_diagnostic": actual_diagnostic,
+        "expected_exit": expected_exit,
+        "expected_diagnostic": expected_diagnostic,
+    }
+
+
+def _prepare_controlled_results(
+    root: Path, rows: list[dict[str, str]]
+) -> dict[str, dict[str, Any]]:
+    if _CONTROLLED_PROTOCOL_DEPTH.get() > 0:
+        return {}
+    results: dict[str, dict[str, Any]] = {}
+    scratch_errors: list[str] = []
+    for row in rows:
+        for primary_reference in _split_references(row["fixture scenario"]):
+            path_text, separator, fragment = primary_reference.partition("#")
+            if not separator or not fragment:
+                continue
+            path = _inside_root(root, primary_reference, primary_reference, scratch_errors)
+            if path is None:
+                continue
+            scenarios, valid = _fixture_scenarios(path, scratch_errors, primary_reference)
+            primary = scenarios.get(fragment) if valid else None
+            verification = primary.get("verification") if isinstance(primary, dict) else None
+            controlled_reference = (
+                verification.get("controlled_invalid_fixture")
+                if isinstance(verification, dict)
+                else None
+            )
+            if not isinstance(controlled_reference, str):
+                continue
+            controlled = _controlled_fixture_scenario(
+                root, controlled_reference, scratch_errors
+            )
+            if controlled is None:
+                continue
+            result = _execute_controlled_protocol(root, controlled_reference, controlled)
+            if result is not None:
+                results[controlled_reference] = result
+    return results
+
+
 def _validate_controlled_rejection(
     root: Path,
     verification: dict[str, Any],
@@ -648,14 +790,40 @@ def _validate_controlled_rejection(
             f"{row_label}: unresolved controlled invalid fixture {controlled_reference}",
         )
         return
+    if type(controlled.get("expected_exit")) is not int or controlled.get("expected_exit") == 0:
+        _error(
+            errors,
+            f"{row_label}: controlled invalid fixture expected_exit must be a non-zero integer",
+        )
+        return
     if (
         controlled.get("expected_exit") != verification["expected_exit"]
         or controlled.get("expected_diagnostic") != verification["expected_diagnostic"]
         or controlled.get("executable_test") != rejection_test
+        or not isinstance(controlled.get("protocol"), dict)
     ):
         _error(
             errors,
             f"{row_label}: controlled invalid fixture metadata does not match verification",
+        )
+        return
+    active = _ACTIVE_PYTEST_EVIDENCE.get()
+    controlled_results = active.get("controlled_results") if isinstance(active, dict) else None
+    result = (
+        controlled_results.get(controlled_reference)
+        if isinstance(controlled_results, dict)
+        else None
+    )
+    if (
+        not isinstance(result, dict)
+        or result.get("actual_exit") != verification["expected_exit"]
+        or not isinstance(result.get("actual_diagnostic"), str)
+        or verification["expected_diagnostic"] not in result["actual_diagnostic"]
+    ):
+        _error(
+            errors,
+            f"{row_label}: controlled invalid fixture {controlled_reference} did not reproduce "
+            "the expected non-zero result and diagnostic",
         )
         return
     if not _python_rejection_test_proves_result(
@@ -703,6 +871,12 @@ def _validate_fixture_bindings(
                     errors,
                     f"{row_label}: fixture scenario {reference} is not bound to {label} {required}",
                 )
+
+    if not _python_primary_scenario_is_consumed(reference, test_refs):
+        _error(
+            errors,
+            f"{row_label}: no active mapped executable test consumes primary fixture scenario {reference}",
+        )
 
     verification = scenario.get("verification")
     valid_verification = (
@@ -1124,132 +1298,191 @@ def _python_ast_test_selector_is_active(path: Path, selectors: list[str]) -> boo
     return False
 
 
-def _pytest_collection_cache_key(
-    root: Path, collection_target: str
-) -> tuple[str, str, tuple[tuple[str, str], ...], str] | None:
-    target = root / collection_target
-    try:
-        candidates = list(target.rglob("*.py")) if target.is_dir() else [target]
-        current = target if target.is_dir() else target.parent
-        while True:
-            candidates.append(current / "conftest.py")
-            if current == root:
-                break
-            current = current.parent
-        candidates.extend(
-            root / name
-            for name in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
-        )
-        fingerprints: list[tuple[str, str]] = []
-        for candidate in sorted(set(candidates)):
-            if not candidate.exists():
-                continue
-            if candidate.is_symlink() or not candidate.is_file():
-                return None
-            relative = candidate.relative_to(root).as_posix()
-            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
-            fingerprints.append((relative, digest))
-    except (OSError, ValueError):
-        return None
-    return (
-        str(root),
-        collection_target,
-        tuple(fingerprints),
-        os.environ.get("PYTEST_ADDOPTS", ""),
-    )
-
-
-def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -> bool:
-    if path.suffix != ".py" or not (path.name.startswith("test_") or path.name.endswith("_test.py")):
-        return False
+def _python_reference_parts(
+    root: Path, reference: str
+) -> tuple[Path, list[str], str] | None:
+    path_text, *selectors = reference.split("::")
     if not selectors or len(selectors) > 2:
-        return False
+        return None
+    candidate = root / path_text.removeprefix("./")
+    path = _contained_regular_file(root, candidate, reference)
+    if path is None or path.suffix != ".py":
+        return None
+    relative_parts = Path(path_text.removeprefix("./")).parts
+    if "tests" not in relative_parts:
+        return None
+    if not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+        return None
     normalized = [selector.split("[", 1)[0] for selector in selectors]
     if not normalized[-1].startswith("test_"):
-        return False
+        return None
     if not _python_ast_test_selector_is_active(path, selectors):
-        return False
+        return None
     try:
         relative = path.relative_to(root).as_posix()
     except ValueError:
-        return False
-    nodeid = "::".join([relative, *selectors])
-    collection_target = relative.rsplit("/", 1)[0] if "/" in relative else relative
-    cache_key = _pytest_collection_cache_key(root, collection_target)
-    if cache_key is None:
-        return False
-    document = _PYTEST_COLLECTION_CACHE.get(cache_key)
-    if document is None:
-        plugin_root = Path(__file__).resolve().parent.parent
-        with tempfile.TemporaryDirectory(prefix="terminalq-pytest-collection-") as directory:
-            report = Path(directory) / "collection.json"
-            environment = os.environ.copy()
-            environment["TERMINALQ_PYTEST_COLLECTION_REPORT"] = str(report)
-            python_path = [str(plugin_root), str(root)]
-            if environment.get("PYTHONPATH"):
-                python_path.append(environment["PYTHONPATH"])
-            environment["PYTHONPATH"] = os.pathsep.join(python_path)
-            try:
-                completed = subprocess.run(
-                    [
-                        sys.executable,
-                        "-m",
-                        "pytest",
-                        "--collect-only",
-                        "-q",
-                        "--disable-warnings",
-                        "--rootdir",
-                        str(root),
-                        "-p",
-                        "contracts.pytest_traceability_plugin",
-                        collection_target,
-                    ],
-                    cwd=root,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return False
-            if completed.returncode != 0 or not report.is_file():
-                return False
-            try:
-                loaded = json.loads(
-                    report.read_text(encoding="utf-8"),
-                    object_pairs_hook=_unique_json_object,
-                    parse_constant=_reject_json_constant,
-                )
-            except (OSError, UnicodeError, ValueError):
-                return False
-        if not isinstance(loaded, dict):
-            return False
-        document = loaded
-        _PYTEST_COLLECTION_CACHE[cache_key] = document
-    if not isinstance(document, dict) or document.get("exitstatus") != 0:
+        return None
+    return path, selectors, "::".join([relative, *selectors])
+
+
+def _pytest_item_is_active(
+    document: dict[str, Any], nodeid: str
+) -> bool:
+    if document.get("exitstatus") != 0:
         return False
     items = document.get("items")
-    if not isinstance(items, list) or not items:
+    reports = document.get("reports")
+    if not isinstance(items, list) or not isinstance(reports, dict):
         return False
-    matching_items = [
+    matching = [
         item
         for item in items
         if isinstance(item, dict)
         and isinstance(item.get("nodeid"), str)
-        and (
-            item["nodeid"] == nodeid
-            or item["nodeid"].startswith(f"{nodeid}[")
-        )
+        and (item["nodeid"] == nodeid or item["nodeid"].startswith(f"{nodeid}["))
     ]
-    if not matching_items:
+    if not matching:
         return False
-    return all(
-        not item.get("skipped")
-        and not item.get("xfailed")
-        and bool(item.get("unittest_loadable"))
-        for item in matching_items
-    )
+    for item in matching:
+        if item.get("skipped") or item.get("xfailed") or not item.get("unittest_loadable"):
+            return False
+        phases = reports.get(item["nodeid"])
+        if not isinstance(phases, dict):
+            return False
+        for phase in ("setup", "call", "teardown"):
+            report = phases.get(phase)
+            if (
+                not isinstance(report, dict)
+                or not report.get("passed")
+                or report.get("skipped")
+                or report.get("failed")
+                or report.get("wasxfail")
+            ):
+                return False
+    return True
+
+
+def _run_python_evidence(
+    root: Path,
+    references: list[str],
+    controlled_results: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    nodeids: dict[str, str] = {}
+    for reference in dict.fromkeys(references):
+        parts = _python_reference_parts(root, reference)
+        if parts is not None:
+            nodeids[reference] = parts[2]
+    evidence: dict[str, Any] = {
+        "active": {reference: False for reference in references},
+        "scenario_evidence": {},
+        "controlled_evidence": {},
+        "controlled_results": controlled_results or {},
+    }
+    if not nodeids:
+        return evidence
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory(prefix="terminalq-pytest-execution-") as directory:
+        report = Path(directory) / "execution.json"
+        environment = os.environ.copy()
+        environment["TERMINALQ_PYTEST_COLLECTION_REPORT"] = str(report)
+        environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
+            controlled_results or {}, sort_keys=True
+        )
+        environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
+            list(nodeids.values()), sort_keys=True
+        )
+        discovery_roots = sorted(
+            {
+                (Path(nodeid.split("::", 1)[0]).parent.as_posix() or ".")
+                for nodeid in nodeids.values()
+            }
+        )
+        python_path = [str(plugin_root), str(root)]
+        if environment.get("PYTHONPATH"):
+            python_path.append(environment["PYTHONPATH"])
+        environment["PYTHONPATH"] = os.pathsep.join(python_path)
+        try:
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "--disable-warnings",
+                    "--rootdir",
+                    str(root),
+                    "-p",
+                    "contracts.pytest_traceability_plugin",
+                    *discovery_roots,
+                ],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return evidence
+        if not report.is_file():
+            return evidence
+        try:
+            document = json.loads(
+                report.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except (OSError, UnicodeError, ValueError):
+            return evidence
+    if not isinstance(document, dict) or completed.returncode != 0:
+        return evidence
+    evidence["active"] = {
+        reference: _pytest_item_is_active(document, nodeid)
+        for reference, nodeid in nodeids.items()
+    }
+    for field in ("scenario_evidence", "controlled_evidence"):
+        value = document.get(field)
+        evidence[field] = value if isinstance(value, dict) else {}
+    evidence["nodeids"] = nodeids
+    return evidence
+
+
+def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -> bool:
+    try:
+        reference = "::".join([path.relative_to(root).as_posix(), *selectors])
+    except ValueError:
+        return False
+    active = _ACTIVE_PYTEST_EVIDENCE.get()
+    if active is None:
+        active = _run_python_evidence(root, [reference])
+    statuses = active.get("active") if isinstance(active, dict) else None
+    return bool(isinstance(statuses, dict) and statuses.get(reference))
+
+
+def _python_evidence_for_reference(
+    evidence_field: str, reference: str
+) -> dict[str, Any] | None:
+    evidence = _ACTIVE_PYTEST_EVIDENCE.get()
+    if not isinstance(evidence, dict):
+        return None
+    nodeids = evidence.get("nodeids")
+    records = evidence.get(evidence_field)
+    if not isinstance(nodeids, dict) or not isinstance(records, dict):
+        return None
+    nodeid = nodeids.get(reference)
+    if not isinstance(nodeid, str):
+        return None
+    matching = [
+        value
+        for item_nodeid, value in records.items()
+        if isinstance(item_nodeid, str)
+        and (item_nodeid == nodeid or item_nodeid.startswith(f"{nodeid}["))
+        and isinstance(value, dict)
+    ]
+    if len(matching) != 1:
+        return None
+    return matching[0]
 
 
 def _python_rejection_test_proves_result(
@@ -1257,71 +1490,36 @@ def _python_rejection_test_proves_result(
     reference: str,
     controlled_fixture: str,
 ) -> bool:
-    path_text, *selectors = reference.split("::")
-    if not selectors or len(selectors) > 2:
+    del root
+    record = _python_evidence_for_reference("controlled_evidence", reference)
+    if record is None or record.get("reference") != controlled_fixture:
         return False
-    path = _contained_regular_file(root, root / path_text.removeprefix("./"), reference)
-    if path is None or path.suffix != ".py":
-        return False
-    try:
-        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except (OSError, SyntaxError, UnicodeError):
-        return False
+    consumed = record.get("consumed_fields")
+    return isinstance(consumed, list) and {
+        "actual_exit",
+        "actual_diagnostic",
+        "expected_exit",
+        "expected_diagnostic",
+    }.issubset(set(consumed))
 
-    selected: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    if len(selectors) == 1:
-        selected = next(
-            (
-                node
-                for node in module.body
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name == selectors[0]
-            ),
-            None,
-        )
-    else:
-        class_node = next(
-            (
-                node
-                for node in module.body
-                if isinstance(node, ast.ClassDef) and node.name == selectors[0]
-            ),
-            None,
-        )
-        if class_node is not None:
-            selected = next(
-                (
-                    node
-                    for node in class_node.body
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and node.name == selectors[1]
-                ),
-                None,
-            )
-    if selected is None:
-        return False
-    constants = {
-        node.value
-        for node in ast.walk(selected)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+def _python_primary_scenario_is_consumed(
+    reference: str, test_refs: list[str]
+) -> bool:
+    required_fields = {
+        "acceptance_criteria",
+        "contract_references",
+        "executable_tests",
+        "verification",
     }
-    checks = [
-        ast.unparse(node.test)
-        for node in ast.walk(selected)
-        if isinstance(node, ast.Assert)
-    ]
-    checks.extend(
-        ast.unparse(node)
-        for node in ast.walk(selected)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr.startswith("assert")
-    )
-    return (
-        controlled_fixture in constants
-        and any("expected_exit" in expression for expression in checks)
-        and any("expected_diagnostic" in expression for expression in checks)
-    )
+    for test_reference in test_refs:
+        record = _python_evidence_for_reference("scenario_evidence", test_reference)
+        if record is None or record.get("reference") != reference:
+            continue
+        consumed = record.get("consumed_fields")
+        if isinstance(consumed, list) and required_fields.issubset(set(consumed)):
+            return True
+    return False
 
 
 def _typescript_regex_can_start(tokens: list[tuple[str, str]]) -> bool:
@@ -1500,40 +1698,43 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
 TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
 
 
-def _typescript_syntax_valid(path: Path, text: str) -> bool:
-    """Use Deno's TypeScript parser, falling back to Node for non-JSX syntax."""
+def _typescript_parser_output(path: Path, text: str) -> str | None:
+    """Parse and normalize TypeScript with Deno, failing closed without a TS parser."""
     extension = path.suffix.lstrip(".")
     if extension not in {"js", "jsx", "ts", "tsx"}:
-        return False
+        return None
     environment = os.environ.copy()
     environment["DENO_NO_UPDATE_CHECK"] = "1"
-    try:
-        completed = subprocess.run(
-            ["deno", "fmt", "-", "--ext", extension],
-            input=text,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            env=environment,
-        )
-    except OSError:
-        if extension in {"jsx", "tsx"}:
-            return False
+    deno = shutil.which("deno")
+    if deno is not None:
         try:
             completed = subprocess.run(
-                ["node", "--check", str(path)],
+                [deno, "fmt", "-", "--ext", extension],
+                input=text,
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=False,
                 env=environment,
             )
-        except (OSError, subprocess.SubprocessError):
-            return False
-    except subprocess.SubprocessError:
-        return False
-    return completed.returncode == 0
+        except subprocess.SubprocessError:
+            return None
+        return completed.stdout if completed.returncode == 0 else None
+    if extension not in {"js"}:
+        return None
+    try:
+        completed = subprocess.run(
+            ["node", "--check", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=environment,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return text if completed.returncode == 0 else None
+
 
 
 def _matching_typescript_token(
@@ -2026,6 +2227,13 @@ def _typescript_dead_branch_ranges(
         return max(-1, start - 1), min(len(tokens), end + 1)
 
     ranges: list[tuple[int, int]] = []
+    unmodeled_controls = {"for", "switch", "while"}
+    for index, (kind, value) in enumerate(tokens):
+        if kind != "identifier" or value not in unmodeled_controls:
+            continue
+        if any(start < index < end for start, end in runtime_callable_ranges):
+            continue
+        return [], False
     for index, token in enumerate(tokens):
         if token != ("identifier", "if"):
             continue
@@ -2066,9 +2274,10 @@ def _typescript_test_names(path: Path) -> set[str]:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return set()
-    if not _typescript_syntax_valid(path, text):
+    parsed_text = _typescript_parser_output(path, text)
+    if parsed_text is None:
         return set()
-    tokens = _typescript_tokens(text)
+    tokens = _typescript_tokens(parsed_text)
     if tokens is None:
         return set()
     test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
@@ -2593,6 +2802,17 @@ def check_traceability(
     operations, events = load_contract_references(root, errors)
     covered: set[RequirementKey] = set()
     covered_criteria: set[CriterionKey] = set()
+    python_references = [
+        reference
+        for row in rows
+        for reference in _split_references(row["executable test"])
+        if "::" in reference
+        and reference.split("::", 1)[0].removeprefix("./").endswith(".py")
+    ]
+    controlled_results = _prepare_controlled_results(root, rows)
+    evidence_token = _ACTIVE_PYTEST_EVIDENCE.set(
+        _run_python_evidence(root, python_references, controlled_results)
+    )
 
     for row in rows:
         line = row["_line"]
@@ -2683,6 +2903,7 @@ def check_traceability(
         for reference in test_refs:
             _validate_test(root, reference, errors, row_label)
 
+    _ACTIVE_PYTEST_EVIDENCE.reset(evidence_token)
     for prd, requirement in sorted(shipping_requirements):
         if (prd, requirement) not in covered:
             _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")

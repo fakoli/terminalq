@@ -26,6 +26,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 CONTRACTS_DIR = Path(__file__).resolve().parents[1]
 REPOSITORY_ROOT = CONTRACTS_DIR.parent
 sys.path.insert(0, str(CONTRACTS_DIR))
@@ -42,6 +44,62 @@ def load_controlled_invalid_fixture(reference: str) -> dict[str, object]:
         for scenario in document
         if isinstance(scenario, dict) and scenario.get("scenario_id") == scenario_id
     )
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-contract-validation"
+)
+def test_t518_contract_primary_scenario(traceability_scenario) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:1", "T518:3"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-contract-validation"
+)
+@pytest.mark.traceability_rejection(
+    "contracts/tests/fixtures/contract-gates-invalid.json#invalid-openapi-version"
+)
+def test_t518_contract_rejection_evidence(
+    traceability_scenario, traceability_rejection
+) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:1", "T518:3"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-traceability"
+)
+def test_t518_traceability_primary_scenario(traceability_scenario) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:2"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-traceability"
+)
+@pytest.mark.traceability_rejection(
+    "contracts/tests/fixtures/contract-gates-invalid.json#missing-contract-reference"
+)
+def test_t518_traceability_rejection_evidence(
+    traceability_scenario, traceability_rejection
+) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:2"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
 
 
 class ContractValidatorTests(unittest.TestCase):
@@ -569,10 +627,19 @@ class TraceabilityGateTests(unittest.TestCase):
                 {
                     "scenario_id": "health-contract-invalid",
                     "expected_exit": 1,
-                    "expected_diagnostic": "controlled invalid fixture rejected",
+                    "expected_diagnostic": (
+                        "unresolved contract reference operation:notAnOperation"
+                    ),
                     "executable_test": (
                         "tests/test_rejection_evidence.py::test_controlled_rejection"
                     ),
+                    "protocol": {
+                        "type": "traceability-matrix-row",
+                        "matrix_row": (
+                            "| R001 | demo | T001:1 | operation:notAnOperation | "
+                            "scenarios/missing.json#case | tests/missing.py::test_missing |"
+                        ),
+                    },
                 }
             )
             + "\n",
@@ -581,22 +648,30 @@ class TraceabilityGateTests(unittest.TestCase):
         tests = self.root / "tests"
         tests.mkdir()
         (tests / "test_health.py").write_text(
-            "def test_health_contract():\n    assert True\n", encoding="utf-8"
+            """import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+def test_health_contract(traceability_scenario):
+    assert traceability_scenario["acceptance_criteria"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+""",
+            encoding="utf-8",
         )
         (tests / "test_rejection_evidence.py").write_text(
-            """import json
-from pathlib import Path
+            """import pytest
 
-
-def test_controlled_rejection():
-    controlled_fixture = "scenarios/controlled-invalid.json#health-contract-invalid"
-    fixture_path, scenario_id = controlled_fixture.split("#", 1)
-    fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
-    assert fixture["scenario_id"] == scenario_id
-    actual_exit = 1
-    actual_diagnostic = "controlled invalid fixture rejected"
-    assert actual_exit == fixture["expected_exit"]
-    assert fixture["expected_diagnostic"] in actual_diagnostic
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+@pytest.mark.traceability_rejection("scenarios/controlled-invalid.json#health-contract-invalid")
+def test_controlled_rejection(traceability_scenario, traceability_rejection):
+    assert traceability_scenario["acceptance_criteria"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
 """,
             encoding="utf-8",
         )
@@ -706,7 +781,9 @@ def test_controlled_rejection():
                                 "tests/test_rejection_evidence.py::test_controlled_rejection"
                             ),
                             "expected_exit": 1,
-                            "expected_diagnostic": "controlled invalid fixture rejected",
+                            "expected_diagnostic": (
+                                "unresolved contract reference operation:notAnOperation"
+                            ),
                         },
                     }
                 )
@@ -1671,6 +1748,77 @@ def load_tests(loader, tests, pattern):
         self.assertEqual(1, result)
         self.assertIn("unresolved executable test", stderr)
 
+    def test_rejects_python_selector_deselected_by_post_hookwrapper(self) -> None:
+        (self.root / "conftest.py").write_text(
+            """import pytest
+
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_collection_modifyitems(items):
+    yield
+    items.clear()
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test", stderr)
+
+    def test_rejects_runtime_skip_from_conftest_autouse_fixture(self) -> None:
+        (self.root / "conftest.py").write_text(
+            """import pytest
+
+@pytest.fixture(autouse=True)
+def disabled_during_setup():
+    pytest.skip("disabled by repository fixture")
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test", stderr)
+
+    def test_python_evidence_rechecks_caller_environment_each_invocation(self) -> None:
+        (self.root / "conftest.py").write_text(
+            """import os
+
+def pytest_collection_modifyitems(items):
+    if os.environ.get("TERMINALQ_DISABLE_HEALTH") == "1":
+        items.clear()
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        with mock.patch.dict(os.environ, {"TERMINALQ_DISABLE_HEALTH": "0"}):
+            first, _, first_stderr = self.run_checker()
+        with mock.patch.dict(os.environ, {"TERMINALQ_DISABLE_HEALTH": "1"}):
+            second, _, second_stderr = self.run_checker()
+
+        self.assertEqual(0, first, first_stderr)
+        self.assertEqual(1, second)
+        self.assertIn("unresolved executable test", second_stderr)
+
     def test_rejects_generic_executable_script_as_acceptance_evidence(self) -> None:
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -2290,6 +2438,54 @@ const unfinished = {
 
         self.assertEqual(0, result, stderr)
 
+    def test_accepts_semicolonless_concise_arrow_before_braceless_registration(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            'import { test } from "vitest"\n'
+            'const normalize = (value: number) => value / 2\n'
+            'if (true)\n'
+            '  normalize(2)\n'
+            'test("health contract", () => {})\n',
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_tests_in_unresolved_top_level_dead_control_flow(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        declarations = (
+            'while (false) { test("health contract", () => {}) }',
+            'for (; false;) { test("health contract", () => {}) }',
+            'switch ("actual") { case "other": test("health contract", () => {}) }',
+        )
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                source.write_text(
+                    'import { test } from "vitest";\n' + declaration + "\n",
+                    encoding="utf-8",
+                )
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        f"scenarios/health.json#health-ok | {reference} |"
+                    ]
+                )
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(1, result)
+                self.assertIn(f"unresolved executable test {reference}", stderr)
+
     def test_rejects_typescript_sibling_masked_by_only(self) -> None:
         self.write_typescript_test_target()
         (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
@@ -2878,35 +3074,31 @@ void Decoy
         self.assertEqual(1, result)
         self.assertIn("controlled invalid fixture metadata does not match verification", stderr)
 
+    def test_rejects_non_integer_controlled_expected_exit(self) -> None:
+        for expected_exit in (True, 1.0):
+            with self.subTest(expected_exit=expected_exit):
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+                    ]
+                )
+                fixture_path = self.root / "scenarios" / "controlled-invalid.json"
+                fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+                fixture["expected_exit"] = expected_exit
+                fixture_path.write_text(json.dumps(fixture) + "\n", encoding="utf-8")
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(1, result)
+                self.assertIn("expected_exit must be a non-zero integer", stderr)
+
     def test_rejects_rejection_test_that_does_not_consume_controlled_fixture(self) -> None:
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
                 "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
-        )
-        scenario_path = self.root / "scenarios" / "health.json"
-        scenario = json.loads(scenario_path.read_text(encoding="utf-8"))
-        scenario["verification"].update(
-            {
-                "controlled_invalid_fixture": (
-                    "scenarios/controlled-invalid.json#health-contract-invalid"
-                ),
-                "rejection_test": "tests/test_rejection_evidence.py::test_controlled_rejection",
-            }
-        )
-        scenario_path.write_text(json.dumps(scenario) + "\n", encoding="utf-8")
-        (self.root / "scenarios" / "controlled-invalid.json").write_text(
-            json.dumps(
-                {
-                    "scenario_id": "health-contract-invalid",
-                    "expected_exit": 1,
-                    "expected_diagnostic": "controlled invalid fixture rejected",
-                    "executable_test": "tests/test_rejection_evidence.py::test_controlled_rejection",
-                }
-            )
-            + "\n",
-            encoding="utf-8",
         )
         (self.root / "tests" / "test_rejection_evidence.py").write_text(
             "def test_controlled_rejection():\n    assert True\n", encoding="utf-8"
@@ -2916,6 +3108,112 @@ void Decoy
 
         self.assertEqual(1, result)
         self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_dead_controlled_rejection_body(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        (self.root / "tests" / "test_rejection_evidence.py").write_text(
+            """def test_controlled_rejection():
+    if False:
+        controlled_fixture = "scenarios/controlled-invalid.json#health-contract-invalid"
+        expected_exit = 1
+        expected_diagnostic = "controlled invalid fixture rejected"
+        assert expected_exit == expected_exit
+        assert expected_diagnostic in expected_diagnostic
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_tautological_or_hardcoded_rejection_result(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        (self.root / "tests" / "test_rejection_evidence.py").write_text(
+            """import json
+from pathlib import Path
+
+
+def test_controlled_rejection():
+    controlled_fixture = "scenarios/controlled-invalid.json#health-contract-invalid"
+    fixture_path, _ = controlled_fixture.split("#", 1)
+    fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
+    actual_exit = 1
+    actual_diagnostic = "controlled invalid fixture rejected"
+    expected_exit = fixture["expected_exit"]
+    expected_diagnostic = fixture["expected_diagnostic"]
+    assert expected_exit == expected_exit
+    assert expected_diagnostic in expected_diagnostic
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_metadata_only_primary_scenario_mapping(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        (self.root / "tests" / "test_health.py").write_text(
+            "def test_health_contract():\n    assert True\n", encoding="utf-8"
+        )
+        (self.root / "tests" / "test_rejection_evidence.py").write_text(
+            """import pytest
+
+@pytest.mark.traceability_rejection("scenarios/controlled-invalid.json#health-contract-invalid")
+def test_controlled_rejection(traceability_rejection):
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("consumes primary fixture scenario", stderr)
+
+    def test_accepts_active_test_consuming_exact_primary_scenario(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        (self.root / "tests" / "test_health.py").write_text(
+            """import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+def test_health_contract(traceability_scenario):
+    assert traceability_scenario["acceptance_criteria"] == ["T001:1", "T001:2"]
+    assert traceability_scenario["contract_references"] == ["operation:healthGet"]
+    assert "tests/test_health.py::test_health_contract" in traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
 
     def test_rejects_duplicate_prd_feature_ids(self) -> None:
         prd = self.root / "prds" / "demo.md"
