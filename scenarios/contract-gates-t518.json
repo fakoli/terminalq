@@ -15,7 +15,8 @@
     ],
     "verification": {
       "mode": "acceptance-and-rejection",
-      "controlled_invalid_fixture": "openapi-version-3.0.3",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#invalid-openapi-version",
+      "rejection_test": "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy",
       "expected_exit": 1,
       "expected_diagnostic": "openapi version must be 3.1.x"
     }
@@ -35,7 +36,8 @@
     ],
     "verification": {
       "mode": "acceptance-and-rejection",
-      "controlled_invalid_fixture": "missing-contract-reference",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#missing-contract-reference",
+      "rejection_test": "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference",
       "expected_exit": 1,
       "expected_diagnostic": "unresolved contract reference operation:notAnOperation"
     }

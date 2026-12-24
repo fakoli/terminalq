@@ -1,0 +1,20 @@
+[
+  {
+    "scenario_id": "invalid-openapi-version",
+    "target": "contracts/openapi.yaml",
+    "replace": {
+      "from": "openapi: 3.1.0",
+      "to": "openapi: 3.0.3"
+    },
+    "expected_exit": 1,
+    "expected_diagnostic": "openapi version must be 3.1.x",
+    "executable_test": "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy"
+  },
+  {
+    "scenario_id": "missing-contract-reference",
+    "matrix_row": "| R001 | demo | T001:9 | operation:notAnOperation | scenarios/missing.json#case | tests/missing.py::test_missing |",
+    "expected_exit": 1,
+    "expected_diagnostic": "unresolved contract reference operation:notAnOperation",
+    "executable_test": "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference"
+  }
+]

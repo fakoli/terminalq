@@ -3160,12 +3160,22 @@ def validate_baseline_compatibility(
 # ---------------------------------------------------------------------------
 
 
-def _example_entries_without_symlink_traversal(directory: Path) -> list[Path]:
+def _example_entries_without_symlink_traversal(
+    directory: Path, errors: list[str]
+) -> list[Path] | None:
     entries: list[Path] = []
     pending = [directory]
     while pending:
         current = pending.pop()
-        for path in sorted(current.iterdir(), reverse=True):
+        try:
+            children = sorted(current.iterdir(), reverse=True)
+        except OSError as exc:
+            _error(
+                errors,
+                f"contracts/examples: cannot enumerate directory: {exc.__class__.__name__}",
+            )
+            return None
+        for path in children:
             entries.append(path)
             if not path.is_symlink() and path.is_dir():
                 pending.append(path)
@@ -3186,7 +3196,9 @@ def validate_examples(
     )
     if examples_source is None:
         return
-    entries = _example_entries_without_symlink_traversal(examples_source)
+    entries = _example_entries_without_symlink_traversal(examples_source, errors)
+    if entries is None:
+        return
     if not entries:
         _error(errors, "contracts/examples: must contain at least one recognized contract example")
         return
@@ -3216,9 +3228,12 @@ def validate_examples(
     components = components if isinstance(components, dict) else {}
     schemas = components.get("schemas")
     schemas = schemas if isinstance(schemas, dict) else {}
-    for example_path in sorted(examples_dir.glob("*.json")):
-        if example_path.is_symlink():
-            continue
+    mapped_examples = sorted(
+        path
+        for path in entries
+        if path.parent == examples_dir and path.suffix == ".json" and not path.is_symlink()
+    )
+    for example_path in mapped_examples:
         if not example_path.is_file():
             _error(errors, f"examples/{example_path.name}: mapped example must be a regular file")
             continue
@@ -3239,6 +3254,12 @@ def validate_examples(
             continue
         try:
             payload = strict_json_loads(example_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            _error(
+                errors,
+                f"examples/{example_path.name}: cannot read mapped example: {exc.__class__.__name__}",
+            )
+            continue
         except ValueError as exc:
             _error(errors, f"examples/{example_path.name}: invalid or ambiguous JSON: {exc}")
             continue
@@ -3286,7 +3307,14 @@ def validate_transcript(
     if not transcript_path.is_file():
         return
     summary["transcript"] = "present"
-    text = transcript_path.read_text(encoding="utf-8")
+    try:
+        text = transcript_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        _error(
+            errors,
+            f"events.stream.txt: cannot read transcript: {exc.__class__.__name__}",
+        )
+        return
     normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not normalized_text.endswith("\n\n"):
         _error(

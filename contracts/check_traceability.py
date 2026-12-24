@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pyyaml>=6.0"]
+# dependencies = [
+#   "pyyaml>=6.0",
+#   "pytest>=9.0",
+#   "jsonschema>=4.20",
+#   "openapi-spec-validator>=0.7",
+#   "referencing>=0.35",
+#   "rfc3339-validator>=0.1.2",
+# ]
 # ///
 """Validate candidate-scoped requirement-to-contract traceability.
 
@@ -48,13 +55,14 @@ from __future__ import annotations
 
 import argparse
 import ast
-import functools
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -120,6 +128,10 @@ TYPESCRIPT_SUFFIXES = {".js", ".jsx", ".ts", ".tsx"}
 TaskScope = set[tuple[str, str]]
 RequirementKey = tuple[str, str]
 CriterionKey = tuple[str, str, int]
+
+_PYTEST_COLLECTION_CACHE: dict[
+    tuple[str, str, tuple[tuple[str, str], ...], str], dict[str, Any]
+] = {}
 
 
 def _error(errors: list[str], message: str) -> None:
@@ -558,33 +570,107 @@ def _fixture_scenarios(
         _error(errors, f"fixture {reference}: cannot resolve because the fixture is invalid: {exc}")
         return {}, False
     scenarios: dict[str, dict[str, Any]] = {}
+    if isinstance(document, list):
+        candidates = document
+    elif isinstance(document, dict) and isinstance(document.get("scenarios"), list):
+        candidates = document["scenarios"]
+    else:
+        candidates = [document]
 
-    def walk(value: Any) -> None:
-        if isinstance(value, dict):
-            identity = next(
-                (
-                    value[key]
-                    for key in ("scenario_id", "id", "name")
-                    if isinstance(value.get(key), str)
-                ),
-                None,
-            )
-            if identity is not None:
-                if identity in scenarios:
-                    _error(errors, f"fixture {reference}: duplicate scenario identity {identity!r}")
-                else:
-                    scenarios[identity] = value
-            for child in value.values():
-                walk(child)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child)
-
-    walk(document)
+    for value in candidates:
+        if not isinstance(value, dict):
+            continue
+        identity = next(
+            (
+                value[key]
+                for key in ("scenario_id", "id", "name")
+                if isinstance(value.get(key), str)
+            ),
+            None,
+        )
+        if identity is None:
+            continue
+        if identity in scenarios:
+            _error(errors, f"fixture {reference}: duplicate scenario identity {identity!r}")
+        else:
+            scenarios[identity] = value
     return scenarios, True
 
 
+def _validate_controlled_rejection(
+    root: Path,
+    verification: dict[str, Any],
+    test_refs: list[str],
+    errors: list[str],
+    row_label: str,
+) -> None:
+    controlled_reference = verification["controlled_invalid_fixture"]
+    rejection_test = verification["rejection_test"]
+    if rejection_test not in test_refs:
+        _error(
+            errors,
+            f"{row_label}: rejection_test {rejection_test} is not mapped as executable evidence",
+        )
+
+    path_text, separator, fragment = controlled_reference.partition("#")
+    relative = Path(path_text.removeprefix("./"))
+    supported = (
+        len(relative.parts) >= 2
+        and relative.parts[0] == "scenarios"
+        and relative.suffix.lower() in {".json", ".yaml", ".yml"}
+    ) or (
+        len(relative.parts) >= 4
+        and relative.parts[:3] == ("contracts", "tests", "fixtures")
+        and relative.suffix.lower() in {".json", ".yaml", ".yml"}
+    )
+    if not supported or not separator or not fragment:
+        _error(
+            errors,
+            f"{row_label}: controlled_invalid_fixture must resolve a concrete scenario: "
+            f"{controlled_reference}",
+        )
+        return
+    path = _inside_root(
+        root,
+        controlled_reference,
+        f"{row_label} controlled invalid fixture {controlled_reference}",
+        errors,
+    )
+    if path is None:
+        return
+    scenarios, valid = _fixture_scenarios(path, errors, controlled_reference)
+    if not valid:
+        return
+    controlled = scenarios.get(fragment)
+    if controlled is None:
+        _error(
+            errors,
+            f"{row_label}: unresolved controlled invalid fixture {controlled_reference}",
+        )
+        return
+    if (
+        controlled.get("expected_exit") != verification["expected_exit"]
+        or controlled.get("expected_diagnostic") != verification["expected_diagnostic"]
+        or controlled.get("executable_test") != rejection_test
+    ):
+        _error(
+            errors,
+            f"{row_label}: controlled invalid fixture metadata does not match verification",
+        )
+        return
+    if not _python_rejection_test_proves_result(
+        root,
+        rejection_test,
+        controlled_reference,
+    ):
+        _error(
+            errors,
+            f"{row_label}: rejection test {rejection_test} does not prove the controlled invalid result",
+        )
+
+
 def _validate_fixture_bindings(
+    root: Path,
     scenario: dict[str, Any],
     reference: str,
     acceptance_refs: list[str],
@@ -624,12 +710,15 @@ def _validate_fixture_bindings(
         and set(verification) == {
             "mode",
             "controlled_invalid_fixture",
+            "rejection_test",
             "expected_exit",
             "expected_diagnostic",
         }
         and verification.get("mode") == "acceptance-and-rejection"
         and isinstance(verification.get("controlled_invalid_fixture"), str)
         and bool(verification.get("controlled_invalid_fixture"))
+        and isinstance(verification.get("rejection_test"), str)
+        and bool(verification.get("rejection_test"))
         and isinstance(verification.get("expected_exit"), int)
         and not isinstance(verification.get("expected_exit"), bool)
         and verification.get("expected_exit") != 0
@@ -640,9 +729,11 @@ def _validate_fixture_bindings(
         _error(
             errors,
             f"{row_label}: fixture scenario {reference} must declare acceptance-and-rejection "
-            "verification with controlled_invalid_fixture, non-zero expected_exit, and "
-            "expected_diagnostic",
+            "verification with controlled_invalid_fixture, rejection_test, non-zero "
+            "expected_exit, and expected_diagnostic",
         )
+        return
+    _validate_controlled_rejection(root, verification, test_refs, errors, row_label)
 
 
 def _validate_fixture(
@@ -690,6 +781,7 @@ def _validate_fixture(
         _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
         return
     _validate_fixture_bindings(
+        root,
         scenario,
         reference,
         acceptance_refs,
@@ -981,9 +1073,7 @@ def _python_class_has_init(
     )
 
 
-def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
-    if path.suffix != ".py" or not (path.name.startswith("test_") or path.name.endswith("_test.py")):
-        return False
+def _python_ast_test_selector_is_active(path: Path, selectors: list[str]) -> bool:
     try:
         module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeError):
@@ -992,18 +1082,18 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     if _python_module_is_skipped(module, bindings):
         return False
     classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
-    selectors = [selector.split("[", 1)[0] for selector in selectors]
-    if len(selectors) == 1:
-        function = selectors[0]
+    normalized = [selector.split("[", 1)[0] for selector in selectors]
+    if len(normalized) == 1:
+        function = normalized[0]
         return function.startswith("test_") and any(
             isinstance(node, ast.FunctionDef)
             and node.name == function
             and _python_node_is_active(node, module, bindings)
             for node in module.body
         )
-    if len(selectors) != 2:
+    if len(normalized) != 2:
         return False
-    class_name, method = selectors
+    class_name, method = normalized
     if not method.startswith("test_"):
         return False
     for node in module.body:
@@ -1032,6 +1122,206 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
             for child in node.body
         )
     return False
+
+
+def _pytest_collection_cache_key(
+    root: Path, collection_target: str
+) -> tuple[str, str, tuple[tuple[str, str], ...], str] | None:
+    target = root / collection_target
+    try:
+        candidates = list(target.rglob("*.py")) if target.is_dir() else [target]
+        current = target if target.is_dir() else target.parent
+        while True:
+            candidates.append(current / "conftest.py")
+            if current == root:
+                break
+            current = current.parent
+        candidates.extend(
+            root / name
+            for name in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
+        )
+        fingerprints: list[tuple[str, str]] = []
+        for candidate in sorted(set(candidates)):
+            if not candidate.exists():
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            relative = candidate.relative_to(root).as_posix()
+            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            fingerprints.append((relative, digest))
+    except (OSError, ValueError):
+        return None
+    return (
+        str(root),
+        collection_target,
+        tuple(fingerprints),
+        os.environ.get("PYTEST_ADDOPTS", ""),
+    )
+
+
+def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -> bool:
+    if path.suffix != ".py" or not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+        return False
+    if not selectors or len(selectors) > 2:
+        return False
+    normalized = [selector.split("[", 1)[0] for selector in selectors]
+    if not normalized[-1].startswith("test_"):
+        return False
+    if not _python_ast_test_selector_is_active(path, selectors):
+        return False
+    try:
+        relative = path.relative_to(root).as_posix()
+    except ValueError:
+        return False
+    nodeid = "::".join([relative, *selectors])
+    collection_target = relative.rsplit("/", 1)[0] if "/" in relative else relative
+    cache_key = _pytest_collection_cache_key(root, collection_target)
+    if cache_key is None:
+        return False
+    document = _PYTEST_COLLECTION_CACHE.get(cache_key)
+    if document is None:
+        plugin_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory(prefix="terminalq-pytest-collection-") as directory:
+            report = Path(directory) / "collection.json"
+            environment = os.environ.copy()
+            environment["TERMINALQ_PYTEST_COLLECTION_REPORT"] = str(report)
+            python_path = [str(plugin_root), str(root)]
+            if environment.get("PYTHONPATH"):
+                python_path.append(environment["PYTHONPATH"])
+            environment["PYTHONPATH"] = os.pathsep.join(python_path)
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "--collect-only",
+                        "-q",
+                        "--disable-warnings",
+                        "--rootdir",
+                        str(root),
+                        "-p",
+                        "contracts.pytest_traceability_plugin",
+                        collection_target,
+                    ],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if completed.returncode != 0 or not report.is_file():
+                return False
+            try:
+                loaded = json.loads(
+                    report.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_json_object,
+                    parse_constant=_reject_json_constant,
+                )
+            except (OSError, UnicodeError, ValueError):
+                return False
+        if not isinstance(loaded, dict):
+            return False
+        document = loaded
+        _PYTEST_COLLECTION_CACHE[cache_key] = document
+    if not isinstance(document, dict) or document.get("exitstatus") != 0:
+        return False
+    items = document.get("items")
+    if not isinstance(items, list) or not items:
+        return False
+    matching_items = [
+        item
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("nodeid"), str)
+        and (
+            item["nodeid"] == nodeid
+            or item["nodeid"].startswith(f"{nodeid}[")
+        )
+    ]
+    if not matching_items:
+        return False
+    return all(
+        not item.get("skipped")
+        and not item.get("xfailed")
+        and bool(item.get("unittest_loadable"))
+        for item in matching_items
+    )
+
+
+def _python_rejection_test_proves_result(
+    root: Path,
+    reference: str,
+    controlled_fixture: str,
+) -> bool:
+    path_text, *selectors = reference.split("::")
+    if not selectors or len(selectors) > 2:
+        return False
+    path = _contained_regular_file(root, root / path_text.removeprefix("./"), reference)
+    if path is None or path.suffix != ".py":
+        return False
+    try:
+        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, UnicodeError):
+        return False
+
+    selected: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if len(selectors) == 1:
+        selected = next(
+            (
+                node
+                for node in module.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == selectors[0]
+            ),
+            None,
+        )
+    else:
+        class_node = next(
+            (
+                node
+                for node in module.body
+                if isinstance(node, ast.ClassDef) and node.name == selectors[0]
+            ),
+            None,
+        )
+        if class_node is not None:
+            selected = next(
+                (
+                    node
+                    for node in class_node.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == selectors[1]
+                ),
+                None,
+            )
+    if selected is None:
+        return False
+    constants = {
+        node.value
+        for node in ast.walk(selected)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    checks = [
+        ast.unparse(node.test)
+        for node in ast.walk(selected)
+        if isinstance(node, ast.Assert)
+    ]
+    checks.extend(
+        ast.unparse(node)
+        for node in ast.walk(selected)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr.startswith("assert")
+    )
+    return (
+        controlled_fixture in constants
+        and any("expected_exit" in expression for expression in checks)
+        and any("expected_diagnostic" in expression for expression in checks)
+    )
 
 
 def _typescript_regex_can_start(tokens: list[tuple[str, str]]) -> bool:
@@ -1208,6 +1498,42 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
 
 
 TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
+
+
+def _typescript_syntax_valid(path: Path, text: str) -> bool:
+    """Use Deno's TypeScript parser, falling back to Node for non-JSX syntax."""
+    extension = path.suffix.lstrip(".")
+    if extension not in {"js", "jsx", "ts", "tsx"}:
+        return False
+    environment = os.environ.copy()
+    environment["DENO_NO_UPDATE_CHECK"] = "1"
+    try:
+        completed = subprocess.run(
+            ["deno", "fmt", "-", "--ext", extension],
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=environment,
+        )
+    except OSError:
+        if extension in {"jsx", "tsx"}:
+            return False
+        try:
+            completed = subprocess.run(
+                ["node", "--check", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=environment,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+    except subprocess.SubprocessError:
+        return False
+    return completed.returncode == 0
 
 
 def _matching_typescript_token(
@@ -1555,6 +1881,48 @@ def _typescript_suite_callback_ranges(
     return list(dict.fromkeys(ranges))
 
 
+def _typescript_focused_suite_ranges(
+    tokens: list[tuple[str, str]], suite_bindings: set[str]
+) -> list[tuple[int, int]]:
+    """Return collection-time callback ranges selected by ``describe.only``."""
+    callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
+    focused: list[tuple[int, int]] = []
+    for index, token in enumerate(tokens):
+        if token[0] != "identifier" or token[1] not in suite_bindings:
+            continue
+        cursor = index + 1
+        has_only = False
+        while cursor < len(tokens):
+            if (
+                tokens[cursor] == ("punctuation", ".")
+                and cursor + 1 < len(tokens)
+                and tokens[cursor + 1][0] == "identifier"
+            ):
+                has_only = has_only or tokens[cursor + 1][1] == "only"
+                cursor += 2
+                continue
+            if tokens[cursor] != ("punctuation", "("):
+                break
+            close = _matching_typescript_token(tokens, cursor, "(", ")")
+            if close is None:
+                break
+            if has_only:
+                focused.extend(
+                    body_range
+                    for body_range in callback_ranges
+                    if cursor < body_range[0] < body_range[1] < close
+                )
+            following = close + 1
+            if following < len(tokens) and tokens[following] in {
+                ("punctuation", "."),
+                ("punctuation", "("),
+            }:
+                cursor = following
+                continue
+            break
+    return list(dict.fromkeys(focused))
+
+
 def _typescript_disabled_suite_ranges(
     tokens: list[tuple[str, str]], suite_bindings: set[str]
 ) -> list[tuple[int, int]]:
@@ -1613,8 +1981,9 @@ def _typescript_disabled_suite_ranges(
 
 def _typescript_dead_branch_ranges(
     tokens: list[tuple[str, str]],
+    runtime_callable_ranges: set[tuple[int, int]],
 ) -> tuple[list[tuple[int, int]], bool]:
-    """Resolve literal registration branches, including braceless else-if chains."""
+    """Resolve literal registration branches, ignoring runtime test-body control flow."""
 
     def statement_end(start: int) -> int | None:
         if start >= len(tokens):
@@ -1660,6 +2029,8 @@ def _typescript_dead_branch_ranges(
     for index, token in enumerate(tokens):
         if token != ("identifier", "if"):
             continue
+        if any(start < index < end for start, end in runtime_callable_ranges):
+            continue
         condition_open = index + 1
         if condition_open >= len(tokens) or tokens[condition_open] != ("punctuation", "("):
             return [], False
@@ -1692,9 +2063,12 @@ def _typescript_test_names(path: Path) -> set[str]:
     if path.suffix not in TYPESCRIPT_SUFFIXES or re.search(r"\.(?:test|spec)\.[^.]+$", path.name) is None:
         return set()
     try:
-        tokens = _typescript_tokens(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return set()
+    if not _typescript_syntax_valid(path, text):
+        return set()
+    tokens = _typescript_tokens(text)
     if tokens is None:
         return set()
     test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
@@ -1705,12 +2079,16 @@ def _typescript_test_names(path: Path) -> set[str]:
     suite_bindings -= _typescript_shadowed_bindings(tokens, suite_bindings)
     callable_ranges = _typescript_callable_body_ranges(tokens)
     suite_callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
+    runtime_callable_ranges = set(callable_ranges) - suite_callback_ranges
+    focused_suite_ranges = set(_typescript_focused_suite_ranges(tokens, suite_bindings))
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
-    dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(tokens)
+    dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(
+        tokens, runtime_callable_ranges
+    )
     if not control_flow_resolved:
         return set()
     disabled_ranges.extend(dead_branch_ranges)
-    names: set[str] = set()
+    registrations: list[tuple[str, bool]] = []
     index = 0
     while index < len(tokens):
         kind, value = tokens[index]
@@ -1735,17 +2113,27 @@ def _typescript_test_names(path: Path) -> set[str]:
             index += 1
             continue
         cursor = index + 1
+        focused_test = False
         if cursor < len(tokens) and tokens[cursor] == ("punctuation", "."):
             if cursor + 1 >= len(tokens) or tokens[cursor + 1] != ("identifier", "only"):
                 index += 1
                 continue
+            focused_test = True
             cursor += 2
         if cursor + 1 < len(tokens) and tokens[cursor] == ("punctuation", "("):
             name_kind, name = tokens[cursor + 1]
             if name_kind == "string":
-                names.add(name)
+                inside_focused_suite = any(
+                    start < index < end for start, end in focused_suite_ranges
+                )
+                registrations.append((name, focused_test or inside_focused_suite))
         index += 1
-    return names
+    focus_active = bool(focused_suite_ranges) or any(focused for _, focused in registrations)
+    return {
+        name
+        for name, focused in registrations
+        if focused or not focus_active
+    }
 
 
 def _typescript_test_selector_exists(path: Path, selector: str) -> bool:
@@ -1862,8 +2250,18 @@ def _cargo_target_for_source(root: Path, source: Path) -> tuple[str, str] | None
     return None
 
 
-@functools.lru_cache(maxsize=128)
-def _cargo_listed_tests(root_text: str, package: str, target: str, ignored_only: bool) -> frozenset[str] | None:
+def _cargo_listing_timeout_seconds() -> int:
+    value = os.environ.get("TERMINALQ_CARGO_LIST_TIMEOUT_SECONDS", "120")
+    try:
+        timeout = int(value)
+    except ValueError:
+        return 120
+    return timeout if 1 <= timeout <= 600 else 120
+
+
+def _cargo_listed_tests(
+    root_text: str, package: str, target: str, ignored_only: bool
+) -> tuple[frozenset[str] | None, str | None]:
     """Ask the compiled libtest harness for exact test names.
 
     Cargo/rustc performs the Rust parsing, so comments, lifetimes, attributes,
@@ -1885,6 +2283,7 @@ def _cargo_listed_tests(root_text: str, package: str, target: str, ignored_only:
         command.append("--ignored")
     environment = os.environ.copy()
     environment["CARGO_NET_OFFLINE"] = "true"
+    timeout = _cargo_listing_timeout_seconds()
     try:
         completed = subprocess.run(
             command,
@@ -1892,44 +2291,68 @@ def _cargo_listed_tests(root_text: str, package: str, target: str, ignored_only:
             env=environment,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, (
+            f"cargo test listing timed out after {timeout} seconds for "
+            f"package {package!r} target {target!r}"
+        )
+    except OSError as exc:
+        return None, f"cargo test listing could not start: {exc.__class__.__name__}"
+    except subprocess.SubprocessError as exc:
+        return None, f"cargo test listing failed: {exc.__class__.__name__}"
     if completed.returncode != 0:
-        return None
+        return None, (
+            f"cargo test listing exited {completed.returncode} for "
+            f"package {package!r} target {target!r}"
+        )
     names = {
         line.removesuffix(": test")
         for line in completed.stdout.splitlines()
         if line.endswith(": test")
     }
-    return frozenset(names)
+    return frozenset(names), None
 
 
-def _cargo_active_tests(root: Path, package: str, target: str) -> set[str]:
-    all_tests = _cargo_listed_tests(str(root.resolve()), package, target, False)
-    ignored_tests = _cargo_listed_tests(str(root.resolve()), package, target, True)
-    if all_tests is None or ignored_tests is None:
-        return set()
-    return set(all_tests - ignored_tests)
+def _cargo_active_tests(
+    root: Path, package: str, target: str
+) -> tuple[set[str] | None, str | None]:
+    all_tests, all_error = _cargo_listed_tests(str(root.resolve()), package, target, False)
+    if all_tests is None:
+        return None, all_error
+    ignored_tests, ignored_error = _cargo_listed_tests(str(root.resolve()), package, target, True)
+    if ignored_tests is None:
+        return None, ignored_error
+    return set(all_tests - ignored_tests), None
+
+
+def _rust_test_selector_resolution(
+    root: Path, source: Path, selector: str
+) -> tuple[bool, str | None]:
+    target = _cargo_target_for_source(root, source)
+    if target is None:
+        return False, None
+    package, target_name = target
+    active_tests, error = _cargo_active_tests(root, package, target_name)
+    if active_tests is None:
+        return False, error
+    return selector in active_tests, None
 
 
 def _rust_test_selector_exists(root: Path, source: Path, selector: str) -> bool:
-    target = _cargo_target_for_source(root, source)
-    if target is None:
-        return False
-    package, target_name = target
-    return selector in _cargo_active_tests(root, package, target_name)
+    resolved, _ = _rust_test_selector_resolution(root, source, selector)
+    return resolved
 
 
-def _cargo_command_resolves(root: Path, reference: str) -> bool:
+def _cargo_command_resolution(root: Path, reference: str) -> tuple[bool, str | None]:
     try:
         tokens = shlex.split(reference)
     except ValueError:
-        return False
+        return False, None
     if tokens[:2] != ["cargo", "test"]:
-        return False
+        return False, None
     command_tokens = tokens[2:]
     runner_tokens: list[str] = []
     if "--" in command_tokens:
@@ -1937,7 +2360,7 @@ def _cargo_command_resolves(root: Path, reference: str) -> bool:
         runner_tokens = command_tokens[separator + 1 :]
         command_tokens = command_tokens[:separator]
     if runner_tokens not in ([], ["--exact"]):
-        return False
+        return False, None
 
     package: str | None = None
     target: str | None = None
@@ -1950,30 +2373,37 @@ def _cargo_command_resolves(root: Path, reference: str) -> bool:
             continue
         if token in {"-p", "--package", "--test"}:
             if index + 1 >= len(command_tokens):
-                return False
+                return False, None
             value = command_tokens[index + 1]
             if not value or value.startswith("-"):
-                return False
+                return False, None
             if token in {"-p", "--package"}:
                 if package is not None:
-                    return False
+                    return False, None
                 package = value
             else:
                 if target is not None:
-                    return False
+                    return False, None
                 target = value
             index += 2
             continue
         if token.startswith("-") or selectors:
-            return False
+            return False, None
         selectors.append(token)
         index += 1
     if package is None or target is None or (runner_tokens == ["--exact"] and not selectors):
-        return False
+        return False, None
     if _cargo_test_source(root, package, target) is None:
-        return False
-    active_tests = _cargo_active_tests(root, package, target)
-    return selectors[0] in active_tests if selectors else bool(active_tests)
+        return False, None
+    active_tests, error = _cargo_active_tests(root, package, target)
+    if active_tests is None:
+        return False, error
+    return (selectors[0] in active_tests if selectors else bool(active_tests)), None
+
+
+def _cargo_command_resolves(root: Path, reference: str) -> bool:
+    resolved, _ = _cargo_command_resolution(root, reference)
+    return resolved
 
 
 def _npm_test_script_is_runner(script: str) -> bool:
@@ -2039,8 +2469,9 @@ def _npm_command_resolves(root: Path, reference: str) -> bool:
 
 
 def _validate_test(root: Path, reference: str, errors: list[str], row_label: str) -> None:
+    resolution_error: str | None = None
     if reference.startswith("cargo "):
-        resolved = _cargo_command_resolves(root, reference)
+        resolved, resolution_error = _cargo_command_resolution(root, reference)
     elif reference.startswith("npm "):
         resolved = _npm_command_resolves(root, reference)
     elif "::" in reference:
@@ -2053,16 +2484,25 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
             selectors = reference.split("::")[1:]
             relative_parts = Path(reference.split("::", 1)[0]).parts
             if path.suffix == ".py":
-                resolved = "tests" in relative_parts and _python_test_selector_exists(path, selectors)
+                resolved = "tests" in relative_parts and _python_test_selector_exists(
+                    root, path, selectors
+                )
             elif path.suffix == ".rs":
                 selector = "::".join(selectors)
-                resolved = bool(selector) and _rust_test_selector_exists(root, path, selector)
+                if selector:
+                    resolved, resolution_error = _rust_test_selector_resolution(
+                        root, path, selector
+                    )
+                else:
+                    resolved = False
             elif path.suffix in TYPESCRIPT_SUFFIXES:
                 resolved = len(selectors) == 1 and _typescript_test_selector_exists(path, selectors[0])
             else:
                 resolved = False
     else:
         resolved = False
+    if resolution_error is not None:
+        _error(errors, f"{row_label}: {resolution_error}")
     if not resolved:
         _error(errors, f"{row_label}: unresolved executable test {reference}")
 
