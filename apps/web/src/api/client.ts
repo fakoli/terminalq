@@ -136,6 +136,12 @@ const ROOM_SUMMARY_KEYS = [
 ] as const;
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
+const AUTHORITATIVE_INTEGER_KEYS = new Set([
+  "revision",
+  "participant_count",
+  "contribution_count",
+]);
+const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -198,6 +204,86 @@ function isRoomSummary(value: unknown): value is RoomSummary {
   );
 }
 
+function authoritativeIntegerLosesPrecision(rawPayload: string): boolean {
+  for (let index = 0; index < rawPayload.length; index += 1) {
+    if (rawPayload[index] !== '"') {
+      continue;
+    }
+
+    let end = index + 1;
+    let escaped = false;
+    for (; end < rawPayload.length; end += 1) {
+      const character = rawPayload[end];
+      if (escaped) {
+        escaped = false;
+      } else if (character === "\\") {
+        escaped = true;
+      } else if (character === '"') {
+        break;
+      }
+    }
+    if (end >= rawPayload.length) {
+      return false;
+    }
+
+    const token = rawPayload.slice(index, end + 1);
+    let key: unknown;
+    try {
+      key = JSON.parse(token);
+    } catch {
+      return false;
+    }
+    index = end;
+    if (typeof key !== "string" || !AUTHORITATIVE_INTEGER_KEYS.has(key)) {
+      continue;
+    }
+
+    let cursor = end + 1;
+    while (/\s/u.test(rawPayload[cursor] ?? "")) {
+      cursor += 1;
+    }
+    if (rawPayload[cursor] !== ":") {
+      continue;
+    }
+    cursor += 1;
+    while (/\s/u.test(rawPayload[cursor] ?? "")) {
+      cursor += 1;
+    }
+    const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0];
+    if (!numberToken) {
+      continue;
+    }
+    const numericValue = Number(numberToken);
+    if (!Number.isInteger(numericValue) || numericValue < 0 || Number.isSafeInteger(numericValue)) {
+      continue;
+    }
+    if (!/^\d+$/u.test(numberToken)) {
+      return true;
+    }
+    try {
+      if (BigInt(numberToken) !== BigInt(numericValue)) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseRoomListText(rawPayload: string): RoomList {
+  if (authoritativeIntegerLosesPrecision(rawPayload)) {
+    throw new ApiPayloadError();
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  return parseRoomList(payload);
+}
+
 function parseRoomList(value: unknown): RoomList {
   if (
     !isRecord(value) ||
@@ -230,16 +316,16 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         throw new ApiResponseError(response.status);
       }
 
-      let payload: unknown;
+      let rawPayload: string;
       try {
-        payload = await response.json();
+        rawPayload = await response.text();
       } catch (error) {
         if (isAbortError(error)) {
           throw error;
         }
         throw new ApiPayloadError();
       }
-      return parseRoomList(payload);
+      return parseRoomListText(rawPayload);
     },
   };
 }

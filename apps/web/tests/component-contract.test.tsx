@@ -146,17 +146,37 @@ describe("typed component contracts", () => {
     await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
-  it("accepts contract-valid integer counters above the JavaScript safe range", async () => {
-    const contractValidInteger = Number.MAX_SAFE_INTEGER + 1;
+  it("accepts a contract-valid exactly representable integer above the safe range", async () => {
     server.use(
-      http.get("http://terminalq.test/api/v1/rooms", () =>
-        HttpResponse.json({ rooms: [{ ...roomFixture, revision: contractValidInteger }] }),
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(
+            '{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":9007199254740992,"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}',
+            { headers: { "Content-Type": "application/json" } },
+          ),
       ),
     );
     const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
 
     const response = await client.listRooms();
-    expect(response.rooms[0]?.revision).toBe(contractValidInteger);
+    expect(response.rooms[0]?.revision).toBe(9007199254740992);
+  });
+
+  it("fails closed rather than returning a precision-corrupted authoritative integer", async () => {
+    server.use(
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(
+            '{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":9007199254740993,"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}',
+            { headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
   it("preserves AbortError cancellation while parsing a successful response", async () => {
@@ -166,7 +186,7 @@ describe("typed component contracts", () => {
         ({
           ok: true,
           status: 200,
-          json: async () => {
+          text: async () => {
             throw abortError;
           },
         }) as unknown as Response,
