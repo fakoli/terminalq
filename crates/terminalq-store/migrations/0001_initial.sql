@@ -99,8 +99,6 @@ CREATE TABLE durable_events (
         REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 );
 
-CREATE INDEX durable_events_room_replay_idx ON durable_events(room_id, room_sequence);
-
 CREATE TABLE idempotency_records (
     principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,

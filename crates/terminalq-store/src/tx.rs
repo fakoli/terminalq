@@ -10,70 +10,6 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 
-const ATOMIC_MUTATION_SCHEMA: &str = r#"
-CREATE UNIQUE INDEX IF NOT EXISTS resources_id_room_scope_idx ON resources(id, room_id);
-
-CREATE TABLE IF NOT EXISTS room_mutation_heads (
-    room_id TEXT NOT NULL PRIMARY KEY REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= 0)
-);
-
-CREATE TABLE IF NOT EXISTS resource_states (
-    resource_id TEXT NOT NULL PRIMARY KEY,
-    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    revision INTEGER NOT NULL CHECK (revision >= 1),
-    state_json TEXT NOT NULL
-        CHECK (json_valid(state_json) AND json_type(state_json) = 'object'),
-    updated_at TEXT NOT NULL CHECK (length(updated_at) > 0),
-    FOREIGN KEY (resource_id, room_id)
-        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-);
-
-CREATE INDEX IF NOT EXISTS resource_states_room_idx ON resource_states(room_id);
-
-CREATE TABLE IF NOT EXISTS durable_events (
-    event_id TEXT NOT NULL PRIMARY KEY
-        CHECK (
-            event_id GLOB 'evt_[a-z0-9]*'
-            AND event_id NOT GLOB '*[^a-z0-9._-]*'
-        ),
-    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    room_sequence INTEGER NOT NULL CHECK (room_sequence >= 1),
-    event_type TEXT NOT NULL CHECK (length(event_type) > 0),
-    entity_id TEXT NOT NULL,
-    entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
-    cause_kind TEXT NOT NULL CHECK (cause_kind IN ('submission', 'mutation', 'system')),
-    actor_principal_id TEXT REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    occurred_at TEXT NOT NULL CHECK (length(occurred_at) > 0),
-    payload_json TEXT NOT NULL
-        CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
-    UNIQUE (room_id, room_sequence),
-    FOREIGN KEY (entity_id, room_id)
-        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-);
-
-CREATE INDEX IF NOT EXISTS durable_events_room_replay_idx
-    ON durable_events(room_id, room_sequence);
-
-CREATE TABLE IF NOT EXISTS idempotency_records (
-    principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    room_id TEXT NOT NULL REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
-    idempotency_key TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 8 AND 128),
-    request_fingerprint BLOB NOT NULL CHECK (length(request_fingerprint) = 32),
-    resource_id TEXT NOT NULL,
-    room_revision INTEGER NOT NULL CHECK (room_revision >= 1),
-    entity_revision INTEGER NOT NULL CHECK (entity_revision >= 1),
-    first_event_sequence INTEGER NOT NULL CHECK (first_event_sequence >= 1),
-    last_event_sequence INTEGER NOT NULL CHECK (last_event_sequence >= first_event_sequence),
-    created_at TEXT NOT NULL CHECK (length(created_at) > 0),
-    PRIMARY KEY (principal_id, operation, idempotency_key),
-    FOREIGN KEY (resource_id, room_id)
-        REFERENCES resources(id, room_id) ON UPDATE RESTRICT ON DELETE RESTRICT
-);
-"#;
-
 /// A durable event to append in the same transaction as its entity state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEvent {
@@ -127,7 +63,20 @@ struct ContributionAuthor {
     principal_id: String,
     kind: PrincipalKind,
     display_name: String,
-    handle: String,
+    #[serde(default)]
+    handle: OptionalHandle,
+}
+
+#[derive(Default)]
+struct OptionalHandle;
+
+impl<'de> Deserialize<'de> for OptionalHandle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|_| Self)
+    }
 }
 
 #[derive(Deserialize)]
@@ -588,13 +537,28 @@ impl AtomicMutationStore {
         Self { pool }
     }
 
-    /// Installs the task-local tables. Versioned migration orchestration is
-    /// deliberately owned by the later migration task.
+    /// Confirms the versioned migration installed the durable mutation tables.
+    /// The migration remains the single source of schema truth.
     pub async fn initialize(&self) -> Result<(), MutationError> {
-        sqlx::raw_sql(ATOMIC_MUTATION_SCHEMA)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' \
+               AND name IN ( \
+                   'room_mutation_heads', \
+                   'resource_states', \
+                   'durable_events', \
+                   'idempotency_records' \
+               )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if table_count == 4 {
+            Ok(())
+        } else {
+            Err(MutationError::CorruptData(
+                "durable mutation schema is not initialized",
+            ))
+        }
     }
 
     pub async fn create_resource(
@@ -683,6 +647,7 @@ impl AtomicMutationStore {
 }
 
 fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationError> {
+    validate_envelope_identifiers(&mutation.room_id, &mutation.actor_principal_id)?;
     if mutation.operation.trim().is_empty() {
         return Err(MutationError::InvalidMutation(
             "idempotency operation must not be blank",
@@ -702,12 +667,27 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
 }
 
 fn validate_update(mutation: &UpdateResourceMutation) -> Result<(), MutationError> {
+    validate_envelope_identifiers(&mutation.room_id, &mutation.actor_principal_id)?;
     validate_mutation_body(
         &mutation.state_json,
         &mutation.occurred_at,
         &mutation.events,
     )?;
     validate_event_bindings(&mutation.events, &mutation.resource_id, None)
+}
+
+fn validate_envelope_identifiers(
+    room_id: &RoomId,
+    actor: &PrincipalId,
+) -> Result<(), MutationError> {
+    validate_contract_identifier(
+        room_id.as_str(),
+        "event envelope room_id must match the contract identifier pattern",
+    )?;
+    validate_contract_identifier(
+        actor.as_str(),
+        "event envelope actor_principal_id must match the contract identifier pattern",
+    )
 }
 
 fn validate_mutation_body(
@@ -1079,6 +1059,7 @@ async fn append_events(
     prior_sequence: i64,
     events: &[NewEvent],
 ) -> Result<(i64, i64), MutationError> {
+    validate_envelope_identifiers(room_id, actor)?;
     validate_event_bindings(events, resource_id, Some(entity_revision))?;
     let first_event_sequence = prior_sequence
         .checked_add(1)

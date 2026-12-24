@@ -219,7 +219,7 @@ fn durable_event_payloads_match_the_declared_contract() {
 }
 
 #[test]
-fn contribution_author_handle_is_required_and_non_null() {
+fn contribution_author_handle_may_be_omitted_but_not_null() {
     let payload = serde_json::json!({
         "contribution_id": "contribution_valid",
         "order": 1,
@@ -239,21 +239,26 @@ fn contribution_author_handle_is_required_and_non_null() {
         .as_object_mut()
         .expect("author object")
         .remove("handle");
+    let omitted = NewEvent::new(
+        EventId::parse("evt_valid.omitted_handle").unwrap(),
+        "contribution.created",
+        missing.to_string(),
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(omitted.is_ok(), "omitted optional handle remains valid");
+
     let mut null = payload;
     null["author"]["handle"] = serde_json::Value::Null;
-
-    for (event_id, payload) in [
-        ("evt_invalid.missing_handle", missing),
-        ("evt_invalid.null_handle", null),
-    ] {
-        let result = NewEvent::new(
-            EventId::parse(event_id).unwrap(),
-            "contribution.created",
-            payload.to_string(),
-            "2026-01-01T00:00:01Z",
-        );
-        assert!(matches!(result, Err(MutationError::InvalidMutation(_))));
-    }
+    let explicit_null = NewEvent::new(
+        EventId::parse("evt_invalid.null_handle").unwrap(),
+        "contribution.created",
+        null.to_string(),
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(matches!(
+        explicit_null,
+        Err(MutationError::InvalidMutation(_))
+    ));
 }
 
 #[test]
@@ -336,6 +341,108 @@ fn durable_event_identifiers_use_the_exact_contract_grammar() {
         );
         assert!(matches!(result, Err(MutationError::InvalidMutation(_))));
     }
+}
+
+#[tokio::test]
+async fn durable_event_replay_has_one_room_sequence_index() {
+    let database = test_store().await;
+    let room_sequence_indexes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ( \
+             SELECT index_list.name \
+             FROM pragma_index_list('durable_events') AS index_list \
+             JOIN pragma_index_info(index_list.name) AS index_info \
+             GROUP BY index_list.name \
+             HAVING COUNT(*) = 2 \
+                AND MAX(CASE WHEN index_info.seqno = 0 AND index_info.name = 'room_id' THEN 1 ELSE 0 END) = 1 \
+                AND MAX(CASE WHEN index_info.seqno = 1 AND index_info.name = 'room_sequence' THEN 1 ELSE 0 END) = 1 \
+         )",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("inspect durable event replay indexes");
+
+    assert_eq!(
+        room_sequence_indexes, 1,
+        "the UNIQUE room sequence constraint already supplies the replay index"
+    );
+}
+
+#[tokio::test]
+async fn event_envelope_identifiers_match_contract_before_any_write() {
+    let database = test_store().await;
+    sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room', 'prn_owner', 'Invalid Envelope Room', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed domain-valid contract-invalid room id");
+
+    let mut invalid_room = create_request(
+        "submission_invalid_room",
+        "request:badroom1",
+        b"prompt=invalid-room-envelope",
+        Revision::zero(),
+        &["evt_invalid.room_envelope"],
+    );
+    invalid_room.room_id = room("room");
+    let room_error = database
+        .store
+        .create_resource(invalid_room)
+        .await
+        .expect_err("contract-invalid envelope room id is rejected");
+    assert!(matches!(room_error, MutationError::InvalidMutation(_)));
+
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('owner', 'human', 'Invalid Envelope Actor', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed domain-valid contract-invalid actor id");
+    sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'owner', 'member')")
+        .execute(&database.pool)
+        .await
+        .expect("authorize contract-invalid actor");
+
+    let mut invalid_actor = create_request(
+        "submission_invalid_actor",
+        "request:badactor",
+        b"prompt=invalid-actor-envelope",
+        Revision::zero(),
+        &["evt_invalid.actor_envelope"],
+    );
+    invalid_actor.actor_principal_id = principal("owner");
+    let actor_error = database
+        .store
+        .create_resource(invalid_actor)
+        .await
+        .expect_err("contract-invalid envelope actor id is rejected");
+    assert!(matches!(actor_error, MutationError::InvalidMutation(_)));
+
+    let rejected_counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM resources), (SELECT COUNT(*) FROM resource_states), (SELECT COUNT(*) FROM durable_events), (SELECT COUNT(*) FROM idempotency_records), (SELECT COUNT(*) FROM room_mutation_heads)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("count envelope rejection writes");
+    assert_eq!(rejected_counts, (0, 0, 0, 0, 0));
+
+    database
+        .store
+        .create_resource(create_request(
+            "submission_valid_envelope",
+            "request:validenv",
+            b"prompt=valid-envelope",
+            Revision::zero(),
+            &["evt_valid.envelope"],
+        ))
+        .await
+        .expect("contract-valid envelope commits");
+    let envelope: (String, String) = sqlx::query_as(
+        "SELECT room_id, actor_principal_id FROM durable_events WHERE event_id = 'evt_valid.envelope'",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("read valid durable envelope");
+    assert_eq!(
+        envelope,
+        ("room_night_wire".to_string(), "prn_owner".to_string())
+    );
 }
 
 #[tokio::test]
