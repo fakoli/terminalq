@@ -1,0 +1,26 @@
+{
+  "rooms": [
+    {
+      "room_id": "room_night_wire",
+      "title": "Night Wire",
+      "profile": "night_wire",
+      "revision": 7,
+      "role": "owner",
+      "participant_count": 3,
+      "contribution_count": 3,
+      "last_selected": true,
+      "updated_at": "2026-01-15T14:30:00Z"
+    },
+    {
+      "room_id": "room_research_notes",
+      "title": "Research Notes",
+      "profile": "general",
+      "revision": 2,
+      "role": "owner",
+      "participant_count": 1,
+      "contribution_count": 0,
+      "last_selected": false,
+      "updated_at": "2026-01-14T18:00:00Z"
+    }
+  ]
+}

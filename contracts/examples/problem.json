@@ -1,0 +1,15 @@
+{
+  "type": "https://terminalq.local/problems/validation-error",
+  "title": "Validation failed",
+  "status": 400,
+  "detail": "Request validation failed; field identifiers and safe messages are listed in errors.",
+  "code": "validation_error",
+  "instance": "/api/v1/rooms/room_night_wire/submissions",
+  "errors": [
+    {
+      "field": "prompt",
+      "code": "required",
+      "message": "prompt is required"
+    }
+  ]
+}

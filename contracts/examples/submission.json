@@ -1,0 +1,58 @@
+{
+  "submission_id": "sub_demo_001",
+  "room_id": "room_night_wire",
+  "status": "filed",
+  "scope_explanation": null,
+  "revision": 7,
+  "filing": {
+    "submission_id": "sub_demo_001",
+    "room_id": "room_night_wire",
+    "status": "filed",
+    "steps": [
+      {
+        "step_id": "step_route_001",
+        "label": "Routing to attributed contributors",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:00Z",
+        "completed_at": "2026-01-15T14:29:10Z"
+      },
+      {
+        "step_id": "step_evidence_001",
+        "label": "Linking synthetic evidence",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:10Z",
+        "completed_at": "2026-01-15T14:29:30Z"
+      },
+      {
+        "step_id": "step_publish_001",
+        "label": "Publishing briefing",
+        "status": "complete",
+        "started_at": "2026-01-15T14:29:30Z",
+        "completed_at": "2026-01-15T14:30:00Z"
+      }
+    ],
+    "started_at": "2026-01-15T14:29:00Z",
+    "completed_at": "2026-01-15T14:30:00Z",
+    "scope_explanation": null
+  },
+  "dispatches": [
+    {
+      "contribution_id": "ctb_0002",
+      "author": {
+        "principal_id": "prn_wire_bot",
+        "kind": "bot",
+        "display_name": "Desk Wire",
+        "handle": "@wire"
+      },
+      "title": "Synthetic filing pulse",
+      "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+      "stance": "supports"
+    }
+  ],
+  "artifact_ids": [
+    "brief_0001",
+    "verdict_0001"
+  ],
+  "lede": "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
+  "generated_at": "2026-01-15T14:30:00Z"
+}
