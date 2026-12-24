@@ -213,6 +213,10 @@ pub struct NightWireSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DurableNightWireState {
+    SubmissionProgress {
+        room_revision: u64,
+        filing: FilingProgress,
+    },
     Submission {
         result: SubmissionResult,
     },

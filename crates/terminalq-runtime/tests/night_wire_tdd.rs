@@ -198,12 +198,13 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
 }
 
 #[tokio::test]
-async fn progress_subscriber_observes_active_events_before_final_completion() {
+async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_completion() {
     let test_store = initialized_store("observable-progress", 0).await;
     let service = test_store.service();
+    let submission_service = service.clone();
     let room = RoomId::parse("room_night_wire").expect("room id");
     let submission = tokio::spawn(async move {
-        service
+        submission_service
             .submit(command(
                 NIGHT_WIRE_STARTER_PROMPT,
                 "night-wire:observable",
@@ -212,7 +213,7 @@ async fn progress_subscriber_observes_active_events_before_final_completion() {
             .await
     });
 
-    let mut observed_before_completion = false;
+    let mut active_snapshot = None;
     for _ in 0..100 {
         let events = test_store
             .store
@@ -224,7 +225,12 @@ async fn progress_subscriber_observes_active_events_before_final_completion() {
             payload["status"] == "active"
         });
         if has_active && !submission.is_finished() {
-            observed_before_completion = true;
+            active_snapshot = Some(
+                service
+                    .room_snapshot("room_night_wire", "prn_owner_human")
+                    .await
+                    .expect("active authoritative snapshot"),
+            );
             break;
         }
         if submission.is_finished() {
@@ -236,10 +242,20 @@ async fn progress_subscriber_observes_active_events_before_final_completion() {
         .await
         .expect("submission task")
         .expect("submission succeeds");
+    let active_snapshot = active_snapshot.expect("active progress was externally observable");
+    let active_filing = active_snapshot
+        .filing
+        .expect("active progress is represented in the snapshot");
+    assert_eq!(active_filing.submission_id, result.submission_id);
+    assert_eq!(active_filing.room_id, "room_night_wire");
+    assert!(active_filing.completed_at.is_none());
     assert!(
-        observed_before_completion,
-        "active progress was never externally observable"
+        active_filing
+            .steps
+            .iter()
+            .any(|step| step.status == "active")
     );
+    assert!(active_snapshot.watermark.event_seq > 0);
     assert_eq!(result.revision, 5);
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
@@ -708,6 +724,63 @@ async fn filed_snapshot_reconstructs_participants_dispatch_and_latest_submission
     assert_eq!(after.contributions, snapshot.contributions);
     assert_eq!(after.artifacts, snapshot.artifacts);
     assert_eq!(after.evidence, snapshot.evidence);
+
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
+async fn snapshot_aggregates_every_retained_filing_in_contract_order() {
+    let test_store = initialized_store("aggregate-snapshots", 0).await;
+    let service = test_store.service();
+    let first = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:aggregate-first",
+            Some(0),
+        ))
+        .await
+        .expect("first filed submission");
+    let second = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:aggregate-second",
+            Some(first.revision),
+        ))
+        .await
+        .expect("second filed submission");
+
+    let snapshot = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("aggregate authoritative snapshot");
+    assert_eq!(snapshot.revision, second.revision);
+    assert_eq!(snapshot.filing.as_ref(), Some(&second.filing));
+    assert_eq!(snapshot.contributions.len(), 2);
+    assert_eq!(snapshot.artifacts.len(), 4);
+    assert_eq!(snapshot.evidence.len(), 2);
+    assert_eq!(snapshot.counts.contributions, 2);
+    assert_eq!(snapshot.counts.dispatches, 2);
+    assert_eq!(snapshot.counts.evidence_items, 2);
+    assert_eq!(snapshot.counts.dissent_items, 2);
+    assert_eq!(
+        snapshot
+            .contributions
+            .iter()
+            .map(|contribution| contribution["contribution_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            first.dispatches[0].contribution_id.as_str(),
+            second.dispatches[0].contribution_id.as_str(),
+        ]
+    );
+    assert!(snapshot.contributions.windows(2).all(|window| {
+        window[0]["order"].as_u64().unwrap() <= window[1]["order"].as_u64().unwrap()
+    }));
+    for artifact_id in first.artifact_ids.iter().chain(&second.artifact_ids) {
+        assert!(snapshot.artifacts.iter().any(|artifact| {
+            serde_json::to_value(artifact).expect("artifact JSON")["artifact_id"] == *artifact_id
+        }));
+    }
 
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }

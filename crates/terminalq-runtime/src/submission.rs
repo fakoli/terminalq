@@ -351,25 +351,39 @@ impl NightWireSubmissionService {
             .map_err(map_mutation_error)?;
         let metadata = stored.metadata();
         let states = durable_states_from_resources(stored.resources())?;
-        let results = states
+        let mut results = states
             .iter()
             .filter_map(|(state, _)| match state {
                 DurableNightWireState::Submission { result } => Some(result),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let latest_result = results.iter().copied().max_by_key(|result| result.revision);
-        let latest_filed = results
+        results.sort_by_key(|result| result.revision);
+        let filed_snapshots = results
             .iter()
             .copied()
             .filter(|result| result.status == SubmissionStatus::Filed)
-            .max_by_key(|result| result.revision);
-        let filed_snapshot = latest_filed
             .map(|result| snapshot_from_states(&states, &result.submission_id))
-            .transpose()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let latest_filing = states
+            .iter()
+            .filter_map(|(state, _)| match state {
+                DurableNightWireState::Submission { result } => Some((
+                    result.revision,
+                    result.filing.clone(),
+                    result.generated_at.clone(),
+                )),
+                DurableNightWireState::SubmissionProgress {
+                    room_revision,
+                    filing,
+                } => Some((*room_revision, filing.clone(), filing.started_at.clone())),
+                _ => None,
+            })
+            .max_by_key(|(revision, _, _)| *revision);
 
-        let generated_at = latest_result
-            .map(|result| result.generated_at.clone())
+        let generated_at = latest_filing
+            .as_ref()
+            .map(|(_, _, generated_at)| generated_at.clone())
             .unwrap_or_else(|| metadata.created_at().to_string());
         let mut participants = stored
             .participants()
@@ -390,10 +404,11 @@ impl NightWireSubmissionService {
             .iter()
             .filter_map(|participant| participant["principal_id"].as_str().map(str::to_string))
             .collect::<BTreeSet<_>>();
-        let contributions = filed_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.contributions.clone())
-            .unwrap_or_default();
+        let mut contributions = filed_snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.contributions.iter().cloned())
+            .collect::<Vec<_>>();
+        contributions.sort_by_key(|contribution| contribution.order);
         for contribution in &contributions {
             if participant_ids.insert(contribution.author.principal_id.clone()) {
                 let mut participant = json!({
@@ -436,20 +451,15 @@ impl NightWireSubmissionService {
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| SubmissionError::Script(error.to_string()))?;
-        let (artifacts, evidence, dissent_items) = filed_snapshot.map_or_else(
-            || (Vec::new(), Vec::new(), 0),
-            |snapshot| {
-                let dissent_items = snapshot.verdict.dissent.len();
-                (
-                    vec![
-                        SnapshotArtifact::Briefing(snapshot.briefing),
-                        SnapshotArtifact::Verdict(snapshot.verdict),
-                    ],
-                    snapshot.evidence,
-                    dissent_items,
-                )
-            },
-        );
+        let mut artifacts = Vec::with_capacity(filed_snapshots.len() * 2);
+        let mut evidence = Vec::with_capacity(filed_snapshots.len());
+        let mut dissent_items = 0;
+        for snapshot in filed_snapshots {
+            dissent_items += snapshot.verdict.dissent.len();
+            artifacts.push(SnapshotArtifact::Briefing(snapshot.briefing));
+            artifacts.push(SnapshotArtifact::Verdict(snapshot.verdict));
+            evidence.extend(snapshot.evidence);
+        }
         let evidence_items = evidence.len();
         Ok(RoomSnapshot {
             room: RoomDescriptor {
@@ -482,7 +492,7 @@ impl NightWireSubmissionService {
             contributions: contribution_values,
             artifacts,
             evidence,
-            filing: latest_result.map(|result| result.filing.clone()),
+            filing: latest_filing.map(|(_, filing, _)| filing),
             generated_at,
         })
     }
@@ -586,7 +596,10 @@ fn durable_states_from_resources(
         let Some(kind) = value.get("kind").and_then(Value::as_str) else {
             continue;
         };
-        if !matches!(kind, "submission" | "dispatch" | "briefing" | "verdict") {
+        if !matches!(
+            kind,
+            "submission_progress" | "submission" | "dispatch" | "briefing" | "verdict"
+        ) {
             continue;
         }
         let state = serde_json::from_value(value)
@@ -787,14 +800,31 @@ fn supported_stages(
         }
     }
     progress.events = active_events;
-    progress.final_room_revision_json_pointer = None;
+    progress.final_room_revision_json_pointer = Some("/room_revision".to_string());
+    let mut filing: FilingProgress = serde_json::from_str(&final_state)
+        .ok()
+        .and_then(|state: Value| state.pointer("/result/filing").cloned())
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(|| {
+            SubmissionError::Script(
+                "submission fixture is missing contract-shaped filing progress".to_string(),
+            )
+        })?;
+    filing.completed_at = None;
+    for (index, step) in filing.steps.iter_mut().enumerate() {
+        if index == 0 {
+            step.status = "active".to_string();
+            step.completed_at = None;
+        } else {
+            step.status = "pending".to_string();
+            step.started_at = None;
+            step.completed_at = None;
+        }
+    }
     progress.state_json = json!({
         "kind": "submission_progress",
-        "submission_id": identifiers.submission_id,
-        "filing": {
-            "status": "active",
-            "observable_event_count": progress.events.len(),
-        },
+        "room_revision": 0,
+        "filing": filing,
     })
     .to_string();
 

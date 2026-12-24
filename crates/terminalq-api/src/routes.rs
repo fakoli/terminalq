@@ -308,7 +308,7 @@ async fn update_preferences(
         }
     };
     let room_id = match payload.last_selected_room_id {
-        serde_json::Value::String(room_id) => match parse_contract_room_id(room_id) {
+        serde_json::Value::String(room_id) => match parse_contract_room_id(&room_id) {
             Ok(room_id) => Some(room_id),
             Err(_) => {
                 return validation(
@@ -362,7 +362,7 @@ async fn room_snapshot(
             );
         }
     };
-    let room_id = match parse_contract_room_id(room_id) {
+    let room_id = match parse_contract_room_id(&room_id) {
         Ok(room_id) => room_id,
         Err(_) => {
             return validation(
@@ -383,7 +383,7 @@ async fn room_snapshot(
     }
 }
 
-fn parse_contract_room_id(value: String) -> Result<RoomId, ()> {
+pub(crate) fn parse_contract_room_id(value: &str) -> Result<RoomId, ()> {
     let Some((prefix, suffix)) = value.split_once('_') else {
         return Err(());
     };

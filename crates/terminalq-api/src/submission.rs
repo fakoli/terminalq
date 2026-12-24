@@ -2,7 +2,7 @@
 
 use crate::auth::AuthState;
 use crate::routes;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
@@ -11,7 +11,6 @@ use axum::{Json, Router};
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
 use std::fmt;
-use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
 use terminalq_store::tx::MutationError;
 
@@ -133,7 +132,7 @@ fn valid_idempotency_key(value: &str) -> bool {
 
 fn safe_room_instance(room_id: &str, operation: &str) -> String {
     let fallback = format!("/api/v1/rooms/_/{operation}");
-    if RoomId::parse(room_id).is_err() {
+    if routes::parse_contract_room_id(room_id).is_err() {
         return fallback;
     }
     let candidate = format!("/api/v1/rooms/{room_id}/{operation}");
@@ -167,15 +166,23 @@ pub(crate) fn router(auth: AuthState, service: Option<NightWireSubmissionService
 
 async fn snapshot(
     State(state): State<SubmissionRouteState>,
-    Path(room_id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    const FALLBACK_INSTANCE: &str = "/api/v1/rooms/_/snapshot";
+    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
+        return routes::unauthorized(FALLBACK_INSTANCE);
+    };
+    let room_id = match path {
+        Ok(Path(room_id)) => room_id,
+        Err(_) => return invalid_room_problem(FALLBACK_INSTANCE, "invalid_format"),
+    };
     let instance = safe_room_instance(&room_id, "snapshot");
     let instance = instance.as_str();
-    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
-        return routes::unauthorized(instance);
-    };
+    if routes::parse_contract_room_id(&room_id).is_err() {
+        return invalid_room_problem(instance, "invalid_identifier");
+    }
     if uri.query().is_some() {
         return routes::validation(
             instance,
@@ -198,16 +205,24 @@ async fn snapshot(
 
 async fn submit(
     State(state): State<SubmissionRouteState>,
-    Path(room_id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
     payload: Result<Json<SubmissionRequest>, JsonRejection>,
 ) -> Response {
+    const FALLBACK_INSTANCE: &str = "/api/v1/rooms/_/submissions";
+    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
+        return routes::unauthorized(FALLBACK_INSTANCE);
+    };
+    let room_id = match path {
+        Ok(Path(room_id)) => room_id,
+        Err(_) => return invalid_room_problem(FALLBACK_INSTANCE, "invalid_format"),
+    };
     let instance = safe_submission_instance(&room_id);
     let instance = instance.as_str();
-    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
-        return routes::unauthorized(instance);
-    };
+    if routes::parse_contract_room_id(&room_id).is_err() {
+        return invalid_room_problem(instance, "invalid_identifier");
+    }
     if uri.query().is_some() {
         return routes::validation(
             instance,
@@ -261,6 +276,10 @@ async fn submit(
         Ok(result) => routes::json_response(StatusCode::OK, result),
         Err(error) => submission_problem(instance, error),
     }
+}
+
+fn invalid_room_problem(instance: &str, code: &'static str) -> Response {
+    routes::validation(instance, "room_id", code, "Room identifier is invalid.")
 }
 
 fn request_validation_problem(instance: &str, error: SubmissionRequestError) -> Response {

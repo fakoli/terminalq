@@ -1,6 +1,6 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -595,6 +595,180 @@ async fn problem_instance_is_bounded_and_never_echoes_unsafe_room_path_input() {
                     || matches!(byte, b'_' | b'.' | b'/' | b'-'))
         );
     }
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn contract_invalid_room_identifiers_return_typed_validation_before_lookup() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let invalid_room = "roomother";
+    assert!(
+        RoomId::parse(invalid_room).is_ok(),
+        "regression exercises the domain/contract grammar gap"
+    );
+
+    let (submit_status, submit_problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        invalid_room,
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:badroom", json!(0)),
+    )
+    .await;
+    assert_eq!(submit_status, StatusCode::BAD_REQUEST);
+    assert_eq!(submit_problem["code"], "validation_error");
+    assert_eq!(submit_problem["errors"][0]["field"], "room_id");
+    assert_eq!(submit_problem["errors"][0]["code"], "invalid_identifier");
+    assert_eq!(submit_problem["instance"], "/api/v1/rooms/_/submissions");
+
+    let (snapshot_status, snapshot_problem) =
+        get_snapshot(test.app.clone(), &test.cookie, invalid_room).await;
+    assert_eq!(snapshot_status, StatusCode::BAD_REQUEST);
+    assert_eq!(snapshot_problem["code"], "validation_error");
+    assert_eq!(snapshot_problem["errors"][0]["field"], "room_id");
+    assert_eq!(snapshot_problem["errors"][0]["code"], "invalid_identifier");
+    assert_eq!(snapshot_problem["instance"], "/api/v1/rooms/_/snapshot");
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn malformed_percent_encoded_submission_paths_authenticate_before_typed_validation() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let malformed_path = "/api/v1/rooms/%FF/submissions";
+
+    let unauthorized = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(malformed_path)
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .expect("unauthorized malformed-path response");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauthorized.headers().get(CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert!(
+        unauthorized
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/problem+json")
+    );
+
+    let response = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(malformed_path)
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, &test.cookie)
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .expect("authenticated malformed-path response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/problem+json")
+    );
+    let problem: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("submission problem body"),
+    )
+    .expect("typed submission problem");
+    assert_eq!(problem["code"], "validation_error");
+    assert_eq!(problem["instance"], "/api/v1/rooms/_/submissions");
+    assert_eq!(problem["errors"][0]["field"], "room_id");
+    assert_eq!(problem["errors"][0]["code"], "invalid_format");
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn malformed_percent_encoded_snapshot_paths_authenticate_before_typed_validation() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let malformed_path = "/api/v1/rooms/%FF/snapshot";
+
+    let unauthorized = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(malformed_path)
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("unauthorized malformed snapshot response");
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauthorized.headers().get(CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    let response = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(malformed_path)
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(COOKIE, &test.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("authenticated malformed snapshot response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/problem+json")
+    );
+    let problem: Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .expect("snapshot problem body"),
+    )
+    .expect("typed snapshot problem");
+    assert_eq!(problem["code"], "validation_error");
+    assert_eq!(problem["instance"], "/api/v1/rooms/_/snapshot");
+    assert_eq!(problem["errors"][0]["field"], "room_id");
+    assert_eq!(problem["errors"][0]["code"], "invalid_format");
     assert_room_unchanged(&test.store, "room_night_wire").await;
     remove_test_root(test);
 }
