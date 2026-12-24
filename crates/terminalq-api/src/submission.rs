@@ -8,7 +8,9 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
+use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
+use std::fmt;
 use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
 use terminalq_store::tx::MutationError;
@@ -19,7 +21,8 @@ pub use terminalq_runtime::submission::{
     UNSUPPORTED_SCOPE_EXPLANATION,
 };
 
-const NULL_REVISION_MARKER: &str = "expected_revision must not be null";
+const INVALID_REVISION_MARKER: &str =
+    "expected_revision must be a non-negative integer when present";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,9 +37,58 @@ fn deserialize_non_null_revision<'de, D>(deserializer: D) -> Result<Option<u64>,
 where
     D: Deserializer<'de>,
 {
-    Option::<u64>::deserialize(deserializer)?
-        .map(Some)
-        .ok_or_else(|| serde::de::Error::custom(NULL_REVISION_MARKER))
+    struct RevisionVisitor;
+
+    impl<'de> Visitor<'de> for RevisionVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(INVALID_REVISION_MARKER)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u64::try_from(value)
+                .map(Some)
+                .map_err(|_| E::custom(INVALID_REVISION_MARKER))
+        }
+
+        fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(E::custom(INVALID_REVISION_MARKER))
+        }
+
+        fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(E::custom(INVALID_REVISION_MARKER))
+        }
+
+        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(E::custom(INVALID_REVISION_MARKER))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Err(E::custom(INVALID_REVISION_MARKER))
+        }
+    }
+
+    deserializer.deserialize_any(RevisionVisitor)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +196,7 @@ async fn submit(
     }
     let request = match payload {
         Ok(Json(request)) => request,
-        Err(rejection) if rejection.body_text().contains(NULL_REVISION_MARKER) => {
+        Err(rejection) if rejection.body_text().contains(INVALID_REVISION_MARKER) => {
             return routes::validation(
                 instance,
                 "expected_revision",

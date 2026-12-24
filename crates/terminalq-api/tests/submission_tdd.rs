@@ -4,6 +4,7 @@ use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_api::auth::{AuthState, SessionPrincipal};
@@ -177,6 +178,16 @@ fn request(prompt: &str, key: &str, expected_revision: Value) -> Body {
     )
 }
 
+fn request_without_revision(prompt: &str, key: &str) -> Body {
+    Body::from(
+        json!({
+            "prompt": prompt,
+            "idempotency_key": key,
+        })
+        .to_string(),
+    )
+}
+
 async fn assert_room_unchanged(store: &AtomicMutationStore, room: &str) {
     let room = RoomId::parse(room).expect("room id");
     assert_eq!(store.room_revision(&room).await.expect("revision").get(), 0);
@@ -251,6 +262,62 @@ async fn route_returns_contract_shaped_results_replays_and_accepts_a_second_fres
 }
 
 #[tokio::test]
+async fn omitted_revision_route_requests_commit_concurrently_and_explicit_stale_still_conflicts() {
+    const SUBMISSION_COUNT: usize = 32;
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let mut tasks = Vec::with_capacity(SUBMISSION_COUNT);
+    for index in 0..SUBMISSION_COUNT {
+        let app = test.app.clone();
+        let cookie = test.cookie.clone();
+        tasks.push(tokio::spawn(async move {
+            submit(
+                app,
+                &cookie,
+                "room_night_wire",
+                request_without_revision(
+                    NIGHT_WIRE_STARTER_PROMPT,
+                    &format!("route-key:concurrent-{index:02}"),
+                ),
+            )
+            .await
+        }));
+    }
+
+    let mut revisions = BTreeSet::new();
+    for task in tasks {
+        let (status, result) = task.await.expect("route task completes");
+        assert_eq!(status, StatusCode::OK, "unexpected response: {result}");
+        revisions.insert(result["revision"].as_u64().expect("result revision"));
+    }
+    assert_eq!(
+        revisions,
+        (1..=SUBMISSION_COUNT)
+            .map(|index| u64::try_from(index * 4).expect("test revision"))
+            .collect()
+    );
+
+    let (stale_status, stale_problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:stale-after", json!(0)),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+    assert_eq!(stale_problem["code"], "stale_revision");
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test.store
+            .room_revision(&room)
+            .await
+            .expect("room revision")
+            .get(),
+        u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+    );
+    remove_test_root(test);
+}
+
+#[tokio::test]
 async fn route_rejects_unauthorized_principal_and_room_mismatch_without_writes() {
     let outsider_test = authenticated_app(outsider(), Mode::Synthetic).await;
     let (status, problem) = submit(
@@ -312,9 +379,9 @@ async fn route_rejects_stale_revision_and_supported_conflicting_key_reuse_withou
         &test.cookie,
         "room_night_wire",
         request(
-            "Summarize the synthetic Night Wire filing and preserve dissent.",
+            "  REVIEW THE SYNTHETIC BOOK AGAINST THE MANDATE AND HIGHLIGHT DISSENT.  ",
             "route-key:0006",
-            json!(4),
+            json!(0),
         ),
     )
     .await;
@@ -372,19 +439,42 @@ async fn unsupported_route_result_replays_and_key_reuse_conflicts_before_prompt_
 }
 
 #[tokio::test]
-async fn explicit_null_and_malformed_json_return_safe_typed_validation_problems() {
+async fn invalid_revisions_and_malformed_json_return_safe_typed_validation_problems() {
     let test = authenticated_app(owner(), Mode::Synthetic).await;
-    let (null_status, null_problem) = submit(
+    let invalid_revisions = [
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:null01", Value::Null),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:neg001", json!(-1)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:frac01", json!(1.5)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:string", json!("1")),
+        Body::from(format!(
+            "{{\"prompt\":{prompt:?},\"idempotency_key\":\"route-key:over01\",\"expected_revision\":18446744073709551616}}",
+            prompt = NIGHT_WIRE_STARTER_PROMPT
+        )),
+    ];
+    for body in invalid_revisions {
+        let (status, problem) =
+            submit(test.app.clone(), &test.cookie, "room_night_wire", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(problem["code"], "validation_error");
+        assert_eq!(problem["errors"][0]["field"], "expected_revision");
+        assert_eq!(problem["errors"][0]["code"], "invalid_type");
+    }
+
+    let (range_status, range_problem) = submit(
         test.app.clone(),
         &test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0007", Value::Null),
+        request(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "route-key:range1",
+            json!(9_223_372_036_854_775_808_u64),
+        ),
     )
     .await;
-    assert_eq!(null_status, StatusCode::BAD_REQUEST);
-    assert_eq!(null_problem["code"], "validation_error");
-    assert_eq!(null_problem["errors"][0]["field"], "expected_revision");
-    assert_eq!(null_problem["errors"][0]["code"], "invalid_type");
+    assert_eq!(range_status, StatusCode::BAD_REQUEST);
+    assert_eq!(range_problem["code"], "validation_error");
+    assert_eq!(range_problem["errors"][0]["field"], "expected_revision");
+    assert_eq!(range_problem["errors"][0]["code"], "invalid_range");
 
     let (malformed_status, malformed_problem) = submit(
         test.app.clone(),

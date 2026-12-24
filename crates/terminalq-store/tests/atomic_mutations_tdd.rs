@@ -125,6 +125,7 @@ fn create_request(
         room_id: room("room_night_wire"),
         resource_id: resource(resource_id),
         expected_room_revision: Some(expected_revision),
+        final_room_revision_json_pointer: None,
         state_json: r#"{"status":"filed"}"#.to_string(),
         occurred_at: "2026-01-01T00:00:01Z".to_string(),
         events: event_ids

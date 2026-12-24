@@ -116,6 +116,7 @@ async fn seed_colliding_contribution(store: &AtomicMutationStore) {
             room_id: RoomId::parse("room_night_wire").unwrap(),
             resource_id: ResourceId::parse("contribution_synthetic_001").unwrap(),
             expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: json!({"seed": true}).to_string(),
             occurred_at: "2026-01-14T12:00:00Z".to_string(),
             events: vec![

@@ -1,5 +1,6 @@
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_domain::room::RoomId;
@@ -248,6 +249,73 @@ async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original
 }
 
 #[tokio::test]
+async fn omitted_revision_allows_concurrent_fresh_keys_while_explicit_stale_revision_is_guarded() {
+    const SUBMISSION_COUNT: usize = 32;
+    let test_store = initialized_store("unguarded-concurrency", 0).await;
+    let service = test_store.service();
+    let mut tasks = Vec::with_capacity(SUBMISSION_COUNT);
+    for index in 0..SUBMISSION_COUNT {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            service
+                .submit(command(
+                    NIGHT_WIRE_STARTER_PROMPT,
+                    &format!("night-wire:concurrent-{index:02}"),
+                    None,
+                ))
+                .await
+        }));
+    }
+
+    let mut revisions = BTreeSet::new();
+    let mut submission_ids = BTreeSet::new();
+    for task in tasks {
+        let result = task
+            .await
+            .expect("submission task completes")
+            .expect("omitted revision stays unguarded");
+        revisions.insert(result.revision);
+        submission_ids.insert(result.submission_id);
+    }
+    assert_eq!(revisions.len(), SUBMISSION_COUNT);
+    assert_eq!(submission_ids.len(), SUBMISSION_COUNT);
+    assert_eq!(
+        revisions,
+        (1..=SUBMISSION_COUNT)
+            .map(|index| u64::try_from(index * 4).expect("test revision"))
+            .collect()
+    );
+
+    let stale = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:explicit-stale",
+            Some(0),
+        ))
+        .await
+        .expect_err("explicit stale revision remains a CAS guard");
+    assert!(matches!(
+        stale,
+        SubmissionError::StaleRevision {
+            expected: 0,
+            actual
+        } if actual == u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+    ));
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test_store
+            .store
+            .room_revision(&room)
+            .await
+            .expect("room revision")
+            .get(),
+        u64::try_from(SUBMISSION_COUNT * 4).expect("test revision")
+    );
+    drop(service);
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
 async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
     let test_store = initialized_store("restart", 0).await;
     let first_service = test_store.service();
@@ -406,12 +474,12 @@ async fn conflicting_supported_key_reuse_does_not_write() {
         .expect("first submission");
     let error = service
         .submit(command(
-            "Summarize the synthetic Night Wire filing and preserve dissent.",
+            "  REVIEW THE SYNTHETIC BOOK AGAINST THE MANDATE AND HIGHLIGHT DISSENT.  ",
             "night-wire:0004",
-            Some(4),
+            Some(0),
         ))
         .await
-        .expect_err("same key with a different supported prompt must conflict");
+        .expect_err("same key with modified prompt text must conflict");
     assert!(matches!(error, SubmissionError::IdempotencyConflict));
 
     let room = RoomId::parse("room_night_wire").expect("room id");

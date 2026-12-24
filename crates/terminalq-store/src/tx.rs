@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use terminalq_domain::identity::PrincipalId;
@@ -356,6 +356,9 @@ pub struct CreateResourceMutation {
     pub resource_id: ResourceId,
     /// Optional compare-and-swap guard against the current room revision.
     pub expected_room_revision: Option<Revision>,
+    /// Optional JSON pointer whose integer value is replaced, inside the
+    /// serialized transaction, with this atomic batch's final room revision.
+    pub final_room_revision_json_pointer: Option<String>,
     pub state_json: String,
     pub occurred_at: String,
     pub events: Vec<NewEvent>,
@@ -813,6 +816,7 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
         &mutation.occurred_at,
         &mutation.events,
     )?;
+    validate_final_room_revision_binding(mutation)?;
     let first_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
     validate_event_bindings(
         &mutation.events,
@@ -860,6 +864,49 @@ fn validate_mutation_body(
             "durable mutation must emit at least one event",
         ));
     }
+    Ok(())
+}
+
+fn validate_final_room_revision_binding(
+    mutation: &CreateResourceMutation,
+) -> Result<(), MutationError> {
+    let Some(pointer) = mutation.final_room_revision_json_pointer.as_deref() else {
+        return Ok(());
+    };
+    if !pointer.starts_with('/') {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must be absolute",
+        ));
+    }
+    let state: Value = serde_json::from_str(&mutation.state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    if state.pointer(pointer).and_then(Value::as_u64).is_none() {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ));
+    }
+    Ok(())
+}
+
+fn materialize_final_room_revision(
+    mutation: &mut CreateResourceMutation,
+    revision: Revision,
+) -> Result<(), MutationError> {
+    let Some(pointer) = mutation.final_room_revision_json_pointer.take() else {
+        return Ok(());
+    };
+    let mut state: Value = serde_json::from_str(&mutation.state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    let target = state
+        .pointer_mut(&pointer)
+        .ok_or(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ))?;
+    *target = Value::from(revision.get());
+    mutation.state_json = serde_json::to_string(&state)
+        .map_err(|_| MutationError::CorruptData("cannot serialize bound resource state"))?;
     Ok(())
 }
 
@@ -1087,8 +1134,35 @@ async fn create_resources_in_transaction(
         replayed
     };
 
-    let mut outcomes = Vec::with_capacity(mutations.len());
-    for (mutation, replayed) in mutations.iter().zip(replayed) {
+    let mut materialized = mutations.to_vec();
+    {
+        let connection = &mut **transaction;
+        let mut missing_by_room = BTreeMap::<RoomId, usize>::new();
+        for (mutation, outcome) in mutations.iter().zip(&replayed) {
+            if outcome.is_none() {
+                *missing_by_room.entry(mutation.room_id.clone()).or_default() += 1;
+            }
+        }
+        let mut final_by_room = BTreeMap::new();
+        for (room_id, missing_count) in missing_by_room {
+            let (current_revision, _) = load_or_create_room_head(connection, &room_id).await?;
+            final_by_room.insert(room_id, advance_revision(current_revision, missing_count)?);
+        }
+        for (mutation, outcome) in materialized.iter_mut().zip(&replayed) {
+            if outcome.is_none() {
+                let final_revision =
+                    final_by_room
+                        .get(&mutation.room_id)
+                        .ok_or(MutationError::CorruptData(
+                            "missing final room revision for atomic batch",
+                        ))?;
+                materialize_final_room_revision(mutation, *final_revision)?;
+            }
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(materialized.len());
+    for (mutation, replayed) in materialized.iter().zip(replayed) {
         let outcome = match replayed {
             Some(outcome) => outcome,
             None => create_resource_in_transaction(transaction, mutation).await?,
@@ -1122,6 +1196,13 @@ async fn create_resource_in_transaction(
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
     let entity_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
+    let state_json = if mutation.final_room_revision_json_pointer.is_some() {
+        let mut materialized = mutation.clone();
+        materialize_final_room_revision(&mut materialized, next_room_revision)?;
+        materialized.state_json
+    } else {
+        mutation.state_json.clone()
+    };
 
     sqlx::query(
         "INSERT INTO resources (id, owner_principal_id, room_id, created_at) \
@@ -1140,7 +1221,7 @@ async fn create_resource_in_transaction(
     .bind(mutation.resource_id.as_str())
     .bind(mutation.room_id.as_str())
     .bind(entity_revision.as_i64())
-    .bind(&mutation.state_json)
+    .bind(&state_json)
     .bind(&mutation.occurred_at)
     .execute(&mut *connection)
     .await?;
@@ -1366,6 +1447,13 @@ fn next_persisted_revision(revision: Revision) -> Result<Revision, MutationError
     revision
         .checked_next()
         .map_err(|_| MutationError::RevisionExhausted)
+}
+
+fn advance_revision(mut revision: Revision, increment: usize) -> Result<Revision, MutationError> {
+    for _ in 0..increment {
+        revision = next_persisted_revision(revision)?;
+    }
+    Ok(revision)
 }
 
 async fn append_events(

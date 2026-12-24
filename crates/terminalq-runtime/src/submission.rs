@@ -148,8 +148,7 @@ impl NightWireSubmissionService {
             .map(Revision::new)
             .transpose()
             .map_err(|_| SubmissionError::InvalidRequest)?;
-        let current_revision = self
-            .store
+        self.store
             .authorized_room_revision(&room_id, &actor_principal_id)
             .await
             .map_err(map_mutation_error)?;
@@ -158,7 +157,7 @@ impl NightWireSubmissionService {
         }
 
         let normalized_prompt = normalize_prompt(&command.prompt);
-        let fingerprint = request_fingerprint(&command, &normalized_prompt)?;
+        let fingerprint = request_fingerprint(&command)?;
         let identifiers = SubmissionIdentifiers::new(
             &command.room_id,
             &command.actor_principal_id,
@@ -168,13 +167,6 @@ impl NightWireSubmissionService {
             .supported_prompts
             .iter()
             .any(|candidate| normalize_prompt(candidate) == normalized_prompt);
-        let resource_count = if supported {
-            fixture.resources.len()
-        } else {
-            1
-        };
-        let final_revision = checked_final_revision(current_revision, resource_count)?;
-        let compare_revision = expected_revision.unwrap_or(current_revision);
         let requests = if supported {
             supported_requests(
                 &fixture,
@@ -183,8 +175,7 @@ impl NightWireSubmissionService {
                 &actor_principal_id,
                 &idempotency_key,
                 &fingerprint,
-                compare_revision,
-                final_revision,
+                expected_revision,
             )?
         } else {
             vec![unsupported_request(
@@ -194,8 +185,7 @@ impl NightWireSubmissionService {
                 &actor_principal_id,
                 &idempotency_key,
                 &fingerprint,
-                compare_revision,
-                final_revision,
+                expected_revision,
             )?]
         };
         let outcomes = self
@@ -446,8 +436,7 @@ fn supported_requests(
     actor_principal_id: &PrincipalId,
     idempotency_key: &IdempotencyKey,
     fingerprint: &RequestFingerprint,
-    compare_revision: Revision,
-    final_revision: Revision,
+    expected_revision: Option<Revision>,
 ) -> Result<Vec<CreateResourceMutation>, SubmissionError> {
     let mut requests = Vec::with_capacity(fixture.resources.len());
     let mut event_index = 0;
@@ -467,7 +456,7 @@ fn supported_requests(
                         "submission fixture is missing result revision".to_string(),
                     )
                 })?
-                .clone_from(&json!(final_revision.get()));
+                .clone_from(&json!(0));
         }
         let mut events = Vec::with_capacity(resource.events.len());
         for event in &resource.events {
@@ -497,7 +486,13 @@ fn supported_requests(
             request_fingerprint: fingerprint.clone(),
             room_id: room_id.clone(),
             resource_id,
-            expected_room_revision: (resource_index == 0).then_some(compare_revision),
+            expected_room_revision: if resource_index == 0 {
+                expected_revision
+            } else {
+                None
+            },
+            final_room_revision_json_pointer: (resource_index == 0)
+                .then(|| "/result/revision".to_string()),
             state_json: state.to_string(),
             occurred_at: fixture.capture_timestamp.clone(),
             events,
@@ -514,10 +509,9 @@ fn unsupported_request(
     actor_principal_id: &PrincipalId,
     idempotency_key: &IdempotencyKey,
     fingerprint: &RequestFingerprint,
-    compare_revision: Revision,
-    final_revision: Revision,
+    expected_revision: Option<Revision>,
 ) -> Result<CreateResourceMutation, SubmissionError> {
-    let result = unsupported_result(fixture, identifiers, final_revision);
+    let result = unsupported_result(fixture, identifiers, Revision::zero());
     let state = json!({"kind": "submission", "result": result});
     let event = NewEvent::new(
         EventId::parse(identifiers.event_id(1)).map_err(|_| SubmissionError::InvalidRequest)?,
@@ -540,7 +534,8 @@ fn unsupported_request(
         room_id: room_id.clone(),
         resource_id: ResourceId::parse(&identifiers.submission_id)
             .map_err(|_| SubmissionError::InvalidRequest)?,
-        expected_room_revision: Some(compare_revision),
+        expected_room_revision: expected_revision,
+        final_room_revision_json_pointer: Some("/result/revision".to_string()),
         state_json: state.to_string(),
         occurred_at: fixture.capture_timestamp.clone(),
         events: vec![event],
@@ -568,29 +563,14 @@ fn replace_identifiers(value: &mut Value, identifiers: &SubmissionIdentifiers) {
     }
 }
 
-fn request_fingerprint(
-    command: &SubmissionCommand,
-    normalized_prompt: &str,
-) -> Result<RequestFingerprint, SubmissionError> {
+fn request_fingerprint(command: &SubmissionCommand) -> Result<RequestFingerprint, SubmissionError> {
     let fingerprint = serde_json::to_vec(&json!({
         "room_id": command.room_id,
-        "prompt": normalized_prompt,
+        "prompt": command.prompt,
         "expected_revision": command.expected_revision,
     }))
     .map_err(|error| SubmissionError::Script(error.to_string()))?;
     Ok(RequestFingerprint::from_bytes(fingerprint))
-}
-
-fn checked_final_revision(
-    current_revision: Revision,
-    resource_count: usize,
-) -> Result<Revision, SubmissionError> {
-    let increment = u64::try_from(resource_count).map_err(|_| SubmissionError::InvalidRequest)?;
-    current_revision
-        .get()
-        .checked_add(increment)
-        .and_then(|value| Revision::new(value).ok())
-        .ok_or(SubmissionError::InvalidRequest)
 }
 
 fn normalize_prompt(prompt: &str) -> String {
