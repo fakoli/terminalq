@@ -32,7 +32,9 @@ function currentBriefing(artifacts: Array<Record<string, unknown>>) {
     }, undefined);
 }
 
-export function TerminalQApp() {
+export interface TerminalQAppProps {}
+
+export function TerminalQApp(_props: TerminalQAppProps) {
   const lastRoom = useLastRoom();
 
   if (lastRoom.status === "loading") {

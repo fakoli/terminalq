@@ -201,12 +201,44 @@ describe("typed component contracts", () => {
     expect(response.rooms[0]?.revision).toBe(expected);
   });
 
+  it("accepts contract-valid negative zero as a nonnegative integer", async () => {
+    server.use(
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(
+            '{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":-0,"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}',
+            { headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    const response = await client.listRooms();
+    expect(response.rooms[0]?.revision).toBe(0);
+  });
+
+  it("rejects duplicate and missing room integers instead of assigning them across rooms", async () => {
+    server.use(
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(
+            '{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":1,"revision":2,"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"},{"room_id":"room_general","title":"General","profile":"general","role":"member","participant_count":2,"contribution_count":4,"last_selected":false,"updated_at":"2026-12-24T12:01:00Z"}]}',
+            { headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
   it.each([
     "1e-400",
     "-1e-400",
     "1.0000000000000000000001",
     "9007199254740991.4",
-    "-0",
   ])(
     "rejects non-canonical authoritative integer lexeme %s",
     async (revisionLexeme) => {

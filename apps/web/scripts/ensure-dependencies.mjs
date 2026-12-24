@@ -4,9 +4,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
+import { npmInstallInvocation } from "./npm-command.mjs";
+
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MARKER = resolve(WEB_ROOT, "node_modules/.terminalq-dependencies.sha256");
-const INSTALL_COMMAND = "npm ci";
 const REQUIRED_BINARIES = ["tsc", "vite", "vitest"];
 
 const digest = createHash("sha256");
@@ -26,12 +27,12 @@ if (installedDigest === expectedDigest && dependenciesPresent) {
   process.exit(0);
 }
 
-const npmExecutable = process.platform === "win32" ? "npm.cmd" : "npm";
-const install = spawnSync(
-  npmExecutable,
-  [...INSTALL_COMMAND.split(" ").slice(1), "--no-audit", "--no-fund", "--prefer-offline"],
-  { cwd: WEB_ROOT, stdio: "inherit" },
-);
+const { command: npmExecutable, args: npmArguments, shell } = npmInstallInvocation(process.platform);
+const install = spawnSync(npmExecutable, npmArguments, {
+  cwd: WEB_ROOT,
+  stdio: "inherit",
+  shell,
+});
 if (install.error) {
   throw install.error;
 }

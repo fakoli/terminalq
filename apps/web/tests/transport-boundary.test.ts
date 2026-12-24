@@ -2276,7 +2276,11 @@ function viteConfigViolation(file: SourceFile): string | null {
     return { properties };
   }
 
-  const topLevel = exactProperties(config, new Set(["plugins", "server", "preview"]), "config");
+  const topLevel = exactProperties(
+    config,
+    new Set(["plugins", "build", "server", "preview"]),
+    "config",
+  );
   if ("error" in topLevel) {
     return topLevel.error;
   }
@@ -2297,6 +2301,63 @@ function viteConfigViolation(file: SourceFile): string | null {
     return `${file.path}: config plugin is not in the reviewed positive allowlist`;
   }
 
+  const build = topLevel.properties.get("build");
+  if (!build || !ts.isObjectLiteralExpression(build)) {
+    return `${file.path}: config.build is not in the reviewed exact config`;
+  }
+  const exactBuild = exactProperties(
+    build,
+    new Set(["outDir", "emptyOutDir", "rollupOptions"]),
+    "config.build",
+  );
+  if ("error" in exactBuild) {
+    return exactBuild.error;
+  }
+  const outDir = exactBuild.properties.get("outDir");
+  const emptyOutDir = exactBuild.properties.get("emptyOutDir");
+  const rollupOptions = exactBuild.properties.get("rollupOptions");
+  if (
+    !outDir ||
+    !ts.isStringLiteralLike(outDir) ||
+    outDir.text !== "../../crates/terminalq-api/assets/web" ||
+    emptyOutDir?.kind !== ts.SyntaxKind.TrueKeyword ||
+    !rollupOptions ||
+    !ts.isObjectLiteralExpression(rollupOptions)
+  ) {
+    return `${file.path}: config.build is not in the reviewed exact config`;
+  }
+  const exactRollup = exactProperties(
+    rollupOptions,
+    new Set(["output"]),
+    "config.build.rollupOptions",
+  );
+  if ("error" in exactRollup) {
+    return exactRollup.error;
+  }
+  const output = exactRollup.properties.get("output");
+  if (!output || !ts.isObjectLiteralExpression(output)) {
+    return `${file.path}: config.build.rollupOptions.output is not in the reviewed exact config`;
+  }
+  const exactOutput = exactProperties(
+    output,
+    new Set(["entryFileNames", "chunkFileNames", "assetFileNames"]),
+    "config.build.rollupOptions.output",
+  );
+  if ("error" in exactOutput) {
+    return exactOutput.error;
+  }
+  const expectedOutputNames = new Map([
+    ["entryFileNames", "assets/app.js"],
+    ["chunkFileNames", "assets/[name].js"],
+    ["assetFileNames", "assets/[name][extname]"],
+  ]);
+  for (const [name, expected] of expectedOutputNames) {
+    const value = exactOutput.properties.get(name);
+    if (!value || !ts.isStringLiteralLike(value) || value.text !== expected) {
+      return `${file.path}: config.build.rollupOptions.output is not in the reviewed exact config`;
+    }
+  }
+
   for (const sectionName of ["server", "preview"] as const) {
     const section = topLevel.properties.get(sectionName);
     if (!section || !ts.isObjectLiteralExpression(section)) {
@@ -2304,7 +2365,7 @@ function viteConfigViolation(file: SourceFile): string | null {
     }
     const exactSection = exactProperties(
       section,
-      new Set(["host", "strictPort"]),
+      new Set(["host", "strictPort", "proxy"]),
       `config.${sectionName}`,
     );
     if ("error" in exactSection) {
@@ -2312,14 +2373,62 @@ function viteConfigViolation(file: SourceFile): string | null {
     }
     const host = exactSection.properties.get("host");
     const strictPort = exactSection.properties.get("strictPort");
+    const proxy = exactSection.properties.get("proxy");
     if (
       !host ||
       !ts.isStringLiteralLike(host) ||
       host.text !== "127.0.0.1" ||
-      strictPort?.kind !== ts.SyntaxKind.TrueKeyword
+      strictPort?.kind !== ts.SyntaxKind.TrueKeyword ||
+      !proxy ||
+      !ts.isIdentifier(proxy) ||
+      proxy.text !== "apiProxy"
     ) {
       return `${file.path}: config.${sectionName} is not in the reviewed exact config`;
     }
+  }
+
+  const supportStatements = source.statements.filter(ts.isVariableStatement);
+  const apiProxyStatement = supportStatements[0];
+  if (
+    supportStatements.length !== 1 ||
+    !apiProxyStatement ||
+    (apiProxyStatement.declarationList.flags & ts.NodeFlags.Const) === 0 ||
+    apiProxyStatement.declarationList.declarations.length !== 1
+  ) {
+    return `${file.path}: config proxy is not in the reviewed exact config`;
+  }
+  const proxyDeclaration = apiProxyStatement.declarationList.declarations[0];
+  const proxyInitializer = proxyDeclaration?.initializer
+    ? unwrapExpression(proxyDeclaration.initializer)
+    : null;
+  if (
+    !proxyDeclaration ||
+    !ts.isIdentifier(proxyDeclaration.name) ||
+    proxyDeclaration.name.text !== "apiProxy" ||
+    !proxyInitializer ||
+    !ts.isObjectLiteralExpression(proxyInitializer)
+  ) {
+    return `${file.path}: config proxy is not in the reviewed exact config`;
+  }
+  const exactProxy = exactProperties(proxyInitializer, new Set(["/api"]), "config proxy");
+  if ("error" in exactProxy) {
+    return exactProxy.error;
+  }
+  const apiProxy = exactProxy.properties.get("/api");
+  if (!apiProxy || !ts.isObjectLiteralExpression(apiProxy)) {
+    return `${file.path}: config proxy is not in the reviewed exact config`;
+  }
+  const exactApiProxy = exactProperties(apiProxy, new Set(["target"]), "config proxy./api");
+  if ("error" in exactApiProxy) {
+    return exactApiProxy.error;
+  }
+  const proxyTarget = exactApiProxy.properties.get("target");
+  if (
+    !proxyTarget ||
+    !ts.isStringLiteralLike(proxyTarget) ||
+    proxyTarget.text !== "http://127.0.0.1:7313"
+  ) {
+    return `${file.path}: config proxy is not in the reviewed exact config`;
   }
 
   if (
@@ -2329,7 +2438,10 @@ function viteConfigViolation(file: SourceFile): string | null {
     !reviewedPluginFactories.has("react") ||
     exported.arguments.length !== 1 ||
     source.statements.some(
-      (statement) => !ts.isImportDeclaration(statement) && statement !== exportAssignment,
+      (statement) =>
+        !ts.isImportDeclaration(statement) &&
+        statement !== exportAssignment &&
+        statement !== apiProxyStatement,
     )
   ) {
     return `${file.path}: config module is not in the reviewed exact config`;
@@ -2340,6 +2452,56 @@ function viteConfigViolation(file: SourceFile): string | null {
 
 function isTransportOwner(path: string): boolean {
   return path.startsWith("src/api/");
+}
+
+function isActualHookTransportOwner(file: SourceFile): boolean {
+  const hooks = actualReactHookNames(file);
+  if (hooks.size === 0) {
+    return false;
+  }
+
+  for (const statement of parse(file).statements) {
+    if (ts.isFunctionDeclaration(statement) && hasExportModifier(statement)) {
+      if (!statement.name || !hooks.has(statement.name.text)) {
+        return false;
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(statement) && hasExportModifier(statement)) {
+      if (
+        statement.declarationList.declarations.some(
+          (declaration) => !ts.isIdentifier(declaration.name) || !hooks.has(declaration.name.text),
+        )
+      ) {
+        return false;
+      }
+      continue;
+    }
+    if (ts.isClassDeclaration(statement) && hasExportModifier(statement)) {
+      return false;
+    }
+    if (ts.isExportAssignment(statement)) {
+      const exported = unwrapExpression(statement.expression);
+      if (!ts.isIdentifier(exported) || !hooks.has(exported.text)) {
+        return false;
+      }
+      continue;
+    }
+    if (
+      ts.isExportDeclaration(statement) &&
+      !statement.isTypeOnly &&
+      statement.exportClause &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements) {
+        if (!element.isTypeOnly && !hooks.has(element.name.text)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
 }
 
 function isComponentSource(file: SourceFile): boolean {
@@ -4115,7 +4277,8 @@ function environmentImportViolation(
         : transportReferences(current.file, clientMethods, {
             skipExportedHookBodies: true,
           });
-    const ownsTransport = isTransportOwner(current.file.path);
+    const ownsTransport =
+      isTransportOwner(current.file.path) || isActualHookTransportOwner(current.file);
     if (references.length > 0 && (endToEnd || !ownsTransport)) {
       return `${root.path}: import chain ${current.chain.join(" -> ")} reaches ${references.join(", ")}`;
     }
@@ -4272,12 +4435,18 @@ function testMswReachabilityViolation(
       const base = localImportBase(current.file.path, module);
       const imported = resolveLocalImport(current.file.path, module, filesByPath);
       if (!base) {
-        if (!isAllowedExternal(module, SAFE_TEST_EXTERNAL_MODULES)) {
+        const allowedExternalModules = isEndToEndPath(root.path)
+          ? SAFE_END_TO_END_EXTERNAL_MODULES
+          : SAFE_TEST_EXTERNAL_MODULES;
+        if (!isAllowedExternal(module, allowedExternalModules)) {
           return `${root.path}: unaudited test helper runtime import ${module}`;
         }
         continue;
       }
       if (base === ".." || base?.startsWith("../")) {
+        if (extname(module) === ".json") {
+          continue;
+        }
         return `${root.path}: test helper import escapes the browser package (${module})`;
       }
       if (base && !imported && isCodeLikeLocalImport(module)) {
@@ -5424,6 +5593,26 @@ describe("browser transport boundaries", () => {
     );
   });
 
+  it("permits clean Playwright qualification roots while still rejecting MSW", () => {
+    const playwrightConfig = {
+      path: "playwright.config.ts",
+      source: "import { defineConfig } from '@playwright/test'; export default defineConfig({ testDir: './e2e' });",
+    };
+    const playwrightSpec = {
+      path: "e2e/rooms.spec.ts",
+      source: "import { expect, test } from '@playwright/test'; test('rooms', async ({ page }) => { await page.goto('/'); await expect(page).toHaveTitle(/TerminalQ/); });",
+    };
+    const playwrightMswSpec = {
+      path: "e2e/msw.spec.ts",
+      source: "import { test } from '@playwright/test'; import { setupServer } from 'msw/node'; test('mocked', () => setupServer());",
+    };
+    const graph = fileGraph([...files, playwrightConfig, playwrightSpec, playwrightMswSpec]);
+
+    expect(testMswReachabilityViolation(playwrightConfig, graph)).toBeNull();
+    expect(testMswReachabilityViolation(playwrightSpec, graph)).toBeNull();
+    expect(testMswReachabilityViolation(playwrightMswSpec, graph)).toContain("msw/node");
+  });
+
   it("keeps production browser types isolated from Node-only test and Vite types", () => {
     const productionConfig = JSON.parse(readFileSync(resolve(WEB_ROOT, "tsconfig.json"), "utf8")) as {
       compilerOptions?: { types?: unknown };
@@ -5452,14 +5641,20 @@ describe("browser transport boundaries", () => {
       resolve(WEB_ROOT, "scripts/ensure-dependencies.mjs"),
       "utf8",
     );
+    const dependencyCommand = readFileSync(
+      resolve(WEB_ROOT, "scripts/npm-command.mjs"),
+      "utf8",
+    );
 
     expect(scripts["prepare:deps"]).toBe("node scripts/ensure-dependencies.mjs");
     expect(scripts.pretypecheck).toBe("npm run prepare:deps");
     expect(scripts.pretest).toBe("npm run prepare:deps");
     expect(dependencyInstaller).toContain("createHash");
     expect(dependencyInstaller).toContain(".terminalq-dependencies.sha256");
-    expect(dependencyInstaller).toContain("npm ci");
+    expect(dependencyInstaller).toContain("npmInstallInvocation(process.platform)");
     expect(dependencyInstaller).toContain("installedDigest === expectedDigest");
+    expect(dependencyCommand).toContain('platform === "win32" ? "npm.cmd" : "npm"');
+    expect(dependencyCommand).toContain('shell: platform === "win32"');
   });
 
   it("rejects component and non-component test helpers that transitively reach MSW", () => {

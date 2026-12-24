@@ -205,14 +205,15 @@ function isRoomSummary(value: unknown): value is RoomSummary {
 }
 
 type AuthoritativeIntegerKey = (typeof ROOM_SUMMARY_KEYS)[3 | 5 | 6];
-type AuthoritativeIntegerValues = Record<AuthoritativeIntegerKey, ContractInteger[]>;
+type RoomAuthoritativeIntegerValues = Record<AuthoritativeIntegerKey, ContractInteger>;
+type AuthoritativeIntegerValues = readonly RoomAuthoritativeIntegerValues[];
 
 function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractInteger | null {
   const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(numberToken);
-  if (!match || match[1] === "-") {
+  if (!match) {
     return null;
   }
-  const [, , integerDigits, fractionDigits = "", exponentText = "0"] = match;
+  const [, sign, integerDigits, fractionDigits = "", exponentText = "0"] = match;
   const exponent = Number(exponentText);
   if (!Number.isSafeInteger(exponent)) {
     return null;
@@ -232,71 +233,260 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
     }
     value /= divisor;
   }
+  if (sign === "-" && value !== 0n) {
+    return null;
+  }
 
   return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
 }
 
 function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
-  const values: AuthoritativeIntegerValues = {
-    revision: [],
-    participant_count: [],
-    contribution_count: [],
-  };
-  for (let index = 0; index < rawPayload.length; index += 1) {
-    if (rawPayload[index] !== '"') {
-      continue;
-    }
+  let cursor = 0;
 
-    let end = index + 1;
+  function skipWhitespace(): void {
+    while (/\s/u.test(rawPayload[cursor] ?? "")) {
+      cursor += 1;
+    }
+  }
+
+  function consume(character: string): boolean {
+    skipWhitespace();
+    if (rawPayload[cursor] !== character) {
+      return false;
+    }
+    cursor += 1;
+    return true;
+  }
+
+  function parseString(): string | null {
+    skipWhitespace();
+    if (rawPayload[cursor] !== '"') {
+      return null;
+    }
+    const start = cursor;
+    cursor += 1;
     let escaped = false;
-    for (; end < rawPayload.length; end += 1) {
-      const character = rawPayload[end];
+    while (cursor < rawPayload.length) {
+      const character = rawPayload[cursor];
+      cursor += 1;
       if (escaped) {
         escaped = false;
       } else if (character === "\\") {
         escaped = true;
       } else if (character === '"') {
-        break;
+        try {
+          const value: unknown = JSON.parse(rawPayload.slice(start, cursor));
+          return typeof value === "string" ? value : null;
+        } catch {
+          return null;
+        }
       }
     }
-    if (end >= rawPayload.length) {
-      return null;
-    }
+    return null;
+  }
 
-    const token = rawPayload.slice(index, end + 1);
-    let key: unknown;
-    try {
-      key = JSON.parse(token);
-    } catch {
-      return null;
-    }
-    index = end;
-    if (typeof key !== "string" || !AUTHORITATIVE_INTEGER_KEYS.has(key)) {
-      continue;
-    }
-
-    let cursor = end + 1;
-    while (/\s/u.test(rawPayload[cursor] ?? "")) {
-      cursor += 1;
-    }
-    if (rawPayload[cursor] !== ":") {
-      continue;
-    }
-    cursor += 1;
-    while (/\s/u.test(rawPayload[cursor] ?? "")) {
-      cursor += 1;
-    }
-    const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0];
+  function parseNumberToken(): string | null {
+    skipWhitespace();
+    const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0] ?? null;
     if (!numberToken) {
       return null;
     }
-    const value = parseExactNonNegativeIntegerLexeme(numberToken);
-    if (value === null) {
+    cursor += numberToken.length;
+    return numberToken;
+  }
+
+  function skipArray(): boolean {
+    if (!consume("[")) {
+      return false;
+    }
+    skipWhitespace();
+    if (rawPayload[cursor] === "]") {
+      cursor += 1;
+      return true;
+    }
+    while (skipValue()) {
+      skipWhitespace();
+      if (rawPayload[cursor] === "]") {
+        cursor += 1;
+        return true;
+      }
+      if (rawPayload[cursor] !== ",") {
+        return false;
+      }
+      cursor += 1;
+    }
+    return false;
+  }
+
+  function skipObject(): boolean {
+    if (!consume("{")) {
+      return false;
+    }
+    const keys = new Set<string>();
+    skipWhitespace();
+    if (rawPayload[cursor] === "}") {
+      cursor += 1;
+      return true;
+    }
+    while (true) {
+      const key = parseString();
+      if (key === null || keys.has(key)) {
+        return false;
+      }
+      keys.add(key);
+      if (!consume(":") || !skipValue()) {
+        return false;
+      }
+      skipWhitespace();
+      if (rawPayload[cursor] === "}") {
+        cursor += 1;
+        return true;
+      }
+      if (rawPayload[cursor] !== ",") {
+        return false;
+      }
+      cursor += 1;
+    }
+  }
+
+  function skipValue(): boolean {
+    skipWhitespace();
+    const character = rawPayload[cursor];
+    if (character === '"') {
+      return parseString() !== null;
+    }
+    if (character === "{") {
+      return skipObject();
+    }
+    if (character === "[") {
+      return skipArray();
+    }
+    for (const literal of ["true", "false", "null"]) {
+      if (rawPayload.startsWith(literal, cursor)) {
+        cursor += literal.length;
+        return true;
+      }
+    }
+    return parseNumberToken() !== null;
+  }
+
+  function parseRoom(): RoomAuthoritativeIntegerValues | null {
+    if (!consume("{")) {
       return null;
     }
-    values[key as AuthoritativeIntegerKey].push(value);
+    const keys = new Set<string>();
+    const integers: Partial<RoomAuthoritativeIntegerValues> = {};
+    skipWhitespace();
+    if (rawPayload[cursor] === "}") {
+      cursor += 1;
+      return null;
+    }
+    while (true) {
+      const key = parseString();
+      if (key === null || keys.has(key) || !consume(":")) {
+        return null;
+      }
+      keys.add(key);
+      if (AUTHORITATIVE_INTEGER_KEYS.has(key)) {
+        const numberToken = parseNumberToken();
+        const value = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
+        if (value === null) {
+          return null;
+        }
+        integers[key as AuthoritativeIntegerKey] = value;
+      } else if (!skipValue()) {
+        return null;
+      }
+      skipWhitespace();
+      if (rawPayload[cursor] === "}") {
+        cursor += 1;
+        break;
+      }
+      if (rawPayload[cursor] !== ",") {
+        return null;
+      }
+      cursor += 1;
+    }
+    if (
+      keys.size !== ROOM_SUMMARY_KEYS.length ||
+      !ROOM_SUMMARY_KEYS.every((key) => keys.has(key)) ||
+      integers.revision === undefined ||
+      integers.participant_count === undefined ||
+      integers.contribution_count === undefined
+    ) {
+      return null;
+    }
+    return {
+      revision: integers.revision,
+      participant_count: integers.participant_count,
+      contribution_count: integers.contribution_count,
+    };
   }
-  return values;
+
+  function parseRooms(): AuthoritativeIntegerValues | null {
+    if (!consume("[")) {
+      return null;
+    }
+    const rooms: RoomAuthoritativeIntegerValues[] = [];
+    skipWhitespace();
+    if (rawPayload[cursor] === "]") {
+      cursor += 1;
+      return rooms;
+    }
+    while (true) {
+      const room = parseRoom();
+      if (!room) {
+        return null;
+      }
+      rooms.push(room);
+      skipWhitespace();
+      if (rawPayload[cursor] === "]") {
+        cursor += 1;
+        return rooms;
+      }
+      if (rawPayload[cursor] !== ",") {
+        return null;
+      }
+      cursor += 1;
+    }
+  }
+
+  if (!consume("{")) {
+    return null;
+  }
+  const rootKeys = new Set<string>();
+  let rooms: AuthoritativeIntegerValues | null = null;
+  while (true) {
+    skipWhitespace();
+    if (rawPayload[cursor] === "}") {
+      cursor += 1;
+      break;
+    }
+    const key = parseString();
+    if (key === null || rootKeys.has(key) || !consume(":")) {
+      return null;
+    }
+    rootKeys.add(key);
+    if (key === "rooms") {
+      rooms = parseRooms();
+      if (!rooms) {
+        return null;
+      }
+    } else if (!skipValue()) {
+      return null;
+    }
+    skipWhitespace();
+    if (rawPayload[cursor] === "}") {
+      cursor += 1;
+      break;
+    }
+    if (rawPayload[cursor] !== ",") {
+      return null;
+    }
+    cursor += 1;
+  }
+  skipWhitespace();
+  return cursor === rawPayload.length && rootKeys.size === 1 && rootKeys.has("rooms") ? rooms : null;
 }
 
 function parseRoomListText(rawPayload: string): RoomList {
@@ -314,23 +504,18 @@ function parseRoomListText(rawPayload: string): RoomList {
     throw new ApiPayloadError();
   }
   const roomCount = payload.rooms.length;
-  if (
-    integers.revision.length !== roomCount ||
-    integers.participant_count.length !== roomCount ||
-    integers.contribution_count.length !== roomCount
-  ) {
+  if (integers.length !== roomCount) {
     throw new ApiPayloadError();
   }
-  const rooms = payload.rooms.map((room, index) =>
-    isRecord(room)
+  const rooms = payload.rooms.map((room, index) => {
+    const roomIntegers = integers[index];
+    return isRecord(room) && roomIntegers
       ? {
           ...room,
-          revision: integers.revision[index],
-          participant_count: integers.participant_count[index],
-          contribution_count: integers.contribution_count[index],
+          ...roomIntegers,
         }
-      : room,
-  );
+      : room;
+  });
   return parseRoomList({ ...payload, rooms });
 }
 
