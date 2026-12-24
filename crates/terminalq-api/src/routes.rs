@@ -155,7 +155,7 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response {
     response
 }
 
-fn validation(
+pub(crate) fn validation(
     instance: &str,
     field: &'static str,
     code: &'static str,
@@ -177,7 +177,7 @@ fn validation(
     problem_response(StatusCode::BAD_REQUEST, body)
 }
 
-fn internal_problem(instance: &str) -> Response {
+pub(crate) fn internal_problem(instance: &str) -> Response {
     problem(
         StatusCode::INTERNAL_SERVER_ERROR,
         "https://terminalq.local/problems/internal-error",
@@ -188,7 +188,7 @@ fn internal_problem(instance: &str) -> Response {
     )
 }
 
-fn unauthorized(instance: &str) -> Response {
+pub(crate) fn unauthorized(instance: &str) -> Response {
     problem(
         StatusCode::UNAUTHORIZED,
         "https://terminalq.local/problems/unauthorized",
@@ -199,7 +199,7 @@ fn unauthorized(instance: &str) -> Response {
     )
 }
 
-fn forbidden(code: &'static str, instance: &str) -> Response {
+pub(crate) fn forbidden(code: &'static str, instance: &str) -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "https://terminalq.local/problems/forbidden",
@@ -210,7 +210,7 @@ fn forbidden(code: &'static str, instance: &str) -> Response {
     )
 }
 
-fn problem(
+pub(crate) fn problem(
     status: StatusCode,
     problem_type: &'static str,
     title: &'static str,
@@ -318,7 +318,7 @@ fn normalize_authority(value: &str) -> Option<String> {
     })
 }
 
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     named_cookie(headers, COOKIE_NAME)
 }
 

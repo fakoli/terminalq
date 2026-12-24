@@ -86,6 +86,25 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
+    router_with_optional_sse(config, live, auth, None)
+}
+
+/// Builds the local router with authenticated room-scoped SSE delivery.
+pub fn router_with_auth_and_sse(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Router {
+    router_with_optional_sse(config, live, auth, Some(sse))
+}
+
+fn router_with_optional_sse(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: Option<crate::sse::SseService>,
+) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -159,13 +178,16 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         }
     };
 
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
-        .merge(crate::routes::router(auth))
-        .layer(middleware::from_fn(crate::routes::enforce_local_request))
+        .merge(crate::routes::router(auth.clone()));
+    if let Some(sse) = sse {
+        app = app.merge(crate::sse::router(auth, sse));
+    }
+    app.layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
@@ -202,6 +224,21 @@ pub async fn serve_on_with_auth(
     auth: AuthState,
 ) -> Result<(), ServerError> {
     axum::serve(listener, router_with_auth(config, live, auth))
+        .await
+        .map_err(|error| ServerError::Serve {
+            message: error.to_string(),
+        })
+}
+
+/// Serves authenticated REST routes and room-scoped SSE delivery.
+pub async fn serve_on_with_auth_and_sse(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router_with_auth_and_sse(config, live, auth, sse))
         .await
         .map_err(|error| ServerError::Serve {
             message: error.to_string(),

@@ -15,6 +15,21 @@ pub enum ReplayReset {
     SequenceGap,
 }
 
+/// Parsed SSE cursor. Values beyond SQLite's signed sequence range remain
+/// syntactically valid and are represented as ahead of every stored sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayCursor {
+    Sequence(i64),
+    AheadOfStore,
+}
+
+/// Hard limits applied before replay rows are materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayLimits {
+    pub event_cap: usize,
+    pub byte_cap: usize,
+}
+
 /// An ordered replay that is consistent with one committed room watermark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayBatch {
@@ -181,17 +196,54 @@ impl EventStore {
         Self { pool }
     }
 
+    /// Confirms room existence and membership before allocating subscriber state.
+    pub async fn authorize_room(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+    ) -> Result<(), EventStoreError> {
+        let room_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+                .bind(room_id.as_str())
+                .fetch_one(&self.pool)
+                .await?;
+        if !room_exists {
+            return Err(EventStoreError::RoomNotFound);
+        }
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
+             )",
+        )
+        .bind(room_id.as_str())
+        .bind(principal_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        if authorized {
+            Ok(())
+        } else {
+            Err(EventStoreError::Unauthorized)
+        }
+    }
+
     /// Opens an authorized, transactionally consistent replay window.
     pub async fn replay(
         &self,
         principal_id: &PrincipalId,
         room_id: &RoomId,
-        after_sequence: Option<i64>,
+        after_sequence: Option<ReplayCursor>,
+        limits: ReplayLimits,
     ) -> Result<ReplayDecision, EventStoreError> {
-        if after_sequence.is_some_and(|sequence| sequence < 0) {
+        let event_cap =
+            i64::try_from(limits.event_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        let byte_cap =
+            i64::try_from(limits.byte_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        if event_cap < 1 || byte_cap < 1 {
             return Err(EventStoreError::InvalidCursor);
         }
-        let cursor = after_sequence.unwrap_or(0);
+        if matches!(after_sequence, Some(ReplayCursor::Sequence(sequence)) if sequence < 0) {
+            return Err(EventStoreError::InvalidCursor);
+        }
         let mut transaction = self.pool.begin().await?;
 
         let room_exists: bool =
@@ -228,6 +280,15 @@ impl EventStore {
                 "negative room event watermark",
             ));
         }
+        let cursor = match after_sequence.unwrap_or(ReplayCursor::Sequence(0)) {
+            ReplayCursor::Sequence(sequence) => sequence,
+            ReplayCursor::AheadOfStore => {
+                return Ok(ReplayDecision::Reset {
+                    reason: ReplayReset::SequenceGap,
+                    latest_sequence,
+                });
+            }
+        };
         if cursor > latest_sequence {
             return Ok(ReplayDecision::Reset {
                 reason: ReplayReset::SequenceGap,
@@ -259,6 +320,27 @@ impl EventStore {
             }
         }
 
+        let (replay_event_count, replay_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM( \
+                 length(CAST(event_id AS BLOB)) + length(CAST(room_id AS BLOB)) + \
+                 length(CAST(event_type AS BLOB)) + length(CAST(entity_id AS BLOB)) + \
+                 length(CAST(cause_kind AS BLOB)) + \
+                 length(CAST(COALESCE(actor_principal_id, '') AS BLOB)) + \
+                 length(CAST(occurred_at AS BLOB)) + length(CAST(payload_json AS BLOB)) + 128 \
+             ), 0) \
+             FROM durable_events WHERE room_id = ? AND room_sequence > ?",
+        )
+        .bind(room_id.as_str())
+        .bind(cursor)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if replay_event_count > event_cap || replay_bytes > byte_cap {
+            return Ok(ReplayDecision::Reset {
+                reason: ReplayReset::ReplayExpired,
+                latest_sequence,
+            });
+        }
+
         let rows: Vec<(
             String,
             String,
@@ -275,10 +357,12 @@ impl EventStore {
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
              FROM durable_events \
              WHERE room_id = ? AND room_sequence > ? \
-             ORDER BY room_sequence ASC",
+             ORDER BY room_sequence ASC \
+             LIMIT ?",
         )
         .bind(room_id.as_str())
         .bind(cursor)
+        .bind(event_cap)
         .fetch_all(&mut *transaction)
         .await?;
         transaction.commit().await?;
