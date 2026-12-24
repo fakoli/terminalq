@@ -5,7 +5,7 @@
 //! Periodic polling makes commit delivery independent of request cancellation
 //! and closes the lost-wakeup window.
 
-use crate::events::{EventStore, ReplayReset};
+use crate::events::{EventStore, EventStoreError, ReplayReset};
 use crate::tx::{CommittedEventPublisher, DispatchPublishResult};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -148,7 +148,7 @@ async fn dispatch_pending(
     };
 
     let event_store = EventStore::new(pool.clone());
-    for (room_id, mut cursor, latest) in pending_rooms {
+    'rooms: for (room_id, mut cursor, latest) in pending_rooms {
         let Ok(room_id) = RoomId::parse(room_id) else {
             continue;
         };
@@ -169,19 +169,19 @@ async fn dispatch_pending(
             .await
             {
                 Ok(sequence) => sequence,
-                Err(_) => return,
+                Err(_) => continue 'rooms,
             };
             if next_retained != Some(expected_sequence) {
                 if publisher.reset_room(&room_id, ReplayReset::ReplayExpired)
                     == DispatchPublishResult::Retry
                 {
-                    return;
+                    continue 'rooms;
                 }
                 let skip_to = next_retained
                     .and_then(|sequence| sequence.checked_sub(1))
                     .unwrap_or(latest);
                 if !advance_cursor(pool, &room_id, skip_to).await {
-                    return;
+                    continue 'rooms;
                 }
                 cursor = skip_to;
                 continue;
@@ -207,19 +207,24 @@ async fn dispatch_pending(
                     .await
                 {
                     Ok(events) => events,
-                    Err(_) => return,
+                    Err(EventStoreError::CorruptData(_)) => {
+                        let _ = publisher.reset_room(&room_id, ReplayReset::SequenceGap);
+                        continue 'rooms;
+                    }
+                    Err(_) => continue 'rooms,
                 },
             };
             for event in events {
                 if event.room_sequence() != cursor + 1 {
-                    return;
+                    let _ = publisher.reset_room(&room_id, ReplayReset::SequenceGap);
+                    continue 'rooms;
                 }
                 if publisher.publish_committed(event) == DispatchPublishResult::Retry {
-                    return;
+                    continue 'rooms;
                 }
                 let next_cursor = cursor + 1;
                 if !advance_cursor(pool, &room_id, next_cursor).await {
-                    return;
+                    continue 'rooms;
                 }
                 cursor = next_cursor;
             }

@@ -629,7 +629,13 @@ impl AtomicMutationStore {
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resources_in_transaction(&mut transaction, &mutations).await;
-        finish_transaction(transaction, result).await
+        let outcomes = finish_transaction(transaction, result).await?;
+        if outcomes.iter().any(|outcome| !outcome.replayed()) {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok(outcomes)
     }
 
     pub async fn update_resource(

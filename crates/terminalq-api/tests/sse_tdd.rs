@@ -500,7 +500,7 @@ async fn reconnect_after_an_unobserved_overflow_receives_reset_before_replay() {
 }
 
 #[tokio::test]
-async fn pending_overflow_reset_stream_is_unregistered_until_transport_ack() {
+async fn snapshot_watermark_acknowledges_pending_overflow_and_registers_live() {
     let context = context().await;
     let slow = context
         .service
@@ -528,30 +528,6 @@ async fn pending_overflow_reset_stream_is_unregistered_until_transport_ack() {
     }));
     drop(slow);
 
-    let mut resetting = context
-        .service
-        .subscribe(
-            &principal("prn_owner_human"),
-            &room("room_night_wire"),
-            Some("65"),
-        )
-        .await
-        .expect("pending overflow reconnect");
-    for event in events.iter().cloned() {
-        assert_eq!(
-            context.service.publish_committed(event),
-            PublishDisposition::NoSubscribers,
-            "a pending reset must not leave a bounded live queue registered"
-        );
-    }
-
-    let reset = resetting.next_frame().await.expect("pending reset frame");
-    assert_eq!(reset.data()["reason"], "queue_overflow");
-    assert!(
-        resetting.next_frame().await.is_none(),
-        "the next transport poll commits the reset generation"
-    );
-
     let live = context
         .service
         .subscribe(
@@ -560,10 +536,11 @@ async fn pending_overflow_reset_stream_is_unregistered_until_transport_ack() {
             Some("65"),
         )
         .await
-        .expect("acknowledged reset leaves no stranded overflow generation");
+        .expect("snapshot watermark acknowledges overflow recovery");
     assert_eq!(
         context.service.publish_committed(events[0].clone()),
-        PublishDisposition::Delivered
+        PublishDisposition::Delivered,
+        "confirmed snapshot recovery registers a bounded live queue"
     );
     drop(live);
 }
@@ -641,7 +618,78 @@ async fn authorization_change_resets_the_connection_and_reconnect_fails_closed()
 }
 
 #[tokio::test]
-async fn generated_overflow_reset_survives_disconnect_before_delivery_ack() {
+async fn authorization_change_clears_stale_pending_overflow_recovery() {
+    let context = context().await;
+    sqlx::query(
+        "INSERT INTO room_members (room_id, principal_id, role) \
+         VALUES ('room_night_wire', 'prn_other_human', 'member')",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("grant temporary room membership");
+    let slow = context
+        .service
+        .subscribe(
+            &principal("prn_other_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("temporary member subscription");
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_revoked_overflow",
+        1,
+        65,
+    )
+    .await;
+    let events = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("overflow events");
+    assert!(events.into_iter().any(|event| {
+        context.service.publish_committed(event) == PublishDisposition::QueueOverflow
+    }));
+    drop(slow);
+
+    sqlx::query(
+        "DELETE FROM room_members \
+         WHERE room_id = 'room_night_wire' AND principal_id = 'prn_other_human'",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("revoke membership");
+    context
+        .service
+        .authorization_changed(&room("room_night_wire"), &principal("prn_other_human"));
+    sqlx::query(
+        "INSERT INTO room_members (room_id, principal_id, role) \
+         VALUES ('room_night_wire', 'prn_other_human', 'member')",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("regrant membership");
+
+    let mut reconnected = context
+        .service
+        .subscribe(
+            &principal("prn_other_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("regranted member reconnects without stale recovery state");
+    let frame = reconnected
+        .next_frame()
+        .await
+        .expect("retained replay event");
+    assert_eq!(frame.event(), "submission.filing");
+    assert_eq!(frame.id(), Some(1));
+}
+
+#[tokio::test]
+async fn generated_overflow_reset_survives_disconnect_after_frame_generation() {
     let context = context().await;
     let mut slow = context
         .service
@@ -682,7 +730,7 @@ async fn generated_overflow_reset_survives_disconnect_before_delivery_ack() {
 }
 
 #[tokio::test]
-async fn older_overflow_ack_cannot_clear_a_newer_subscriber_generation() {
+async fn completed_older_reset_stream_cannot_clear_newer_subscriber_overflow() {
     let context = context().await;
     let mut older = context
         .service
@@ -734,7 +782,7 @@ async fn older_overflow_ack_cannot_clear_a_newer_subscriber_generation() {
 
     assert!(
         older.next_frame().await.is_none(),
-        "older transport acknowledges only its reset generation"
+        "older stream completion must not clear newer overflow recovery"
     );
     let mut reconnected = context
         .service
@@ -796,7 +844,7 @@ async fn independently_overflowed_subscribers_keep_distinct_unacked_resets() {
     assert_eq!(second_reset.data()["reason"], "queue_overflow");
     assert!(
         second.next_frame().await.is_none(),
-        "second reset is acknowledged"
+        "second reset stream completes without clearing first recovery"
     );
 
     let mut reconnect = context
@@ -1193,6 +1241,50 @@ fn unguarded_create(resource_id: &str, event_number: usize) -> CreateResourceMut
 }
 
 #[tokio::test]
+async fn atomic_create_batch_wakes_live_dispatch_immediately_after_commit() {
+    let context = context().await;
+    let dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_secs(5),
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("live subscription");
+
+    let outcomes = mutations
+        .create_resources_atomically(vec![
+            unguarded_create("submission_atomic_wake_one", 1),
+            unguarded_create("submission_atomic_wake_two", 2),
+        ])
+        .await
+        .expect("atomic batch commit");
+    assert_eq!(outcomes.len(), 2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, stream.next_frame())
+            .await
+            .expect("atomic commit wakes dispatcher")
+            .expect("event frame");
+        if frame.event() != "heartbeat" {
+            delivered.push(frame);
+        }
+    }
+    assert_eq!((delivered[0].id(), delivered[1].id()), (Some(1), Some(2)));
+}
+
+#[tokio::test]
 async fn concurrent_commits_are_dispatched_in_durable_room_sequence_order() {
     let context = context().await;
     let faults = DispatchFaultInjector::default();
@@ -1240,6 +1332,68 @@ async fn concurrent_commits_are_dispatched_in_durable_room_sequence_order() {
     assert_eq!((first.id(), second.id()), (Some(1), Some(2)));
     assert_ne!(first.event(), "reset");
     assert_ne!(second.event(), "reset");
+}
+
+#[tokio::test]
+async fn corrupt_event_in_one_room_does_not_starve_other_room_dispatch() {
+    let context = context().await;
+    let mut corrupt_room = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("first room live stream");
+    let mut healthy_room = context
+        .service
+        .subscribe(
+            &principal("prn_other_human"),
+            &room("room_other"),
+            Some("0"),
+        )
+        .await
+        .expect("second room live stream");
+    commit_events(&context, "room_night_wire", "submission_corrupt_room", 1, 1).await;
+    commit_events(&context, "room_other", "submission_healthy_room", 1, 1).await;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&context.pool)
+        .await
+        .expect("allow fault injection past durable schema checks");
+    sqlx::query(
+        "UPDATE durable_events SET cause_kind = 'corrupt' \
+         WHERE room_id = 'room_night_wire' AND room_sequence = 1",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("inject corrupt event in first room");
+
+    let _dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_millis(5),
+    );
+
+    let reset = tokio::time::timeout(Duration::from_millis(250), corrupt_room.next_frame())
+        .await
+        .expect("corrupt room is quarantined with reset")
+        .expect("corrupt room reset frame");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "sequence_gap");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let healthy = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, healthy_room.next_frame())
+            .await
+            .expect("later room is not starved by corrupt earlier room")
+            .expect("healthy room event frame");
+        if frame.event() != "heartbeat" {
+            break frame;
+        }
+    };
+    assert_eq!(healthy.id(), Some(1));
+    assert_eq!(healthy.data()["room_id"], "room_other");
 }
 
 #[tokio::test]
@@ -1319,6 +1473,45 @@ async fn large_retained_replay_is_incremental_and_never_mislabeled_expired() {
 }
 
 #[tokio::test]
+async fn single_event_larger_than_replay_page_emits_terminal_snapshot_reset() {
+    let context = context().await;
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_oversized_replay",
+        1,
+        1,
+    )
+    .await;
+    let service = SseService::with_limits(
+        EventStore::new(context.pool.clone()),
+        Duration::from_millis(50),
+        Arc::new(FixedClock),
+        SseLimits {
+            replay_event_cap: 8,
+            replay_byte_cap: 1,
+            subscriber_cap: 8,
+        },
+    );
+    let mut stream = service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("oversized durable event opens a terminal stream");
+
+    let reset = stream
+        .next_frame()
+        .await
+        .expect("oversized replay requires a snapshot reset");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "sequence_gap");
+    assert!(stream.next_frame().await.is_none());
+}
+
+#[tokio::test]
 async fn subscriber_cap_fails_closed() {
     let context = context().await;
     let service = SseService::with_limits(
@@ -1381,7 +1574,17 @@ async fn heartbeat_deadline_is_not_postponed_by_ready_durable_events() {
 
     let heartbeat = stream.next_frame().await.expect("due heartbeat");
     assert_eq!(heartbeat.event(), "heartbeat");
-    let event = stream.next_frame().await.expect("queued durable event");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    let event = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, stream.next_frame())
+            .await
+            .expect("queued event is not starved by fixed cadence")
+            .expect("queued durable event");
+        if frame.event() != "heartbeat" {
+            break frame;
+        }
+    };
     assert_eq!(event.id(), Some(1));
 }
 
@@ -1670,6 +1873,10 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         std::str::from_utf8(&reset)
             .expect("reset UTF-8")
             .contains("\"reason\":\"queue_overflow\"")
+    );
+    assert!(
+        slow_response.body_mut().frame().await.is_none(),
+        "transport polls the reset stream to completion before buffered bytes are lost"
     );
     drop(slow_response);
 
