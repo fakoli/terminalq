@@ -71,7 +71,8 @@ fn remove_matching_temp_links(path: &Path) -> io::Result<()> {
 }
 
 fn reject_unsafe_file(path: &Path) -> io::Result<()> {
-    for attempt in 0..100 {
+    let mut attempt = 0;
+    loop {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -86,9 +87,11 @@ fn reject_unsafe_file(path: &Path) -> io::Result<()> {
                     if metadata.nlink() != 1 {
                         if attempt == 0 {
                             let _ = remove_matching_temp_links(path);
+                            attempt = 1;
                             continue;
                         }
-                        if attempt + 1 < 100 {
+                        if attempt < 99 {
+                            attempt += 1;
                             std::thread::sleep(std::time::Duration::from_millis(1));
                             continue;
                         }
@@ -104,7 +107,6 @@ fn reject_unsafe_file(path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -155,17 +157,42 @@ fn tighten_file_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let file = open_nofollow(path, false)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "state file must be a real single-link file",
-            ));
+        let mut attempt = 0;
+        loop {
+            let file = open_nofollow(path, false)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state file must be a real single-link file",
+                ));
+            }
+            if metadata.nlink() != 1 {
+                if attempt == 0 {
+                    drop(file);
+                    let _ = remove_matching_temp_links(path);
+                    attempt = 1;
+                    continue;
+                }
+                if attempt < 99 {
+                    attempt += 1;
+                    drop(file);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state file must be a real single-link file",
+                ));
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            return Ok(());
         }
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
 }
 
 fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {

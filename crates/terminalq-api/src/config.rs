@@ -114,6 +114,7 @@ impl AppConfig {
                     paths.push(root.join(leaf));
                 }
                 paths.push(root.join("config.toml"));
+                paths.push(root.join("store.sqlite3"));
             }
             paths.iter().any(|path| {
                 std::fs::symlink_metadata(path)
