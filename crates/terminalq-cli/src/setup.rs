@@ -81,11 +81,39 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     reject_unsafe_dir(path)
 }
 
+#[cfg(unix)]
+fn open_nofollow(path: &Path, directory: bool) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = 0o400000;
+        if directory {
+            flags |= 0o200000;
+        }
+        options.custom_flags(flags);
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x0100);
+    }
+    options.open(path)
+}
+
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let file = open_nofollow(path, true)?;
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state directory must be a real directory",
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -93,8 +121,16 @@ fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
 fn tighten_file_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let file = open_nofollow(path, false)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state file must be a real single-link file",
+            ));
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -128,18 +164,17 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
         return Err(error);
     }
     drop(temp_file);
-    let created = match fs::hard_link(&temp_path, path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            tighten_file_permissions(path)?;
+            return Ok(false);
         }
-    };
-    let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
     reject_unsafe_file(path)?;
     tighten_file_permissions(path)?;
-    Ok(created)
+    Ok(true)
 }
 
 /// Prepares isolated synthetic and live directories and default configuration.

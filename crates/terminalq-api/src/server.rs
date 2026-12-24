@@ -29,6 +29,12 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
+    tokio::task::spawn_blocking(move || HealthReport::for_config(&config, &live))
+        .await
+        .expect("health report computation task")
+}
+
 /// Builds the local router serving chrome and public readiness endpoints.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
     let index_config = config.clone();
@@ -37,7 +43,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         let config = index_config.clone();
         let live = index_live.clone();
         async move {
-            let report = HealthReport::for_config(&config, &live);
+            let report = compute_report(config, live).await;
             (
                 [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
                 Html(format!(
@@ -56,7 +62,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         let config = health_config.clone();
         let live = health_live.clone();
         async move {
-            let report = HealthReport::for_config(&config, &live);
+            let report = compute_report(config, live).await;
             let body = serde_json::to_string(&report)
                 .unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
             (
@@ -75,7 +81,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         let config = diagnostics_config.clone();
         let live = diagnostics_live.clone();
         async move {
-            let report = HealthReport::for_config(&config, &live);
+            let report = compute_report(config, live).await;
             let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
             (
                 [
