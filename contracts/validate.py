@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "b74f6d7ca308fb59f22a789d73904cc5750f23033ee09c9733bd44b4288f9bf9"
+BASELINE_DIGEST = "344e3908d16d0cb381a29c3821ec9762d8523bfc6156621a2fe78d8119757100"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -195,6 +195,7 @@ CANONICAL_EVENT_PAYLOADS = {
         "author",
         "contribution_kind",
         "title",
+        "summary",
         "status",
     },
     "artifact.published": {"artifact_id", "artifact_kind", "revision", "status"},
@@ -533,7 +534,14 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             if not op_id:
                 _error(errors, f"openapi.yaml: {method.upper()} {path} lacks operationId")
                 continue
-            operations[str(op_id)] = (path, str(method), operation)
+            normalized_op_id = str(op_id)
+            if normalized_op_id in operations:
+                _error(
+                    errors,
+                    f"openapi.yaml: duplicate operationId {normalized_op_id} at {method.upper()} {path}",
+                )
+                continue
+            operations[normalized_op_id] = (path, str(method), operation)
 
     for op_id, (expected_suffix, expected_method) in REQUIRED_OPERATIONS.items():
         found = operations.get(op_id)
@@ -823,6 +831,11 @@ def validate_events_structure(
         _error(errors, "events.yaml: media_type must be text/event-stream")
     if events_doc.get("endpoint") != expected_endpoint:
         _error(errors, f"events.yaml: endpoint must be {expected_endpoint}")
+    if events_doc.get("identifier_pattern") != "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$":
+        _error(
+            errors,
+            "events.yaml: identifier_pattern must be ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+        )
 
     auth = optional_mapping(events_doc, "auth", "events.yaml", errors)
     if auth.get("scheme") != "cookieAuth":
@@ -937,6 +950,8 @@ def validate_events_structure(
         _error(errors, "events.yaml: framing.comment_prefix must be ':'")
     if framing.get("blank_line_terminated") is not True:
         _error(errors, "events.yaml: framing.blank_line_terminated must be true")
+    if framing.get("field_order") != ["id", "event", "data"]:
+        _error(errors, "events.yaml: framing.field_order must be [id, event, data]")
     if "JSON" not in str(framing.get("data_encoding", "")):
         _error(errors, "events.yaml: framing.data_encoding must describe single-line JSON objects")
 
@@ -1451,6 +1466,7 @@ def build_baseline_snapshot(
         "interface": events_doc.get("interface"),
         "media_type": events_doc.get("media_type"),
         "endpoint": events_doc.get("endpoint"),
+        "identifier_pattern": events_doc.get("identifier_pattern"),
         "auth": events_doc.get("auth"),
         "cursor": events_doc.get("cursor"),
         "initial_handshake": events_doc.get("initial_handshake"),
@@ -1685,18 +1701,6 @@ def validate_baseline_compatibility(
     baseline_major = str(baseline.get("major", "1"))
     baseline_events = baseline.get("events") if isinstance(baseline.get("events"), dict) else {}
 
-    if current_major != baseline_major:
-        # A breaking change is permitted only under a new major interface
-        # version with a distinct SSE interface definition.
-        if events_doc.get("interface") == baseline_events.get("interface"):
-            _error(
-                errors,
-                f"contracts/{BASELINE_FILE}: major version bump requires a new SSE interface "
-                f"identifier (still {events_doc.get('interface')!r})",
-            )
-        summary["baseline"] = f"new-major-v{current_major}"
-        return
-
     stored_digest = baseline.get("digest")
     computed_digest = baseline_digest(baseline)
     if stored_digest != computed_digest:
@@ -1711,6 +1715,18 @@ def validate_baseline_compatibility(
             f"contracts/{BASELINE_FILE}: baseline digest {computed_digest} is not the reviewed "
             f"pinned digest {BASELINE_DIGEST} in validate.py",
         )
+
+    if current_major != baseline_major:
+        # A breaking change is permitted only under a new major interface
+        # version with a distinct SSE interface definition.
+        if events_doc.get("interface") == baseline_events.get("interface"):
+            _error(
+                errors,
+                f"contracts/{BASELINE_FILE}: major version bump requires a new SSE interface "
+                f"identifier (still {events_doc.get('interface')!r})",
+            )
+        summary["baseline"] = f"new-major-v{current_major}"
+        return
 
     # Operations, parameters, request bodies and responses must retain their
     # baseline wire contract and security requirements.
@@ -1978,10 +1994,10 @@ def validate_baseline_compatibility(
         "interface",
         "media_type",
         "endpoint",
+        "identifier_pattern",
         "auth",
         "cursor",
         "initial_handshake",
-        "entity_bindings",
         "polling_fallback",
         "framing",
         "ordering",
@@ -1994,6 +2010,16 @@ def validate_baseline_compatibility(
             current_events_snapshot.get(key) != baseline_events.get(key)
         ):
             _error(errors, f"contracts/{BASELINE_FILE}: breaking SSE change to {key}")
+
+    base_bindings = baseline_events.get("entity_bindings")
+    base_bindings = base_bindings if isinstance(base_bindings, dict) else {}
+    current_bindings = current_snapshot["events"].get("entity_bindings") or {}
+    for binding_name, binding in base_bindings.items():
+        if current_bindings.get(binding_name) != binding:
+            _error(
+                errors,
+                f"contracts/{BASELINE_FILE}: breaking entity binding change for {binding_name!r}",
+            )
 
     current_names = set(current_events_snapshot.get("event_names") or [])
     base_names = baseline_events.get("event_names") if isinstance(baseline_events.get("event_names"), list) else []
@@ -2155,6 +2181,7 @@ def validate_transcript(
     for index, lines in enumerate(frames, start=1):
         label = f"events.stream.txt frame {index}"
         fields: dict[str, str] = {}
+        ordered_keys: list[str] = []
         for line in lines:
             if line.startswith(":"):
                 continue
@@ -2163,6 +2190,7 @@ def validate_transcript(
                 _error(errors, f"{label}: malformed SSE field line {line[:60]!r}")
                 continue
             key, value = match.group(1), match.group(2)
+            ordered_keys.append(key)
             if key in fields:
                 _error(errors, f"{label}: duplicate {key} field")
             fields[key] = value
@@ -2183,6 +2211,8 @@ def validate_transcript(
             continue
 
         if event_name == "heartbeat":
+            if ordered_keys != ["event", "data"]:
+                _error(errors, f"{label}: heartbeat frame fields must be ordered event, data")
             if "id" in fields:
                 _error(errors, f"{label}: heartbeat frame must not carry an id")
             heartbeat_count += 1
@@ -2196,6 +2226,8 @@ def validate_transcript(
             continue
 
         if event_name == "reset":
+            if ordered_keys != ["event", "data"]:
+                _error(errors, f"{label}: reset frame fields must be ordered event, data")
             if "id" in fields:
                 _error(errors, f"{label}: reset frame must not carry an id")
             reset_count += 1
@@ -2208,10 +2240,15 @@ def validate_transcript(
             if not reset_template:
                 _error(errors, f"{label}: reset has no snapshot_url_template to bind against")
             elif isinstance(snapshot_url, str):
+                room_match = re.search(
+                    r"/rooms/([a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*)/snapshot$", snapshot_url
+                )
                 if transcript_room is None:
                     pattern = "^" + reset_template.replace("{room_id}", "[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*") + "$"
                     if not re.match(pattern, snapshot_url):
                         _error(errors, f"{label}: reset snapshot_url {snapshot_url!r} is not bound to a room snapshot")
+                    elif room_match is not None:
+                        transcript_room = room_match.group(1)
                 else:
                     expected_url = reset_template.replace("{room_id}", transcript_room)
                     if snapshot_url != expected_url:
@@ -2225,6 +2262,8 @@ def validate_transcript(
             _error(errors, f"{label}: unknown event name {event_name!r}")
             continue
         durable_count += 1
+        if ordered_keys != ["id", "event", "data"]:
+            _error(errors, f"{label}: durable frame fields must be ordered id, event, data")
         frame_seq: int | None = None
         if "id" not in fields:
             _error(errors, f"{label}: durable event {event_name!r} must carry an id")

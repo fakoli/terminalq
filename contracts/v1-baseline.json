@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "b74f6d7ca308fb59f22a789d73904cc5750f23033ee09c9733bd44b4288f9bf9",
+  "digest": "344e3908d16d0cb381a29c3821ec9762d8523bfc6156621a2fe78d8119757100",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -169,6 +169,7 @@
       ],
       "type": "object"
     },
+    "identifier_pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
     "initial_handshake": {
       "application_rule": "Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone.",
       "duplicate_suppression_keys": [
