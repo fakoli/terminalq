@@ -114,8 +114,20 @@ pub fn authorize_resource_in_room(
 /// A snapshot handle produced only after authorization succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedSnapshot {
-    pub principal: PrincipalId,
-    pub resource: Resource,
+    principal: PrincipalId,
+    resource: Resource,
+}
+
+impl AuthorizedSnapshot {
+    /// Returns the authorized principal identifier.
+    pub fn principal(&self) -> &PrincipalId {
+        &self.principal
+    }
+
+    /// Returns the authorized resource.
+    pub fn resource(&self) -> &Resource {
+        &self.resource
+    }
 }
 
 /// Returns an authorized snapshot handle or an error with no data.

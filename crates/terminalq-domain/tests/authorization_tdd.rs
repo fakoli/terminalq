@@ -118,8 +118,8 @@ fn owner_can_read_and_snapshot_private_resource_and_bot_mutation_is_limited() {
         assert!(authorize_resource_in_room(&owner, &resource, None, action).is_ok());
     }
     let snapshot = read_snapshot(&owner, &resource, None).expect("owner snapshot");
-    assert_eq!(snapshot.principal.as_str(), "prn_owner");
-    assert_eq!(snapshot.resource.id.as_str(), "res_briefing_01");
+    assert_eq!(snapshot.principal().as_str(), "prn_owner");
+    assert_eq!(snapshot.resource().id.as_str(), "res_briefing_01");
     assert!(matches!(
         authorize_resource_in_room(&bot, &resource, None, AccessAction::Mutate),
         Err(AuthorizationError::PrivateResourceDenied { .. })
@@ -159,7 +159,7 @@ fn room_membership_authorizes_room_scope_and_refuses_non_members() {
     }
     assert!(read_snapshot(&outsider, &resource, Some(&night_wire)).is_err());
     let bot_snapshot = read_snapshot(&bot, &resource, Some(&night_wire)).expect("member snapshot");
-    assert_eq!(bot_snapshot.principal.as_str(), "prn_bot_wire");
+    assert_eq!(bot_snapshot.principal().as_str(), "prn_bot_wire");
     assert!(matches!(
         authorize_resource_in_room(&bot, &resource, None, AccessAction::Read),
         Err(AuthorizationError::RoomScopeDenied { .. })
