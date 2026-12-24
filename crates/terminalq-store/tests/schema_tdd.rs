@@ -298,6 +298,11 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         replace_resource.is_err(),
         "UPDATE OR REPLACE resource id collision is rejected"
     );
+    let _seed_human =
+        sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_human', 'human', 'Unreferenced Human', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .expect("seed unreferenced human principal");
     let rename_principal =
         sqlx::query("UPDATE principals SET id = 'prn_renamed' WHERE id = 'prn_human'")
             .execute(&pool)
