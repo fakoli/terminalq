@@ -6,9 +6,11 @@ use crate::idempotency::{
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
@@ -442,6 +444,28 @@ impl ResourceState {
     }
 }
 
+/// One authorized room resource and its persisted state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomResourceState {
+    resource_id: ResourceId,
+    state_json: String,
+    revision: Revision,
+}
+
+impl RoomResourceState {
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn state_json(&self) -> &str {
+        &self.state_json
+    }
+
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+}
+
 /// A committed event available to replay consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableEvent {
@@ -548,6 +572,19 @@ pub struct AtomicMutationStore {
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
+    }
+
+    /// Creates a lazy SQLite handle for a configured durable store path.
+    /// Opening and schema validation remain fail-closed on first use.
+    pub fn connect_lazy(path: impl AsRef<Path>) -> Self {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
+        Self::new(pool)
     }
 
     /// Confirms the versioned migration installed the durable mutation tables.
@@ -659,6 +696,55 @@ impl AtomicMutationStore {
             })
         })
         .transpose()
+    }
+
+    /// Returns the current room revision only after checking room visibility.
+    pub async fn authorized_room_revision(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<Revision, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let revision: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = ?")
+                .bind(room_id.as_str())
+                .fetch_optional(&mut *connection)
+                .await?;
+        revision.map_or(Ok(Revision::zero()), persisted_revision)
+    }
+
+    /// Reads every persisted resource in an authorized room in stable id order.
+    pub async fn authorized_room_resources(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<Vec<RoomResourceState>, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT resources.id, resource_states.state_json, resource_states.revision \
+             FROM resources \
+             JOIN resource_states ON resource_states.resource_id = resources.id \
+             WHERE resources.room_id = ? \
+             ORDER BY resources.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.into_iter()
+            .map(|(resource_id, state_json, revision)| {
+                Ok(RoomResourceState {
+                    resource_id: ResourceId::parse(resource_id).map_err(|_| {
+                        MutationError::CorruptData("invalid authorized resource id")
+                    })?,
+                    state_json,
+                    revision: persisted_revision(revision)?,
+                })
+            })
+            .collect()
     }
 
     pub async fn room_revision(&self, room_id: &RoomId) -> Result<Revision, MutationError> {

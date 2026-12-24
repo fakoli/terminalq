@@ -1,28 +1,48 @@
-//! Transport model for the scripted Night Wire submission operation.
-//!
-//! HTTP routing is deliberately separate from the runtime service. This module
-//! binds the public request shape and starter prompt without moving scripted
-//! analysis or domain arithmetic into Axum handlers.
+//! Authenticated transport for the scripted Night Wire submission operation.
 
-use serde::Deserialize;
+use crate::auth::AuthState;
+use crate::routes;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::{Deserialize, Deserializer};
+use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
+use terminalq_store::tx::MutationError;
 
+pub use terminalq_runtime::night_wire::{SubmissionResult, SubmissionStatus};
 pub use terminalq_runtime::submission::{
-    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionOutcome, SubmissionStatus,
+    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionMode,
     UNSUPPORTED_SCOPE_EXPLANATION,
 };
+
+const NULL_REVISION_MARKER: &str = "expected_revision must not be null";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionRequest {
     pub prompt: String,
     pub idempotency_key: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_revision")]
     pub expected_revision: Option<u64>,
+}
+
+fn deserialize_non_null_revision<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(NULL_REVISION_MARKER))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionRequestError {
     PromptLength,
     IdempotencyKey,
+    RevisionRange,
 }
 
 impl std::fmt::Display for SubmissionRequestError {
@@ -31,6 +51,9 @@ impl std::fmt::Display for SubmissionRequestError {
             Self::PromptLength => formatter.write_str("prompt must contain 1 to 4000 characters"),
             Self::IdempotencyKey => formatter
                 .write_str("idempotency_key must contain 8 to 128 contract-safe characters"),
+            Self::RevisionRange => {
+                formatter.write_str("expected_revision is outside accepted bounds")
+            }
         }
     }
 }
@@ -46,6 +69,12 @@ impl SubmissionRequest {
         if !valid_idempotency_key(&self.idempotency_key) {
             return Err(SubmissionRequestError::IdempotencyKey);
         }
+        if self
+            .expected_revision
+            .is_some_and(|value| value > i64::MAX as u64)
+        {
+            return Err(SubmissionRequestError::RevisionRange);
+        }
         Ok(())
     }
 }
@@ -57,6 +86,149 @@ fn valid_idempotency_key(value: &str) -> bool {
             b'_' | b'.' | b':' | b'-' => index > 0,
             _ => false,
         })
+}
+
+#[derive(Clone)]
+struct SubmissionRouteState {
+    auth: AuthState,
+    service: NightWireSubmissionService,
+}
+
+pub fn router(auth: AuthState, service: NightWireSubmissionService) -> Router {
+    Router::new()
+        .route("/api/v1/rooms/{room_id}/submissions", post(submit))
+        .with_state(SubmissionRouteState { auth, service })
+}
+
+async fn submit(
+    State(state): State<SubmissionRouteState>,
+    Path(room_id): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
+    payload: Result<Json<SubmissionRequest>, JsonRejection>,
+) -> Response {
+    let instance = uri.path();
+    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
+        return routes::unauthorized(instance);
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let request = match payload {
+        Ok(Json(request)) => request,
+        Err(rejection) if rejection.body_text().contains(NULL_REVISION_MARKER) => {
+            return routes::validation(
+                instance,
+                "expected_revision",
+                "invalid_type",
+                "Expected revision must be a non-negative integer when present.",
+            );
+        }
+        Err(_) => {
+            return routes::validation(
+                instance,
+                "$body",
+                "invalid_json",
+                "A valid JSON request body is required.",
+            );
+        }
+    };
+    if let Err(error) = request.validate() {
+        return request_validation_problem(instance, error);
+    }
+
+    let command = SubmissionCommand {
+        room_id,
+        actor_principal_id: session.principal.principal_id.to_string(),
+        prompt: request.prompt,
+        idempotency_key: request.idempotency_key,
+        expected_revision: request.expected_revision,
+    };
+    match state.service.submit(command).await {
+        Ok(result) => routes::json_response(StatusCode::OK, result),
+        Err(error) => submission_problem(instance, error),
+    }
+}
+
+fn request_validation_problem(instance: &str, error: SubmissionRequestError) -> Response {
+    match error {
+        SubmissionRequestError::PromptLength => routes::validation(
+            instance,
+            "prompt",
+            "invalid_length",
+            "Required value is missing or outside accepted bounds.",
+        ),
+        SubmissionRequestError::IdempotencyKey => routes::validation(
+            instance,
+            "idempotency_key",
+            "invalid_format",
+            "Required value is missing or outside accepted bounds.",
+        ),
+        SubmissionRequestError::RevisionRange => routes::validation(
+            instance,
+            "expected_revision",
+            "invalid_range",
+            "Expected revision must be a non-negative integer when present.",
+        ),
+    }
+}
+
+fn submission_problem(instance: &str, error: SubmissionError) -> Response {
+    match error {
+        SubmissionError::ActorNotRoomMember => routes::forbidden("forbidden", instance),
+        SubmissionError::RoomNotFound | SubmissionError::RoomMismatch => routes::problem(
+            StatusCode::NOT_FOUND,
+            "https://terminalq.local/problems/not-found",
+            "Not found",
+            "The requested resource is not available.",
+            "room_not_found",
+            instance,
+        ),
+        SubmissionError::IdempotencyConflict => conflict(instance, "conflicting_idempotency_key"),
+        SubmissionError::StaleRevision { .. } => conflict(instance, "stale_revision"),
+        SubmissionError::InvalidRequest => routes::validation(
+            instance,
+            "$request",
+            "invalid_format",
+            "Request identifiers or revision are outside accepted bounds.",
+        ),
+        SubmissionError::SyntheticModeRequired
+        | SubmissionError::Persistence(MutationError::Storage(_)) => routes::problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "https://terminalq.local/problems/unavailable",
+            "Service unavailable",
+            "The store is temporarily unavailable.",
+            "store_unavailable",
+            instance,
+        ),
+        SubmissionError::SnapshotNotFound
+        | SubmissionError::Script(_)
+        | SubmissionError::Persistence(_) => routes::internal_problem(instance),
+    }
+}
+
+fn conflict(instance: &str, code: &'static str) -> Response {
+    routes::problem(
+        StatusCode::CONFLICT,
+        "https://terminalq.local/problems/submission-conflict",
+        "Conflict",
+        "The submission could not be accepted because of a conflict.",
+        code,
+        instance,
+    )
 }
 
 #[cfg(test)]
@@ -80,5 +252,21 @@ mod tests {
                 Err(SubmissionRequestError::IdempotencyKey)
             );
         }
+    }
+
+    #[test]
+    fn explicit_null_revision_is_rejected_while_omission_is_allowed() {
+        let omitted: SubmissionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "night-wire:0001"
+        }))
+        .expect("omitted optional revision");
+        assert_eq!(omitted.expected_revision, None);
+        let explicit_null = serde_json::from_value::<SubmissionRequest>(serde_json::json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "night-wire:0001",
+            "expected_revision": null
+        }));
+        assert!(explicit_null.is_err());
     }
 }

@@ -10,7 +10,9 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use std::net::SocketAddr;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_runtime::submission::{NightWireSubmissionService, SubmissionMode};
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
@@ -86,6 +88,23 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
+    let mode = match config.mode {
+        crate::config::Mode::Synthetic => SubmissionMode::Synthetic,
+        crate::config::Mode::Live => SubmissionMode::Live,
+    };
+    let store = AtomicMutationStore::connect_lazy(config.store_path());
+    let submission = NightWireSubmissionService::new(store, mode);
+    router_with_auth_and_submission(config, live, auth, submission)
+}
+
+/// Builds the full router with an explicitly bound submission service.
+/// This injection point keeps route-level authorization and no-write tests isolated.
+pub fn router_with_auth_and_submission(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    submission: NightWireSubmissionService,
+) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -164,7 +183,8 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
-        .merge(crate::routes::router(auth))
+        .merge(crate::routes::router(auth.clone()))
+        .merge(crate::submission::router(auth, submission))
         .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 

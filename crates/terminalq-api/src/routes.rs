@@ -128,13 +128,15 @@ async fn bootstrap(
 }
 
 async fn current_session(State(auth): State<AuthState>, uri: Uri, headers: HeaderMap) -> Response {
-    let Some(credential) = session_cookie(&headers) else {
-        return unauthorized(uri.path());
-    };
-    let Some(session) = auth.authenticate(credential) else {
+    let Some(session) = authenticated_session(&auth, &headers) else {
         return unauthorized(uri.path());
     };
     json_response(StatusCode::OK, session)
+}
+
+pub(crate) fn authenticated_session(auth: &AuthState, headers: &HeaderMap) -> Option<Session> {
+    let credential = session_cookie(headers)?;
+    auth.authenticate(credential)
 }
 
 fn bootstrap_success(session: Session, credential: &str) -> Response {
@@ -147,7 +149,7 @@ fn bootstrap_success(session: Session, credential: &str) -> Response {
     response
 }
 
-fn json_response(status: StatusCode, value: impl Serialize) -> Response {
+pub(crate) fn json_response(status: StatusCode, value: impl Serialize) -> Response {
     let mut response = (status, Json(value)).into_response();
     response
         .headers_mut()
@@ -155,7 +157,7 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response {
     response
 }
 
-fn validation(
+pub(crate) fn validation(
     instance: &str,
     field: &'static str,
     code: &'static str,
@@ -177,7 +179,7 @@ fn validation(
     problem_response(StatusCode::BAD_REQUEST, body)
 }
 
-fn internal_problem(instance: &str) -> Response {
+pub(crate) fn internal_problem(instance: &str) -> Response {
     problem(
         StatusCode::INTERNAL_SERVER_ERROR,
         "https://terminalq.local/problems/internal-error",
@@ -188,7 +190,7 @@ fn internal_problem(instance: &str) -> Response {
     )
 }
 
-fn unauthorized(instance: &str) -> Response {
+pub(crate) fn unauthorized(instance: &str) -> Response {
     problem(
         StatusCode::UNAUTHORIZED,
         "https://terminalq.local/problems/unauthorized",
@@ -199,7 +201,7 @@ fn unauthorized(instance: &str) -> Response {
     )
 }
 
-fn forbidden(code: &'static str, instance: &str) -> Response {
+pub(crate) fn forbidden(code: &'static str, instance: &str) -> Response {
     problem(
         StatusCode::FORBIDDEN,
         "https://terminalq.local/problems/forbidden",
@@ -210,7 +212,7 @@ fn forbidden(code: &'static str, instance: &str) -> Response {
     )
 }
 
-fn problem(
+pub(crate) fn problem(
     status: StatusCode,
     problem_type: &'static str,
     title: &'static str,
@@ -242,7 +244,7 @@ fn problem_response(status: StatusCode, body: Problem<'_>) -> Response {
     response
 }
 
-fn is_application_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_application_json(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
         return false;
