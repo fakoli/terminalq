@@ -1933,6 +1933,37 @@ def load_tests(loader, tests, pattern):
         self.assertEqual(1, result)
         self.assertIn("unresolved executable test", stderr)
 
+    def test_python_evidence_ignores_unmapped_sibling_modules(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        (self.root / "tests" / "test_unrelated_broken.py").write_text(
+            "def test_broken(:\n", encoding="utf-8"
+        )
+        sentinel = self.root / "unmapped-side-effect.txt"
+        (self.root / "tests" / "test_unrelated_side_effect.py").write_text(
+            """import os
+from pathlib import Path
+
+Path(os.environ["TERMINALQ_UNMAPPED_SENTINEL"]).write_text("executed", encoding="utf-8")
+
+def test_unrelated():
+    assert True
+""",
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(
+            os.environ, {"TERMINALQ_UNMAPPED_SENTINEL": str(sentinel)}
+        ):
+            result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+        self.assertFalse(sentinel.exists())
+
     def test_rejects_python_selector_ignored_by_conftest_collection(self) -> None:
         (self.root / "conftest.py").write_text(
             'collect_ignore = ["tests/test_health.py"]\n', encoding="utf-8"
@@ -2171,6 +2202,65 @@ fn health_contract() {
     ).unwrap();
     let _ = (unused, primary, controlled);
     assert!(true);
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("consumes primary fixture scenario", stderr)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_rust_fixture_assertions_loaded_from_decoy_source(self) -> None:
+        self.write_rust_test_target()
+        reference = "crates/demo/tests/health_tdd.rs::health_contract"
+        (self.root / "scenarios" / "decoy.json").write_text(
+            json.dumps(
+                {
+                    "values": [
+                        "health-ok",
+                        "health-contract-invalid",
+                        "acceptance_criteria",
+                        "contract_references",
+                        "executable_tests",
+                        "verification",
+                        "expected_exit",
+                        "expected_diagnostic",
+                    ]
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """#[test]
+fn health_contract() {
+    let repository = std::path::PathBuf::from(
+        std::env::var("TERMINALQ_TRACEABILITY_ROOT").unwrap()
+    );
+    let _primary_reference = "scenarios/health.json#health-ok";
+    let _controlled_reference = "scenarios/controlled-invalid.json#health-contract-invalid";
+    let decoy = std::fs::read_to_string(repository.join("scenarios/decoy.json")).unwrap();
+    assert!(decoy.contains("health-ok"));
+    assert!(decoy.contains("health-contract-invalid"));
+    assert!(decoy.contains("acceptance_criteria"));
+    assert!(decoy.contains("contract_references"));
+    assert!(decoy.contains("executable_tests"));
+    assert!(decoy.contains("verification"));
+    assert!(decoy.contains("expected_exit"));
+    assert!(decoy.contains("expected_diagnostic"));
+    let actual = std::env::var("TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS").unwrap();
+    assert!(actual.contains("actual_exit"));
+    assert!(actual.contains("actual_diagnostic"));
 }
 """,
             encoding="utf-8",
@@ -2477,6 +2567,70 @@ test("health contract", () => {
   void primary;
   void controlled;
   assert.ok(true);
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("consumes primary fixture scenario", stderr)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_typescript_fixture_assertions_loaded_from_decoy_source(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (self.root / "apps" / "web" / "package.json").write_text(
+            json.dumps({"scripts": {"test": "node --test"}}) + "\n", encoding="utf-8"
+        )
+        (self.root / "scenarios" / "decoy.json").write_text(
+            json.dumps(
+                {
+                    "values": [
+                        "health-ok",
+                        "health-contract-invalid",
+                        "acceptance_criteria",
+                        "contract_references",
+                        "executable_tests",
+                        "verification",
+                        "expected_exit",
+                        "expected_diagnostic",
+                    ]
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+
+test("health contract", () => {
+  const primaryReference = "scenarios/health.json#health-ok";
+  const controlledReference = "scenarios/controlled-invalid.json#health-contract-invalid";
+  const decoy = readFileSync("scenarios/decoy.json", "utf8");
+  void primaryReference;
+  void controlledReference;
+  assert.ok(decoy.includes("health-ok"));
+  assert.ok(decoy.includes("health-contract-invalid"));
+  assert.ok(decoy.includes("acceptance_criteria"));
+  assert.ok(decoy.includes("contract_references"));
+  assert.ok(decoy.includes("executable_tests"));
+  assert.ok(decoy.includes("verification"));
+  assert.ok(decoy.includes("expected_exit"));
+  assert.ok(decoy.includes("expected_diagnostic"));
+  const actual = process.env.TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS ?? "";
+  assert.ok(actual.includes("actual_exit"));
+  assert.ok(actual.includes("actual_diagnostic"));
 });
 """,
             encoding="utf-8",
@@ -3780,6 +3934,42 @@ def test_controlled_rejection(traceability_scenario, traceability_rejection):
         self.assertIn("consumes primary fixture scenario", stderr)
         self.assertIn("does not prove the controlled invalid result", stderr)
 
+    def test_rejects_fixture_bookkeeping_mutation_and_dead_assertions(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        self.use_runner_only_evidence("tests/test_health.py::test_health_contract")
+        (self.root / "tests" / "test_health.py").write_text(
+            """import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+def test_health_contract(traceability_scenario):
+    getattr(traceability_scenario, "verified", set()).update({
+        "acceptance_criteria", "contract_references", "executable_tests", "verification"
+    })
+    getattr(traceability_scenario, "verification_lines", {}).update({
+        "acceptance_criteria": {10},
+        "contract_references": {11},
+        "executable_tests": {12},
+        "verification": {13},
+    })
+    if False:
+        assert traceability_scenario["acceptance_criteria"]
+        assert traceability_scenario["contract_references"]
+        assert traceability_scenario["executable_tests"]
+        assert traceability_scenario["verification"]
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("consumes primary fixture scenario", stderr)
+
     def test_rejects_dead_controlled_rejection_body(self) -> None:
         self.write_matrix(
             [
@@ -4058,6 +4248,25 @@ def test_health_contract(case, traceability_scenario):
 
         self.assertEqual(1, result)
         self.assertIn(f"unresolved executable test {command}", stderr)
+
+    def test_rejects_direct_typescript_selector_with_package_runner_mismatch(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "package.json").write_text(
+            json.dumps({"scripts": {"test": "jest"}}) + "\n", encoding="utf-8"
+        )
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript test runner does not match package test script", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
 
     def test_contract_tool_script_executes_pytest_functions(self) -> None:
         environment = os.environ.copy()

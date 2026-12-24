@@ -1448,7 +1448,12 @@ def _pytest_item_is_active(
     if not matching:
         return False
     for item in matching:
-        if item.get("skipped") or item.get("xfailed") or not item.get("unittest_loadable"):
+        if (
+            item.get("skipped")
+            or item.get("xfailed")
+            or item.get("ignored_by_conftest")
+            or not item.get("unittest_loadable")
+        ):
             return False
         phases = reports.get(item["nodeid"])
         if not isinstance(phases, dict):
@@ -1489,22 +1494,26 @@ def _run_python_evidence(
     with tempfile.TemporaryDirectory(prefix="terminalq-pytest-execution-") as directory:
         report = Path(directory) / "execution.json"
         environment = os.environ.copy()
+        for variable in (
+            "PYTEST_ADDOPTS",
+            "PYTEST_PLUGINS",
+            "PYTHONINSPECT",
+            "PYTHONSTARTUP",
+            "PYTHONWARNINGS",
+        ):
+            environment.pop(variable, None)
+        environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        environment["PYTHONNOUSERSITE"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["TERMINALQ_PYTEST_COLLECTION_REPORT"] = str(report)
         environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
             controlled_results or {}, sort_keys=True
         )
+        exact_nodeids = sorted(set(nodeids.values()))
         environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
-            list(nodeids.values()), sort_keys=True
-        )
-        discovery_roots = sorted(
-            {
-                (Path(nodeid.split("::", 1)[0]).parent.as_posix() or ".")
-                for nodeid in nodeids.values()
-            }
+            exact_nodeids, sort_keys=True
         )
         python_path = [str(plugin_root), str(root)]
-        if environment.get("PYTHONPATH"):
-            python_path.append(environment["PYTHONPATH"])
         environment["PYTHONPATH"] = os.pathsep.join(python_path)
         try:
             completed = subprocess.run(
@@ -1516,9 +1525,12 @@ def _run_python_evidence(
                     "--disable-warnings",
                     "--rootdir",
                     str(root),
+                    "--confcutdir",
+                    str(root),
+                    "--import-mode=importlib",
                     "-p",
                     "contracts.pytest_traceability_plugin",
-                    *discovery_roots,
+                    *exact_nodeids,
                 ],
                 cwd=root,
                 env=environment,
@@ -2814,13 +2826,18 @@ def _typescript_test_names(path: Path) -> set[str]:
     return names
 
 
-def _typescript_test_selector_resolution(path: Path, selector: str) -> tuple[bool, str | None]:
+def _typescript_test_selector_resolution(
+    root: Path, path: Path, selector: str
+) -> tuple[bool, str | None]:
     names, error = _typescript_test_names_resolution(path)
-    return selector in names, error
+    if error is not None or selector not in names:
+        return False, error
+    runner_matches, runner_error = _typescript_package_runner_matches_source(root, path)
+    return runner_matches, runner_error
 
 
-def _typescript_test_selector_exists(path: Path, selector: str) -> bool:
-    resolved, _ = _typescript_test_selector_resolution(path, selector)
+def _typescript_test_selector_exists(root: Path, path: Path, selector: str) -> bool:
+    resolved, _ = _typescript_test_selector_resolution(root, path, selector)
     return resolved
 
 
@@ -3260,6 +3277,29 @@ def _typescript_package_runner(root: Path, source: Path) -> tuple[str, Path] | N
     return None
 
 
+def _typescript_package_runner_matches_source(
+    root: Path, source: Path
+) -> tuple[bool, str | None]:
+    package_runner = _typescript_package_runner(root, source)
+    if package_runner is None:
+        return False, f"TypeScript test package has no supported test runner for {source.name}"
+    expected_runner, _ = package_runner
+    try:
+        source_text = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False, f"cannot read TypeScript test source {source.name}"
+    parsed_source, parser_error = _typescript_parser_output(source, source_text)
+    if parsed_source is None:
+        return False, parser_error
+    source_tokens = _typescript_tokens(parsed_source)
+    if source_tokens is None:
+        return False, f"TypeScript tokenization failed for {source.name}"
+    imported_runners = _typescript_runner_modules(source_tokens)
+    if imported_runners != {expected_runner}:
+        return False, f"TypeScript test runner does not match package test script for {source.name}"
+    return True, None
+
+
 def _typescript_selected_test_body(
     path: Path, selector: str
 ) -> tuple[list[tuple[str, str]], str] | None:
@@ -3364,41 +3404,72 @@ def _fixture_proof_values(fixture_reference: str, required_fields: set[str]) -> 
     return values
 
 
-def _rust_asserted_fixture_values(body: str) -> tuple[set[str], bool]:
-    """Return values asserted against data read by the selected Rust test."""
-    file_sources: set[str] = set()
-    runtime_sources: set[str] = set()
+def _rust_asserted_fixture_values(
+    body: str, fixture_reference: str
+) -> tuple[set[str], set[str], bool]:
+    """Return assertions over the exact mapped fixture and runtime result sources."""
+    fixture_path = fixture_reference.split("#", 1)[0]
     assignment = re.compile(
         r"\blet\s+(?:mut\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
         r"(?P<expression>.*?);",
         re.DOTALL,
     )
-    for match in assignment.finditer(body):
-        expression = match.group("expression")
-        name = match.group("name")
-        if re.search(r"\b(?:read_to_string|include_str!)\b", expression):
+    assignments = [
+        (match.group("name"), match.group("expression"))
+        for match in assignment.finditer(body)
+    ]
+    trusted_paths: set[str] = set()
+    for name, expression in assignments:
+        literals = set(re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression))
+        if fixture_reference in literals or fixture_path in literals:
+            trusted_paths.add(name)
+    changed = True
+    while changed:
+        changed = False
+        for name, expression in assignments:
+            if name in trusted_paths:
+                continue
+            identifiers = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expression))
+            if identifiers & trusted_paths:
+                trusted_paths.add(name)
+                changed = True
+
+    file_sources: set[str] = set()
+    runtime_sources: set[str] = set()
+    for name, expression in assignments:
+        identifiers = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expression))
+        literals = set(re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression))
+        reads_file = re.search(r"\b(?:read_to_string|include_str!)\b", expression) is not None
+        if reads_file and (
+            fixture_path in literals
+            or fixture_reference in literals
+            or bool(identifiers & trusted_paths)
+        ):
             file_sources.add(name)
         if re.search(r"\b(?:std::)?env::var\s*\(", expression):
             runtime_sources.add(name)
 
-    asserted: set[str] = set()
-    sources = file_sources | runtime_sources
+    file_asserted: set[str] = set()
+    runtime_asserted: set[str] = set()
     contains_assertion = re.compile(
         r"\bassert!\s*\(\s*(?P<source>[A-Za-z_][A-Za-z0-9_]*)"
         r"\s*\.\s*contains\s*\(\s*\"(?P<value>[^\"\\]*(?:\\.[^\"\\]*)*)\"\s*\)\s*\)",
         re.DOTALL,
     )
     for match in contains_assertion.finditer(body):
-        if match.group("source") in sources:
-            asserted.add(match.group("value"))
-    return asserted, bool(file_sources)
+        source = match.group("source")
+        value = match.group("value")
+        if source in file_sources:
+            file_asserted.add(value)
+        if source in runtime_sources:
+            runtime_asserted.add(value)
+    return file_asserted, runtime_asserted, bool(file_sources)
 
 
-def _typescript_evidence_sources(
+def _typescript_assignment_expressions(
     tokens: list[tuple[str, str]],
-) -> tuple[set[str], set[str]]:
-    file_sources: set[str] = set()
-    runtime_sources: set[str] = set()
+) -> dict[str, list[tuple[str, str]]]:
+    assignments: dict[str, list[tuple[str, str]]] = {}
     for index, token in enumerate(tokens):
         if token not in {
             ("identifier", "const"),
@@ -3433,27 +3504,62 @@ def _typescript_evidence_sources(
                 }:
                     break
                 expression_end += 1
-            expression = tokens[expression_start:expression_end]
-            identifiers = {value for kind, value in expression if kind == "identifier"}
-            if identifiers & {"readFile", "readFileSync", "readTextFile"}:
-                file_sources.add(name)
-            if {"process", "env"}.issubset(identifiers):
-                runtime_sources.add(name)
+            assignments[name] = tokens[expression_start:expression_end]
             if expression_end >= len(tokens) or tokens[expression_end] != (
                 "punctuation",
                 ",",
             ):
                 break
             cursor = expression_end + 1
+    return assignments
+
+
+def _typescript_evidence_sources(
+    tokens: list[tuple[str, str]], fixture_reference: str
+) -> tuple[set[str], set[str]]:
+    fixture_path = fixture_reference.split("#", 1)[0]
+    assignments = _typescript_assignment_expressions(tokens)
+    trusted_paths = {
+        name
+        for name, expression in assignments.items()
+        if fixture_reference in {value for kind, value in expression if kind == "string"}
+        or fixture_path in {value for kind, value in expression if kind == "string"}
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, expression in assignments.items():
+            if name in trusted_paths:
+                continue
+            identifiers = {value for kind, value in expression if kind == "identifier"}
+            if identifiers & trusted_paths:
+                trusted_paths.add(name)
+                changed = True
+
+    file_sources: set[str] = set()
+    runtime_sources: set[str] = set()
+    for name, expression in assignments.items():
+        identifiers = {value for kind, value in expression if kind == "identifier"}
+        literals = {value for kind, value in expression if kind == "string"}
+        if identifiers & {"readFile", "readFileSync", "readTextFile"} and (
+            fixture_path in literals
+            or fixture_reference in literals
+            or bool(identifiers & trusted_paths)
+        ):
+            file_sources.add(name)
+        if {"process", "env"}.issubset(identifiers):
+            runtime_sources.add(name)
     return file_sources, runtime_sources
 
 
 def _typescript_asserted_fixture_values(
-    tokens: list[tuple[str, str]],
-) -> tuple[set[str], bool]:
-    file_sources, runtime_sources = _typescript_evidence_sources(tokens)
-    sources = file_sources | runtime_sources
-    asserted: set[str] = set()
+    tokens: list[tuple[str, str]], fixture_reference: str
+) -> tuple[set[str], set[str], bool]:
+    file_sources, runtime_sources = _typescript_evidence_sources(
+        tokens, fixture_reference
+    )
+    file_asserted: set[str] = set()
+    runtime_asserted: set[str] = set()
     for index in range(len(tokens) - 8):
         # Only a direct assertion over data loaded by this exact test body is proof.
         if tokens[index : index + 4] != [
@@ -3468,7 +3574,6 @@ def _typescript_asserted_fixture_values(
             continue
         if (
             candidate[0][0] == "identifier"
-            and candidate[0][1] in sources
             and candidate[1:4]
             == [
                 ("punctuation", "."),
@@ -3478,8 +3583,13 @@ def _typescript_asserted_fixture_values(
             and candidate[4][0] == "string"
             and candidate[5] == ("punctuation", ")")
         ):
-            asserted.add(candidate[4][1])
-    return asserted, bool(file_sources)
+            source = candidate[0][1]
+            value = candidate[4][1]
+            if source in file_sources:
+                file_asserted.add(value)
+            if source in runtime_sources:
+                runtime_asserted.add(value)
+    return file_asserted, runtime_asserted, bool(file_sources)
 
 
 def _runner_test_proves_fixture(
@@ -3509,28 +3619,38 @@ def _runner_test_proves_fixture(
         body = _rust_selected_test_body(text, selector)
         if body is None:
             return False
-        evidence_values = set(re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', body))
-        asserted_values, consumes_file = _rust_asserted_fixture_values(body)
+        file_asserted, runtime_asserted, consumes_file = _rust_asserted_fixture_values(
+            body, fixture_reference
+        )
+        runtime_required = {
+            value for value in proof_values if value.startswith("actual_")
+        }
+        file_required = proof_values - runtime_required
         return (
-            fixture_reference in evidence_values
-            and proof_values.issubset(asserted_values)
+            file_required.issubset(file_asserted)
+            and runtime_required.issubset(runtime_asserted)
             and consumes_file
             and _rust_exact_test_passes(root, source, selector)
         )
     if source.suffix in TYPESCRIPT_SUFFIXES and len(selectors) == 1:
         selector = selectors[0]
-        resolved, error = _typescript_test_selector_resolution(source, selector)
+        resolved, error = _typescript_test_selector_resolution(root, source, selector)
         if not resolved or error is not None:
             return False
         selected = _typescript_selected_test_body(source, selector)
         if selected is None:
             return False
         body_tokens, module = selected
-        evidence_values = {value for kind, value in body_tokens if kind == "string"}
-        asserted_values, consumes_file = _typescript_asserted_fixture_values(body_tokens)
+        file_asserted, runtime_asserted, consumes_file = (
+            _typescript_asserted_fixture_values(body_tokens, fixture_reference)
+        )
+        runtime_required = {
+            value for value in proof_values if value.startswith("actual_")
+        }
+        file_required = proof_values - runtime_required
         return (
-            fixture_reference in evidence_values
-            and proof_values.issubset(asserted_values)
+            file_required.issubset(file_asserted)
+            and runtime_required.issubset(runtime_asserted)
             and consumes_file
             and _typescript_exact_test_passes(root, source, selector, module)
         )
@@ -3706,7 +3826,7 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
         elif path.suffix in TYPESCRIPT_SUFFIXES:
             if len(selectors) == 1:
                 resolved, resolution_error = _typescript_test_selector_resolution(
-                    path, selectors[0]
+                    root, path, selectors[0]
                 )
             else:
                 resolved = False

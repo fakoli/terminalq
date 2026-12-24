@@ -26,6 +26,25 @@ _CONTROLLED_RESULTS_ENV = "TERMINALQ_PYTEST_CONTROLLED_RESULTS"
 _TARGETS_ENV = "TERMINALQ_PYTEST_TARGET_NODEIDS"
 
 
+class _TrackingState:
+    __slots__ = ("accessed", "verified", "verification_lines")
+
+    def __init__(self) -> None:
+        self.accessed: set[str] = set()
+        self.verified: set[str] = set()
+        self.verification_lines: dict[str, set[int]] = {}
+
+
+_TRACKING_STATES: dict[int, _TrackingState] = {}
+
+
+def _tracking_state(owner: "_TrackedMapping") -> _TrackingState:
+    state = _TRACKING_STATES.get(id(owner))
+    if state is None:
+        raise RuntimeError("traceability fixture state is unavailable")
+    return state
+
+
 class _TrackedValue:
     """Proxy a field value and record behavioral checks, not mere reads."""
 
@@ -48,11 +67,13 @@ class _TrackedValue:
         frame = inspect.currentframe()
         caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
         line = caller.f_lineno if caller is not None else -1
-        self._owner.verified.add(self._key)
-        self._owner.verification_lines.setdefault(self._key, set()).add(line)
+        state = _tracking_state(self._owner)
+        state.verified.add(self._key)
+        state.verification_lines.setdefault(self._key, set()).add(line)
         if isinstance(other, _TrackedValue):
-            other._owner.verified.add(other._key)
-            other._owner.verification_lines.setdefault(other._key, set()).add(line)
+            other_state = _tracking_state(other._owner)
+            other_state.verified.add(other._key)
+            other_state.verification_lines.setdefault(other._key, set()).add(line)
 
     def __bool__(self) -> bool:
         self._verify()
@@ -101,14 +122,14 @@ class _TrackedValue:
 
 
 class _TrackedMapping(Mapping[str, Any]):
+    __slots__ = ("_value",)
+
     def __init__(self, value: dict[str, Any]) -> None:
         self._value = value
-        self.accessed: set[str] = set()
-        self.verified: set[str] = set()
-        self.verification_lines: dict[str, set[int]] = {}
+        _TRACKING_STATES[id(self)] = _TrackingState()
 
     def __getitem__(self, key: str) -> _TrackedValue:
-        self.accessed.add(key)
+        _tracking_state(self).accessed.add(key)
         return _TrackedValue(self, key, self._value[key])
 
     def __iter__(self) -> Iterator[str]:
@@ -147,6 +168,41 @@ def _unittest_load_tests_includes(item: pytest.Item) -> bool:
     return testcase.id() in identifiers
 
 
+def _declared_ignored_by_conftest(config: pytest.Config, item: pytest.Item) -> bool:
+    """Respect conftest ignore declarations even for an exact CLI node."""
+    try:
+        item_path = Path(str(item.path)).resolve()
+    except (AttributeError, OSError, RuntimeError):
+        return True
+    plugins = getattr(config.pluginmanager, "_conftest_plugins", ())
+    for plugin in plugins:
+        source = getattr(plugin, "__file__", None)
+        if not isinstance(source, str):
+            continue
+        try:
+            base = Path(source).resolve().parent
+            relative = item_path.relative_to(base).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        ignored = getattr(plugin, "collect_ignore", ())
+        if isinstance(ignored, (list, tuple)):
+            for value in ignored:
+                if not isinstance(value, (str, os.PathLike)):
+                    continue
+                try:
+                    if (base / value).resolve() == item_path:
+                        return True
+                except (OSError, RuntimeError):
+                    return True
+        ignored_globs = getattr(plugin, "collect_ignore_glob", ())
+        if isinstance(ignored_globs, (list, tuple)) and any(
+            isinstance(value, str) and Path(relative).match(value)
+            for value in ignored_globs
+        ):
+            return True
+    return False
+
+
 def _item_record(item: pytest.Item) -> dict[str, Any]:
     try:
         skipped = evaluate_skip_marks(item) is not None
@@ -173,6 +229,7 @@ def _item_record(item: pytest.Item) -> dict[str, Any]:
         "nodeid": item.nodeid,
         "skipped": skipped,
         "xfailed": xfailed,
+        "ignored_by_conftest": _declared_ignored_by_conftest(item.config, item),
         "unittest_loadable": _unittest_load_tests_includes(item),
     }
 
@@ -292,12 +349,13 @@ def traceability_scenario(request: pytest.FixtureRequest) -> Iterator[_TrackedMa
     reference = marker.args[0]
     tracked = _TrackedMapping(_scenario_from_reference(reference))
     yield tracked
+    state = _TRACKING_STATES.pop(id(tracked), _TrackingState())
     request.config._terminalq_scenario_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
         "reference": reference,
-        "consumed_fields": sorted(tracked.accessed),
-        "verified_fields": sorted(tracked.verified),
+        "consumed_fields": sorted(state.accessed),
+        "verified_fields": sorted(state.verified),
         "verified_lines": {
-            key: sorted(lines) for key, lines in tracked.verification_lines.items()
+            key: sorted(lines) for key, lines in state.verification_lines.items()
         },
     }
 
@@ -317,12 +375,13 @@ def traceability_rejection(request: pytest.FixtureRequest) -> Iterator[_TrackedM
         raise pytest.UsageError(f"no gate-executed result for {reference!r}")
     tracked = _TrackedMapping(value)
     yield tracked
+    state = _TRACKING_STATES.pop(id(tracked), _TrackingState())
     request.config._terminalq_controlled_evidence[request.node.nodeid] = {  # type: ignore[attr-defined]
         "reference": reference,
-        "consumed_fields": sorted(tracked.accessed),
-        "verified_fields": sorted(tracked.verified),
+        "consumed_fields": sorted(state.accessed),
+        "verified_fields": sorted(state.verified),
         "verified_lines": {
-            key: sorted(lines) for key, lines in tracked.verification_lines.items()
+            key: sorted(lines) for key, lines in state.verification_lines.items()
         },
     }
 
