@@ -32,9 +32,7 @@ impl BrowserHandoff {
             .unwrap_or_default()
             .as_nanos();
         let application_origin = format!("http://{local}");
-        let html_prefix = format!(
-            r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Starting TerminalQ</title></head><body><p>Opening TerminalQ…</p><button id="open-terminalq" type="button">Open TerminalQ</button><script>let bootstrapSecret=""#,
-        );
+        let html_prefix = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Starting TerminalQ</title></head><body><p>Opening TerminalQ…</p><button id="open-terminalq" type="button">Open TerminalQ</button><script>let bootstrapSecret=""#;
         let handoff_lifetime_ms = HANDOFF_FILE_LIFETIME.as_millis();
         let html_suffix = format!(
             r#"";const applicationOrigin="{application_origin}";let terminalqWindow;window.addEventListener("message",event=>{{if(event.source!==terminalqWindow||event.origin!==applicationOrigin)return;if(event.data?.type==="terminalq-bootstrap-ready"){{terminalqWindow.postMessage({{type:"terminalq-bootstrap",secret:bootstrapSecret}},applicationOrigin)}}else if(event.data?.type==="terminalq-bootstrap-complete"){{bootstrapSecret="";window.close()}}}});function openTerminalQ(){{terminalqWindow=window.open(`${{applicationOrigin}}/`,"terminalq")}}document.getElementById("open-terminalq").addEventListener("click",openTerminalQ);openTerminalQ();setTimeout(()=>{{bootstrapSecret="";window.close()}},{handoff_lifetime_ms})</script></body></html>"#,
@@ -108,7 +106,7 @@ fn default_browser_launcher() -> std::ffi::OsString {
     }
     #[cfg(target_os = "linux")]
     {
-        return "xdg-open".into();
+        "xdg-open".into()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -124,6 +122,9 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        setup::provision_selected_store(config)
+            .await
+            .map_err(|error| format!("setup failed: {error}"))?;
         let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
             .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)

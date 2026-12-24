@@ -125,6 +125,7 @@ fn create_request(
         room_id: room("room_night_wire"),
         resource_id: resource(resource_id),
         expected_room_revision: Some(expected_revision),
+        final_room_revision_json_pointer: None,
         state_json: r#"{"status":"filed"}"#.to_string(),
         occurred_at: "2026-01-01T00:00:01Z".to_string(),
         events: event_ids
@@ -794,7 +795,8 @@ async fn nonexistent_room_is_distinguished_from_existing_room_authorization_deni
             actor_principal_id: principal("prn_owner"),
             room_id: missing_room,
             resource_id: resource("submission_missing_room"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event(
@@ -865,7 +867,8 @@ async fn authoritative_resource_scope_blocks_cross_room_mutation_and_mismatched_
             actor_principal_id: principal("prn_room_b_owner"),
             room_id: room("room_other"),
             resource_id: resource("submission_room_a"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"cross-room"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event(
@@ -1016,7 +1019,8 @@ async fn stale_conditional_update_preserves_committed_state_and_event_history() 
             actor_principal_id: principal("prn_owner"),
             room_id: room("room_night_wire"),
             resource_id: resource("submission_update"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event("evt_update.stale", "submission_update", "complete")],

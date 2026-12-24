@@ -9,6 +9,7 @@ use crate::ids::ScriptedIdentifiers;
 use crate::synthetic::{ScriptedScheduler, SyntheticError, SyntheticPlan};
 
 const NIGHT_WIRE_FIXTURE: &str = include_str!("night_wire_fixture.json");
+const NIGHT_WIRE_SUBMISSION_FIXTURE: &str = include_str!("night_wire_submission_fixture.json");
 
 #[derive(Debug, Clone)]
 pub struct SyntheticScenario {
@@ -42,6 +43,78 @@ struct IdentifierDocument {
 struct AdapterResponse {
     job_key: String,
     output: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NightWireSubmissionFixture {
+    pub room_id: String,
+    pub supported_prompts: Vec<String>,
+    pub capture_timestamp: String,
+    pub resources: Vec<SubmissionResourceFixture>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmissionResourceFixture {
+    pub operation: String,
+    pub resource_id: String,
+    pub state: Value,
+    pub events: Vec<SubmissionEventFixture>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SubmissionEventFixture {
+    pub event_id: String,
+    pub event_type: String,
+    pub occurred_at: String,
+    pub payload: Value,
+}
+
+/// Loads the complete checked-in submission journey used by the public service.
+pub(crate) fn night_wire_submission_fixture() -> Result<NightWireSubmissionFixture, SyntheticError>
+{
+    let raw: Value = serde_json::from_str(NIGHT_WIRE_SUBMISSION_FIXTURE)
+        .map_err(|error| SyntheticError::Script(error.to_string()))?;
+    validate_offline_fixture(&raw)?;
+    let document: NightWireSubmissionFixture =
+        serde_json::from_value(raw).map_err(|error| SyntheticError::Script(error.to_string()))?;
+    if document.resources.is_empty() || document.supported_prompts.is_empty() {
+        return Err(SyntheticError::Script(
+            "Night Wire submission fixture must contain prompts and resources".to_string(),
+        ));
+    }
+    let resource_ids: BTreeSet<_> = document
+        .resources
+        .iter()
+        .map(|resource| resource.resource_id.as_str())
+        .collect();
+    let operations: BTreeSet<_> = document
+        .resources
+        .iter()
+        .map(|resource| resource.operation.as_str())
+        .collect();
+    let event_ids: BTreeSet<_> = document
+        .resources
+        .iter()
+        .flat_map(|resource| resource.events.iter())
+        .map(|event| event.event_id.as_str())
+        .collect();
+    let event_count = document
+        .resources
+        .iter()
+        .map(|resource| resource.events.len())
+        .sum::<usize>();
+    if resource_ids.len() != document.resources.len()
+        || operations.len() != document.resources.len()
+        || event_ids.len() != event_count
+    {
+        return Err(SyntheticError::Script(
+            "Night Wire submission fixture identifiers must be unique".to_string(),
+        ));
+    }
+    Ok(document)
 }
 
 /// Loads the checked-in Night Wire script. The fixture is parsed on every call
