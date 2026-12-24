@@ -33,6 +33,25 @@ function stubFetch(...responses: Array<Response | Error>) {
   return fetchMock;
 }
 
+function withUndeclaredField(path: Array<string | number>): unknown {
+  const malformed: unknown = structuredClone(snapshot);
+  let target = malformed;
+  for (const segment of path) {
+    if (typeof segment === "number" && Array.isArray(target)) {
+      target = target[segment];
+    } else if (typeof segment === "string" && typeof target === "object" && target !== null) {
+      target = (target as Record<string, unknown>)[segment];
+    } else {
+      throw new Error(`invalid fixture path: ${path.join(".")}`);
+    }
+  }
+  if (typeof target !== "object" || target === null || Array.isArray(target)) {
+    throw new Error(`fixture target is not an object: ${path.join(".")}`);
+  }
+  (target as Record<string, unknown>).private_content = "must not cross the validation boundary";
+  return malformed;
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -261,6 +280,48 @@ describe("useLastRoom", () => {
       notice: "The saved room is no longer available.",
     });
   });
+
+  it.each([
+    ["snapshot", []],
+    ["room", ["room"]],
+    ["watermark", ["watermark"]],
+    ["participant", ["participants", 0]],
+    ["contribution", ["contributions", 0]],
+    ["contribution author", ["contributions", 0, "author"]],
+    ["briefing artifact", ["artifacts", 0]],
+    ["mandate artifact", ["artifacts", 1]],
+    ["mandate cap", ["artifacts", 1, "cap"]],
+    ["mandate target", ["artifacts", 1, "targets", 0]],
+    ["book artifact", ["artifacts", 2]],
+    ["book position", ["artifacts", 2, "positions", 0]],
+    ["book totals", ["artifacts", 2, "totals"]],
+    ["ledger artifact", ["artifacts", 3]],
+    ["ledger entry", ["artifacts", 3, "entries", 0]],
+    ["verdict artifact", ["artifacts", 4]],
+    ["dissent item", ["artifacts", 4, "dissent", 0]],
+    ["dissent contributor", ["artifacts", 4, "dissent", 0, "contributor"]],
+    ["watchlist artifact", ["artifacts", 5]],
+    ["watchlist item", ["artifacts", 5, "items", 0]],
+    ["evidence item", ["evidence", 0]],
+    ["counts", ["counts"]],
+    ["filing", ["filing"]],
+    ["filing step", ["filing", "steps", 0]],
+  ] as Array<[string, Array<string | number>]>)(
+    "rejects an undeclared field on the nested %s contract object",
+    async (_case, path) => {
+      stubFetch(jsonResponse(preferences), jsonResponse(withUndeclaredField(path)));
+
+      const { result } = renderHook(() => useLastRoom());
+
+      await waitFor(() => expect(result.current.status).toBe("unavailable"));
+      expect(result.current).toEqual({
+        status: "unavailable",
+        roomId: null,
+        snapshot: null,
+        notice: "The saved room is no longer available.",
+      });
+    },
+  );
 
   it.each([
     [

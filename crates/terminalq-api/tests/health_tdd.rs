@@ -182,6 +182,12 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(text.starts_with("HTTP/1.1 200"));
     assert!(text.contains("src=\"/assets/app.js\""));
     assert!(text.contains("terminalq-bootstrap-ready"));
+    assert!(text.contains("id=\"terminalq-runtime-status\""));
+    assert!(text.contains("data-mode=\"synthetic\""));
+    assert!(text.contains("data-status=\"ready\""));
+    assert!(text.contains("Mode: synthetic"));
+    assert!(text.contains("Status: ready"));
+    assert!(!text.contains("Unconfigured:"));
     assert!(!text.contains("Local browser application scaffold."));
     assert!(
         text.to_ascii_lowercase()
@@ -276,6 +282,12 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
         text.to_ascii_lowercase()
             .contains("cache-control: no-store")
     );
+    let chrome = get(addr, "/").await;
+    assert!(chrome.contains("data-mode=\"live\""));
+    assert!(chrome.contains("data-status=\"ready\""));
+    assert!(chrome.contains("Mode: live"));
+    assert!(chrome.contains("Status: ready"));
+    assert!(!chrome.contains("Unconfigured:"));
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -353,6 +365,11 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     let chrome = get(addr, "/").await;
     assert!(chrome.contains("src=\"/assets/app.js\""));
     assert!(chrome.contains("terminalq-bootstrap-ready"));
+    assert!(chrome.contains("data-mode=\"synthetic\""));
+    assert!(chrome.contains("data-status=\"unconfigured\""));
+    assert!(chrome.contains("Mode: synthetic"));
+    assert!(chrome.contains("Status: unconfigured"));
+    assert!(chrome.contains("Unconfigured: Configuration drift"));
     assert!(!chrome.contains("Local browser application scaffold."));
 
     std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("restore config");
@@ -360,6 +377,11 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     assert!(restored.contains("\"mode\":\"synthetic\""));
     assert!(restored.contains("\"status\":\"ready\""));
     assert!(restored.contains("\"store_configured\":true"));
+    let restored_chrome = get(addr, "/").await;
+    assert!(restored_chrome.contains("data-mode=\"synthetic\""));
+    assert!(restored_chrome.contains("data-status=\"ready\""));
+    assert!(restored_chrome.contains("Status: ready"));
+    assert!(!restored_chrome.contains("Unconfigured:"));
 
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);

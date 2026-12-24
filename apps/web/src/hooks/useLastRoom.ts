@@ -86,6 +86,18 @@ function hasOnlyKeys(value: JsonObject, allowed: ReadonlySet<string>): boolean {
   return keys.length === allowed.size && keys.every((key) => allowed.has(key));
 }
 
+function hasContractKeys(
+  value: JsonObject,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return (
+    required.every((key) => Object.prototype.hasOwnProperty.call(value, key)) &&
+    Object.keys(value).every((key) => allowed.has(key))
+  );
+}
+
 function isIdentifier(value: unknown): value is string {
   return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
 }
@@ -132,6 +144,7 @@ function isIdentifierArray(value: unknown): value is string[] {
 function isPrincipalSummary(value: unknown): value is JsonObject {
   return (
     isObject(value) &&
+    hasContractKeys(value, ["principal_id", "kind", "display_name"], ["handle"]) &&
     isIdentifier(value.principal_id) &&
     (value.kind === "human" || value.kind === "bot") &&
     typeof value.display_name === "string" &&
@@ -142,6 +155,14 @@ function isPrincipalSummary(value: unknown): value is JsonObject {
 function isRoom(value: unknown, roomId: string): value is RoomSnapshot["room"] {
   return (
     isObject(value) &&
+    hasContractKeys(value, [
+      "room_id",
+      "title",
+      "profile",
+      "owner_principal_id",
+      "revision",
+      "created_at",
+    ]) &&
     value.room_id === roomId &&
     typeof value.title === "string" &&
     (value.profile === "night_wire" || value.profile === "general") &&
@@ -154,6 +175,11 @@ function isRoom(value: unknown, roomId: string): value is RoomSnapshot["room"] {
 function isParticipant(value: unknown): value is JsonObject {
   return (
     isObject(value) &&
+    hasContractKeys(
+      value,
+      ["principal_id", "kind", "display_name", "role", "status", "joined_at"],
+      ["handle", "specialty"],
+    ) &&
     isIdentifier(value.principal_id) &&
     (value.kind === "human" || value.kind === "bot") &&
     typeof value.display_name === "string" &&
@@ -168,6 +194,24 @@ function isParticipant(value: unknown): value is JsonObject {
 function isContribution(value: unknown, roomId: string): value is JsonObject & { room_id: string } {
   return (
     isObject(value) &&
+    hasContractKeys(
+      value,
+      [
+        "contribution_id",
+        "room_id",
+        "order",
+        "author",
+        "kind",
+        "title",
+        "summary",
+        "body",
+        "status",
+        "revision",
+        "created_at",
+        "evidence_ids",
+      ],
+      ["stance", "linked_contribution_ids"],
+    ) &&
     isIdentifier(value.contribution_id) &&
     value.room_id === roomId &&
     isInteger(value.order, 1) &&
@@ -206,6 +250,23 @@ function hasArtifactBase(
 
 function isBriefingArtifact(value: JsonObject): boolean {
   return (
+    hasContractKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "title",
+        "lede",
+        "version",
+        "status",
+        "contribution_ids",
+        "evidence_ids",
+      ],
+      ["supersedes"],
+    ) &&
     typeof value.title === "string" &&
     typeof value.lede === "string" &&
     isInteger(value.version, 1) &&
@@ -219,9 +280,22 @@ function isMandateArtifact(value: JsonObject): boolean {
   const cap = value.cap;
   const targets = value.targets;
   return (
+    hasContractKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "mandate_text",
+      "risk_band",
+      "cap",
+      "targets",
+      "status",
+    ]) &&
     typeof value.mandate_text === "string" &&
     typeof value.risk_band === "string" &&
     isObject(cap) &&
+    hasContractKeys(cap, ["max_weight_pct", "cap_label", "cap_status", "cap_detail"]) &&
     isNumber(cap.max_weight_pct) &&
     typeof cap.cap_label === "string" &&
     (cap.cap_status === "within_cap" ||
@@ -232,6 +306,14 @@ function isMandateArtifact(value: JsonObject): boolean {
     targets.every(
       (target) =>
         isObject(target) &&
+        hasContractKeys(target, [
+          "target_id",
+          "label",
+          "target_pct",
+          "target_display",
+          "status_label",
+          "detail",
+        ]) &&
         isIdentifier(target.target_id) &&
         typeof target.label === "string" &&
         isNumber(target.target_pct) &&
@@ -245,11 +327,33 @@ function isMandateArtifact(value: JsonObject): boolean {
 function isBookArtifact(value: JsonObject): boolean {
   const totals = value.totals;
   return (
+    hasContractKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "as_of",
+      "positions",
+      "totals",
+      "warnings",
+      "status",
+    ]) &&
     isTimestamp(value.as_of) &&
     Array.isArray(value.positions) &&
     value.positions.every(
       (position) =>
         isObject(position) &&
+        hasContractKeys(position, [
+          "position_id",
+          "symbol",
+          "name",
+          "weight_pct",
+          "weight_display",
+          "market_value",
+          "market_value_display",
+          "status_label",
+        ]) &&
         isIdentifier(position.position_id) &&
         typeof position.symbol === "string" &&
         typeof position.name === "string" &&
@@ -260,6 +364,7 @@ function isBookArtifact(value: JsonObject): boolean {
         typeof position.status_label === "string",
     ) &&
     isObject(totals) &&
+    hasContractKeys(totals, ["market_value", "market_value_display", "position_count"]) &&
     isNumber(totals.market_value) &&
     typeof totals.market_value_display === "string" &&
     isInteger(totals.position_count, 0) &&
@@ -269,10 +374,28 @@ function isBookArtifact(value: JsonObject): boolean {
 
 function isLedgerArtifact(value: JsonObject): boolean {
   return (
+    hasContractKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "entries",
+      "status",
+    ]) &&
     Array.isArray(value.entries) &&
     value.entries.every(
       (entry) =>
         isObject(entry) &&
+        hasContractKeys(entry, [
+          "entry_id",
+          "recorded_at",
+          "label",
+          "detail",
+          "status_label",
+          "amount",
+          "amount_display",
+        ]) &&
         isIdentifier(entry.entry_id) &&
         isTimestamp(entry.recorded_at) &&
         typeof entry.label === "string" &&
@@ -287,6 +410,14 @@ function isLedgerArtifact(value: JsonObject): boolean {
 function isDissent(value: unknown): value is JsonObject {
   return (
     isObject(value) &&
+    hasContractKeys(value, [
+      "dissent_id",
+      "contributor",
+      "label",
+      "position",
+      "rationale",
+      "evidence_ids",
+    ]) &&
     isIdentifier(value.dissent_id) &&
     isPrincipalSummary(value.contributor) &&
     (value.label === "challenge" || value.label === "objection") &&
@@ -298,6 +429,18 @@ function isDissent(value: unknown): value is JsonObject {
 
 function isVerdictArtifact(value: JsonObject): boolean {
   return (
+    hasContractKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "verdict",
+      "verdict_code",
+      "confidence_label",
+      "dissent",
+      "status",
+    ]) &&
     typeof value.verdict === "string" &&
     typeof value.verdict_code === "string" &&
     typeof value.confidence_label === "string" &&
@@ -308,10 +451,29 @@ function isVerdictArtifact(value: JsonObject): boolean {
 
 function isWatchlistArtifact(value: JsonObject): boolean {
   return (
+    hasContractKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "items",
+      "status",
+    ]) &&
     Array.isArray(value.items) &&
     value.items.every(
       (item) =>
         isObject(item) &&
+        hasContractKeys(item, [
+          "item_id",
+          "symbol",
+          "label",
+          "observation_display",
+          "status_label",
+          "note",
+          "observation_time",
+          "evidence_ids",
+        ]) &&
         isIdentifier(item.item_id) &&
         typeof item.symbol === "string" &&
         typeof item.label === "string" &&
@@ -355,6 +517,17 @@ function isEvidence(value: unknown, roomId: string): value is JsonObject & {
 } {
   return (
     isObject(value) &&
+    hasContractKeys(value, [
+      "evidence_id",
+      "room_id",
+      "source_name",
+      "source_kind",
+      "title",
+      "locator",
+      "excerpt",
+      "observation_time",
+      "retrieved_at",
+    ]) &&
     isIdentifier(value.evidence_id) &&
     value.room_id === roomId &&
     typeof value.source_name === "string" &&
@@ -374,6 +547,17 @@ function isEvidence(value: unknown, roomId: string): value is JsonObject & {
 function isCounts(value: unknown): value is JsonObject {
   return (
     isObject(value) &&
+    hasContractKeys(value, [
+      "participants",
+      "human_participants",
+      "bot_participants",
+      "contributions",
+      "messages",
+      "dispatches",
+      "syntheses",
+      "evidence_items",
+      "dissent_items",
+    ]) &&
     isInteger(value.participants, 0) &&
     isInteger(value.human_participants, 0) &&
     isInteger(value.bot_participants, 0) &&
@@ -417,7 +601,27 @@ function isFiling(value: unknown, roomId: string): value is JsonObject {
 }
 
 function isSnapshot(value: unknown, roomId: string): value is RoomSnapshot {
-  if (!isObject(value) || !isRoom(value.room, roomId)) {
+  if (
+    !isObject(value) ||
+    !hasContractKeys(
+      value,
+      [
+        "room",
+        "mode",
+        "synthetic",
+        "revision",
+        "watermark",
+        "participants",
+        "contributions",
+        "artifacts",
+        "evidence",
+        "counts",
+        "generated_at",
+      ],
+      ["filing"],
+    ) ||
+    !isRoom(value.room, roomId)
+  ) {
     return false;
   }
   return (
@@ -426,6 +630,7 @@ function isSnapshot(value: unknown, roomId: string): value is RoomSnapshot {
     value.synthetic === (value.mode === "synthetic") &&
     isInteger(value.revision, 0) &&
     isObject(value.watermark) &&
+    hasContractKeys(value.watermark, ["event_seq", "captured_at"]) &&
     isInteger(value.watermark.event_seq, 0) &&
     isTimestamp(value.watermark.captured_at) &&
     Array.isArray(value.participants) &&

@@ -86,8 +86,34 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     }
 }
 
-async fn web_index() -> impl IntoResponse {
-    let body = WEB_INDEX_HTML.replacen("</body>", &format!("{BOOTSTRAP_RELAY_SCRIPT}</body>"), 1);
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn web_index(config: AppConfig, live: LiveDependencies) -> impl IntoResponse {
+    let report = compute_report(config, live).await;
+    let mode = report.mode.as_str();
+    let status = report.status.as_str();
+    let remediation = report
+        .remediation
+        .as_deref()
+        .map(|message| format!("<p>Unconfigured: {}</p>", escape_html(message)))
+        .unwrap_or_default();
+    let runtime_status = format!(
+        "<aside id=\"terminalq-runtime-status\" data-mode=\"{mode}\" data-status=\"{status}\" aria-live=\"polite\"><p>Mode: {mode}</p><p>Status: {status}</p>{remediation}</aside>"
+    );
+    let body = WEB_INDEX_HTML
+        .replacen(
+            "<div id=\"root\"></div>",
+            &format!("{runtime_status}<div id=\"root\"></div>"),
+            1,
+        )
+        .replacen("</body>", &format!("{BOOTSTRAP_RELAY_SCRIPT}</body>"), 1);
     (
         [
             (CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -134,6 +160,14 @@ fn router_with_optional_preferences(
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
 ) -> Router {
+    let index_config = config.clone();
+    let index_live = live.clone();
+    let index = move || {
+        let config = index_config.clone();
+        let live = index_live.clone();
+        async move { web_index(config, live).await }
+    };
+
     let health_config = config.clone();
     let health_live = live.clone();
     let health = move || {
@@ -192,7 +226,7 @@ fn router_with_optional_preferences(
     };
 
     Router::new()
-        .route("/", get(web_index))
+        .route("/", get(index))
         .route("/assets/app.js", get(web_app_javascript))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
