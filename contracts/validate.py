@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "344e3908d16d0cb381a29c3821ec9762d8523bfc6156621a2fe78d8119757100"
+BASELINE_DIGEST = "15ebf20a40d82ecc295c7761242f1da9fce6b27c6fca816aabd9d341ae63648f"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -106,9 +106,11 @@ REQUIRED_SCHEMAS = [
     "ProblemFieldError",
     "ValidationProblem",
     "UnauthorizedProblem",
+    "BootstrapUnauthorizedProblem",
     "ForbiddenProblem",
     "NotFoundProblem",
-    "ConflictProblem",
+    "IdempotencyConflictProblem",
+    "StaleRevisionConflictProblem",
     "InternalProblem",
     "UnavailableProblem",
     "Health",
@@ -126,14 +128,18 @@ REQUIRED_PROBLEM_FIELDS = {"type", "title", "status", "detail", "code", "instanc
 # schema name -> (HTTP status, allowed machine codes, errors required?, min errors)
 PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
     "ValidationProblem": (400, {"validation_error"}, True, 1),
-    "UnauthorizedProblem": (401, {"unauthorized", "invalid_bootstrap_secret"}, False, None),
+    "UnauthorizedProblem": (401, {"unauthorized"}, False, None),
+    "BootstrapUnauthorizedProblem": (401, {"unauthorized", "invalid_bootstrap_secret"}, False, None),
     "ForbiddenProblem": (403, {"forbidden_host", "forbidden_origin", "forbidden"}, False, None),
     "NotFoundProblem": (404, {"room_not_found", "not_found"}, False, None),
-    "ConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
+    "IdempotencyConflictProblem": (409, {"conflicting_idempotency_key"}, False, None),
+    "StaleRevisionConflictProblem": (409, {"stale_revision"}, False, None),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
-PROBLEM_SCHEMA_BY_STATUS = {str(spec[0]): name for name, spec in PROBLEM_SCHEMA_SPECS.items()}
+PROBLEM_SCHEMA_BY_STATUS: dict[str, set[str]] = {}
+for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
+    PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
 REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "ValidationProblem": (400, "ValidationProblem"),
     "Unauthorized": (401, "UnauthorizedProblem"),
@@ -158,6 +164,55 @@ FORBIDDEN_CREDENTIAL_PROPERTIES = {
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+KNOWN_SCHEMA_KEYWORDS = {
+    "$ref",
+    "type",
+    "format",
+    "pattern",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "minProperties",
+    "maxProperties",
+    "multipleOf",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "uniqueItems",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "const",
+    "enum",
+    "required",
+    "properties",
+    "patternProperties",
+    "dependentRequired",
+    "dependentSchemas",
+    "items",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "allOf",
+    "oneOf",
+    "anyOf",
+    "prefixItems",
+    "discriminator",
+    "description",
+    "title",
+    "example",
+    "examples",
+    "default",
+    "$comment",
+}
 
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
@@ -301,6 +356,31 @@ def schema_ref_name(schema: Any) -> str | None:
     return None
 
 
+def _scan_credential_fields(value: Any, label: str, errors: list[str]) -> None:
+    visited: set[int] = set()
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            if id(node) in visited:
+                return
+            visited.add(id(node))
+            props = node.get("properties")
+            if isinstance(props, dict):
+                found = sorted(set(props) & FORBIDDEN_CREDENTIAL_PROPERTIES)
+                if found:
+                    _error(
+                        errors,
+                        f"{path}: schema exposes credential-like fields {found}",
+                    )
+            for key, child in node.items():
+                walk(child, f"{path}.{key}")
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                walk(child, f"{path}[{index}]")
+
+    walk(value, label)
+
+
 def _required_fields(schema: dict[str, Any], label: str, errors: list[str]) -> list[str]:
     required = schema.get("required")
     if required is None:
@@ -418,6 +498,18 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 _error(errors, "openapi.yaml: Problem.errors items must reference ProblemFieldError")
             elif not is_integer(errors_prop.get("minItems")) or errors_prop["minItems"] < 1:
                 _error(errors, "openapi.yaml: Problem.errors must require at least one field error")
+        detail_prop = props.get("detail")
+        if isinstance(problem, dict):
+            detail_description = (
+                str(detail_prop.get("description", "")).lower()
+                if isinstance(detail_prop, dict)
+                else ""
+            )
+            if "never echo" not in detail_description or "sensitive" not in detail_description:
+                _error(
+                    errors,
+                    "openapi.yaml: Problem.detail description must state it never echoes sensitive input",
+                )
         if problem.get("additionalProperties") is not False:
             _error(errors, "openapi.yaml: Problem schema must set additionalProperties: false")
 
@@ -445,6 +537,18 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
         field_prop = props.get("field")
         if not isinstance(field_prop, dict) or not is_integer(field_prop.get("minLength")) or field_prop["minLength"] < 1:
             _error(errors, "openapi.yaml: ProblemFieldError.field must be non-empty (minLength >= 1)")
+        field_desc = str(field_prop.get("description", "")).lower() if isinstance(field_prop, dict) else ""
+        if "never" not in field_desc or "submitted value" not in field_desc:
+            _error(
+                errors,
+                "openapi.yaml: ProblemFieldError.field description must state it is never the submitted value",
+            )
+        message_desc = str(props.get("message", {}).get("description", "")).lower()
+        if "never echo" not in message_desc or "sensitive" not in message_desc:
+            _error(
+                errors,
+                "openapi.yaml: ProblemFieldError.message description must state it never echoes sensitive input",
+            )
         if field_error.get("additionalProperties") is not False:
             _error(errors, "openapi.yaml: ProblemFieldError schema must set additionalProperties: false")
 
@@ -599,8 +703,17 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         lowered = description.lower()
         if (
             "HttpOnly, SameSite=Strict" not in description
-            or "not httponly" in lowered
-            or "not samesite" in lowered
+            or any(
+                phrase in lowered
+                for phrase in (
+                    "not httponly",
+                    "not samesite",
+                    "without httponly",
+                    "without samesite",
+                    "no httponly",
+                    "no samesite",
+                )
+            )
         ):
             _error(
                 errors,
@@ -608,22 +721,48 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 "without negation",
             )
 
-    # Output schemas must not carry credential-like fields; request schemas may
-    # accept an input secret (BootstrapRequest).
+    # Output schemas must not carry credential-like fields anywhere in their
+    # reachable graph; request schemas may accept an input secret only in
+    # BootstrapRequest.
     for schema_name, schema in schemas.items():
         if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS or not isinstance(schema, dict):
             continue
-        props = schema.get("properties")
-        if not isinstance(props, dict):
-            continue
-        found_secrets = sorted(
-            set(props) & FORBIDDEN_CREDENTIAL_PROPERTIES
-        )
-        if found_secrets:
+        _scan_credential_fields(schema, f"openapi.yaml: schema {schema_name}", errors)
+    principal_schema = schemas.get("Principal")
+    if isinstance(principal_schema, dict):
+        if principal_schema.get("additionalProperties") is not False:
+            _error(errors, "openapi.yaml: Principal schema must set additionalProperties: false")
+        principal_props = principal_schema.get("properties")
+        principal_props = principal_props if isinstance(principal_props, dict) else {}
+        expected_principal_fields = {
+            "principal_id",
+            "kind",
+            "display_name",
+            "handle",
+            "role",
+            "owner_principal_id",
+        }
+        unexpected_principal_fields = sorted(set(principal_props) - expected_principal_fields)
+        if unexpected_principal_fields:
             _error(
                 errors,
-                f"openapi.yaml: schema {schema_name} exposes credential-like fields {found_secrets}",
+                "openapi.yaml: Principal schema allows unexpected fields "
+                f"{unexpected_principal_fields}",
             )
+        for required_principal_field in (
+            "principal_id",
+            "kind",
+            "display_name",
+            "role",
+            "owner_principal_id",
+        ):
+            if required_principal_field not in set(
+                _required_fields(principal_schema, "openapi.yaml: Principal", errors)
+            ):
+                _error(
+                    errors,
+                    f"openapi.yaml: Principal must require {required_principal_field}",
+                )
     session_schema = schemas.get("Session")
     if isinstance(session_schema, dict):
         if session_schema.get("additionalProperties") is not False:
@@ -650,7 +789,8 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         content = response.get("content")
         media = content.get("application/problem+json") if isinstance(content, dict) else None
         schema = media.get("schema") if isinstance(media, dict) else None
-        if schema_ref_name(schema) != expected_schema:
+        expected_variants = PROBLEM_SCHEMA_BY_STATUS.get(str(status), set())
+        if expected_schema not in expected_variants:
             _error(
                 errors,
                 f"openapi.yaml: response {response_name} (HTTP {status}) must use schema {expected_schema}",
@@ -700,18 +840,18 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         _check_cache_control(effective.get("headers"), label)
         media = content.get("application/problem+json") if isinstance(content, dict) else None
         schema = media.get("schema") if isinstance(media, dict) else None
-        expected_schema = PROBLEM_SCHEMA_BY_STATUS.get(status)
-        if expected_schema is None:
+        expected_schemas = PROBLEM_SCHEMA_BY_STATUS.get(status, set())
+        if not expected_schemas:
             _error(
                 errors,
                 f"openapi.yaml: {label} has no declared RFC 9457 problem variant for HTTP {status}",
             )
             return
         ref_name = schema_ref_name(schema)
-        if ref_name != expected_schema:
+        if ref_name not in expected_schemas:
             _error(
                 errors,
-                f"openapi.yaml: {label} must use {expected_schema} for HTTP {status} "
+                f"openapi.yaml: {label} must use one of {sorted(expected_schemas)} for HTTP {status} "
                 f"(found {ref_name if ref_name is not None else 'inline/unknown schema'})",
             )
 
@@ -730,13 +870,26 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     errors,
                     f"openapi.yaml: {method.upper()} {path} must declare failure response {required_status}",
                 )
+        if op_id not in PUBLIC_OPERATIONS:
+            for required_status in ("401", "403"):
+                if required_status not in op_responses:
+                    _error(
+                        errors,
+                        f"openapi.yaml: protected operation {method.upper()} {path} must declare failure response {required_status}",
+                    )
         for status, response in op_responses.items():
             _check_failure_response(f"{method.upper()} {path}", str(status), response)
-        success = op_responses.get("200")
-        if isinstance(success, dict) and "$ref" not in success:
-            _check_cache_control(
-                success.get("headers"), f"{method.upper()} {path} 200 response"
-            )
+        for status, success in op_responses.items():
+            if str(status).startswith("2"):
+                if isinstance(success, dict) and "$ref" not in success:
+                    _check_cache_control(
+                        success.get("headers"), f"{method.upper()} {path} {status} response"
+                    )
+                else:
+                    _error(
+                        errors,
+                        f"openapi.yaml: {method.upper()} {path} success status {status} must be an inline cache-controlled response",
+                    )
 
     bootstrap = operations.get("sessionBootstrap")
     if bootstrap is not None:
@@ -751,8 +904,17 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         lowered_cookie = description.lower()
         if (
             "HttpOnly, SameSite=Strict" not in description
-            or "not httponly" in lowered_cookie
-            or "not samesite" in lowered_cookie
+            or any(
+                phrase in lowered_cookie
+                for phrase in (
+                    "not httponly",
+                    "not samesite",
+                    "without httponly",
+                    "without samesite",
+                    "no httponly",
+                    "no samesite",
+                )
+            )
         ):
             _error(
                 errors,
@@ -1167,6 +1329,9 @@ def validate_events_structure(
             _error(errors, f"events.yaml: event {name!r} is missing payload_schema")
             continue
         _check_json_schema(f"events.yaml: {name}.payload_schema", payload_schema, errors)
+        _scan_credential_fields(
+            payload_schema, f"events.yaml: {name}.payload_schema", errors
+        )
         payload_required = set(
             _required_fields(payload_schema, f"events.yaml: {name}.payload_schema", errors)
         )
@@ -1188,7 +1353,9 @@ def validate_events_structure(
     bindings = optional_mapping(events_doc, "entity_bindings", "events.yaml", errors)
     for binding_name in sorted(set(bindings) - seen_names):
         _error(errors, f"events.yaml: entity_bindings references unknown event {binding_name!r}")
-    for canonical_name in CANONICAL_EVENT_PAYLOADS:
+    # Every durable event (canonical or additive) must declare a validated
+    # entity binding so envelope entity_id/entity_revision semantics are defined.
+    for canonical_name in sorted(seen_names):
         binding = bindings.get(canonical_name)
         if not isinstance(binding, dict):
             _error(errors, f"events.yaml: entity_bindings must define {canonical_name!r}")
@@ -1252,6 +1419,9 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
         "uniqueItems",
         "additionalProperties",
         "unevaluatedProperties",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
     ):
         if key in schema:
             out[key] = schema[key]
@@ -1279,7 +1449,12 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
             else deps
             for field, deps in schema["dependentRequired"].items()
         }
-    for key in ("items", "contains", "propertyNames", "not", "if", "then", "else"):
+    if isinstance(schema.get("dependentSchemas"), dict):
+        out["dependentSchemas"] = {
+            str(field): normalize_schema(dep_schema)
+            for field, dep_schema in schema["dependentSchemas"].items()
+        }
+    for key in ("items", "unevaluatedItems", "contains", "propertyNames", "not", "if", "then", "else"):
         if isinstance(schema.get(key), dict):
             out[key] = normalize_schema(schema[key])
         elif isinstance(schema.get(key), bool):
@@ -1301,6 +1476,11 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
                 for key, value in sorted(mapping.items())
             },
         }
+    # Fail closed for unrecognized schema keywords: freeze their raw value in
+    # the normalized snapshot and compare them in compatibility checks.
+    for key, value in schema.items():
+        if key not in KNOWN_SCHEMA_KEYWORDS:
+            out[key] = value
     return out
 
 
@@ -1566,6 +1746,9 @@ def _compat_shape(
         "uniqueItems",
         "additionalProperties",
         "unevaluatedProperties",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
         "const",
         "enum",
     ]
@@ -1617,6 +1800,8 @@ def _compat_shape(
         "else",
         "patternProperties",
         "dependentRequired",
+        "dependentSchemas",
+        "unevaluatedItems",
         "prefixItems",
     ):
         if strict_key in base:
@@ -1665,6 +1850,45 @@ def _compat_shape(
                     )
     elif "discriminator" in current:
         _error(errors, f"{label}: breaking added discriminator")
+
+    handled_keys = {
+        "ref",
+        "type",
+        "format",
+        "pattern",
+        "required",
+        "properties",
+        "items",
+        "allOf",
+        "oneOf",
+        "anyOf",
+        "discriminator",
+        "description",
+        "title",
+        "example",
+        "examples",
+        "default",
+        "$comment",
+    } | set(scalar_keys) | set(
+        (
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "patternProperties",
+            "dependentRequired",
+            "dependentSchemas",
+            "unevaluatedItems",
+            "prefixItems",
+        )
+    )
+    for key in sorted(set(base) - handled_keys):
+        if key not in current or _canon(current[key]) != _canon(base[key]):
+            _error(errors, f"{label}: breaking unrecognized schema constraint {key} changed")
+    for key in sorted(set(current) - handled_keys - set(base)):
+        _error(errors, f"{label}: breaking added unrecognized schema constraint {key}")
 
 
 def validate_baseline_compatibility(
@@ -1902,6 +2126,8 @@ def validate_baseline_compatibility(
             _compat_response_shape(
                 base_response, current_responses[status], f"{label} response {status}"
             )
+        for status in sorted(set(current_responses) - set(base_responses)):
+            _error(errors, f"{label}: breaking added response status {status}")
 
     base_responses = baseline.get("response_components")
     base_responses = base_responses if isinstance(base_responses, dict) else {}
@@ -2173,6 +2399,7 @@ def validate_transcript(
 
     previous_seq: int | None = None
     reset_since_last_durable = True
+    reset_terminal = False
     transcript_room: str | None = None
     durable_count = 0
     heartbeat_count = 0
@@ -2180,6 +2407,12 @@ def validate_transcript(
 
     for index, lines in enumerate(frames, start=1):
         label = f"events.stream.txt frame {index}"
+        if reset_terminal:
+            _error(
+                errors,
+                f"{label}: frames after reset must use a new connection/snapshot transcript "
+                "(reset closes the stream and requires a fresh snapshot before resuming)",
+            )
         fields: dict[str, str] = {}
         ordered_keys: list[str] = []
         for line in lines:
@@ -2232,6 +2465,7 @@ def validate_transcript(
                 _error(errors, f"{label}: reset frame must not carry an id")
             reset_count += 1
             reset_since_last_durable = True
+            reset_terminal = True
             for problem in _jsonschema_errors(reset_validator, payload):
                 _error(errors, f"{label}: reset data invalid: {problem}")
             if payload.get("required") is not True:

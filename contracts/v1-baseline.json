@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "344e3908d16d0cb381a29c3821ec9762d8523bfc6156621a2fe78d8119757100",
+  "digest": "15ebf20a40d82ecc295c7761242f1da9fce6b27c6fca816aabd9d341ae63648f",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -533,7 +533,7 @@
         "409": {
           "content": {
             "application/problem+json": {
-              "ref": "ConflictProblem"
+              "ref": "StaleRevisionConflictProblem"
             }
           },
           "headers": {
@@ -709,7 +709,7 @@
         "409": {
           "content": {
             "application/problem+json": {
-              "ref": "ConflictProblem"
+              "ref": "IdempotencyConflictProblem"
             }
           },
           "headers": {
@@ -805,7 +805,7 @@
         "401": {
           "content": {
             "application/problem+json": {
-              "ref": "UnauthorizedProblem"
+              "ref": "BootstrapUnauthorizedProblem"
             }
           },
           "headers": {
@@ -1101,6 +1101,27 @@
       ],
       "type": "object"
     },
+    "BootstrapUnauthorizedProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "invalid_bootstrap_secret",
+                "unauthorized"
+              ]
+            },
+            "status": {
+              "const": 401
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
     "BriefingArtifact": {
       "properties": {
         "artifact_id": {
@@ -1170,27 +1191,6 @@
         "version"
       ],
       "type": "object"
-    },
-    "ConflictProblem": {
-      "allOf": [
-        {
-          "ref": "Problem"
-        },
-        {
-          "properties": {
-            "code": {
-              "enum": [
-                "conflicting_idempotency_key",
-                "stale_revision"
-              ]
-            },
-            "status": {
-              "const": 409
-            }
-          },
-          "type": "object"
-        }
-      ]
     },
     "Contribution": {
       "properties": {
@@ -1577,6 +1577,26 @@
         "synthetic"
       ],
       "type": "object"
+    },
+    "IdempotencyConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "conflicting_idempotency_key"
+              ]
+            },
+            "status": {
+              "const": 409
+            }
+          },
+          "type": "object"
+        }
+      ]
     },
     "Identifier": {
       "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
@@ -1972,6 +1992,57 @@
       "type": "object"
     },
     "Principal": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "bot"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "owner_principal_id": {
+                "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "role": {
+                "const": "bot"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "human"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "owner_principal_id": {
+                "type": "null"
+              },
+              "role": {
+                "enum": [
+                  "member",
+                  "owner"
+                ]
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "display_name": {
           "type": "string"
@@ -2007,6 +2078,7 @@
       "required": [
         "display_name",
         "kind",
+        "owner_principal_id",
         "principal_id",
         "role"
       ],
@@ -2364,6 +2436,26 @@
       ],
       "type": "object"
     },
+    "StaleRevisionConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "stale_revision"
+              ]
+            },
+            "status": {
+              "const": 409
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
     "SubmissionRequest": {
       "properties": {
         "expected_revision": {
@@ -2466,7 +2558,6 @@
           "properties": {
             "code": {
               "enum": [
-                "invalid_bootstrap_secret",
                 "unauthorized"
               ]
             },

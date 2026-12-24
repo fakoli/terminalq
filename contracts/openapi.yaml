@@ -118,7 +118,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/UnauthorizedProblem'
+                $ref: '#/components/schemas/BootstrapUnauthorizedProblem'
         '403':
           $ref: '#/components/responses/Forbidden'
         '500':
@@ -258,14 +258,14 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Conflicting idempotency key reuse or stale conditional update.
+          description: Conflicting idempotency key reuse.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/ConflictProblem'
+                $ref: '#/components/schemas/IdempotencyConflictProblem'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -397,14 +397,14 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Stale conditional update.
+          description: Stale conditional preference update.
           headers:
             Cache-Control:
               $ref: '#/components/headers/CacheControlNoStore'
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/ConflictProblem'
+                $ref: '#/components/schemas/StaleRevisionConflictProblem'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -521,7 +521,7 @@ components:
           example: required
         message:
           type: string
-          description: Safe explanation that never echoes the submitted value.
+          description: Safe explanation that never echoes submitted values, credentials or sensitive input.
           example: prompt is required
     Problem:
       type: object
@@ -549,7 +549,7 @@ components:
           example: 401
         detail:
           type: string
-          description: Safe explanatory text with no sensitive input.
+          description: Safe explanatory text with no sensitive input that never echoes submitted values or credentials.
           example: A valid application session is required.
         code:
           type: string
@@ -591,7 +591,17 @@ components:
               items:
                 $ref: '#/components/schemas/ProblemFieldError'
     UnauthorizedProblem:
-      description: RFC 9457 authentication failure (HTTP 401).
+      description: RFC 9457 authentication failure for protected operations (HTTP 401).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 401
+            code:
+              enum: [unauthorized]
+    BootstrapUnauthorizedProblem:
+      description: RFC 9457 bootstrap exchange failure (HTTP 401); invalid_bootstrap_secret is bootstrap-only.
       allOf:
         - $ref: '#/components/schemas/Problem'
         - type: object
@@ -620,8 +630,8 @@ components:
               const: 404
             code:
               enum: [room_not_found, not_found]
-    ConflictProblem:
-      description: RFC 9457 conflicting idempotency key reuse or stale conditional update (HTTP 409).
+    IdempotencyConflictProblem:
+      description: RFC 9457 conflicting idempotency key reuse on submission create (HTTP 409).
       allOf:
         - $ref: '#/components/schemas/Problem'
         - type: object
@@ -629,7 +639,17 @@ components:
             status:
               const: 409
             code:
-              enum: [conflicting_idempotency_key, stale_revision]
+              enum: [conflicting_idempotency_key]
+    StaleRevisionConflictProblem:
+      description: RFC 9457 stale conditional preference update (HTTP 409).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 409
+            code:
+              enum: [stale_revision]
     InternalProblem:
       description: RFC 9457 safe internal failure (HTTP 500).
       allOf:
@@ -718,7 +738,32 @@ components:
           example: '@wire'
     Principal:
       type: object
-      required: [principal_id, kind, display_name, role]
+      additionalProperties: false
+      required: [principal_id, kind, display_name, role, owner_principal_id]
+      allOf:
+        - if:
+            properties:
+              kind:
+                const: bot
+            required: [kind]
+          then:
+            properties:
+              role:
+                const: bot
+              owner_principal_id:
+                type: string
+                pattern: '^prn_[a-z0-9][a-z0-9_.-]*$'
+        - if:
+            properties:
+              kind:
+                const: human
+            required: [kind]
+          then:
+            properties:
+              role:
+                enum: [owner, member]
+              owner_principal_id:
+                type: 'null'
       properties:
         principal_id:
           $ref: '#/components/schemas/Identifier'
