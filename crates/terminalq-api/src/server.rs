@@ -7,7 +7,6 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::Html;
 use axum::routing::get;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use tokio::net::TcpListener;
 
 /// Error returned when the local listener cannot start or serve.
@@ -32,16 +31,13 @@ impl std::error::Error for ServerError {}
 
 /// Builds the local router serving chrome and public readiness endpoints.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
-    let report = HealthReport::for_config(&config, &live);
-    let mode_label = report.chrome_mode_label();
-    let health_body =
-        serde_json::to_string(&report).unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
-    let arc_report = Arc::new(report);
-
-    let index_report = Arc::clone(&arc_report);
+    let index_config = config.clone();
+    let index_live = live.clone();
     let index = move || {
-        let report = Arc::clone(&index_report);
+        let config = index_config.clone();
+        let live = index_live.clone();
         async move {
+            let report = HealthReport::for_config(&config, &live);
             (
                 [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
                 Html(format!(
@@ -54,10 +50,15 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         }
     };
 
-    let health_body_index = health_body.clone();
+    let health_config = config.clone();
+    let health_live = live.clone();
     let health = move || {
-        let body = health_body_index.clone();
+        let config = health_config.clone();
+        let live = health_live.clone();
         async move {
+            let report = HealthReport::for_config(&config, &live);
+            let body = serde_json::to_string(&report)
+                .unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
             (
                 [
                     (CONTENT_TYPE, "application/json"),
@@ -68,17 +69,35 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         }
     };
 
-    let diagnostics_report = Arc::clone(&arc_report);
+    let diagnostics_config = config.clone();
+    let diagnostics_live = live.clone();
     let diagnostics = move || {
-        let report = Arc::clone(&diagnostics_report);
+        let config = diagnostics_config.clone();
+        let live = diagnostics_live.clone();
         async move {
-            let body = serde_json::to_string(&*report).unwrap_or_else(|_| "{}".to_owned());
+            let report = HealthReport::for_config(&config, &live);
+            let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
             (
                 [
                     (CONTENT_TYPE, "application/json"),
                     (CACHE_CONTROL, "no-store"),
                 ],
                 body,
+            )
+        }
+    };
+
+    let mode_config = config;
+    let mode = move || {
+        let config = mode_config.clone();
+        async move {
+            let mode_label = config.mode.as_str();
+            (
+                [
+                    (CONTENT_TYPE, "application/json"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                format!("{{\"mode\":\"{mode_label}\"}}"),
             )
         }
     };
@@ -87,21 +106,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         .route("/", get(index))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
-        .merge(Router::new().route(
-            "/api/v1/mode",
-            get(move || {
-                let mode_label = mode_label.to_owned();
-                async move {
-                    (
-                        [
-                            (CONTENT_TYPE, "application/json"),
-                            (CACHE_CONTROL, "no-store"),
-                        ],
-                        format!("{{\"mode\":\"{mode_label}\"}}"),
-                    )
-                }
-            }),
-        ))
+        .route("/api/v1/mode", get(mode))
 }
 
 /// Binds the local loopback address on an explicit port.

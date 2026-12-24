@@ -170,6 +170,34 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(text.contains("\"mode\":\"synthetic\""));
     assert!(text.contains("\"status\":\"ready\""));
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = scratch_home("server-outside");
+        let outside_config = outside.join("config.toml");
+        std::fs::write(&outside_config, "mode = \"synthetic\"\n").expect("outside config");
+        let active_config = home.join("synthetic").join("config.toml");
+        std::fs::remove_file(&active_config).expect("remove active config");
+        symlink(&outside_config, &active_config).expect("symlink active config");
+        let mut stream = TcpStream::connect(addr).await.expect("connect server");
+        stream
+            .write_all(
+                b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write dynamic health request");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .expect("read dynamic health response");
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("\"status\":\"unconfigured\""));
+        assert!(text.contains("\"store_configured\":false"));
+        assert!(text.contains("symlinked or unsafe state paths"));
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);
 }
