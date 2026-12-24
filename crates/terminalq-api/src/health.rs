@@ -86,7 +86,7 @@ impl HealthReport {
                 synthetic_isolated: isolated,
                 remediation: if configured {
                     None
-                } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
+                } else if !safe {
                     Some(state_layout_remediation(config))
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
@@ -117,7 +117,7 @@ impl HealthReport {
                     synthetic_isolated: isolated,
                     remediation: if configured {
                         None
-                    } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
+                    } else if !safe {
                         Some(state_layout_remediation(config))
                     } else if !isolated
                         && config.synthetic_root.is_dir()

@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::APPLICATION_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
@@ -74,6 +74,36 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     reject_unsafe_dir(path)
 }
 
+struct SetupLock {
+    path: PathBuf,
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
+    let path = home.join(".setup.lock");
+    for _ in 0..2000 {
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                tighten_dir_permissions(&path)?;
+                return Ok(SetupLock { path });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "setup lock remained busy for another process",
+    ))
+}
+
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -142,6 +172,7 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
     create_private_dir(&config.home)?;
     tighten_dir_permissions(&config.home)?;
+    let _lock = acquire_setup_lock(&config.home)?;
     for root in [&config.synthetic_root, &config.live_root] {
         create_private_dir(root)?;
         tighten_dir_permissions(root)?;
