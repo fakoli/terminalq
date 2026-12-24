@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
-use terminalq_api::auth::AuthState;
+use terminalq_api::auth::{AuthState, BOOTSTRAP_LIFETIME};
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{bind, router_with_auth};
@@ -117,6 +117,25 @@ async fn exchange(server: &TestServer, secret: &str) -> String {
         ),
     )
     .await
+}
+
+#[test]
+fn bootstrap_lifetime_matches_the_launcher_handoff_contract() {
+    assert_eq!(BOOTSTRAP_LIFETIME, std::time::Duration::from_secs(60));
+}
+
+#[tokio::test]
+async fn cleanup_invalidation_rejects_bootstrap_exchange() {
+    let secret = "cleanup-invalidation-test-secret";
+    let auth = AuthState::from_bootstrap_secret(secret, Mode::Synthetic);
+    auth.expire_bootstrap();
+    let server = start_server_with_auth(auth).await;
+
+    let rejected = exchange(&server, secret).await;
+    assert!(rejected.starts_with("HTTP/1.1 401"), "{rejected}");
+    assert!(response_body(&rejected).contains("\"code\":\"invalid_bootstrap_secret\""));
+    assert!(header_values(&rejected, "set-cookie").is_empty());
+    assert!(!rejected.contains(secret));
 }
 
 #[tokio::test]

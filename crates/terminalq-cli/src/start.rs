@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use terminalq_api::auth::{AuthState, BootstrapSecret};
+use terminalq_api::auth::{AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret};
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 use terminalq_api::server::{ServerError, bind, serve_on_with_auth};
 
 static HANDOFF_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const HANDOFF_FILE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+const HANDOFF_FILE_LIFETIME: std::time::Duration = BOOTSTRAP_LIFETIME;
 
 struct BrowserHandoff {
     path: PathBuf,
@@ -138,6 +138,7 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             while cleanup_auth.bootstrap_pending() && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+            cleanup_auth.expire_bootstrap();
             let _ = fs::remove_file(cleanup_path);
         });
         let server = tokio::spawn(serve_on_with_auth(

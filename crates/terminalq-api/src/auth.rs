@@ -1,13 +1,15 @@
 //! One-time local browser bootstrap and opaque server-side sessions.
 
 use crate::config::Mode;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
+/// Lifetime shared by the server-side bootstrap capability and launcher handoff.
+pub const BOOTSTRAP_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
 const SESSION_LIFETIME_HOURS: i64 = 8;
 const TOKEN_BYTES: usize = 32;
 const SESSION_ID_BYTES: usize = 16;
@@ -57,9 +59,26 @@ struct SessionRecord {
     expires_at: DateTime<Utc>,
 }
 
+struct BootstrapCapability {
+    digest: [u8; TOKEN_BYTES],
+    expires_at: Instant,
+}
+
 struct AuthInner {
-    bootstrap_digest: Option<[u8; TOKEN_BYTES]>,
+    bootstrap: Option<BootstrapCapability>,
     sessions: HashMap<[u8; TOKEN_BYTES], SessionRecord>,
+}
+
+impl AuthInner {
+    fn clear_expired_bootstrap(&mut self, now: Instant) {
+        if self
+            .bootstrap
+            .as_ref()
+            .is_some_and(|bootstrap| bootstrap.expires_at <= now)
+        {
+            self.bootstrap = None;
+        }
+    }
 }
 
 /// Shared authentication state for one local server process.
@@ -96,13 +115,7 @@ impl AuthState {
     /// Creates state and returns its one-time value to the process launcher only.
     pub fn generate_for_launcher(mode: Mode) -> Result<(Self, BootstrapSecret), AuthError> {
         let secret = BootstrapSecret(random_token(TOKEN_BYTES)?.into_bytes());
-        let state = Self {
-            inner: Arc::new(Mutex::new(AuthInner {
-                bootstrap_digest: Some(digest(&secret.0)),
-                sessions: HashMap::new(),
-            })),
-            mode,
-        };
+        let state = Self::from_bootstrap_digest(digest(&secret.0), mode, BOOTSTRAP_LIFETIME);
         Ok((state, secret))
     }
 
@@ -111,9 +124,27 @@ impl AuthState {
     /// This constructor exists for deterministic tests; production startup uses
     /// [`Self::generate_for_launcher`]. Only a digest is kept.
     pub fn from_bootstrap_secret(secret: &str, mode: Mode) -> Self {
+        Self::from_bootstrap_secret_with_lifetime(secret, mode, BOOTSTRAP_LIFETIME)
+    }
+
+    fn from_bootstrap_secret_with_lifetime(
+        secret: &str,
+        mode: Mode,
+        lifetime: std::time::Duration,
+    ) -> Self {
+        Self::from_bootstrap_digest(digest(secret.as_bytes()), mode, lifetime)
+    }
+
+    fn from_bootstrap_digest(
+        digest: [u8; TOKEN_BYTES],
+        mode: Mode,
+        lifetime: std::time::Duration,
+    ) -> Self {
+        let now = Instant::now();
+        let expires_at = now.checked_add(lifetime).unwrap_or(now);
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
-                bootstrap_digest: Some(digest(secret.as_bytes())),
+                bootstrap: Some(BootstrapCapability { digest, expires_at }),
                 sessions: HashMap::new(),
             })),
             mode,
@@ -124,7 +155,7 @@ impl AuthState {
     pub(crate) fn disabled(mode: Mode) -> Self {
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
-                bootstrap_digest: None,
+                bootstrap: None,
                 sessions: HashMap::new(),
             })),
             mode,
@@ -133,16 +164,26 @@ impl AuthState {
 
     /// Reports whether the private launcher handoff is still redeemable.
     pub fn bootstrap_pending(&self) -> bool {
-        self.inner
-            .lock()
-            .is_ok_and(|inner| inner.bootstrap_digest.is_some())
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        inner.clear_expired_bootstrap(Instant::now());
+        inner.bootstrap.is_some()
+    }
+
+    /// Revokes the one-time bootstrap capability during launcher cleanup.
+    pub fn expire_bootstrap(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.bootstrap = None;
+        }
     }
 
     /// Atomically consumes the bootstrap value and creates one opaque session.
     pub(crate) fn exchange(&self, submitted: &str) -> Result<EstablishedSession, AuthError> {
         let submitted_digest = digest(submitted.as_bytes());
         let mut inner = self.inner.lock().map_err(|_| AuthError::StateUnavailable)?;
-        let Some(expected) = inner.bootstrap_digest.as_ref() else {
+        inner.clear_expired_bootstrap(Instant::now());
+        let Some(expected) = inner.bootstrap.as_ref().map(|bootstrap| &bootstrap.digest) else {
             return Err(AuthError::InvalidBootstrapSecret);
         };
         if !constant_time_eq(expected, &submitted_digest) {
@@ -152,7 +193,7 @@ impl AuthState {
         let credential = random_token(TOKEN_BYTES)?;
         let session_id = format!("ses_{}", random_token(SESSION_ID_BYTES)?);
         let issued_at = utc_now();
-        let expires_at = issued_at + Duration::hours(SESSION_LIFETIME_HOURS);
+        let expires_at = issued_at + ChronoDuration::hours(SESSION_LIFETIME_HOURS);
         let session = Session {
             session_id,
             principal: SessionPrincipal {
@@ -166,7 +207,7 @@ impl AuthState {
             issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
         };
-        inner.bootstrap_digest = None;
+        inner.bootstrap = None;
         inner.sessions.insert(
             digest(credential.as_bytes()),
             SessionRecord {
@@ -257,6 +298,35 @@ mod tests {
             state.authenticate(&established.credential),
             Some(established.session)
         );
+    }
+
+    #[test]
+    fn expired_bootstrap_is_rejected_and_cleared() {
+        let state = AuthState::from_bootstrap_secret_with_lifetime(
+            "expired",
+            Mode::Synthetic,
+            std::time::Duration::ZERO,
+        );
+
+        assert!(matches!(
+            state.exchange("expired"),
+            Err(AuthError::InvalidBootstrapSecret)
+        ));
+        assert!(!state.bootstrap_pending());
+    }
+
+    #[test]
+    fn cleanup_invalidation_is_atomic_and_idempotent() {
+        let state = AuthState::from_bootstrap_secret("correct", Mode::Synthetic);
+
+        state.expire_bootstrap();
+        state.expire_bootstrap();
+
+        assert!(!state.bootstrap_pending());
+        assert!(matches!(
+            state.exchange("correct"),
+            Err(AuthError::InvalidBootstrapSecret)
+        ));
     }
 
     #[test]
