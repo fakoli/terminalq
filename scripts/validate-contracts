@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Validate the room-native OpenAPI 3.1 contract, SSE event definitions and
+# golden examples. Exits non-zero and names the discrepancy on any failure.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec uv run --quiet --script "${repo_root}/contracts/validate.py" "$@"

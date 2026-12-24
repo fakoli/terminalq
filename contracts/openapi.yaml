@@ -1,0 +1,1319 @@
+openapi: 3.1.0
+info:
+  title: TerminalQ Room-Native API
+  version: 1.0.0
+  summary: Local-first room-native REST and SSE interface for TerminalQ.
+  description: |
+    TerminalQ is a local-first browser application served on the loopback
+    interface (default http://127.0.0.1:7313). This document is the source of
+    truth for the versioned `/api/v1` REST surface. Server-sent event frames are
+    defined independently in `contracts/events.yaml`.
+
+    Authentication: `POST /api/v1/session/bootstrap` exchanges a one-time
+    bootstrap secret supplied by `tq start` for an HttpOnly, SameSite=Strict
+    `tq_session` cookie. Every protected operation requires that cookie; no
+    long-lived bearer token is present in browser assets, URLs, logs or
+    diagnostics.
+
+    Errors: every failed request returns RFC 9457 `application/problem+json`
+    with matching HTTP status, a stable machine-readable `code`, safe
+    explanatory text and field-level `errors` for validation failures. Request
+    values are never echoed in problem details.
+
+    Versioning: version 1 accepts additive changes only. Breaking schema,
+    event, authorization or behavioral changes require a new major interface
+    version under `/api/v2`.
+
+    Derived truth: every count, status, financial value, verdict, summary,
+    warning and evidence item is computed by the server and rendered verbatim
+    by the browser.
+servers:
+  - url: http://127.0.0.1:7313
+    description: Default loopback endpoint; tq start may select another loopback port.
+tags:
+  - name: health
+    description: Unauthenticated readiness and mode reporting.
+  - name: session
+    description: Local browser authentication and current identity.
+  - name: rooms
+    description: Authorized room discovery and authoritative snapshots.
+  - name: submissions
+    description: Scripted demonstration submissions.
+  - name: preferences
+    description: Per-user navigation state.
+  - name: events
+    description: Room-scoped server-sent events delivery.
+paths:
+  /api/v1/health:
+    get:
+      operationId: healthGet
+      tags: [health]
+      summary: Report application, store, schema and mode readiness.
+      description: |
+        Unauthenticated readiness report. Health, diagnostics and visible
+        application chrome must agree on the selected `mode`. No private
+        content is ever returned.
+      security: []
+      responses:
+        '200':
+          description: Health report for the running local application.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/session/bootstrap:
+    post:
+      operationId: sessionBootstrap
+      tags: [session]
+      summary: Exchange a one-time bootstrap secret for a session cookie.
+      description: |
+        Accepts the one-time bootstrap secret created by `tq start`. On success
+        the server sets an HttpOnly, SameSite=Strict `tq_session` cookie and
+        returns the authenticated session. Reusing a consumed or unknown secret
+        fails closed with `invalid_bootstrap_secret`. No secret value is
+        reflected in responses, URLs or diagnostics.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BootstrapRequest'
+      responses:
+        '200':
+          description: Session established; the response sets the session cookie.
+          headers:
+            Set-Cookie:
+              description: |
+                HttpOnly, SameSite=Strict session cookie named `tq_session`
+                carrying an opaque session identifier.
+              schema:
+                type: string
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          description: Bootstrap secret was invalid, expired or already consumed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/session:
+    get:
+      operationId: sessionCurrent
+      tags: [session]
+      summary: Return the currently authenticated principal and session.
+      description: Protected. Requires a valid `tq_session` cookie and allowed host and origin.
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Current authenticated session.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/rooms:
+    get:
+      operationId: roomsList
+      tags: [rooms]
+      summary: List rooms visible to the authenticated principal.
+      description: |
+        Returns only rooms the authenticated principal is authorized to read.
+        Each summary carries server-provided counts and the `last_selected`
+        marker for this principal.
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Authorized room summaries.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/rooms/{room_id}/snapshot:
+    get:
+      operationId: roomSnapshotGet
+      tags: [rooms]
+      summary: Fetch one authorized room's authoritative snapshot.
+      description: |
+        Returns participants, ordered contributions, structured artifacts,
+        evidence, server-provided counts and an event watermark captured
+        consistently. Unauthorized room reads fail closed without returning
+        private content.
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Authoritative room snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/rooms/{room_id}/submissions:
+    post:
+      operationId: roomSubmissionCreate
+      tags: [submissions]
+      summary: Submit a scripted demonstration prompt to a room.
+      description: |
+        Creates a scripted demonstration submission. Repeating an identical
+        request with the same principal-scoped `idempotency_key` returns the
+        original result. Reusing a key with different input fails with
+        `conflicting_idempotency_key`; a stale `expected_revision` fails with
+        `stale_revision` without overwriting committed state. Unsupported
+        synthetic prompts return an honest scope explanation instead of
+        fabricated analysis.
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmissionRequest'
+      responses:
+        '200':
+          description: Submission result (filed or honestly unsupported).
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmissionResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Conflicting idempotency key reuse or stale conditional update.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/rooms/{room_id}/events:
+    get:
+      operationId: roomEventsStream
+      tags: [events]
+      summary: Subscribe to room-scoped ordered server-sent events.
+      description: |
+        Delivers only committed durable events for one authorized room as
+        `text/event-stream` frames. Frame grammar, canonical event names,
+        envelope fields, heartbeat framing, bounded subscriber queues and reset
+        behavior are defined in `contracts/events.yaml`. Resume with the
+        `Last-Event-ID` header carrying the last observed `room_seq`. When
+        replay history has expired, a gap is detected or authorization changed,
+        the stream emits a `reset` frame; the client must fetch a fresh snapshot
+        before resuming incremental updates.
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RoomId'
+        - name: Last-Event-ID
+          in: header
+          required: false
+          description: Last observed room sequence number to resume replay after.
+          schema:
+            type: string
+            pattern: '^[0-9]+$'
+      responses:
+        '200':
+          description: |
+            Ordered SSE stream. Each durable frame is shaped as
+            `id: <room_seq>` / `event: <name>` / `data: <single-line JSON>`.
+            Heartbeat and reset control frames follow `contracts/events.yaml`.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Content-Type:
+              description: Server-sent events media type.
+              schema:
+                type: string
+                const: text/event-stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  SSE frame stream governed by `contracts/events.yaml`
+                  (interface `terminalq-sse-v1`). Payload schemas are declared
+                  there independently of ordinary JSON responses.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/preferences:
+    get:
+      operationId: preferencesGet
+      tags: [preferences]
+      summary: Read the authenticated principal's navigation preferences.
+      description: |
+        Returns per-user navigation state stored on the principal rather than
+        in a process-wide conversation. `last_selected_status` reports whether
+        the saved room is still authorized (`available`), no longer accessible
+        (`unavailable`, with a safe notice and no private content), or unset
+        (`none`).
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: Preferences for the authenticated principal.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preferences'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      operationId: preferencesUpdate
+      tags: [preferences]
+      summary: Update the authenticated principal's last selected room.
+      description: |
+        Persists the principal's selected room. Selecting a room the principal
+        is not authorized to read fails closed with `forbidden`. A stale
+        `expected_revision` fails with `stale_revision` and preserves committed
+        state.
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreferencesUpdate'
+      responses:
+        '200':
+          description: Updated preferences.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preferences'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Stale conditional update.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: tq_session
+      description: |
+        Opaque session identifier issued by `POST /api/v1/session/bootstrap`
+        as an HttpOnly, SameSite=Strict cookie. Never placed in URLs or JS
+        readable storage.
+  headers:
+    CacheControlNoStore:
+      description: Sensitive responses must not be cached by browsers or intermediaries.
+      schema:
+        type: string
+        example: 'no-store'
+  parameters:
+    RoomId:
+      name: room_id
+      in: path
+      required: true
+      description: Stable room identifier.
+      schema:
+        $ref: '#/components/schemas/Identifier'
+  responses:
+    ValidationProblem:
+      description: Request validation failed; fields are identified without echoing input values.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing, expired or unknown application session.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Disallowed host or origin, or the authenticated principal lacks authorization.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Resource does not exist or is not visible to the authenticated principal.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    InternalError:
+      description: Safe internal failure with stable machine-readable code.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Identifier:
+      type: string
+      pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      description: |
+        Stable resource identifier. Format `<prefix>_<body>`, for example
+        `prn_owner_human`, `room_night_wire`, `ctb_0001`.
+      example: room_night_wire
+    Timestamp:
+      type: string
+      format: date-time
+      description: UTC timestamp in RFC 3339 format ending with `Z`.
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      example: '2026-01-15T14:30:00Z'
+    ProblemFieldError:
+      type: object
+      required: [field, code, message]
+      properties:
+        field:
+          type: string
+          description: JSON pointer or request field name that failed validation.
+          example: prompt
+        code:
+          type: string
+          pattern: '^[a-z][a-z0-9_.]*$'
+          description: Stable field-level validation code such as `required` or `too_long`.
+          example: required
+        message:
+          type: string
+          description: Safe explanation that never echoes the submitted value.
+          example: prompt is required
+    Problem:
+      type: object
+      description: |
+        RFC 9457 problem details for failed HTTP requests. HTTP status equals
+        `status`; `code` is a stable machine-readable code; `detail` and
+        `errors[].message` never echo sensitive input.
+      required: [type, title, status, detail, code, instance]
+      properties:
+        type:
+          type: string
+          format: uri
+          description: URI identifying the problem class.
+          example: https://terminalq.local/problems/unauthorized
+        title:
+          type: string
+          description: Short human-readable summary of the problem class.
+          example: Unauthorized
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+          description: HTTP status code; matches the response status.
+          example: 401
+        detail:
+          type: string
+          description: Safe explanatory text with no sensitive input.
+          example: A valid application session is required.
+        code:
+          type: string
+          pattern: '^[a-z][a-z0-9_.]*$'
+          description: |
+            Stable machine-readable code. Version 1 codes include
+            `validation_error`, `invalid_bootstrap_secret`, `unauthorized`,
+            `forbidden_host`, `forbidden_origin`, `forbidden`,
+            `room_not_found`, `not_found`, `conflicting_idempotency_key`,
+            `stale_revision`, `internal_error`, `store_unavailable`.
+          example: unauthorized
+        instance:
+          type: string
+          description: Request instance identifier (path or diagnostic handle), never a credential.
+          example: /api/v1/rooms
+        errors:
+          type: array
+          description: Field-level validation failures, present for validation problems.
+          items:
+            $ref: '#/components/schemas/ProblemFieldError'
+    Health:
+      type: object
+      description: Server-owned readiness report shared by health endpoints, diagnostics and chrome.
+      required: [status, mode, app_version, schema_version, startup_stage, synthetic, live_configured, remediation, generated_at]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, unconfigured]
+          description: Overall readiness of the selected mode.
+        mode:
+          type: string
+          enum: [synthetic, live]
+          description: Selected operating mode. Startup defaults to synthetic.
+        app_version:
+          type: string
+          description: Application version.
+          example: 0.1.0
+        schema_version:
+          type: integer
+          minimum: 0
+          description: Store schema version currently applied.
+          example: 1
+        startup_stage:
+          type: string
+          enum: [initializing, migrating, ready, degraded, failed]
+          description: Startup stage reached by the running application.
+        synthetic:
+          type: boolean
+          description: True when operating in deterministic synthetic mode.
+        live_configured:
+          type: boolean
+          description: True only when live mode has its required local dependencies configured.
+        remediation:
+          type: array
+          description: Actionable remediation steps; empty when no action is needed.
+          items:
+            type: string
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+    BootstrapRequest:
+      type: object
+      required: [secret]
+      properties:
+        secret:
+          type: string
+          minLength: 1
+          description: One-time bootstrap secret presented by tq start; consumed on exchange.
+    PrincipalSummary:
+      type: object
+      required: [principal_id, kind, display_name]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [human, bot]
+          description: Human and bot identities are explicitly distinguishable.
+        display_name:
+          type: string
+          description: Server-provided display name.
+          example: Desk Wire
+        handle:
+          type: string
+          description: Optional server-provided handle.
+          example: '@wire'
+    Principal:
+      type: object
+      required: [principal_id, kind, display_name, role]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [human, bot]
+        display_name:
+          type: string
+        handle:
+          type: string
+        role:
+          type: string
+          enum: [owner, member, bot]
+          description: Ownership role of this principal within the local workspace.
+        owner_principal_id:
+          type: [string, 'null']
+          description: For bot principals, the human principal that owns the bot; null for humans.
+    Session:
+      type: object
+      required: [session_id, principal, mode, issued_at, expires_at]
+      properties:
+        session_id:
+          $ref: '#/components/schemas/Identifier'
+        principal:
+          $ref: '#/components/schemas/Principal'
+        mode:
+          type: string
+          enum: [synthetic, live]
+        issued_at:
+          $ref: '#/components/schemas/Timestamp'
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomSummary:
+      type: object
+      required: [room_id, title, profile, revision, role, participant_count, contribution_count, last_selected, updated_at]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        title:
+          type: string
+          example: Night Wire
+        profile:
+          type: string
+          enum: [night_wire, general]
+          description: Room profile; Night Wire is the first finance profile.
+        revision:
+          type: integer
+          minimum: 0
+          description: Authoritative room revision.
+        role:
+          type: string
+          enum: [owner, member, bot]
+          description: The authenticated principal's role in this room.
+        participant_count:
+          type: integer
+          minimum: 0
+          description: Server-provided participant count.
+        contribution_count:
+          type: integer
+          minimum: 0
+          description: Server-provided contribution count.
+        last_selected:
+          type: boolean
+          description: True when this room is the authenticated principal's last selected room.
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomList:
+      type: object
+      required: [rooms]
+      properties:
+        rooms:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomSummary'
+    RoomDescriptor:
+      type: object
+      required: [room_id, title, profile, owner_principal_id, revision, created_at]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        title:
+          type: string
+        profile:
+          type: string
+          enum: [night_wire, general]
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        revision:
+          type: integer
+          minimum: 0
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    Participant:
+      type: object
+      required: [principal_id, kind, display_name, role, status, joined_at]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [human, bot]
+        display_name:
+          type: string
+        handle:
+          type: string
+        role:
+          type: string
+          enum: [owner, member, bot]
+        specialty:
+          type: [string, 'null']
+          description: Server-provided specialty label for bot participants.
+        status:
+          type: string
+          enum: [active, invited, removed]
+        joined_at:
+          $ref: '#/components/schemas/Timestamp'
+    Watermark:
+      type: object
+      required: [event_seq, captured_at]
+      properties:
+        event_seq:
+          type: integer
+          minimum: 0
+          description: Highest committed room event sequence included in this snapshot.
+        captured_at:
+          $ref: '#/components/schemas/Timestamp'
+    DissentItem:
+      type: object
+      required: [dissent_id, contributor, label, position, rationale, evidence_ids]
+      properties:
+        dissent_id:
+          $ref: '#/components/schemas/Identifier'
+        contributor:
+          $ref: '#/components/schemas/PrincipalSummary'
+        label:
+          type: string
+          enum: [challenge, objection]
+          description: Server-provided dissent label.
+        position:
+          type: string
+          description: Server-provided position text rendered verbatim.
+        rationale:
+          type: string
+          description: Server-provided rationale rendered verbatim.
+        evidence_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+    EvidenceItem:
+      type: object
+      required: [evidence_id, room_id, source_name, source_kind, title, locator, excerpt, observation_time, retrieved_at]
+      properties:
+        evidence_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        source_name:
+          type: string
+          example: Synthetic filing index
+        source_kind:
+          type: string
+          enum: [filing, market_data, portfolio, calculation, document]
+        title:
+          type: string
+        locator:
+          type: string
+          description: Safe source locator (synthetic scheme in synthetic mode); never a credential.
+        excerpt:
+          type: string
+          description: Expandable excerpt shown when a reader inspects the evidence.
+        observation_time:
+          $ref: '#/components/schemas/Timestamp'
+        retrieved_at:
+          $ref: '#/components/schemas/Timestamp'
+    FilingStep:
+      type: object
+      required: [step_id, label, status, started_at, completed_at]
+      properties:
+        step_id:
+          $ref: '#/components/schemas/Identifier'
+        label:
+          type: string
+          description: Server-provided filing progress label.
+          example: Routing to attributed contributors
+        status:
+          type: string
+          enum: [pending, active, complete, skipped]
+        started_at:
+          type: [string, 'null']
+          format: date-time
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+    FilingProgress:
+      type: object
+      required: [submission_id, room_id, status, steps, started_at, completed_at, scope_explanation]
+      properties:
+        submission_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          type: string
+          enum: [filed, unsupported]
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/FilingStep'
+        started_at:
+          $ref: '#/components/schemas/Timestamp'
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+        scope_explanation:
+          type: [string, 'null']
+          description: Honest scope explanation for unsupported synthetic prompts; null when filed.
+    DispatchSummary:
+      type: object
+      required: [contribution_id, author, title, summary, stance]
+      properties:
+        contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        author:
+          $ref: '#/components/schemas/PrincipalSummary'
+        title:
+          type: string
+        summary:
+          type: string
+        stance:
+          type: string
+          enum: [supports, challenges, neutral]
+    Contribution:
+      type: object
+      required: [contribution_id, room_id, order, author, kind, title, summary, body, status, revision, created_at, evidence_ids]
+      properties:
+        contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        order:
+          type: integer
+          minimum: 1
+          description: Authoritative display order within the room.
+        author:
+          $ref: '#/components/schemas/PrincipalSummary'
+        kind:
+          type: string
+          enum: [message, dispatch, synthesis]
+          description: Human messages are compact rows; bot contributions are dispatch cards; syntheses are the briefing lede.
+        title:
+          type: string
+        summary:
+          type: string
+        body:
+          type: string
+        status:
+          type: string
+          enum: [filing, filed, superseded]
+        stance:
+          type: [string, 'null']
+          enum: [supports, challenges, neutral, null]
+          description: Server-provided stance label; null for human messages.
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        evidence_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        linked_contribution_ids:
+          type: array
+          description: Attributed follow-up or handoff references.
+          items:
+            $ref: '#/components/schemas/Identifier'
+    BriefingArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, title, lede, version, status, contribution_ids, evidence_ids]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: briefing
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        title:
+          type: string
+        lede:
+          type: string
+          description: Synthesized lede rendered verbatim.
+        version:
+          type: integer
+          minimum: 1
+          description: Versioned re-brief count; re-briefs supersede earlier versions.
+        status:
+          type: string
+          enum: [current, superseded]
+        supersedes:
+          type: [string, 'null']
+          description: Artifact identifier of the superseded briefing, if any.
+        contribution_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        evidence_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+    MandateCap:
+      type: object
+      required: [max_weight_pct, cap_label, cap_status, cap_detail]
+      properties:
+        max_weight_pct:
+          type: number
+          description: Server-provided concentration cap percentage.
+        cap_label:
+          type: string
+        cap_status:
+          type: string
+          enum: [within_cap, above_cap, not_evaluated]
+        cap_detail:
+          type: string
+    MandateTarget:
+      type: object
+      required: [target_id, label, target_pct, target_display, status_label, detail]
+      properties:
+        target_id:
+          $ref: '#/components/schemas/Identifier'
+        label:
+          type: string
+        target_pct:
+          type: number
+        target_display:
+          type: string
+          description: Server-formatted display value rendered verbatim.
+        status_label:
+          type: string
+          description: Server-provided status label rendered verbatim.
+        detail:
+          type: string
+    MandateArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, mandate_text, risk_band, cap, targets, status]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: mandate
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        mandate_text:
+          type: string
+        risk_band:
+          type: string
+        cap:
+          $ref: '#/components/schemas/MandateCap'
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/MandateTarget'
+        status:
+          type: string
+          enum: [current, superseded]
+    Position:
+      type: object
+      required: [position_id, symbol, name, weight_pct, weight_display, market_value, market_value_display, status_label]
+      properties:
+        position_id:
+          $ref: '#/components/schemas/Identifier'
+        symbol:
+          type: string
+        name:
+          type: string
+        weight_pct:
+          type: number
+        weight_display:
+          type: string
+        market_value:
+          type: number
+        market_value_display:
+          type: string
+        status_label:
+          type: string
+    BookTotals:
+      type: object
+      required: [market_value, market_value_display, position_count]
+      properties:
+        market_value:
+          type: number
+        market_value_display:
+          type: string
+        position_count:
+          type: integer
+          minimum: 0
+    BookArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, as_of, positions, totals, warnings, status]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: book
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        as_of:
+          $ref: '#/components/schemas/Timestamp'
+        positions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Position'
+        totals:
+          $ref: '#/components/schemas/BookTotals'
+        warnings:
+          type: array
+          description: Server-provided warnings rendered verbatim, including missing-data notes.
+          items:
+            type: string
+        status:
+          type: string
+          enum: [current, superseded]
+    LedgerEntry:
+      type: object
+      required: [entry_id, recorded_at, label, detail, status_label, amount, amount_display]
+      properties:
+        entry_id:
+          $ref: '#/components/schemas/Identifier'
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+        label:
+          type: string
+        detail:
+          type: string
+        status_label:
+          type: string
+        amount:
+          type: number
+        amount_display:
+          type: string
+    LedgerArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, entries, status]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: ledger
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+        status:
+          type: string
+          enum: [current, superseded]
+    VerdictArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, verdict, verdict_code, confidence_label, dissent, status]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: verdict
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        verdict:
+          type: string
+          description: Server-provided verdict text rendered verbatim without frontend interpretation.
+        verdict_code:
+          type: string
+          description: Stable machine-readable verdict code.
+        confidence_label:
+          type: string
+        dissent:
+          type: array
+          items:
+            $ref: '#/components/schemas/DissentItem'
+        status:
+          type: string
+          enum: [current, superseded]
+    WatchlistItem:
+      type: object
+      required: [item_id, symbol, label, observation_display, status_label, note, observation_time, evidence_ids]
+      properties:
+        item_id:
+          $ref: '#/components/schemas/Identifier'
+        symbol:
+          type: string
+        label:
+          type: string
+        observation_display:
+          type: string
+          description: Server-formatted observation value rendered verbatim.
+        status_label:
+          type: string
+        note:
+          type: string
+        observation_time:
+          $ref: '#/components/schemas/Timestamp'
+        evidence_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+    WatchlistArtifact:
+      type: object
+      required: [artifact_id, room_id, kind, revision, created_at, items, status]
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          const: watchlist
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WatchlistItem'
+        status:
+          type: string
+          enum: [current, superseded]
+    Artifact:
+      oneOf:
+        - $ref: '#/components/schemas/BriefingArtifact'
+        - $ref: '#/components/schemas/MandateArtifact'
+        - $ref: '#/components/schemas/BookArtifact'
+        - $ref: '#/components/schemas/LedgerArtifact'
+        - $ref: '#/components/schemas/VerdictArtifact'
+        - $ref: '#/components/schemas/WatchlistArtifact'
+      discriminator:
+        propertyName: kind
+        mapping:
+          briefing: '#/components/schemas/BriefingArtifact'
+          mandate: '#/components/schemas/MandateArtifact'
+          book: '#/components/schemas/BookArtifact'
+          ledger: '#/components/schemas/LedgerArtifact'
+          verdict: '#/components/schemas/VerdictArtifact'
+          watchlist: '#/components/schemas/WatchlistArtifact'
+    SnapshotCounts:
+      type: object
+      description: Server-computed counts rendered verbatim by the browser.
+      required: [participants, human_participants, bot_participants, contributions, messages, dispatches, syntheses, evidence_items, dissent_items]
+      properties:
+        participants:
+          type: integer
+          minimum: 0
+        human_participants:
+          type: integer
+          minimum: 0
+        bot_participants:
+          type: integer
+          minimum: 0
+        contributions:
+          type: integer
+          minimum: 0
+        messages:
+          type: integer
+          minimum: 0
+        dispatches:
+          type: integer
+          minimum: 0
+        syntheses:
+          type: integer
+          minimum: 0
+        evidence_items:
+          type: integer
+          minimum: 0
+        dissent_items:
+          type: integer
+          minimum: 0
+    RoomSnapshot:
+      type: object
+      description: |
+        Authoritative room state with authorized participants, ordered
+        contributions, structured artifacts, expandable evidence, server
+        counts and an event watermark captured consistently.
+      required: [room, mode, synthetic, revision, watermark, participants, contributions, artifacts, evidence, counts, generated_at]
+      properties:
+        room:
+          $ref: '#/components/schemas/RoomDescriptor'
+        mode:
+          type: string
+          enum: [synthetic, live]
+        synthetic:
+          type: boolean
+        revision:
+          type: integer
+          minimum: 0
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+        participants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Participant'
+        contributions:
+          type: array
+          description: Ordered by `order` ascending.
+          items:
+            $ref: '#/components/schemas/Contribution'
+        artifacts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Artifact'
+        evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceItem'
+        counts:
+          $ref: '#/components/schemas/SnapshotCounts'
+        filing:
+          $ref: '#/components/schemas/FilingProgress'
+          description: Most recent scripted filing progress, if any.
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+    SubmissionRequest:
+      type: object
+      required: [prompt, idempotency_key]
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Editable starter prompt submitted by the reader.
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$'
+          description: Principal-scoped idempotency key; identical reuse returns the original result.
+        expected_revision:
+          type: integer
+          minimum: 0
+          description: Optional compare-and-swap guard against the room revision.
+    SubmissionResult:
+      type: object
+      required: [submission_id, room_id, status, scope_explanation, revision, filing, dispatches, artifact_ids, lede, generated_at]
+      properties:
+        submission_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          type: string
+          enum: [filed, unsupported]
+          description: |
+            `filed` resolves into attributed dispatches, a synthesized lede,
+            linked dissent and evidence; `unsupported` returns an honest scope
+            explanation without fabricated analysis.
+        scope_explanation:
+          type: [string, 'null']
+        revision:
+          type: integer
+          minimum: 0
+          description: Authoritative room revision after the submission commits.
+        filing:
+          $ref: '#/components/schemas/FilingProgress'
+        dispatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/DispatchSummary'
+        artifact_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        lede:
+          type: [string, 'null']
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+    PreferencesUpdate:
+      type: object
+      required: [last_selected_room_id]
+      properties:
+        last_selected_room_id:
+          type: [string, 'null']
+          description: Room identifier to remember for this principal, or null to clear.
+        expected_revision:
+          type: integer
+          minimum: 0
+          description: Optional compare-and-swap guard against the preference revision.
+    Preferences:
+      type: object
+      required: [principal_id, last_selected_room_id, last_selected_status, unavailable_notice, revision, updated_at]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        last_selected_room_id:
+          type: [string, 'null']
+          description: Persisted last selected room identifier for this principal.
+        last_selected_status:
+          type: string
+          enum: [available, unavailable, none]
+          description: Server-evaluated availability of the saved room under current authorization.
+        unavailable_notice:
+          type: [string, 'null']
+          description: Safe notice when the saved room is unavailable; contains no private content.
+        revision:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
