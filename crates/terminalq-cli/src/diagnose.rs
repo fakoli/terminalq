@@ -70,10 +70,14 @@ fn running_terminalq_is_ready(port: u16, mode: &str, instance_id: &str) -> bool 
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies, port: u16) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
-    let port_available = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let bind_error = TcpListener::bind(("127.0.0.1", port)).err();
+    let port_available = bind_error.is_none();
     let instance_id = terminalq_api::health::instance_identity(config);
-    let running =
-        !port_available && running_terminalq_is_ready(port, config.mode.as_str(), &instance_id);
+    let running = !port_available
+        && bind_error
+            .as_ref()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+        && running_terminalq_is_ready(port, config.mode.as_str(), &instance_id);
     let stage = if report.status == HealthStatus::Ready && (port_available || running) {
         StartupStage::Prepared
     } else {
@@ -84,9 +88,17 @@ pub fn diagnose(config: &AppConfig, live: &LiveDependencies, port: u16) -> Diagn
             "TerminalQ is already running on http://127.0.0.1:{port}; use the existing instance."
         )),
         StartupStage::Prepared => None,
-        StartupStage::Unconfigured if report.status == HealthStatus::Ready => Some(format!(
-            "Port 127.0.0.1:{port} is already in use; stop the process using it or run `tq start --port <free-port>`."
-        )),
+        StartupStage::Unconfigured if report.status == HealthStatus::Ready => {
+            Some(match bind_error {
+                Some(error) if error.kind() == std::io::ErrorKind::AddrInUse => format!(
+                    "Port 127.0.0.1:{port} is already in use; stop the process using it or run `tq start --port <free-port>`."
+                ),
+                Some(error) => format!(
+                    "Cannot bind 127.0.0.1:{port}: {error}; check loopback binding permissions or choose another port."
+                ),
+                None => format!("Port 127.0.0.1:{port} is unavailable; choose another port."),
+            })
+        }
         StartupStage::Unconfigured => report.remediation.clone(),
     };
     DiagnoseReport {

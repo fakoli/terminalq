@@ -1,12 +1,14 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
 use crate::config::AppConfig;
-use crate::health::{HealthReport, LiveDependencies};
+use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::Html;
 use axum::routing::get;
 use std::net::SocketAddr;
+use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
 
 /// Error returned when the local listener cannot start or serve.
@@ -30,9 +32,24 @@ impl std::fmt::Display for ServerError {
 impl std::error::Error for ServerError {}
 
 async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
-    tokio::task::spawn_blocking(move || HealthReport::for_config(&config, &live))
-        .await
-        .expect("health report computation task")
+    let mode = config.mode;
+    let instance_id = crate::health::instance_identity(&config);
+    match tokio::task::spawn_blocking(move || HealthReport::for_config(&config, &live)).await {
+        Ok(report) => report,
+        Err(_) => HealthReport {
+            status: HealthStatus::Unconfigured,
+            mode,
+            instance_id,
+            application_version: APPLICATION_VERSION,
+            schema_version: STORE_SCHEMA_VERSION,
+            domain_model_version: DOMAIN_MODEL_VERSION,
+            store_configured: false,
+            synthetic_isolated: false,
+            remediation: Some(
+                "Readiness report is temporarily unavailable; retry the request.".to_owned(),
+            ),
+        },
+    }
 }
 
 /// Builds the local router serving chrome and public readiness endpoints.

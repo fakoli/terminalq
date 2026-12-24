@@ -217,6 +217,15 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
 
     let help = run_tq(&["--help"]);
     assert!(help.status.success());
+    let subcommand_help = run_tq(&["setup", "--help"]);
+    assert!(subcommand_help.status.success());
+    assert!(String::from_utf8_lossy(&subcommand_help.stdout).contains("Usage:"));
+    let unknown_option = run_tq(&["setup", "--bogus"]);
+    assert!(!unknown_option.status.success());
+    assert!(String::from_utf8_lossy(&unknown_option.stderr).contains("unknown option"));
+    let empty_home = run_tq(&["setup", "--home", ""]);
+    assert!(!empty_home.status.success());
+    assert!(String::from_utf8_lossy(&empty_home.stderr).contains("empty value for --home"));
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("Usage:"));
     assert!(help_text.contains("tq setup"));

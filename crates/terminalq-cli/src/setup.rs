@@ -125,23 +125,14 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn open_nofollow(path: &Path, directory: bool) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut flags = 0o400000;
-        if directory {
-            flags |= 0o200000;
-        }
-        options.custom_flags(flags);
+    let mut flags =
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
+    if directory {
+        flags |= rustix::fs::OFlags::DIRECTORY;
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x0100);
-    }
-    options.open(path)
+    let fd = rustix::fs::open(path, flags, rustix::fs::Mode::empty())
+        .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))?;
+    Ok(fs::File::from(fd))
 }
 
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {

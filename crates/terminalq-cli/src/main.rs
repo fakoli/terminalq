@@ -33,7 +33,12 @@ fn main() {
         print_usage();
         std::process::exit(2);
     };
-    if matches!(command, "--help" | "-h" | "help") {
+    if matches!(command, "--help" | "-h" | "help")
+        || args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--help" || arg == "-h")
+    {
         print_usage();
         return;
     }
@@ -132,14 +137,24 @@ fn parse_flags(
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
-        let value = args
-            .get(index + 1)
-            .cloned()
-            .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
-            "--home" => home = Some(std::path::PathBuf::from(value)),
-            "--mode" => mode = Some(value),
-            "--port" => port = Some(value),
+            "--home" | "--mode" | "--port" => {
+                let value = args.get(index + 1).cloned();
+                let Some(value) = value else {
+                    return Err(format!("missing value for {flag}"));
+                };
+                match flag {
+                    "--home" => {
+                        if value.trim().is_empty() {
+                            return Err("empty value for --home".to_owned());
+                        }
+                        home = Some(std::path::PathBuf::from(value));
+                    }
+                    "--mode" => mode = Some(value),
+                    "--port" => port = Some(value),
+                    _ => {}
+                }
+            }
             other => return Err(format!("unknown option {other:?}")),
         }
         index += 2;
