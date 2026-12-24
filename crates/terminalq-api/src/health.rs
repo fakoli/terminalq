@@ -119,8 +119,8 @@ impl HealthReport {
         let isolated =
             config.modes_are_isolated() && roots_real && config.modes_are_physically_isolated();
         let safe = config.state_paths_are_safe();
-        let config_matches = selected_config_matches_mode(config);
-        let configured = isolated && safe && config_matches;
+        let config_matches = isolated && safe && selected_config_matches_mode(config);
+        let configured = config_matches;
         let instance_id = instance_identity(config);
         match config.mode {
             Mode::Synthetic => Self {
@@ -155,21 +155,15 @@ impl HealthReport {
                 },
             },
             Mode::Live => {
-                let endpoint_present = live
-                    .endpoint
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty());
-                let endpoint_available = live
-                    .endpoint
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                    .is_some_and(live_endpoint_available);
-                let configured = isolated
+                let endpoint_text = live.endpoint.as_deref().map(str::trim);
+                let endpoint_present = endpoint_text.is_some_and(|value| !value.is_empty());
+                let endpoint_available = isolated
                     && safe
                     && config_matches
                     && live.opt_in
                     && endpoint_present
-                    && endpoint_available;
+                    && endpoint_text.is_some_and(live_endpoint_available);
+                let configured = endpoint_available;
                 Self {
                     status: if configured {
                         HealthStatus::Ready
