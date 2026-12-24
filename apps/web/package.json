@@ -7,8 +7,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && vite build",
+    "prepare:deps": "npm ci --no-audit --no-fund --prefer-offline",
+    "pretest": "npm run prepare:deps",
     "test": "vitest run",
-    "pretypecheck": "npm ci --no-audit --no-fund --prefer-offline",
+    "pretypecheck": "npm run prepare:deps",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json",
     "preview": "vite preview"
   },
