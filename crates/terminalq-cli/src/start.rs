@@ -17,30 +17,32 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         let (listener, local) = bind(port)
             .await
             .map_err(|error: ServerError| error.to_string())?;
-        let mut stdout = io::stdout().lock();
-        let report = HealthReport::for_config(config, live);
-        match report.status {
-            HealthStatus::Ready => {
-                writeln!(
-                    stdout,
-                    "TerminalQ ready: http://{local} mode={} status=ready",
-                    config.mode.as_str()
-                )
-                .map_err(|error| format!("cannot write readiness: {error}"))?;
+        {
+            let mut stdout = io::stdout().lock();
+            let report = HealthReport::for_config(config, live);
+            match report.status {
+                HealthStatus::Ready => {
+                    writeln!(
+                        stdout,
+                        "TerminalQ ready: http://{local} mode={} status=ready",
+                        config.mode.as_str()
+                    )
+                    .map_err(|error| format!("cannot write readiness: {error}"))?;
+                }
+                HealthStatus::Unconfigured => {
+                    writeln!(
+                        stdout,
+                        "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
+                        config.mode.as_str(),
+                        report.remediation.as_deref().unwrap_or("none")
+                    )
+                    .map_err(|error| format!("cannot write readiness: {error}"))?;
+                }
             }
-            HealthStatus::Unconfigured => {
-                writeln!(
-                    stdout,
-                    "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
-                    config.mode.as_str(),
-                    report.remediation.as_deref().unwrap_or("none")
-                )
-                .map_err(|error| format!("cannot write readiness: {error}"))?;
-            }
+            stdout
+                .flush()
+                .map_err(|error| format!("cannot flush readiness: {error}"))?;
         }
-        stdout
-            .flush()
-            .map_err(|error| format!("cannot flush readiness: {error}"))?;
         serve_on(listener, config.clone(), live.clone())
             .await
             .map_err(|error| error.to_string())?;

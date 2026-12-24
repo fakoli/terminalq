@@ -1,7 +1,7 @@
 //! `tq diagnose`: readiness, versions, mode and actionable remediation.
 
 use std::fmt;
-use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 
 /// Startup stage reported by diagnose.
@@ -33,24 +33,14 @@ pub struct DiagnoseReport {
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
-    let safe = config.state_paths_are_safe();
-    let stage = if safe && report.status == HealthStatus::Ready {
+    let stage = if report.status == HealthStatus::Ready {
         StartupStage::Prepared
     } else {
         StartupStage::Unconfigured
     };
     let remediation = match stage {
         StartupStage::Prepared => None,
-        StartupStage::Unconfigured => report.remediation.clone().or_else(|| {
-            if config.mode == Mode::Live {
-                Some(
-                    "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
-                        .to_owned(),
-                )
-            } else {
-                Some("Run `tq setup` to prepare the selected mode environment.".to_owned())
-            }
-        }),
+        StartupStage::Unconfigured => report.remediation.clone(),
     };
     DiagnoseReport {
         stage,

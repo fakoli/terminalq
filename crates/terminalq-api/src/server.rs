@@ -125,22 +125,6 @@ pub async fn bind(port: u16) -> Result<(TcpListener, SocketAddr), ServerError> {
     Ok((listener, local))
 }
 
-/// Binds and serves the local application until cancelled.
-pub async fn serve(
-    config: AppConfig,
-    live: LiveDependencies,
-    port: u16,
-) -> Result<SocketAddr, ServerError> {
-    let (listener, local) = bind(port).await?;
-    let app = router(config, live);
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            eprintln!("terminalq server error: {error}");
-        }
-    });
-    Ok(local)
-}
-
 /// Serves the local application on an already-bound listener until shutdown.
 pub async fn serve_on(
     listener: TcpListener,
