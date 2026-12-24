@@ -1,0 +1,10 @@
+[package]
+name = "terminalq-qualification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "TerminalQ deterministic qualification and explicitly authorized live-verification policy."
+
+[lints]
+workspace = true

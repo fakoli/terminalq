@@ -1480,6 +1480,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminalq-qualification"
+version = "0.1.0"
+
+[[package]]
 name = "terminalq-runtime"
 version = "0.1.0"
 dependencies = [
