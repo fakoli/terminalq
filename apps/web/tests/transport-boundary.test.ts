@@ -29,7 +29,6 @@ const SAFE_TEST_EXTERNAL_MODULES = [
   "typescript",
   "vitest",
 ] as const;
-const TRANSPORT_BINDING = /(?:client|transport)$|^(?:request|eventSource)$/i;
 
 interface SourceFile {
   readonly path: string;
@@ -91,6 +90,19 @@ function propertyName(node: ts.Node | undefined): string | null {
     return node.text;
   }
   return literalText(node);
+}
+
+function bindingIdentifiers(name: ts.BindingName): string[] {
+  if (ts.isIdentifier(name)) {
+    return [name.text];
+  }
+  const identifiers: string[] = [];
+  for (const element of name.elements) {
+    if (!ts.isOmittedExpression(element)) {
+      identifiers.push(...bindingIdentifiers(element.name));
+    }
+  }
+  return identifiers;
 }
 
 function interfaceMethodNames(file: SourceFile, interfaceNames: ReadonlySet<string>): ReadonlySet<string> {
@@ -434,20 +446,17 @@ function transportReferences(
     "RTCPeerConnection",
     "BroadcastChannel",
   ]);
-  const forbiddenProperties = new Set([
-    ...nativeTransportNames,
-    "sendBeacon",
-    "request",
-    "subscribe",
-    ...clientMethods,
-    ...factoryNames,
-  ]);
+  const browserTransportProperties = new Set([...nativeTransportNames, "sendBeacon", "eval"]);
+  const transportMethods = new Set(["subscribe", ...clientMethods]);
 
-  function pathContainsBrowserAlias(path: string): boolean {
-    for (const alias of browserAliases) {
-      if (alias === path || alias.startsWith(`${path}.`)) {
+  function pathReferencesBrowserAlias(path: string): boolean {
+    let current: string | null = path;
+    while (current) {
+      if (browserAliases.has(current)) {
         return true;
       }
+      const separator = current.lastIndexOf(".");
+      current = separator < 0 ? null : current.slice(0, separator);
     }
     return false;
   }
@@ -457,55 +466,39 @@ function transportReferences(
       return false;
     }
     if (ts.isArrayBindingPattern(name)) {
-      return pathContainsBrowserAlias(sourcePath);
+      return pathReferencesBrowserAlias(sourcePath);
     }
     for (const element of name.elements) {
       if (ts.isOmittedExpression(element)) {
         continue;
       }
       if (element.dotDotDotToken) {
-        if (pathContainsBrowserAlias(sourcePath)) {
+        if (pathReferencesBrowserAlias(sourcePath)) {
           return true;
         }
         continue;
       }
       if (element.propertyName && ts.isComputedPropertyName(element.propertyName)) {
-        if (pathContainsBrowserAlias(sourcePath)) {
+        if (pathReferencesBrowserAlias(sourcePath)) {
           return true;
         }
         continue;
       }
       const key = propertyName(element.propertyName) ?? propertyName(element.name);
       if (!key) {
-        if (pathContainsBrowserAlias(sourcePath)) {
+        if (pathReferencesBrowserAlias(sourcePath)) {
           return true;
         }
         continue;
+      }
+      if (pathReferencesBrowserAlias(sourcePath) && browserTransportProperties.has(key)) {
+        return true;
       }
       if (!ts.isIdentifier(element.name) && bindingHasUnresolvedBrowserAccess(element.name, `${sourcePath}.${key}`)) {
         return true;
       }
     }
     return false;
-  }
-
-  function recordBinding(name: ts.BindingName): void {
-    if (ts.isIdentifier(name)) {
-      if (TRANSPORT_BINDING.test(name.text)) {
-        references.add(`unresolved binding ${name.text}`);
-      }
-      return;
-    }
-    for (const element of name.elements) {
-      if (ts.isOmittedExpression(element)) {
-        continue;
-      }
-      const importedName = propertyName(element.propertyName) ?? propertyName(element.name);
-      if (importedName && forbiddenProperties.has(importedName)) {
-        references.add(importedName);
-      }
-      recordBinding(element.name);
-    }
   }
 
   function visit(node: ts.Node): void {
@@ -515,26 +508,44 @@ function transportReferences(
     if (ts.isPropertyAccessExpression(node)) {
       if (node.name.text === "Reflect") {
         references.add("Reflect property access");
-      } else if (forbiddenProperties.has(node.name.text)) {
+      } else if (
+        browserTransportProperties.has(node.name.text) &&
+        expressionReferencesBrowserAlias(node.expression, browserAliases)
+      ) {
         references.add(node.name.text);
       }
     } else if (ts.isElementAccessExpression(node)) {
       const name = literalText(node.argumentExpression);
       if (name === "Reflect") {
         references.add("Reflect property access");
-      } else if (name && forbiddenProperties.has(name)) {
+      } else if (
+        name &&
+        browserTransportProperties.has(name) &&
+        expressionReferencesBrowserAlias(node.expression, browserAliases)
+      ) {
         references.add(name);
       } else if (!name && expressionReferencesBrowserAlias(node.expression, browserAliases)) {
         references.add("unresolved browser transport reference");
       }
-    } else if (ts.isCallExpression(node)) {
-      const referencesBrowserGlobal = node.arguments.some((argument) =>
+    } else if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      const callExpression = node.expression;
+      const method =
+        ts.isPropertyAccessExpression(callExpression)
+          ? callExpression.name.text
+          : ts.isElementAccessExpression(callExpression)
+            ? literalText(callExpression.argumentExpression)
+            : null;
+      if (method && transportMethods.has(method)) {
+        references.add(method);
+      }
+      const argumentsList = node.arguments ?? [];
+      const referencesBrowserGlobal = argumentsList.some((argument) =>
         nodeReferencesBrowserAlias(argument, browserAliases),
       );
-      const referencedProperty = node.arguments
+      const referencedProperty = argumentsList
         .map((argument) => literalText(argument))
-        .find((name) => name !== null && forbiddenProperties.has(name));
-      if (referencesBrowserGlobal && isReflectGetExpression(node.expression, reflectiveGetAliases)) {
+        .find((name) => name !== null && browserTransportProperties.has(name));
+      if (referencesBrowserGlobal && isReflectGetExpression(callExpression, reflectiveGetAliases)) {
         references.add("reflective browser transport reference");
       }
       if (referencesBrowserGlobal && referencedProperty) {
@@ -546,32 +557,10 @@ function transportReferences(
       } else if (nativeTransportNames.has(node.text) || factoryNames.has(node.text)) {
         references.add(node.text);
       }
-    } else if (ts.isVariableDeclaration(node) || ts.isParameter(node)) {
-      recordBinding(node.name);
-      if (ts.isVariableDeclaration(node) && node.initializer) {
-        const initializerPath = loaderAccessPath(unwrapExpression(node.initializer));
-        if (initializerPath && bindingHasUnresolvedBrowserAccess(node.name, initializerPath)) {
-          references.add("unresolved browser destructuring");
-        }
-      }
-    } else if (ts.isBindingElement(node)) {
-      const name = propertyName(node.propertyName);
-      if (name && forbiddenProperties.has(name)) {
-        references.add(name);
-      }
-    } else if (
-      ts.isPropertyAssignment(node) ||
-      ts.isShorthandPropertyAssignment(node) ||
-      ts.isMethodDeclaration(node)
-    ) {
-      const name = propertyName(node.name);
-      if (name && forbiddenProperties.has(name)) {
-        references.add(name);
-      }
-    } else if (ts.isTypeReferenceNode(node) && options.includeTransportTypes !== false) {
-      const name = node.typeName.getText();
-      if (name === "ApiClient" || name.endsWith("Transport")) {
-        references.add(name);
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      const initializerPath = loaderAccessPath(unwrapExpression(node.initializer));
+      if (initializerPath && bindingHasUnresolvedBrowserAccess(node.name, initializerPath)) {
+        references.add("unresolved browser destructuring");
       }
     }
     ts.forEachChild(node, visit);
@@ -674,6 +663,9 @@ function runtimeLoaderKind(
     const name = ts.isPropertyAccessExpression(unwrapped)
       ? unwrapped.name.text
       : literalText(unwrapped.argumentExpression);
+    if (name === "eval" || name === "Function" || name === "importScripts") {
+      return "unmodeled";
+    }
     if (name === "bind" || name === "call" || name === "apply") {
       return runtimeLoaderKind(unwrapped.expression, aliases);
     }
@@ -776,24 +768,63 @@ function runtimeLoaderAliases(file: SourceFile): ReadonlyMap<string, RuntimeLoad
     }
 
     const unwrappedInitializer = unwrapExpression(initializer);
-    for (const element of name.elements) {
-      if (ts.isOmittedExpression(element) || !ts.isIdentifier(element.name)) {
-        continue;
+    const initializerPath = loaderAccessPath(unwrappedInitializer);
+
+    function recordPattern(binding: ts.BindingName, sourcePath: string | null): void {
+      if (ts.isIdentifier(binding)) {
+        const kind = sourcePath ? (aliases.get(sourcePath) ?? null) : null;
+        if (kind) {
+          recordAlias(binding.text, kind);
+        }
+        return;
       }
-      const importedName = propertyName(element.propertyName) ?? element.name.text;
-      let kind: RuntimeLoaderKind | null = null;
-      if (isImportMeta(unwrappedInitializer)) {
-        kind = importedName === "glob" || importedName === "globEager" ? "glob" : "unmodeled";
-      } else if (ts.isIdentifier(unwrappedInitializer) && unwrappedInitializer.text === "module") {
-        kind = importedName === "require" ? "require" : "unmodeled";
-      } else {
-        const initializerPath = loaderAccessPath(unwrappedInitializer);
-        kind = initializerPath ? (aliases.get(`${initializerPath}.${importedName}`) ?? null) : null;
+      if (ts.isArrayBindingPattern(binding)) {
+        const sourceKind = sourcePath ? (aliases.get(sourcePath) ?? null) : null;
+        if (!sourceKind) {
+          return;
+        }
+        for (const element of binding.elements) {
+          if (!ts.isOmittedExpression(element)) {
+            for (const identifier of bindingIdentifiers(element.name)) {
+              recordAlias(identifier, sourceKind);
+            }
+          }
+        }
+        return;
       }
-      if (kind) {
-        recordAlias(element.name.text, kind);
+      for (const element of binding.elements) {
+        const importedName = propertyName(element.propertyName) ?? propertyName(element.name);
+        if (!importedName) {
+          const hasLoaderDescendant =
+            sourcePath !== null &&
+            [...aliases.keys()].some((aliasPath) => aliasPath === sourcePath || aliasPath.startsWith(`${sourcePath}.`));
+          if (hasLoaderDescendant) {
+            for (const identifier of bindingIdentifiers(element.name)) {
+              recordAlias(identifier, "unmodeled");
+            }
+          }
+          continue;
+        }
+        let propertyPath = sourcePath ? `${sourcePath}.${importedName}` : null;
+        let kind: RuntimeLoaderKind | null = propertyPath ? (aliases.get(propertyPath) ?? null) : null;
+        if (isImportMeta(unwrappedInitializer)) {
+          kind = importedName === "glob" || importedName === "globEager" ? "glob" : "unmodeled";
+          propertyPath = null;
+        } else if (ts.isIdentifier(unwrappedInitializer) && unwrappedInitializer.text === "module") {
+          kind = importedName === "require" ? "require" : "unmodeled";
+          propertyPath = null;
+        }
+        if (ts.isIdentifier(element.name)) {
+          if (kind) {
+            recordAlias(element.name.text, kind);
+          }
+        } else {
+          recordPattern(element.name, propertyPath);
+        }
       }
     }
+
+    recordPattern(name, initializerPath);
   }
 
   const maxPasses = Math.max(1, nodeCount + 1);
@@ -1294,7 +1325,8 @@ function isAllowedComponentAssetImport(module: string): boolean {
 }
 
 type ComponentFunction = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction;
-type ComponentDeclaration = ComponentFunction | ts.ClassDeclaration | ts.CallExpression;
+type ComponentClass = ts.ClassDeclaration | ts.ClassExpression;
+type ComponentDeclaration = ComponentFunction | ComponentClass | ts.CallExpression;
 
 interface ProductionComponent {
   readonly name: string;
@@ -1413,6 +1445,17 @@ function productionComponents(file: SourceFile): readonly ProductionComponent[] 
       return;
     }
     const unwrapped = unwrapExpression(expression);
+    if (ts.isClassExpression(unwrapped)) {
+      const extendsReactComponent = unwrapped.heritageClauses?.some((clause) =>
+        clause.types.some((type) =>
+          ["Component", "PureComponent"].includes(type.expression.getText().split(".").at(-1) ?? ""),
+        ),
+      );
+      if (extendsReactComponent) {
+        components.push({ name, declaration: unwrapped, contextualType });
+      }
+      return;
+    }
     if (ts.isCallExpression(unwrapped)) {
       components.push({
         name,
@@ -1852,6 +1895,24 @@ const SAFE_INTRINSIC_TYPES = new Set([
   "ReactNode",
   "ReactElement",
   "JSX.Element",
+  "CSSProperties",
+  "MouseEventHandler",
+  "KeyboardEventHandler",
+  "ChangeEventHandler",
+  "FocusEventHandler",
+  "FormEventHandler",
+  "PointerEventHandler",
+  "TouchEventHandler",
+  "WheelEventHandler",
+  "HTMLButtonElement",
+  "HTMLInputElement",
+  "HTMLTextAreaElement",
+  "HTMLElement",
+  "Element",
+  "MouseEvent",
+  "KeyboardEvent",
+  "FocusEvent",
+  "Event",
 ]);
 
 function typeHasUnresolvedReferences(
@@ -1865,7 +1926,7 @@ function typeHasUnresolvedReferences(
   function declarationIsUnresolved(resolved: ResolvedTypeDeclaration): boolean {
     const key = `${resolved.file.path}:${resolved.declaration.name.text}`;
     if (visiting.has(key)) {
-      return true;
+      return false;
     }
     const nextVisiting = new Set(visiting);
     nextVisiting.add(key);
@@ -1977,7 +2038,7 @@ function embedsFixtureData(component: ComponentDeclaration): boolean {
 }
 
 function declaredPropsType(component: ProductionComponent): ts.TypeNode | undefined {
-  if (ts.isClassDeclaration(component.declaration)) {
+  if (ts.isClassDeclaration(component.declaration) || ts.isClassExpression(component.declaration)) {
     for (const clause of component.declaration.heritageClauses ?? []) {
       for (const type of clause.types) {
         const baseName = type.expression.getText().split(".").at(-1);
@@ -2123,19 +2184,37 @@ function exportedFixtureShape(file: SourceFile): boolean {
     return null;
   }
 
+  function exportedValueContainsFixture(node: ts.Node): boolean {
+    const expression = ts.isVariableDeclaration(node) ? node.initializer : ts.isExpression(node) ? node : undefined;
+    if (!expression) {
+      return false;
+    }
+    const value = unwrapExpression(expression);
+    if (
+      ts.isArrowFunction(value) ||
+      ts.isFunctionExpression(value) ||
+      ts.isClassExpression(value)
+    ) {
+      return false;
+    }
+    return containsFixtureShape(value);
+  }
+
   for (const statement of source.statements) {
-    if (ts.isExportAssignment(statement) && containsFixtureShape(statement.expression)) {
+    if (ts.isExportAssignment(statement) && exportedValueContainsFixture(statement.expression)) {
       return true;
     }
-    if (hasExportModifier(statement) && containsFixtureShape(statement)) {
-      return true;
+    if (ts.isVariableStatement(statement) && hasExportModifier(statement)) {
+      if (statement.declarationList.declarations.some(exportedValueContainsFixture)) {
+        return true;
+      }
     }
     if (ts.isExportDeclaration(statement) && !statement.moduleSpecifier) {
       const clause = statement.exportClause;
       if (clause && ts.isNamedExports(clause)) {
         for (const element of clause.elements) {
           const local = localExportNode(element.propertyName?.text ?? element.name.text);
-          if (local && containsFixtureShape(local)) {
+          if (local && exportedValueContainsFixture(local)) {
             return true;
           }
         }
@@ -2215,12 +2294,6 @@ function componentOwnershipViolation(
       if (!imported) {
         return `${root.path}: component value import ${module} does not resolve to an audited hook, presentation component, or type-only module`;
       }
-      if (exportedFixtureShape(imported)) {
-        return `${root.path}: component value import ${module} reaches fixture-shaped exports in ${imported.path}`;
-      }
-      if (imported.path.startsWith("src/api/")) {
-        return `${root.path}: components must not import API modules (${imported.path})`;
-      }
       const hookNames = actualReactHookNames(imported);
       if (hookNames.size > 0) {
         const importedNames = importedRuntimeNames(current.file, module);
@@ -2233,6 +2306,12 @@ function componentOwnershipViolation(
           return `${root.path}: component chain reaches non-hook exports in ${imported.path}`;
         }
         continue;
+      }
+      if (exportedFixtureShape(imported)) {
+        return `${root.path}: component value import ${module} reaches fixture-shaped exports in ${imported.path}`;
+      }
+      if (imported.path.startsWith("src/api/")) {
+        return `${root.path}: components must not import API modules (${imported.path})`;
       }
       const presentationNames = presentationComponentNames(imported, filesByPath);
       if (presentationNames.size > 0) {
@@ -2535,6 +2614,14 @@ describe("browser transport boundaries", () => {
         source: "interface Props { name: string } export function BracketReflectProbe({ name }: Props) { const invoke = window['Reflect'].get(window, name); invoke('/rooms'); return <main />; }",
       },
       {
+        path: "src/components/WindowEvalRoom.tsx",
+        source: "interface Props { code: string } export function WindowEvalRoom({ code }: Props) { const execute = window.eval; execute(code); return <main />; }",
+      },
+      {
+        path: "src/components/DestructuredEvalRoom.tsx",
+        source: "interface Props { code: string } export function DestructuredEvalRoom({ code }: Props) { const { eval: execute } = window; execute(code); return <main />; }",
+      },
+      {
         path: "src/components/SubscribingRoom.tsx",
         source: "export function Room({ transport }) { transport.subscribe('room_one', {}); return <main />; }",
       },
@@ -2567,6 +2654,35 @@ describe("browser transport boundaries", () => {
     for (const mutation of mutations) {
       expect(componentTransportViolation(mutation, clientMethods), mutation.path).not.toBeNull();
     }
+  });
+
+  it("allows lexical request labels, React/DOM props, recursive props, and hook-owned transport", () => {
+    const requestCard = {
+      path: "src/components/RequestCard.tsx",
+      source: "interface Props { request: string; subscribe: string } export function RequestCard({ request, subscribe }: Props) { return <article>{request}{subscribe}</article>; }",
+    };
+    const interactiveCard = {
+      path: "src/components/InteractiveCard.tsx",
+      source: "import type { MouseEventHandler } from 'react'; interface Props { onClick: MouseEventHandler<HTMLButtonElement>; title: string } export function InteractiveCard({ onClick, title }: Props) { return <button onClick={onClick}>{title}</button>; }",
+    };
+    const recursiveCard = {
+      path: "src/components/RecursiveCard.tsx",
+      source: "interface Props { title: string; child?: Props } export function RecursiveCard({ title, child }: Props) { return <article>{title}{child?.title}</article>; }",
+    };
+    const hookComponent = {
+      path: "src/components/StreamRoom.tsx",
+      source: "import type { RoomStreamTransport } from '../api/client'; import { useRoomStream } from '../hooks/useRoomStream'; interface Props { roomId: string; transport: RoomStreamTransport } export function StreamRoom({ roomId, transport }: Props) { const state = useRoomStream({ roomId, transport }); return <main>{state.status}{state.events.length}</main>; }",
+    };
+    const graph = fileGraph([...files, requestCard, interactiveCard, recursiveCard, hookComponent]);
+
+    expect(componentTransportViolation(requestCard, clientMethods)).toBeNull();
+    expect(componentPropsViolation(requestCard, graph)).toBeNull();
+    expect(componentTransportViolation(interactiveCard, clientMethods)).toBeNull();
+    expect(componentPropsViolation(interactiveCard, graph)).toBeNull();
+    expect(componentPropsViolation(recursiveCard, graph)).toBeNull();
+    expect(componentTransportViolation(hookComponent, clientMethods)).toBeNull();
+    expect(componentPropsViolation(hookComponent, graph)).toBeNull();
+    expect(componentOwnershipViolation(hookComponent, graph, clientMethods)).toBeNull();
   });
 
   it("requires typed fixture-backed props for production components", () => {
@@ -2690,6 +2806,10 @@ describe("browser transport boundaries", () => {
       path: "src/features/NeutralRoom.tsx",
       source: "interface Props { selected: boolean } export function NeutralRoom({ selected }: Props) { const room = { id: 'room_hidden', title: 'Hidden' }; return <article>{selected ? room.title : ''}</article>; }",
     };
+    const classExpressionComponent = {
+      path: "src/features/HiddenRoom.tsx",
+      source: "import { Component } from 'react'; export const HiddenRoom = class extends Component<any> { render() { const room = { id: 'room_hidden', title: 'Hidden' }; return <article>{room.title}</article>; } };",
+    };
     const graph = fileGraph([
       ...files,
       typedComponent,
@@ -2722,6 +2842,7 @@ describe("browser transport boundaries", () => {
       missingPropsComponent,
       nestedUntypedComponent,
       neutralFixtureComponent,
+      classExpressionComponent,
     ]);
 
     expect(componentPropsViolation(typedComponent, graph)).toBeNull();
@@ -2747,6 +2868,7 @@ describe("browser transport boundaries", () => {
     expect(componentPropsViolation(missingPropsComponent, graph)).toContain("unresolved props type");
     expect(componentPropsViolation(nestedUntypedComponent, graph)).toContain("NestedRoom");
     expect(componentPropsViolation(neutralFixtureComponent, graph)).toContain("embeds fixture data");
+    expect(componentPropsViolation(classExpressionComponent, graph)).toContain("explicit any");
   });
 
   it("rejects direct and wrapped API ownership outside hooks", () => {
@@ -3074,6 +3196,10 @@ describe("browser transport boundaries", () => {
       path: "e2e/nested-object-msw.spec.cjs",
       source: "const loaders = { nested: { server: require } }; loaders.nested.server('msw/node');",
     };
+    const nestedDestructuredRequireAlias = {
+      path: "e2e/nested-destructured-msw.spec.cjs",
+      source: "const loaders = { nested: { server: require } }; const { nested: { server: load } } = loaders; load('msw/node');",
+    };
     const viteWorkerEntry = {
       path: "src/main.tsx",
       source: "new Worker(new URL('./mocks/browser.ts', import.meta.url), { type: 'module' });",
@@ -3106,6 +3232,7 @@ describe("browser transport boundaries", () => {
       boundRequireAlias,
       objectRequireAlias,
       nestedObjectRequireAlias,
+      nestedDestructuredRequireAlias,
       viteWorkerEntry,
       viteSharedWorkerEntry,
       unresolvedImportMetaUrl,
@@ -3120,6 +3247,7 @@ describe("browser transport boundaries", () => {
     expect(environmentImportViolation(boundRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(objectRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(nestedObjectRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(environmentImportViolation(nestedDestructuredRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(viteWorkerEntry, graph, clientMethods)).toContain("src/mocks");
     expect(environmentImportViolation(viteSharedWorkerEntry, graph, clientMethods)).toContain("src/dev");
     expect(environmentImportViolation(unresolvedImportMetaUrl, graph, clientMethods)).toContain(
