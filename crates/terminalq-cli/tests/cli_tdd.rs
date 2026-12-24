@@ -652,22 +652,22 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
     let _ = std::fs::remove_dir_all(&lock_path);
     std::fs::create_dir(&lock_path).expect("simulate residual stale lock directory");
     std::fs::write(lock_path.join("owner"), "999999 0\n").expect("dead owner marker");
-    let recovered = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
-    assert!(recovered.status.success(), "setup recovers stale lock");
-    let mut first = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["setup", "--home", &home_arg, "--mode", "synthetic"])
-        .spawn()
-        .expect("spawn parallel setup one");
-    let mut second = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["setup", "--home", &home_arg, "--mode", "synthetic"])
-        .spawn()
-        .expect("spawn parallel setup two");
-    let first_status = first.wait().expect("wait first");
-    let second_status = second.wait().expect("second wait");
-    assert!(
-        first_status.success() && second_status.success(),
-        "parallel stale recovery succeeds"
-    );
+    let mut children: Vec<std::process::Child> = (0..8)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_tq"))
+                .args(["setup", "--home", &home_arg, "--mode", "synthetic"])
+                .spawn()
+                .expect("spawn concurrent setup")
+        })
+        .collect();
+    for child in &mut children {
+        let status = child.wait().expect("wait concurrent setup");
+        assert!(
+            status.success(),
+            "concurrent setup succeeds alongside legacy lock path"
+        );
+    }
+    assert!(!home.join(".setup.lockfile").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
 

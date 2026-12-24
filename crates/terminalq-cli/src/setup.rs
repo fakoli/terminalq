@@ -74,56 +74,6 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     reject_unsafe_dir(path)
 }
 
-struct SetupLock {
-    _file: fs::File,
-}
-
-impl Drop for SetupLock {
-    fn drop(&mut self) {
-        let _ = self._file.unlock();
-    }
-}
-
-fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
-    let legacy_path = home.join(".setup.lock");
-    if let Ok(metadata) = fs::symlink_metadata(&legacy_path) {
-        if metadata.is_dir() {
-            match fs::remove_dir_all(&legacy_path) {
-                Ok(()) => {}
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        || error.raw_os_error() == Some(20) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    let path = home.join(".setup.lockfile");
-    reject_unsafe_file(&path)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path)?;
-    reject_unsafe_file(&path)?;
-    tighten_file_permissions(&path)?;
-    for _ in 0..2000 {
-        match file.try_lock() {
-            Ok(()) => return Ok(SetupLock { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "setup lock remained busy for another process",
-    ))
-}
-
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -192,7 +142,6 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
     create_private_dir(&config.home)?;
     tighten_dir_permissions(&config.home)?;
-    let _lock = acquire_setup_lock(&config.home)?;
     for root in [&config.synthetic_root, &config.live_root] {
         create_private_dir(root)?;
         tighten_dir_permissions(root)?;
