@@ -15,10 +15,11 @@ has this machine-readable shape::
       - prd: terminalq-05-qualification
         tasks: [T518]
 
-Only explicitly scoped tasks are shipping. Every acceptance criterion of each
-scoped task is expanded from its owning PRD, and every requirement owned by the
-task's feature becomes mandatory. Planned, draft, and other out-of-scope tasks
-remain valid PRD content but are not required in this candidate's matrix.
+Only explicitly scoped tasks are shipping. Every acceptance criterion and the
+explicit ``**Requirements:**`` obligations of each scoped task are expanded
+from its owning PRD. Those task obligations must also belong to the task's
+feature. Planned, draft, and other out-of-scope tasks remain valid PRD content
+but are not required in this candidate's matrix.
 
 The matrix contains one Markdown table with these columns:
 
@@ -231,15 +232,17 @@ def parse_prds(
     dict[str, dict[str, list[str]]],
     dict[str, dict[str, str]],
     dict[str, dict[str, str]],
+    dict[str, dict[str, set[str]]],
 ]:
     prd_dir = root / "prds"
     requirements: dict[str, set[str]] = {}
     criteria: dict[str, dict[str, list[str]]] = {}
     requirement_features: dict[str, dict[str, str]] = {}
     task_features: dict[str, dict[str, str]] = {}
+    task_requirements: dict[str, dict[str, set[str]]] = {}
     if not prd_dir.is_dir():
         _error(errors, f"missing PRD directory: {prd_dir}")
-        return requirements, criteria, requirement_features, task_features
+        return requirements, criteria, requirement_features, task_features, task_requirements
 
     scoped_prds = sorted({prd for prd, _ in scope})
     for prd in scoped_prds:
@@ -251,7 +254,9 @@ def parse_prds(
         declared_features: set[str] = set()
         feature_requirements: dict[str, set[str]] = {}
         prd_task_features: dict[str, str] = {}
+        prd_task_requirements: dict[str, set[str]] = {}
         task_criteria: dict[str, list[str]] = {}
+        declared_tasks: set[str] = set()
         current_feature: str | None = None
         current_task: str | None = None
         reading_criteria = False
@@ -273,15 +278,27 @@ def parse_prds(
                 continue
             task_match = TASK_PATTERN.match(line)
             if task_match:
-                current_task = task_match.group(1)
-                task_criteria.setdefault(current_task, [])
+                task = task_match.group(1)
+                if task in declared_tasks:
+                    _error(errors, f"prds/{path.name}:{line_number}: duplicate task {task}")
+                    current_task = None
+                else:
+                    declared_tasks.add(task)
+                    current_task = task
+                    task_criteria[task] = []
+                    prd_task_requirements[task] = set()
                 current_feature = None
                 reading_criteria = False
                 continue
-            feature_requirements_match = FEATURE_REQUIREMENTS_PATTERN.match(line)
-            if feature_requirements_match and current_feature is not None:
+            requirements_match = FEATURE_REQUIREMENTS_PATTERN.match(line)
+            if requirements_match and current_feature is not None:
                 feature_requirements[current_feature].update(
-                    re.findall(r"R[0-9]+", feature_requirements_match.group(1))
+                    re.findall(r"R[0-9]+", requirements_match.group(1))
+                )
+                continue
+            if requirements_match and current_task is not None:
+                prd_task_requirements[current_task].update(
+                    re.findall(r"R[0-9]+", requirements_match.group(1))
                 )
                 continue
             task_feature_match = TASK_FEATURE_PATTERN.match(line)
@@ -335,14 +352,31 @@ def parse_prds(
             feature = prd_task_features.get(task)
             if feature is None:
                 _error(errors, f"prds/{path.name}: task {task} has no owning feature")
-            elif feature not in declared_features:
+                continue
+            if feature not in declared_features:
                 _error(errors, f"prds/{path.name}: task {task} references unknown feature {feature}")
+                continue
+            obligations = prd_task_requirements.get(task, set())
+            if not obligations:
+                _error(errors, f"prds/{path.name}: scoped task {task} has no requirement obligations")
+            for requirement in sorted(obligations):
+                owner = prd_requirement_features.get(requirement)
+                if requirement not in prd_requirements:
+                    _error(errors, f"prds/{path.name}: task {task} references unknown requirement {requirement}")
+                elif owner != feature:
+                    owner_label = owner or "no feature"
+                    _error(
+                        errors,
+                        f"prds/{path.name}: task {task} belongs to {feature}, but requirement "
+                        f"{requirement} is owned by {owner_label}",
+                    )
 
         requirements[prd] = prd_requirements
         criteria[prd] = task_criteria
         requirement_features[prd] = prd_requirement_features
         task_features[prd] = prd_task_features
-    return requirements, criteria, requirement_features, task_features
+        task_requirements[prd] = prd_task_requirements
+    return requirements, criteria, requirement_features, task_features, task_requirements
 
 
 def _load_yaml(root: Path, path: Path, label: str, errors: list[str]) -> dict[str, Any]:
@@ -475,13 +509,19 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON number {value}")
+
+
 def _fixture_ids(path: Path, errors: list[str], reference: str) -> tuple[set[str], bool]:
     if path.suffix.lower() not in {".json", ".yaml", ".yml"}:
         return set(), True
     try:
         if path.suffix.lower() == ".json":
             document = json.loads(
-                path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=_unique_json_object,
+                parse_constant=_reject_json_constant,
             )
         else:
             document = yaml.load(
@@ -507,27 +547,35 @@ def _fixture_ids(path: Path, errors: list[str], reference: str) -> tuple[set[str
 
 
 def _validate_fixture(root: Path, reference: str, errors: list[str], row_label: str) -> None:
+    path_text, separator, fragment = reference.partition("#")
     path = _inside_root(root, reference, f"{row_label} fixture {reference}", errors)
     if path is None:
         return
-    if not path.is_file():
-        _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
+    relative = Path(path_text.removeprefix("./"))
+    is_contract_example = (
+        len(relative.parts) == 3
+        and relative.parts[:2] == ("contracts", "examples")
+        and relative.suffix.lower() == ".json"
+    )
+    is_scenario = (
+        len(relative.parts) >= 2
+        and relative.parts[0] == "scenarios"
+        and relative.suffix.lower() in {".json", ".yaml", ".yml"}
+    )
+    if not is_contract_example and not is_scenario:
+        _error(errors, f"{row_label}: unsupported fixture evidence artifact {reference}")
         return
     fixture_ids, fixture_valid = _fixture_ids(path, errors, reference)
     if not fixture_valid:
         return
-    if "#" not in reference:
+    if is_contract_example and not separator:
         return
-    fragment = reference.split("#", 1)[1]
-    if not fragment:
-        _error(errors, f"{row_label}: fixture scenario has an empty fragment: {reference}")
+    if not separator or not fragment:
+        _error(errors, f"{row_label}: fixture scenario must name an id fragment: {reference}")
         return
-    if path.suffix.lower() == ".md":
-        resolved = fragment in _heading_anchors(path.read_text(encoding="utf-8"))
-    else:
-        resolved = fragment in fixture_ids
-    if not resolved:
+    if fragment not in fixture_ids:
         _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
+
 
 
 def _qualified_ast_name(node: ast.AST) -> tuple[str, ...]:
@@ -541,80 +589,155 @@ def _qualified_ast_name(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
-def _python_skip_bindings(module: ast.Module) -> tuple[set[str], set[str], set[str]]:
-    pytest_modules = {"pytest"}
-    unittest_modules = {"unittest"}
-    unittest_skip_names = {"skip", "skipIf", "skipUnless"}
+def _python_skip_bindings(module: ast.Module) -> dict[str, set[str]]:
+    bindings = {
+        "pytest_modules": {"pytest"},
+        "pytest_mark_names": set(),
+        "pytest_skip_names": set(),
+        "unittest_modules": {"unittest"},
+        "unittest_skip_names": {"skip", "skipIf", "skipUnless"},
+        "unittest_skiptest_names": {"SkipTest"},
+    }
     for node in module.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "pytest":
-                    pytest_modules.add(alias.asname or alias.name)
+                    bindings["pytest_modules"].add(alias.asname or alias.name)
                 elif alias.name == "unittest":
-                    unittest_modules.add(alias.asname or alias.name)
+                    bindings["unittest_modules"].add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
+            for alias in node.names:
+                binding = alias.asname or alias.name
+                if alias.name == "mark":
+                    bindings["pytest_mark_names"].add(binding)
+                elif alias.name == "skip":
+                    bindings["pytest_skip_names"].add(binding)
         elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
             for alias in node.names:
+                binding = alias.asname or alias.name
                 if alias.name in {"skip", "skipIf", "skipUnless"}:
-                    unittest_skip_names.add(alias.asname or alias.name)
-    return pytest_modules, unittest_modules, unittest_skip_names
+                    bindings["unittest_skip_names"].add(binding)
+                elif alias.name == "SkipTest":
+                    bindings["unittest_skiptest_names"].add(binding)
+    return bindings
 
 
-def _python_skip_expression(
-    node: ast.AST,
-    pytest_modules: set[str],
-    unittest_modules: set[str],
-    unittest_skip_names: set[str],
-) -> bool:
+def _python_skip_expression(node: ast.AST, bindings: dict[str, set[str]]) -> bool:
     name = _qualified_ast_name(node)
-    if len(name) == 3 and name[0] in pytest_modules and name[1] == "mark":
+    if len(name) == 3 and name[0] in bindings["pytest_modules"] and name[1] == "mark":
         return name[2].lower() in {"skip", "skipif"}
-    if len(name) == 2 and name[0] in unittest_modules:
+    if len(name) == 2 and name[0] in bindings["pytest_mark_names"]:
+        return name[1].lower() in {"skip", "skipif"}
+    if len(name) == 2 and name[0] in bindings["unittest_modules"]:
         return name[1] in {"skip", "skipIf", "skipUnless"}
-    return len(name) == 1 and name[0] in unittest_skip_names
+    return len(name) == 1 and name[0] in bindings["unittest_skip_names"]
 
 
-def _python_module_is_skipped(
-    module: ast.Module,
-    pytest_modules: set[str],
-    unittest_modules: set[str],
-    unittest_skip_names: set[str],
+def _assignment_value(node: ast.Assign | ast.AnnAssign) -> tuple[list[ast.expr], ast.expr | None]:
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    return targets, node.value
+
+
+def _python_collection_flag_disabled(
+    statements: list[ast.stmt], object_name: str | None = None
 ) -> bool:
-    for node in module.body:
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            value = node.value
-            if any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets):
-                if value is not None and any(
-                    _python_skip_expression(child, pytest_modules, unittest_modules, unittest_skip_names)
-                    for child in ast.walk(value)
-                ):
-                    return True
-            if any(
-                isinstance(target, ast.Name) and target.id == "__unittest_skip__"
-                for target in targets
-            ) and isinstance(value, ast.Constant) and value.value is True:
+    for statement in statements:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets, value = _assignment_value(statement)
+        for target in targets:
+            target_name: str | None = None
+            if isinstance(target, ast.Name) and object_name is None:
+                target_name = target.id
+            elif (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == object_name
+            ):
+                target_name = target.attr
+            if target_name == "__test__" and isinstance(value, ast.Constant) and value.value is False:
                 return True
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            name = _qualified_ast_name(node.value)
-            if len(name) == 2 and name[0] in pytest_modules and name[1] == "skip":
-                return True
-        if isinstance(node, ast.Raise) and node.exc is not None:
-            name = _qualified_ast_name(node.exc)
-            if len(name) == 2 and name[0] in unittest_modules and name[1] == "SkipTest":
+            if (
+                target_name == "__unittest_skip__"
+                and isinstance(value, ast.Constant)
+                and value.value is True
+            ):
                 return True
     return False
 
 
-def _python_node_is_skipped(
-    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
-    pytest_modules: set[str],
-    unittest_modules: set[str],
-    unittest_skip_names: set[str],
+def _python_runtime_skip(statements: list[ast.stmt], bindings: dict[str, set[str]]) -> bool:
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call):
+                name = _qualified_ast_name(node)
+                if (
+                    len(name) == 2
+                    and name[0] in bindings["pytest_modules"]
+                    and name[1] == "skip"
+                ) or (len(name) == 1 and name[0] in bindings["pytest_skip_names"]):
+                    return True
+            elif isinstance(node, ast.Raise) and node.exc is not None:
+                name = _qualified_ast_name(node.exc)
+                if (
+                    len(name) == 2
+                    and name[0] in bindings["unittest_modules"]
+                    and name[1] == "SkipTest"
+                ) or (len(name) == 1 and name[0] in bindings["unittest_skiptest_names"]):
+                    return True
+    return False
+
+
+def _python_pytestmark_skipped(
+    statements: list[ast.stmt], bindings: dict[str, set[str]]
 ) -> bool:
-    return any(
-        _python_skip_expression(decorator, pytest_modules, unittest_modules, unittest_skip_names)
-        for decorator in node.decorator_list
-    )
+    for statement in statements:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets, value = _assignment_value(statement)
+        if not any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets):
+            continue
+        if value is not None and any(
+            _python_skip_expression(child, bindings) for child in ast.walk(value)
+        ):
+            return True
+    return False
+
+
+def _python_module_is_skipped(module: ast.Module, bindings: dict[str, set[str]]) -> bool:
+    if _python_collection_flag_disabled(module.body) or _python_pytestmark_skipped(
+        module.body, bindings
+    ):
+        return True
+    runtime_statements = [
+        statement
+        for statement in module.body
+        if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    return _python_runtime_skip(runtime_statements, bindings)
+
+
+def _python_node_is_active(
+    node: ast.FunctionDef | ast.ClassDef,
+    module: ast.Module,
+    bindings: dict[str, set[str]],
+) -> bool:
+    if any(_python_skip_expression(decorator, bindings) for decorator in node.decorator_list):
+        return False
+    if _python_collection_flag_disabled(node.body) or _python_pytestmark_skipped(
+        node.body, bindings
+    ):
+        return False
+    if _python_collection_flag_disabled(module.body, node.name):
+        return False
+    if isinstance(node, ast.ClassDef):
+        runtime_statements = [
+            statement
+            for statement in node.body
+            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        return not _python_runtime_skip(runtime_statements, bindings)
+    return not _python_runtime_skip(node.body, bindings)
 
 
 def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
@@ -624,20 +747,16 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
         module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeError):
         return False
-    pytest_modules, unittest_modules, unittest_skip_names = _python_skip_bindings(module)
-    if _python_module_is_skipped(
-        module, pytest_modules, unittest_modules, unittest_skip_names
-    ):
+    bindings = _python_skip_bindings(module)
+    if _python_module_is_skipped(module, bindings):
         return False
     selectors = [selector.split("[", 1)[0] for selector in selectors]
     if len(selectors) == 1:
         function = selectors[0]
         return function.startswith("test_") and any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            isinstance(node, ast.FunctionDef)
             and node.name == function
-            and not _python_node_is_skipped(
-                node, pytest_modules, unittest_modules, unittest_skip_names
-            )
+            and _python_node_is_active(node, module, bindings)
             for node in module.body
         )
     if len(selectors) != 2:
@@ -653,16 +772,12 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
             or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
             for base in node.bases
         )
-        if not is_test_class or _python_node_is_skipped(
-            node, pytest_modules, unittest_modules, unittest_skip_names
-        ):
+        if not is_test_class or not _python_node_is_active(node, module, bindings):
             return False
         return any(
-            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            isinstance(child, ast.FunctionDef)
             and child.name == method
-            and not _python_node_is_skipped(
-                child, pytest_modules, unittest_modules, unittest_skip_names
-            )
+            and _python_node_is_active(child, module, bindings)
             for child in node.body
         )
     return False
@@ -708,8 +823,12 @@ def _typescript_regex_can_start(tokens: list[tuple[str, str]]) -> bool:
     }
 
 
-def _typescript_tokens(text: str) -> list[tuple[str, str]]:
-    """Tokenize enough TypeScript syntax to resolve static test call expressions."""
+def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
+    """Tokenize enough TypeScript syntax to resolve static test call expressions.
+
+    Returning ``None`` is fail-closed: unterminated lexical constructs or
+    unbalanced call/block delimiters cannot be executable test evidence.
+    """
     tokens: list[tuple[str, str]] = []
     index = 0
     while index < len(text):
@@ -726,7 +845,7 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]]:
         if character == "/" and following == "*":
             end = text.find("*/", index + 2)
             if end < 0:
-                return tokens
+                return None
             index = end + 2
             continue
         if character in {'"', "'", "`"}:
@@ -752,7 +871,7 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]]:
                 value.append(current)
                 index += 1
             if not closed:
-                return tokens
+                return None
             tokens.append(("template" if dynamic_template else "string", "".join(value)))
             continue
         if character.isalpha() or character in {"_", "$"}:
@@ -790,11 +909,38 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]]:
                     break
                 index += 1
             if not closed:
-                return tokens
+                return None
             tokens.append(("regex", ""))
             continue
         tokens.append(("punctuation", character))
         index += 1
+    delimiters = {"(": ")", "[": "]", "{": "}"}
+    stack: list[str] = []
+    for kind, value in tokens:
+        if kind != "punctuation":
+            continue
+        if value in delimiters:
+            stack.append(value)
+        elif value in delimiters.values():
+            if not stack or delimiters[stack.pop()] != value:
+                return None
+    if stack:
+        return None
+    if tokens and tokens[-1] in {
+        ("punctuation", "="),
+        ("punctuation", "."),
+        ("punctuation", ","),
+        ("punctuation", ":"),
+        ("punctuation", "+"),
+        ("punctuation", "-"),
+        ("punctuation", "*"),
+        ("punctuation", "/"),
+        ("punctuation", "%"),
+        ("punctuation", "&"),
+        ("punctuation", "|"),
+        ("punctuation", "?"),
+    }:
+        return None
     return tokens
 
 
@@ -825,23 +971,24 @@ def _typescript_runner_bindings(
         if tokens[index] != ("identifier", "import"):
             index += 1
             continue
-        end = index + 1
-        while end < len(tokens) and tokens[end] != ("punctuation", ";"):
-            end += 1
-        from_index = next(
-            (
-                cursor
-                for cursor in range(index + 1, end)
-                if tokens[cursor] == ("identifier", "from")
-            ),
-            None,
-        )
+        from_index: int | None = None
+        cursor = index + 1
+        while cursor < len(tokens):
+            if tokens[cursor] == ("identifier", "import"):
+                break
+            if tokens[cursor] == ("identifier", "from"):
+                from_index = cursor
+                break
+            if tokens[cursor] == ("punctuation", ";"):
+                break
+            cursor += 1
         if from_index is None or from_index + 1 >= len(tokens):
-            index = end + 1
+            index += 1
             continue
-        module_kind, module_name = tokens[from_index + 1]
+        module_index = from_index + 1
+        module_kind, module_name = tokens[module_index]
         if module_kind != "string" or module_name not in TYPESCRIPT_TEST_RUNNERS:
-            index = end + 1
+            index = module_index + 1
             continue
         if index + 1 < from_index and tokens[index + 1][0] == "identifier":
             default_binding = tokens[index + 1][1]
@@ -851,7 +998,7 @@ def _typescript_runner_bindings(
             open_brace = tokens.index(("punctuation", "{"), index + 1, from_index)
             close_brace = tokens.index(("punctuation", "}"), open_brace + 1, from_index)
         except ValueError:
-            index = end + 1
+            index = module_index + 1
             continue
         cursor = open_brace + 1
         while cursor < close_brace:
@@ -873,7 +1020,7 @@ def _typescript_runner_bindings(
                 test_bindings.add(binding)
             elif imported == "describe":
                 suite_bindings.add(binding)
-        index = end + 1
+        index = module_index + 1
     return test_bindings, suite_bindings
 
 
@@ -894,49 +1041,69 @@ def _typescript_shadowed_bindings(
 def _typescript_shadowed_function_ranges(
     tokens: list[tuple[str, str]], bindings: set[str]
 ) -> list[tuple[str, int, int]]:
-    """Return function-body ranges where an imported test binding is a parameter."""
+    """Return callable-body ranges where a runner binding is a parameter.
+
+    This covers declarations, methods, and parenthesized or single-parameter
+    arrow functions. Calls inside those bodies are lexical decoys, not runner
+    registrations through the imported binding.
+    """
     ranges: list[tuple[str, int, int]] = []
-    for index, token in enumerate(tokens):
-        if token != ("identifier", "function"):
+
+    def add_body_ranges(parameters: set[str], cursor: int, *, method_allowed: bool) -> None:
+        if not parameters:
+            return
+        arrow = False
+        while cursor < len(tokens):
+            token = tokens[cursor]
+            if token == ("punctuation", ";"):
+                return
+            if (
+                token == ("punctuation", "=")
+                and cursor + 1 < len(tokens)
+                and tokens[cursor + 1] == ("punctuation", ">")
+            ):
+                arrow = True
+                cursor += 2
+                continue
+            if token == ("punctuation", "{"):
+                if not arrow and not method_allowed:
+                    return
+                body_close = _matching_typescript_token(tokens, cursor, "{", "}")
+                if body_close is not None:
+                    ranges.extend((binding, cursor, body_close) for binding in parameters)
+                return
+            if token in {("punctuation", ","), ("punctuation", ")")} and not arrow:
+                return
+            cursor += 1
+
+    for open_index, token in enumerate(tokens):
+        if token != ("punctuation", "("):
             continue
-        call_open = next(
-            (
-                cursor
-                for cursor in range(index + 1, len(tokens))
-                if tokens[cursor] == ("punctuation", "(")
-            ),
-            None,
-        )
-        if call_open is None:
-            continue
-        call_close = _matching_typescript_token(tokens, call_open, "(", ")")
-        if call_close is None:
+        close_index = _matching_typescript_token(tokens, open_index, "(", ")")
+        if close_index is None:
             continue
         parameters = {
             value
-            for kind, value in tokens[call_open + 1 : call_close]
+            for kind, value in tokens[open_index + 1 : close_index]
             if kind == "identifier" and value in bindings
         }
-        if not parameters:
+        previous = tokens[open_index - 1] if open_index > 0 else ("", "")
+        method_allowed = previous[0] == "identifier" and previous[1] not in bindings
+        if previous == ("identifier", "function"):
+            method_allowed = True
+        add_body_ranges(parameters, close_index + 1, method_allowed=method_allowed)
+
+    for index in range(len(tokens) - 3):
+        kind, value = tokens[index]
+        if kind != "identifier" or value not in bindings:
             continue
-        body_open = next(
-            (
-                cursor
-                for cursor in range(call_close + 1, len(tokens))
-                if tokens[cursor] in {
-                    ("punctuation", "{"),
-                    ("punctuation", ";"),
-                }
-            ),
-            None,
-        )
-        if body_open is None or tokens[body_open] != ("punctuation", "{"):
+        if tokens[index + 1 : index + 3] != [
+            ("punctuation", "="),
+            ("punctuation", ">"),
+        ]:
             continue
-        body_close = _matching_typescript_token(tokens, body_open, "{", "}")
-        if body_close is None:
-            continue
-        ranges.extend((binding, body_open, body_close) for binding in parameters)
-    return ranges
+        add_body_ranges({value}, index + 1, method_allowed=False)
+    return list(dict.fromkeys(ranges))
 
 
 def _typescript_disabled_suite_ranges(
@@ -949,21 +1116,31 @@ def _typescript_disabled_suite_ranges(
         if tokens[index + 1] != ("punctuation", ".") or tokens[index + 2][0] != "identifier":
             continue
         modifier = tokens[index + 2][1]
-        if modifier not in {"skip", "skipIf"}:
+        if modifier not in {"skip", "skipIf", "runIf"}:
             continue
-        call_open = index + 3
-        if call_open >= len(tokens) or tokens[call_open] != ("punctuation", "("):
+        condition_open = index + 3
+        if condition_open >= len(tokens) or tokens[condition_open] != ("punctuation", "("):
             continue
-        if modifier == "skipIf":
-            condition_close = _matching_typescript_token(tokens, call_open, "(", ")")
+        suite_open = condition_open
+        if modifier in {"skipIf", "runIf"}:
+            condition_close = _matching_typescript_token(tokens, condition_open, "(", ")")
             if condition_close is None or condition_close + 1 >= len(tokens):
                 continue
-            call_open = condition_close + 1
-            if tokens[call_open] != ("punctuation", "("):
+            condition = tokens[condition_open + 1 : condition_close]
+            literal = condition[0][1] if len(condition) == 1 and condition[0][0] == "identifier" else None
+            disabled = (
+                modifier == "skipIf" and literal != "false"
+            ) or (
+                modifier == "runIf" and literal != "true"
+            )
+            if not disabled:
                 continue
-        call_close = _matching_typescript_token(tokens, call_open, "(", ")")
-        if call_close is not None:
-            ranges.append((call_open, call_close))
+            suite_open = condition_close + 1
+            if tokens[suite_open] != ("punctuation", "("):
+                continue
+        suite_close = _matching_typescript_token(tokens, suite_open, "(", ")")
+        if suite_close is not None:
+            ranges.append((suite_open, suite_close))
     return ranges
 
 
@@ -974,9 +1151,14 @@ def _typescript_test_names(path: Path) -> set[str]:
         tokens = _typescript_tokens(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return set()
+    if tokens is None:
+        return set()
     test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
-    shadowed_ranges = _typescript_shadowed_function_ranges(tokens, test_bindings)
+    shadowed_ranges = _typescript_shadowed_function_ranges(
+        tokens, test_bindings | suite_bindings
+    )
     test_bindings -= _typescript_shadowed_bindings(tokens, test_bindings)
+    suite_bindings -= _typescript_shadowed_bindings(tokens, suite_bindings)
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     names: set[str] = set()
     index = 0
@@ -988,7 +1170,7 @@ def _typescript_test_names(path: Path) -> set[str]:
         if any(start < index < end for start, end in disabled_ranges):
             index += 1
             continue
-        if any(binding == value and start < index < end for binding, start, end in shadowed_ranges):
+        if any(start < index < end for _, start, end in shadowed_ranges):
             index += 1
             continue
         if index > 0 and tokens[index - 1] == ("punctuation", "."):
@@ -1103,8 +1285,13 @@ def _cargo_target_for_source(root: Path, source: Path) -> tuple[str, str] | None
                 if not isinstance(target, str) or not isinstance(configured_path, str):
                     continue
                 candidate = _safe_file(root, manifest.parent, configured_path)
-                if candidate == resolved_source:
-                    return package, target
+                if candidate is not None:
+                    try:
+                        configured_source = candidate.resolve()
+                    except OSError:
+                        configured_source = None
+                    if configured_source == resolved_source:
+                        return package, target
         tests_dir = manifest.parent / "tests"
         try:
             relative = resolved_source.relative_to(tests_dir.resolve())
@@ -1239,7 +1426,7 @@ def _npm_test_script_is_runner(script: str) -> bool:
     if not tokens:
         return False
     executable = Path(tokens[0]).name
-    if executable in {"vitest", "jest", "mocha", "ava"}:
+    if executable in {"vitest", "jest"}:
         return True
     if executable in {"node", "tsx"} and "--test" in tokens[1:]:
         return True
@@ -1273,7 +1460,11 @@ def _npm_command_resolves(root: Path, reference: str) -> bool:
     if package_json is None:
         return False
     try:
-        package_document = json.loads(package_json.read_text(encoding="utf-8"))
+        package_document = json.loads(
+            package_json.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
     except (OSError, UnicodeError, ValueError):
         return False
     scripts = package_document.get("scripts") if isinstance(package_document, dict) else None
@@ -1337,8 +1528,8 @@ def _validate_invariant(root: Path, reference: str, errors: list[str], row_label
 def _validate_candidate_scope(
     scope: TaskScope,
     criteria: dict[str, dict[str, list[str]]],
-    requirement_features: dict[str, dict[str, str]],
     task_features: dict[str, dict[str, str]],
+    task_requirements: dict[str, dict[str, set[str]]],
     errors: list[str],
 ) -> None:
     for prd, task in sorted(scope):
@@ -1353,34 +1544,21 @@ def _validate_candidate_scope(
             continue
         if not available:
             _error(errors, f"candidate scope task {qualified_task} has no acceptance criteria")
-        owned_requirements = {
-            requirement
-            for requirement, owner in requirement_features.get(prd, {}).items()
-            if owner == feature
-        }
-        if not owned_requirements:
-            _error(
-                errors,
-                f"candidate scope task {qualified_task} belongs to {feature}, which owns no requirements",
-            )
+        if not task_requirements.get(prd, {}).get(task):
+            _error(errors, f"candidate scope task {qualified_task} has no requirement obligations")
 
 
 def _candidate_obligations(
     scope: TaskScope,
     criteria: dict[str, dict[str, list[str]]],
-    requirement_features: dict[str, dict[str, str]],
-    task_features: dict[str, dict[str, str]],
+    task_requirements: dict[str, dict[str, set[str]]],
 ) -> tuple[set[RequirementKey], set[CriterionKey]]:
     shipping_requirements: set[RequirementKey] = set()
     shipping_criteria: set[CriterionKey] = set()
     for prd, task in scope:
-        feature = task_features.get(prd, {}).get(task)
-        if feature is None:
-            continue
         shipping_requirements.update(
             (prd, requirement)
-            for requirement, owner in requirement_features.get(prd, {}).items()
-            if owner == feature
+            for requirement in task_requirements.get(prd, {}).get(task, set())
         )
         shipping_criteria.update(
             (prd, task, index)
@@ -1403,10 +1581,12 @@ def check_traceability(
         candidate_scope_path = root / candidate_scope_path
     _, scope = load_candidate_scope(candidate_scope_path, root, errors)
     rows = parse_matrix(root, matrix_path, errors)
-    requirements, criteria, requirement_features, task_features = parse_prds(root, scope, errors)
-    _validate_candidate_scope(scope, criteria, requirement_features, task_features, errors)
+    requirements, criteria, requirement_features, task_features, task_requirements = parse_prds(
+        root, scope, errors
+    )
+    _validate_candidate_scope(scope, criteria, task_features, task_requirements, errors)
     shipping_requirements, shipping_criteria = _candidate_obligations(
-        scope, criteria, requirement_features, task_features
+        scope, criteria, task_requirements
     )
     operations, events = load_contract_references(root, errors)
     covered: set[RequirementKey] = set()
@@ -1448,8 +1628,14 @@ def check_traceability(
                 continue
             requirement_feature = requirement_features.get(prd_value, {}).get(requirement)
             task_feature = task_features.get(prd_value, {}).get(task)
-            if requirement_feature is not None and task_feature == requirement_feature:
+            task_obligations = task_requirements.get(prd_value, {}).get(task, set())
+            if requirement in task_obligations and requirement_feature is not None and task_feature == requirement_feature:
                 covered_criteria.add(criterion_key)
+            elif requirement not in task_obligations:
+                _error(
+                    errors,
+                    f"{row_label}: {prd_value}:{task} does not declare {requirement} as a requirement obligation",
+                )
             elif requirement_feature is not None and task_feature is not None:
                 _error(
                     errors,

@@ -49,6 +49,13 @@ class ContractValidatorTests(unittest.TestCase):
             result = validate.main(["--root", str(self.root)])
         return result, stdout.getvalue(), stderr.getvalue()
 
+    def run_baseline_writer(self) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = validate.main(["--root", str(self.root), "--write-baseline"])
+        return result, stdout.getvalue(), stderr.getvalue()
+
     def write_health_example(self, payload: dict[str, object] | None = None) -> None:
         examples = self.root / "contracts" / "examples"
         examples.mkdir(exist_ok=True)
@@ -184,6 +191,67 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("contracts/examples", stderr)
         self.assertIn("must be a directory", stderr)
 
+    def test_rejects_empty_examples_directory(self) -> None:
+        (self.root / "contracts" / "examples").mkdir()
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("contracts/examples", stderr)
+        self.assertIn("at least one recognized contract example", stderr)
+
+    def test_rejects_symlinked_contracts_directory(self) -> None:
+        contracts = self.root / "contracts"
+        target = self.root / "contract-target"
+        contracts.replace(target)
+        contracts.symlink_to(target, target_is_directory=True)
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("contracts", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_symlinked_core_contract_inputs(self) -> None:
+        for name in ("openapi.yaml", "events.yaml", "v1-baseline.json"):
+            path = self.root / "contracts" / name
+            target = self.root / f"{name}.target"
+            path.replace(target)
+            path.symlink_to(target)
+        (self.root / "contracts" / "examples").mkdir()
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        for name in ("openapi.yaml", "events.yaml"):
+            self.assertIn(name, stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_symlinked_baseline_input(self) -> None:
+        self.write_health_example()
+        baseline = self.root / "contracts" / "v1-baseline.json"
+        target = self.root / "baseline-input.json"
+        baseline.replace(target)
+        baseline.symlink_to(target)
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("v1-baseline.json", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_write_baseline_rejects_symlinked_output(self) -> None:
+        baseline = self.root / "contracts" / "v1-baseline.json"
+        target = self.root / "baseline-target.json"
+        baseline.replace(target)
+        baseline.symlink_to(target)
+
+        result, _, stderr = self.run_baseline_writer()
+
+        self.assertEqual(1, result)
+        self.assertIn("v1-baseline.json", stderr)
+        self.assertIn("symbolic link", stderr)
+
 
 class RepositoryTraceabilityTests(unittest.TestCase):
     def test_default_candidate_scope_has_resolvable_evidence(self) -> None:
@@ -193,7 +261,7 @@ class RepositoryTraceabilityTests(unittest.TestCase):
             result = check_traceability.main(["--root", str(REPOSITORY_ROOT)])
 
         self.assertEqual(0, result, stderr.getvalue())
-        self.assertIn("requirements=4 criteria=3 rows=4", stdout.getvalue())
+        self.assertIn("requirements=2 criteria=3 rows=2", stdout.getvalue())
 
 
 class TraceabilityGateTests(unittest.TestCase):
@@ -224,6 +292,8 @@ class TraceabilityGateTests(unittest.TestCase):
 ### T001: Demonstrate health
 
 **Feature:** F001
+
+**Requirements:** R001
 
 **Acceptance criteria:**
 
@@ -538,6 +608,8 @@ scope:
 
 **Feature:** F001
 
+**Requirements:** R001
+
 **Acceptance criteria:**
 
 - When health is requested, then a typed response is returned.
@@ -545,6 +617,8 @@ scope:
 ### T002: Demonstrate something else
 
 **Feature:** F002
+
+**Requirements:** R001
 
 **Acceptance criteria:**
 
@@ -728,7 +802,7 @@ scope:
         self.write_matrix(
             [
                 "| R001 | demo | T001:1 | operation:healthGet | "
-                "scenarios/health.json | README.md::test_health_contract |"
+                "scenarios/health.json#health-ok | README.md::test_health_contract |"
             ]
         )
 
@@ -744,7 +818,7 @@ scope:
         self.write_matrix(
             [
                 "| R001 | demo | T001:1 | operation:healthGet | "
-                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
         )
 
@@ -757,7 +831,7 @@ scope:
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "tests/test_health.py::MissingClass::test_health_contract |"
             ]
         )
@@ -784,7 +858,7 @@ def test_health_contract():
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
         )
 
@@ -807,7 +881,7 @@ class TestHealth(unittest.TestCase):
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "tests/test_health.py::TestHealth::test_health_contract |"
             ]
         )
@@ -834,7 +908,120 @@ def test_health_contract():
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_aliased_pytest_skip_decorator(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """from pytest import mark as disabled
+
+@disabled.skip(reason="disabled")
+def test_health_contract():
+    assert True
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_unittest_skip_flag_on_test_class(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """import unittest
+
+class TestHealth(unittest.TestCase):
+    __unittest_skip__ = True
+
+    def test_health_contract(self):
+        self.assertTrue(True)
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                "tests/test_health.py::TestHealth::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test tests/test_health.py::TestHealth::test_health_contract",
+            stderr,
+        )
+
+    def test_rejects_module_test_collection_disabled(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """__test__ = False
+
+def test_health_contract():
+    assert True
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_runtime_pytest_skip_alias(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """from pytest import skip as stop
+
+def test_health_contract():
+    stop("disabled")
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_runtime_unittest_skiptest_alias(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """from unittest import SkipTest
+
+def test_health_contract():
+    raise SkipTest("disabled")
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
         )
 
@@ -852,7 +1039,7 @@ def test_health_contract():
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | ./scripts/validate-contracts |"
+                "scenarios/health.json#health-ok | ./scripts/validate-contracts |"
             ]
         )
 
@@ -866,7 +1053,7 @@ def test_health_contract():
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "crates/demo/tests/health_tdd.rs::health_contract; "
                 "cargo test --locked -p demo --test health_tdd |"
             ]
@@ -891,7 +1078,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "crates/demo/tests/health_tdd.rs::health_contract; "
                 "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
             ]
@@ -918,7 +1105,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "crates/demo/tests/health_tdd.rs::health_contract; "
                 "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
             ]
@@ -944,7 +1131,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "crates/demo/tests/health_tdd.rs::nested::health_contract; "
                 "cargo test --locked -p demo --test health_tdd "
                 "nested::health_contract -- --exact |"
@@ -963,7 +1150,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "crates/demo/tests/health_tdd.rs::health_contract; "
                 "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
             ]
@@ -998,7 +1185,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 f"| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                f"scenarios/health.json | {command} |"
+                f"scenarios/health.json#health-ok | {command} |"
             ]
         )
 
@@ -1015,7 +1202,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | crates/demo/tests/health_tdd.rs::health_contract |"
+                "scenarios/health.json#health-ok | crates/demo/tests/health_tdd.rs::health_contract |"
             ]
         )
 
@@ -1029,7 +1216,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | cargo test --workspace |"
+                "scenarios/health.json#health-ok | cargo test --workspace |"
             ]
         )
 
@@ -1043,7 +1230,7 @@ fn health_contract() {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "apps/web/tests/health.test.ts::health contract; "
                 "npm --prefix apps/web test -- tests/health.test.ts |"
             ]
@@ -1067,7 +1254,7 @@ test("health contract", () => {});
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | apps/web/tests/health.test.ts::health contract |"
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
             ]
         )
 
@@ -1091,7 +1278,7 @@ test("health contract", () => {});
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | apps/web/tests/health.test.tsx::health contract |"
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.tsx::health contract |"
             ]
         )
 
@@ -1112,7 +1299,7 @@ test.todo("future contract");
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "apps/web/tests/health.test.ts::health contract; "
                 "apps/web/tests/health.test.ts::future contract; "
                 "npm --prefix apps/web test -- tests/health.test.ts |"
@@ -1146,7 +1333,7 @@ describe.skip("disabled suite", () => {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "apps/web/tests/health.test.ts::health contract; "
                 "npm --prefix apps/web test -- tests/health.test.ts |"
             ]
@@ -1173,7 +1360,7 @@ describe.skipIf(true)("disabled suite", () => {
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | apps/web/tests/health.test.ts::health contract |"
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
             ]
         )
 
@@ -1199,9 +1386,112 @@ void declareDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "apps/web/tests/health.test.ts::health contract; "
                 "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_syntactically_incomplete_typescript(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+test("health contract", () => {});
+const unfinished = {
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_arrow_parameter_test_decoy(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+const declareDecoy = (test: (name: string, body: () => void) => void) => {
+  test("health contract", () => {});
+};
+void declareDecoy;
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_shadowed_suite_runner_decoy(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+const declareDecoy = (describe: (name: string, body: () => void) => void) => {
+  describe("fake suite", () => {
+    test("health contract", () => {});
+  });
+};
+void declareDecoy;
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_typescript_test_nested_under_run_if_false_suite(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe.runIf(false)("disabled suite", () => {
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
             ]
         )
 
@@ -1223,7 +1513,7 @@ void lexicalDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | "
+                "scenarios/health.json#health-ok | "
                 "apps/web/tests/health.test.ts::health contract; "
                 "npm --prefix apps/web test -- tests/health.test.ts |"
             ]
@@ -1247,7 +1537,7 @@ void lexicalDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | apps/web/tests/health.test.ts::health contract |"
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
             ]
         )
 
@@ -1264,7 +1554,7 @@ void lexicalDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | npm --prefix apps/web test -- tests/health.test.ts |"
+                "scenarios/health.json#health-ok | npm --prefix apps/web test -- tests/health.test.ts |"
             ]
         )
 
@@ -1280,7 +1570,7 @@ void lexicalDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
-                "scenarios/health.json | npm --prefix apps/web test |"
+                "scenarios/health.json#health-ok | npm --prefix apps/web test |"
             ]
         )
 
@@ -1289,6 +1579,255 @@ void lexicalDecoy;
         self.assertEqual(1, result)
         self.assertIn("unresolved executable test npm --prefix apps/web test", stderr)
 
+    def test_rejects_class_level_pytestmark(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """from pytest import mark as disabled
+
+class TestHealth:
+    pytestmark = disabled.skip(reason="disabled class")
+
+    def test_health_contract(self):
+        assert True
+""",
+            encoding="utf-8",
+        )
+        reference = "tests/test_health.py::TestHealth::test_health_contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_uncollectable_python_function_flag(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """def test_health_contract():
+    assert True
+
+test_health_contract.__test__ = False
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_module_unittest_skip_flag(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """__unittest_skip__ = True
+
+def test_health_contract():
+    assert True
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_accepts_semicolonless_typescript_runner_import(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            'import { test } from "vitest"\n\ntest("health contract", () => {})\n',
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                "apps/web/tests/health.test.ts::health contract; "
+                "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_method_parameter_runner_decoy(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest"
+
+class Decoy {
+  register(test: (name: string, body: () => void) => void) {
+    test("health contract", () => {})
+  }
+}
+void Decoy
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_accepts_custom_cargo_test_path(self) -> None:
+        self.write_rust_test_target()
+        crate = self.root / "crates" / "demo"
+        (crate / "Cargo.toml").write_text(
+            (crate / "Cargo.toml").read_text(encoding="utf-8")
+            + '\n[[test]]\nname = "contract_target"\npath = "acceptance/contract_case.rs"\n',
+            encoding="utf-8",
+        )
+        source = crate / "acceptance" / "contract_case.rs"
+        source.parent.mkdir()
+        source.write_text(
+            "#[test]\nfn health_contract() { assert!(demo::ready()); }\n", encoding="utf-8"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                "crates/demo/acceptance/contract_case.rs::health_contract; "
+                "cargo test --locked -p demo --test contract_target health_contract -- --exact |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_duplicate_and_non_finite_package_json(self) -> None:
+        self.write_typescript_test_target()
+        invalid_documents = (
+            '{"scripts":{"test":"vitest run"},"scripts":{"test":"vitest run"}}\n',
+            '{"scripts":{"test":"vitest run"},"weight":NaN}\n',
+        )
+        command = "npm --prefix apps/web test -- tests/health.test.ts"
+        for document in invalid_documents:
+            with self.subTest(document=document):
+                (self.root / "apps" / "web" / "package.json").write_text(
+                    document, encoding="utf-8"
+                )
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        f"scenarios/health.json#health-ok | {command} |"
+                    ]
+                )
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(1, result)
+                self.assertIn(f"unresolved executable test {command}", stderr)
+
+    def test_rejects_unsupported_mocha_script(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "package.json").write_text(
+            json.dumps({"scripts": {"test": "mocha"}}) + "\n", encoding="utf-8"
+        )
+        command = "npm --prefix apps/web test -- tests/health.test.ts"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {command} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {command}", stderr)
+
+    def test_rejects_readme_as_fixture_evidence(self) -> None:
+        readme = self.root / "README.md"
+        readme.write_text("# health-ok\n", encoding="utf-8")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "README.md#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unsupported fixture evidence artifact README.md#health-ok", stderr)
+
+    def test_rejects_duplicate_prd_task_ids(self) -> None:
+        prd = self.root / "prds" / "demo.md"
+        prd.write_text(
+            prd.read_text(encoding="utf-8")
+            + """
+
+### T001: Duplicate health task
+
+**Feature:** F001
+**Requirements:** R001
+
+**Acceptance criteria:**
+
+- A duplicate task must not replace the original task.
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("duplicate task T001", stderr)
+
+    def test_task_requirements_do_not_inherit_unrelated_feature_obligations(self) -> None:
+        prd = self.root / "prds" / "demo.md"
+        source = prd.read_text(encoding="utf-8")
+        source = source.replace(
+            "- R001: The health contract is traceable.",
+            "- R001: The health contract is traceable.\n- R002: Compatibility is checked elsewhere.",
+        ).replace("**Requirements:** R001\n\n## Tasks", "**Requirements:** R001, R002\n\n## Tasks")
+        prd.write_text(source, encoding="utf-8")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |",
+                "| R002 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |",
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("out-of-scope requirement demo:R002", stderr)
+        self.assertIn("demo:T001 does not declare R002", stderr)
+
     def test_accepts_event_and_documented_invariant_references(self) -> None:
         docs = self.root / "docs"
         docs.mkdir()
@@ -1296,7 +1835,7 @@ void lexicalDecoy;
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | event:submission.filing; "
-                "invariant:docs/invariants.md#local-health-binding | scenarios/health.json | "
+                "invariant:docs/invariants.md#local-health-binding | scenarios/health.json#health-ok | "
                 "tests/test_health.py::test_health_contract |"
             ]
         )

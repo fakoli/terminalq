@@ -138,6 +138,7 @@ Require explicit live authorization, publish immutable evidence and block promot
 ### T502: Enforce additive-only v1 compatibility and major-version rules
 
 **Feature:** F001
+**Requirements:** R002
 **Priority:** critical
 **Type:** feature
 **Likely files:** contracts/check_compat.py, scripts/check-contract-compat, contracts/tests/test_contract_compat.py, contracts/compat-policy.md
@@ -443,6 +444,7 @@ Block promotion whenever any required acceptance check fails, is missing or is s
 ### T518: Author contract validation and traceability gate scripts
 
 **Feature:** F001
+**Requirements:** R001, R004
 **Priority:** critical
 **Type:** feature
 **Likely files:** contracts/validate.py, contracts/check_traceability.py, contracts/tests/test_contract_tools.py, scripts/validate-contracts, scripts/check-traceability, scripts/test-contract-tools
@@ -462,6 +464,7 @@ Create reusable contract and traceability checks that exit non-zero on invalid s
 ### T519: Wire contract validation, drift and traceability gates into CI
 
 **Feature:** F001
+**Requirements:** R003
 **Priority:** critical
 **Type:** feature
 **Likely files:** apps/web/tests/contract-drift.test.ts, apps/web/src/api/schema.d.ts, apps/web/package.json, .github/workflows/ci.yml
