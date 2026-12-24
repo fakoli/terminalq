@@ -2433,6 +2433,24 @@ fn health_contract() {
         self.assertIn("timed out after 75 seconds", error)
         self.assertNotIn(str(self.root), error)
 
+    def test_cargo_listing_ignores_inherited_shared_target_directory(self) -> None:
+        completed = subprocess.CompletedProcess(
+            ["cargo", "test"], 0, stdout="health_contract: test\n", stderr=""
+        )
+        with (
+            mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/shared/stale-target"}),
+            mock.patch.object(subprocess, "run", return_value=completed) as run,
+        ):
+            tests, error = check_traceability._cargo_listed_tests(
+                str(self.root), "demo", "health_tdd", False
+            )
+
+        self.assertEqual(frozenset({"health_contract"}), tests)
+        self.assertIsNone(error)
+        self.assertEqual(
+            str(self.root / "target"), run.call_args.kwargs["env"]["CARGO_TARGET_DIR"]
+        )
+
     def test_rejects_zero_test_exact_cargo_filter(self) -> None:
         self.write_rust_test_target()
         (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(

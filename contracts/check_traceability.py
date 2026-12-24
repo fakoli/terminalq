@@ -3069,6 +3069,10 @@ def _cargo_listed_tests(
         command.append("--ignored")
     environment = os.environ.copy()
     environment["CARGO_NET_OFFLINE"] = "true"
+    # A caller-provided shared target directory can reuse a libtest binary from
+    # a different temporary repository with the same package/target names.
+    # Keep compiled collection evidence bound to this exact repository.
+    environment["CARGO_TARGET_DIR"] = str(Path(root_text) / "target")
     timeout = _cargo_listing_timeout_seconds()
     try:
         completed = subprocess.run(
