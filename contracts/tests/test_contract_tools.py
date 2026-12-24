@@ -2510,6 +2510,86 @@ void declareDecoy;
             "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
         )
 
+    def test_rejects_block_scoped_destructured_typescript_test_decoy(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+{
+  const { test } = {
+    test: (_name: string, _body: () => void) => undefined,
+  };
+  test("health contract", () => {});
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_top_level_throw_before_typescript_test_registration(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+throw new Error("collection aborts");
+test("health contract", () => {});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+        self.assertIn("TypeScript collection-time throw is unsupported", stderr)
+
+    def test_rejects_unsupported_typescript_collection_control(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        controls = (
+            "await Promise.resolve();",
+            "export const collectionMarker = true;",
+        )
+        for control in controls:
+            with self.subTest(control=control):
+                source.write_text(
+                    'import { test } from "vitest";\n\n'
+                    f"{control}\n"
+                    'test("health contract", () => {});\n',
+                    encoding="utf-8",
+                )
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        f"scenarios/health.json#health-ok | {reference} |"
+                    ]
+                )
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(1, result)
+                self.assertIn(f"unresolved executable test {reference}", stderr)
+                self.assertIn("TypeScript collection-time", stderr)
+
     def test_rejects_vitest_registration_inside_uninvoked_function(self) -> None:
         self.write_typescript_test_target()
         (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(

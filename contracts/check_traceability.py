@@ -1880,6 +1880,21 @@ def _typescript_shadowed_bindings(
         following = tokens[index + 1]
         if following[0] == "identifier" and following[1] in bindings:
             shadowed.add(following[1])
+            continue
+        if following not in {
+            ("punctuation", "{"),
+            ("punctuation", "["),
+        }:
+            continue
+        closing = "}" if following[1] == "{" else "]"
+        pattern_end = _matching_typescript_token(tokens, index + 1, following[1], closing)
+        if pattern_end is None:
+            continue
+        shadowed.update(
+            value
+            for kind, value in tokens[index + 2 : pattern_end]
+            if kind == "identifier" and value in bindings
+        )
     return shadowed
 
 
@@ -2322,6 +2337,22 @@ def _typescript_dead_branch_ranges(
     return list(dict.fromkeys(ranges)), True
 
 
+def _typescript_collection_control_error(
+    tokens: list[tuple[str, str]],
+    runtime_callable_ranges: set[tuple[int, int]],
+    path: Path,
+) -> str | None:
+    """Fail closed when static evidence cannot model module collection control."""
+    unsupported = {"await", "export", "throw"}
+    for index, (kind, value) in enumerate(tokens):
+        if kind != "identifier" or value not in unsupported:
+            continue
+        if any(start < index < end for start, end in runtime_callable_ranges):
+            continue
+        return f"TypeScript collection-time {value} is unsupported for {path.name}"
+    return None
+
+
 def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]:
     if path.suffix not in TYPESCRIPT_SUFFIXES or re.search(r"\.(?:test|spec)\.[^.]+$", path.name) is None:
         return set(), None
@@ -2344,6 +2375,11 @@ def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]
     callable_ranges = _typescript_callable_body_ranges(tokens)
     suite_callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
     runtime_callable_ranges = set(callable_ranges) - suite_callback_ranges
+    collection_control_error = _typescript_collection_control_error(
+        tokens, runtime_callable_ranges, path
+    )
+    if collection_control_error is not None:
+        return set(), collection_control_error
     focused_suite_ranges = set(_typescript_focused_suite_ranges(tokens, suite_bindings))
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(
