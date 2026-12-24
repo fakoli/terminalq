@@ -245,7 +245,7 @@ async fn update_preferences(
         );
     }
     let room_id = match payload.last_selected_room_id {
-        serde_json::Value::String(room_id) => match RoomId::parse(room_id) {
+        serde_json::Value::String(room_id) => match parse_contract_room_id(room_id) {
             Ok(room_id) => Some(room_id),
             Err(_) => {
                 return validation(
@@ -293,8 +293,16 @@ async fn room_snapshot(
     let Some(principal) = authenticated_principal(&state.auth, &headers) else {
         return unauthorized(UNKNOWN_PATH);
     };
-    let Ok(room_id) = RoomId::parse(room_id) else {
-        return not_found(UNKNOWN_PATH);
+    let room_id = match parse_contract_room_id(room_id) {
+        Ok(room_id) => room_id,
+        Err(_) => {
+            return validation(
+                UNKNOWN_PATH,
+                "room_id",
+                "invalid_identifier",
+                "Room identifier is invalid.",
+            );
+        }
     };
     let Some(store) = state.preferences.as_ref() else {
         return unavailable(UNKNOWN_PATH);
@@ -304,6 +312,32 @@ async fn room_snapshot(
         Ok(None) => not_found(UNKNOWN_PATH),
         Err(error) => preference_error(error, UNKNOWN_PATH),
     }
+}
+
+fn parse_contract_room_id(value: String) -> Result<RoomId, ()> {
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return Err(());
+    };
+    let valid_prefix = prefix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit());
+    let valid_suffix = suffix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && suffix.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '_' | '-')
+        });
+    if !valid_prefix || !valid_suffix {
+        return Err(());
+    }
+    RoomId::parse(value).map_err(|_| ())
 }
 
 fn authenticated_session(auth: &AuthState, headers: &HeaderMap) -> Option<Session> {
@@ -417,7 +451,7 @@ fn stale_revision(instance: &str) -> Response {
 fn unavailable(instance: &str) -> Response {
     problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        "https://terminalq.local/problems/service-unavailable",
+        "https://terminalq.local/problems/unavailable",
         "Service unavailable",
         "The store is temporarily unavailable.",
         "store_unavailable",

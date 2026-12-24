@@ -1,6 +1,6 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
-use crate::auth::AuthState;
+use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
@@ -8,8 +8,11 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
+use chrono::{DateTime, SecondsFormat, Utc};
 use std::net::SocketAddr;
+use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_domain::identity::PrincipalId;
 use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
 
@@ -228,6 +231,14 @@ pub async fn serve_on_with_auth(
     auth: AuthState,
 ) -> Result<(), ServerError> {
     let preferences = terminalq_store::preferences::PreferenceStore::open(config.store_path())
+        .await
+        .map_err(|_| ServerError::StoreUnavailable)?;
+    let owner =
+        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|_| ServerError::StoreUnavailable)?;
+    let now: DateTime<Utc> = SystemTime::now().into();
+    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    preferences
+        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
         .await
         .map_err(|_| ServerError::StoreUnavailable)?;
     axum::serve(

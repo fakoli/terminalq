@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
-use terminalq_api::server::router_with_auth_and_preferences;
+use terminalq_api::server::{bind, router_with_auth_and_preferences, serve_on_with_auth};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 use terminalq_store::preferences::PreferenceStore;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tower::ServiceExt;
 
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
@@ -149,6 +151,97 @@ async fn body_json(response: Response) -> Value {
     serde_json::from_slice(&bytes).expect("JSON response")
 }
 
+struct RealServer {
+    address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RealServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_real_server(root: &std::path::Path, secret: &str) -> RealServer {
+    let config = AppConfig::new(root, Mode::Synthetic);
+    std::fs::create_dir_all(config.active_root()).expect("create clean active root");
+    let (listener, address) = bind(0).await.expect("bind production server path");
+    let auth = AuthState::from_bootstrap_secret(secret, Mode::Synthetic);
+    let live = LiveDependencies::default();
+    let task = tokio::spawn(async move {
+        serve_on_with_auth(listener, config, live, auth)
+            .await
+            .expect("serve production preference path");
+    });
+    RealServer { address, task }
+}
+
+async fn raw_request(address: std::net::SocketAddr, request: String) -> String {
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("connect production server");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write production request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read production response");
+    String::from_utf8(response).expect("HTTP response is UTF-8")
+}
+
+fn raw_body(response: &str) -> &str {
+    response.split_once("\r\n\r\n").map_or("", |(_, body)| body)
+}
+
+fn raw_header<'a>(response: &'a str, name: &str) -> Option<&'a str> {
+    response
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            let (header_name, value) = line.split_once(':')?;
+            header_name
+                .eq_ignore_ascii_case(name)
+                .then_some(value.trim())
+        })
+}
+
+async fn establish_real_session(server: &RealServer, secret: &str) -> String {
+    let body = json!({"secret": secret}).to_string();
+    let response = raw_request(
+        server.address,
+        format!(
+            "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+            address = server.address,
+            length = body.len(),
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    raw_header(&response, "set-cookie")
+        .and_then(|value| value.split(';').next())
+        .expect("production session cookie")
+        .to_owned()
+}
+
+fn assert_frozen_unavailable_problem(body: &Value, instance: &str) {
+    assert_eq!(
+        body,
+        &json!({
+            "type": "https://terminalq.local/problems/unavailable",
+            "title": "Service unavailable",
+            "status": 503,
+            "detail": "The store is temporarily unavailable.",
+            "code": "store_unavailable",
+            "instance": instance
+        }),
+        "emitted 503 must match the frozen UnavailableProblem schema"
+    );
+}
+
 async fn establish_session(app: &axum::Router, secret: &str) -> String {
     let response = send(
         app,
@@ -190,6 +283,199 @@ async fn seed_returning_reader(database: &TestDatabase) {
     database
         .save_snapshot(RETURN_ROOM_ID, &saved_snapshot())
         .await;
+}
+
+#[tokio::test]
+async fn clean_production_start_provisions_owner_before_default_preferences_are_served() {
+    let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-preferences-real-start-{}-{sequence}",
+        std::process::id()
+    ));
+    let secret = "clean-production-start";
+    let server = start_real_server(&root, secret).await;
+    let cookie = establish_real_session(&server, secret).await;
+    let response = raw_request(
+        server.address,
+        format!(
+            "GET /api/v1/preferences HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+            address = server.address,
+        ),
+    )
+    .await;
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body: Value = serde_json::from_str(raw_body(&response)).expect("default preference JSON");
+    assert_eq!(body["principal_id"], OWNER_ID);
+    assert_eq!(body["last_selected_room_id"], Value::Null);
+    assert_eq!(body["last_selected_status"], "none");
+    assert_eq!(body["unavailable_notice"], Value::Null);
+    assert_eq!(body["revision"], 0);
+    assert_eq!(body["updated_at"], "1970-01-01T00:00:00Z");
+
+    let config = AppConfig::new(&root, Mode::Synthetic);
+    let verification = PreferenceStore::open(config.store_path())
+        .await
+        .expect("reopen production store");
+    let owner: (String, String) =
+        sqlx::query_as("SELECT kind, display_name FROM principals WHERE id = ?")
+            .bind(OWNER_ID)
+            .fetch_one(verification.pool())
+            .await
+            .expect("durably provisioned owner");
+    assert_eq!(owner, ("human".to_owned(), "Local Owner".to_owned()));
+    verification.close().await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn production_start_reconciles_existing_human_owner_without_replacing_identity() {
+    let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-preferences-owner-reconcile-{}-{sequence}",
+        std::process::id()
+    ));
+    let config = AppConfig::new(&root, Mode::Synthetic);
+    std::fs::create_dir_all(config.active_root()).expect("create reconcile active root");
+    let seed = PreferenceStore::open(config.store_path())
+        .await
+        .expect("open reconcile store");
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at) VALUES (?, 'human', 'Stale Owner Name', '2025-01-01T00:00:00Z')",
+    )
+    .bind(OWNER_ID)
+    .execute(seed.pool())
+    .await
+    .expect("seed stale owner metadata");
+    seed.close().await;
+
+    let secret = "reconcile-production-start";
+    let server = start_real_server(&root, secret).await;
+    let cookie = establish_real_session(&server, secret).await;
+    let response = raw_request(
+        server.address,
+        format!(
+            "GET /api/v1/preferences HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n",
+            address = server.address,
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let verification = PreferenceStore::open(config.store_path())
+        .await
+        .expect("reopen reconciled store");
+    let owner: (String, String, String) =
+        sqlx::query_as("SELECT id, display_name, created_at FROM principals WHERE id = ?")
+            .bind(OWNER_ID)
+            .fetch_one(verification.pool())
+            .await
+            .expect("reconciled owner");
+    assert_eq!(owner.0, OWNER_ID);
+    assert_eq!(owner.1, "Local Owner");
+    assert_eq!(owner.2, "2025-01-01T00:00:00Z");
+    verification.close().await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn contract_invalid_room_identifiers_are_validation_errors_at_both_http_boundaries() {
+    let database = TestDatabase::new("identifier-boundary").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    let app = app(
+        &database.root,
+        "identifier-bootstrap",
+        database.store.clone(),
+    );
+    let cookie = establish_session(&app, "identifier-bootstrap").await;
+
+    for invalid in ["a", "r1"] {
+        assert!(
+            RoomId::parse(invalid).is_ok(),
+            "regression must exercise the domain/contract grammar gap"
+        );
+        let update = send(
+            &app,
+            Method::PUT,
+            "/api/v1/preferences",
+            Some(&cookie),
+            Some(json!({"last_selected_room_id": invalid})),
+        )
+        .await;
+        assert_eq!(
+            update.status(),
+            StatusCode::BAD_REQUEST,
+            "PUT accepted {invalid}"
+        );
+        let update = body_json(update).await;
+        assert_eq!(update["code"], "validation_error");
+        assert_eq!(update["errors"][0]["field"], "last_selected_room_id");
+        assert_eq!(update["errors"][0]["code"], "invalid_identifier");
+
+        let snapshot = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/rooms/{invalid}/snapshot"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(
+            snapshot.status(),
+            StatusCode::BAD_REQUEST,
+            "snapshot path accepted {invalid}"
+        );
+        let snapshot = body_json(snapshot).await;
+        assert_eq!(snapshot["code"], "validation_error");
+        assert_eq!(snapshot["errors"][0]["field"], "room_id");
+        assert_eq!(snapshot["errors"][0]["code"], "invalid_identifier");
+    }
+
+    drop(app);
+    database.store.close().await;
+}
+
+#[tokio::test]
+async fn authorized_snapshot_rejects_payload_bound_to_a_different_room() {
+    let database = TestDatabase::new("snapshot-binding").await;
+    seed_returning_reader(&database).await;
+    let mut mismatched = saved_snapshot();
+    mismatched["room"]["room_id"] = Value::String("room_private".to_owned());
+    mismatched["artifacts"][0]["room_id"] = Value::String("room_private".to_owned());
+    mismatched["artifacts"][0]["lede"] = Value::String("PRIVATE-CROSS-ROOM-PAYLOAD".to_owned());
+    sqlx::query("UPDATE room_snapshots SET snapshot_json = ? WHERE room_id = ?")
+        .bind(mismatched.to_string())
+        .bind(RETURN_ROOM_ID)
+        .execute(database.store.pool())
+        .await
+        .expect("persist adversarial mismatched snapshot row");
+
+    let app = app(
+        &database.root,
+        "snapshot-binding-bootstrap",
+        database.store.clone(),
+    );
+    let cookie = establish_session(&app, "snapshot-binding-bootstrap").await;
+    let response = send(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{RETURN_ROOM_ID}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    let body = body_json(response).await;
+    assert_frozen_unavailable_problem(&body, "/unknown");
+    assert!(!body.to_string().contains("PRIVATE-CROSS-ROOM-PAYLOAD"));
+
+    drop(app);
+    database.store.close().await;
 }
 
 #[tokio::test]

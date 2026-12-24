@@ -185,6 +185,61 @@ impl PreferenceStore {
         self.pool.close().await;
     }
 
+    /// Transactionally provisions the authenticated human owner or reconciles
+    /// its mutable display name without replacing its durable identity.
+    pub async fn provision_owner_principal(
+        &self,
+        principal: &PrincipalId,
+        display_name: &str,
+        created_at: &str,
+    ) -> Result<(), PreferenceError> {
+        validate_utc_timestamp(created_at)?;
+        if display_name
+            .chars()
+            .all(|character| character.is_ascii_whitespace() || character == '\u{000B}')
+        {
+            return Err(PreferenceError::CorruptData(
+                "owner principal display name is blank",
+            ));
+        }
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing_kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
+                .bind(principal.as_str())
+                .fetch_optional(&mut *transaction)
+                .await?;
+        match existing_kind.as_deref() {
+            None => {
+                sqlx::query(
+                    "INSERT INTO principals (id, kind, display_name, created_at) \
+                     VALUES (?, 'human', ?, ?)",
+                )
+                .bind(principal.as_str())
+                .bind(display_name)
+                .bind(created_at)
+                .execute(&mut *transaction)
+                .await?;
+            }
+            Some("human") => {
+                sqlx::query(
+                    "UPDATE principals SET display_name = ? WHERE id = ? AND kind = 'human'",
+                )
+                .bind(display_name)
+                .bind(principal.as_str())
+                .execute(&mut *transaction)
+                .await?;
+            }
+            Some(_) => {
+                return Err(PreferenceError::CorruptData(
+                    "authenticated owner principal kind is not human",
+                ));
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     /// Reads one principal's preference and recomputes room authorization.
     pub async fn read(&self, principal: &PrincipalId) -> Result<Preference, PreferenceError> {
         ensure_principal(&self.pool, principal).await?;
@@ -307,13 +362,46 @@ impl PreferenceStore {
         .await?;
         snapshot
             .map(|snapshot| match serde_json::from_str::<Value>(&snapshot) {
-                Ok(Value::Object(object)) => Ok(Value::Object(object)),
+                Ok(Value::Object(object)) => {
+                    let snapshot = Value::Object(object);
+                    if snapshot_is_bound_to_room(&snapshot, room_id) {
+                        Ok(snapshot)
+                    } else {
+                        Err(PreferenceError::CorruptData(
+                            "room snapshot scope does not match its authoritative room",
+                        ))
+                    }
+                }
                 Ok(_) | Err(_) => Err(PreferenceError::CorruptData(
                     "room snapshot is not a valid JSON object",
                 )),
             })
             .transpose()
     }
+}
+
+fn snapshot_is_bound_to_room(snapshot: &Value, room_id: &RoomId) -> bool {
+    if snapshot.pointer("/room/room_id").and_then(Value::as_str) != Some(room_id.as_str()) {
+        return false;
+    }
+
+    fn all_embedded_room_ids_match(value: &Value, expected: &str) -> bool {
+        match value {
+            Value::Object(object) => object.iter().all(|(key, value)| {
+                if key == "room_id" {
+                    value.as_str() == Some(expected)
+                } else {
+                    all_embedded_room_ids_match(value, expected)
+                }
+            }),
+            Value::Array(values) => values
+                .iter()
+                .all(|value| all_embedded_room_ids_match(value, expected)),
+            _ => true,
+        }
+    }
+
+    all_embedded_room_ids_match(snapshot, room_id.as_str())
 }
 
 #[cfg(unix)]
