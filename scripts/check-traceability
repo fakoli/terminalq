@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validate every shipping requirement's contract, fixture and test references.
+# Validate every candidate-scoped requirement's contract, fixture and test references.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

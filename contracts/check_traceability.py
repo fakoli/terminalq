@@ -3,10 +3,24 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyyaml>=6.0"]
 # ///
-"""Validate requirement-to-contract traceability.
+"""Validate candidate-scoped requirement-to-contract traceability.
 
-The canonical matrix is ``contracts/contract-matrix.md`` and contains one
-Markdown table with these columns:
+The canonical matrix is ``contracts/contract-matrix.md`` and the release
+candidate scope is ``contracts/traceability-scope.yaml``. The scope document
+has this machine-readable shape::
+
+    version: 1
+    candidate: terminalq-v1
+    scope:
+      - prd: terminalq-05-qualification
+        requirement: R004
+        acceptance_criteria: [T518:1, T518:2]
+
+Only explicitly scoped requirements and criteria are shipping. Planned, draft,
+and other out-of-scope work remains valid PRD content but is not required in
+this candidate's matrix.
+
+The matrix contains one Markdown table with these columns:
 
 ``Requirement | PRD | Acceptance criterion | Contract reference |
 Fixture scenario | Executable test``
@@ -15,16 +29,15 @@ References are deliberately explicit and machine-resolvable:
 
 * requirements use ``R001`` with a PRD filename stem such as
   ``terminalq-05-qualification``;
-* acceptance criteria use ``T518:1`` (one-based criterion number), must
-  belong to a task under the requirement's owning feature, and every criterion
-  in a shipping PRD must appear at least once;
+* acceptance criteria use ``T518:1`` (one-based criterion number) and must
+  belong to a task under the requirement's owning feature;
 * contract references use ``operation:<operationId>``, ``event:<event-name>``
   or ``invariant:<relative-doc-path>#<heading-anchor>``;
 * fixture references use a repository-relative path and may add a fragment
   naming a JSON/YAML ``id``, ``scenario_id`` or ``name``;
-* tests use a Python test file ``::`` selector that resolves to a discovered
-  function/class method, or a non-symlink executable ``./scripts/...`` file
-  with a shebang.
+* executable evidence resolves to a Python, Rust, or TypeScript test selector,
+  an exact Cargo integration-test target, or an exact npm test-file target.
+  Generic script wrappers and whole-workspace test commands are not evidence.
 
 Multiple references in a cell are separated by ``;`` or ``<br>``. The checker
 returns every discrepancy so CI can report all unresolved links in one run.
@@ -35,9 +48,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import os
 import re
+import shlex
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +81,11 @@ TASK_PATTERN = re.compile(r"^###\s+(T[0-9]+):\s+(.+?)\s*$")
 TASK_FEATURE_PATTERN = re.compile(r"^\*\*Feature:\*\*\s*(F[0-9]+)\s*$", re.IGNORECASE)
 CRITERION_PATTERN = re.compile(r"^\s*-\s+(.+?)\s*$")
 ACCEPTANCE_REFERENCE_PATTERN = re.compile(r"^(T[0-9]+):([1-9][0-9]*)$")
+PRD_SCOPE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+CANDIDATE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+TYPESCRIPT_SUFFIXES = {".js", ".jsx", ".ts", ".tsx"}
+
+Scope = dict[tuple[str, str], set[tuple[str, int]]]
 
 
 def _error(errors: list[str], message: str) -> None:
@@ -132,7 +151,7 @@ def parse_matrix(path: Path, errors: list[str]) -> list[dict[str, str]]:
 
 
 def parse_prds(
-    root: Path, errors: list[str]
+    root: Path, scope: Scope, errors: list[str]
 ) -> tuple[
     dict[str, set[str]],
     dict[str, dict[str, list[str]]],
@@ -148,8 +167,12 @@ def parse_prds(
         _error(errors, f"missing PRD directory: {prd_dir}")
         return requirements, criteria, requirement_features, task_features
 
-    for path in sorted(prd_dir.glob("*.md")):
-        prd = path.stem
+    scoped_prds = sorted({prd for prd, _ in scope})
+    for prd in scoped_prds:
+        path = prd_dir / f"{prd}.md"
+        if path.is_symlink() or not path.is_file():
+            _error(errors, f"candidate scope references missing PRD: prds/{prd}.md")
+            continue
         prd_requirements: set[str] = set()
         declared_features: set[str] = set()
         feature_requirements: dict[str, set[str]] = {}
@@ -205,27 +228,37 @@ def parse_prds(
                 if criterion_match:
                     task_criteria[current_task].append(criterion_match.group(1))
 
-        if not declared_features and not task_criteria:
-            continue
-
+        scoped_requirements = {requirement for (scope_prd, requirement) in scope if scope_prd == prd}
+        scoped_tasks = {
+            task
+            for (scope_prd, _), criterion_refs in scope.items()
+            if scope_prd == prd
+            for task, _ in criterion_refs
+        }
         prd_requirement_features: dict[str, str] = {}
         for feature, owned_requirements in feature_requirements.items():
             for requirement in sorted(owned_requirements):
                 if requirement not in prd_requirements:
-                    _error(errors, f"prds/{path.name}: feature {feature} references unknown requirement {requirement}")
+                    if requirement in scoped_requirements:
+                        _error(
+                            errors,
+                            f"prds/{path.name}: feature {feature} references unknown requirement {requirement}",
+                        )
                     continue
                 previous_owner = prd_requirement_features.get(requirement)
                 if previous_owner is not None and previous_owner != feature:
-                    _error(
-                        errors,
-                        f"prds/{path.name}: requirement {requirement} is owned by both "
-                        f"{previous_owner} and {feature}",
-                    )
+                    if requirement in scoped_requirements:
+                        _error(
+                            errors,
+                            f"prds/{path.name}: requirement {requirement} is owned by both "
+                            f"{previous_owner} and {feature}",
+                        )
                     continue
                 prd_requirement_features[requirement] = feature
-        for requirement in sorted(prd_requirements - set(prd_requirement_features)):
-            _error(errors, f"prds/{path.name}: requirement {requirement} has no owning feature")
-        for task in sorted(task_criteria):
+        for requirement in sorted(scoped_requirements):
+            if requirement in prd_requirements and requirement not in prd_requirement_features:
+                _error(errors, f"prds/{path.name}: requirement {requirement} has no owning feature")
+        for task in sorted(scoped_tasks & set(task_criteria)):
             feature = prd_task_features.get(task)
             if feature is None:
                 _error(errors, f"prds/{path.name}: task {task} has no owning feature")
@@ -236,8 +269,6 @@ def parse_prds(
         criteria[prd] = task_criteria
         requirement_features[prd] = prd_requirement_features
         task_features[prd] = prd_task_features
-    if not requirements:
-        _error(errors, "prds/: no shipping PRDs with declared feature and task ownership were found")
     return requirements, criteria, requirement_features, task_features
 
 
@@ -255,6 +286,81 @@ def _load_yaml(path: Path, label: str, errors: list[str]) -> dict[str, Any]:
         _error(errors, f"{label}: document root must be a mapping")
         return {}
     return value
+
+
+def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str, Scope]:
+    """Load the explicit release-candidate scope without inferring planned work."""
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        _error(errors, f"candidate scope escapes repository root: {path}")
+        return "", {}
+    if path.is_symlink():
+        _error(errors, f"candidate scope must not be a symbolic link: {path}")
+        return "", {}
+    document = _load_yaml(path, path.name, errors)
+    if not document:
+        return "", {}
+    expected_keys = {"version", "candidate", "scope"}
+    if set(document) != expected_keys:
+        _error(
+            errors,
+            f"{path.name}: expected exactly these top-level keys: {', '.join(sorted(expected_keys))}",
+        )
+    if type(document.get("version")) is not int or document.get("version") != 1:
+        _error(errors, f"{path.name}: version must be integer 1")
+    candidate = document.get("candidate")
+    if not isinstance(candidate, str) or CANDIDATE_PATTERN.fullmatch(candidate) is None:
+        _error(errors, f"{path.name}: candidate must be a non-empty machine identifier")
+        candidate = ""
+    entries = document.get("scope")
+    if not isinstance(entries, list) or not entries:
+        _error(errors, f"{path.name}: scope must be a non-empty list")
+        return candidate, {}
+
+    scope: Scope = {}
+    entry_keys = {"prd", "requirement", "acceptance_criteria"}
+    for index, entry in enumerate(entries, start=1):
+        label = f"{path.name}:scope[{index}]"
+        if not isinstance(entry, dict):
+            _error(errors, f"{label}: entry must be a mapping")
+            continue
+        if set(entry) != entry_keys:
+            _error(errors, f"{label}: expected exactly these keys: {', '.join(sorted(entry_keys))}")
+        prd = entry.get("prd")
+        requirement = entry.get("requirement")
+        raw_criteria = entry.get("acceptance_criteria")
+        if not isinstance(prd, str) or PRD_SCOPE_PATTERN.fullmatch(prd) is None:
+            _error(errors, f"{label}: prd must be a PRD filename stem")
+            continue
+        if not isinstance(requirement, str) or re.fullmatch(r"R[0-9]+", requirement) is None:
+            _error(errors, f"{label}: requirement must use the R001 form")
+            continue
+        if not isinstance(raw_criteria, list) or not raw_criteria:
+            _error(errors, f"{label}: acceptance_criteria must be a non-empty list")
+            continue
+        key = (prd, requirement)
+        if key in scope:
+            _error(errors, f"{label}: duplicate scoped requirement {prd}:{requirement}")
+            continue
+        criterion_refs: set[tuple[str, int]] = set()
+        for raw_reference in raw_criteria:
+            if not isinstance(raw_reference, str):
+                _error(errors, f"{label}: acceptance criterion references must be strings")
+                continue
+            match = ACCEPTANCE_REFERENCE_PATTERN.fullmatch(raw_reference)
+            if match is None:
+                _error(errors, f"{label}: invalid acceptance criterion reference {raw_reference!r}")
+                continue
+            task, raw_index = match.groups()
+            criterion = (task, int(raw_index))
+            if criterion in criterion_refs:
+                _error(errors, f"{label}: duplicate acceptance criterion {raw_reference}")
+                continue
+            criterion_refs.add(criterion)
+        if criterion_refs:
+            scope[key] = criterion_refs
+    return candidate, scope
 
 
 def load_contract_references(root: Path, errors: list[str]) -> tuple[set[str], set[str]]:
@@ -397,27 +503,311 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     return False
 
 
-def _validate_test(root: Path, reference: str, errors: list[str], row_label: str) -> None:
-    path = _inside_root(root, reference, f"{row_label} test", errors)
-    if path is None:
-        return
-    if not path.is_file():
-        _error(errors, f"{row_label}: unresolved executable test {reference}")
-        return
-    if "::" in reference:
-        selectors = reference.split("::")[1:]
-        relative_parts = Path(reference.split("::", 1)[0]).parts
-        if "tests" not in relative_parts or not _python_test_selector_exists(path, selectors):
-            _error(errors, f"{row_label}: unresolved executable test {reference}")
-    elif reference.startswith("./scripts/"):
-        source_path = root / reference[2:]
+def _rust_test_names(path: Path) -> set[str]:
+    if path.suffix != ".rs" or "tests" not in path.parts:
+        return set()
+    try:
+        text = _without_c_style_comments(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return set()
+    names: set[str] = set()
+    pending_test_attribute = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if re.fullmatch(r"#\[(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*)test(?:\([^]]*\))?\]", line):
+            pending_test_attribute = True
+            continue
+        if line.startswith("#["):
+            continue
+        function = re.match(
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            line,
+        )
+        if function is not None:
+            if pending_test_attribute:
+                names.add(function.group(1))
+            pending_test_attribute = False
+            continue
+        pending_test_attribute = False
+    return names
+
+
+def _rust_test_selector_exists(path: Path, selector: str) -> bool:
+    return selector in _rust_test_names(path)
+
+
+def _without_c_style_comments(text: str) -> str:
+    result: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(text):
+        character = text[index]
+        following = text[index + 1] if index + 1 < len(text) else ""
+        if quote is not None:
+            result.append(character)
+            if character == "\\" and following:
+                result.append(following)
+                index += 2
+                continue
+            if character == quote:
+                quote = None
+            index += 1
+            continue
+        if character in {'"', "'", "`"}:
+            quote = character
+            result.append(character)
+            index += 1
+            continue
+        if character == "/" and following == "/":
+            while index < len(text) and text[index] != "\n":
+                result.append(" ")
+                index += 1
+            continue
+        if character == "/" and following == "*":
+            result.extend((" ", " "))
+            index += 2
+            while index < len(text):
+                if index + 1 < len(text) and text[index : index + 2] == "*/":
+                    result.extend((" ", " "))
+                    index += 2
+                    break
+                result.append("\n" if text[index] == "\n" else " ")
+                index += 1
+            continue
+        result.append(character)
+        index += 1
+    return "".join(result)
+
+
+def _typescript_test_names(path: Path) -> set[str]:
+    if path.suffix not in TYPESCRIPT_SUFFIXES or re.search(r"\.(?:test|spec)\.[^.]+$", path.name) is None:
+        return set()
+    try:
+        text = _without_c_style_comments(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return set()
+    names: set[str] = set()
+    declaration = r"\b(?:test|it)(?:\.(?:only|skip|todo))?\s*\(\s*"
+    for quote in ('"', "'", "`"):
+        pattern = re.compile(declaration + re.escape(quote) + r"(.*?)" + re.escape(quote))
+        names.update(match.group(1) for match in pattern.finditer(text))
+    return names
+
+
+def _typescript_test_selector_exists(path: Path, selector: str) -> bool:
+    return selector in _typescript_test_names(path)
+
+
+def _safe_file(root: Path, base: Path, reference: str) -> Path | None:
+    if not reference or Path(reference).is_absolute():
+        return None
+    candidate = base / reference
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root.resolve())
+        relative = candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            return None
+    return resolved if resolved.is_file() else None
+
+
+def _cargo_package_manifest(root: Path, package: str) -> tuple[Path, dict[str, Any]] | None:
+    root_manifest = root / "Cargo.toml"
+    if root_manifest.is_symlink() or not root_manifest.is_file():
+        return None
+    try:
+        root_document = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return None
+    manifests = [root_manifest]
+    workspace = root_document.get("workspace")
+    members = workspace.get("members") if isinstance(workspace, dict) else None
+    if isinstance(members, list):
+        for member in members:
+            if not isinstance(member, str) or Path(member).is_absolute() or ".." in Path(member).parts:
+                continue
+            for member_path in root.glob(member):
+                manifests.append(member_path / "Cargo.toml")
+    for manifest in manifests:
+        if manifest.is_symlink() or not manifest.is_file():
+            continue
         try:
-            first_line = path.read_text(encoding="utf-8").splitlines()[0]
-        except (IndexError, OSError, UnicodeError):
-            first_line = ""
-        if source_path.is_symlink() or not os.access(path, os.X_OK) or not first_line.startswith("#!"):
-            _error(errors, f"{row_label}: unresolved executable test {reference}")
+            document = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+            continue
+        package_table = document.get("package")
+        if isinstance(package_table, dict) and package_table.get("name") == package:
+            return manifest, document
+    return None
+
+
+def _cargo_test_source(root: Path, package: str, target: str) -> Path | None:
+    package_entry = _cargo_package_manifest(root, package)
+    if package_entry is None:
+        return None
+    manifest, document = package_entry
+    manifest_dir = manifest.parent
+    configured_tests = document.get("test")
+    if isinstance(configured_tests, list):
+        for entry in configured_tests:
+            if not isinstance(entry, dict) or entry.get("name") != target:
+                continue
+            configured_path = entry.get("path", f"tests/{target}.rs")
+            if isinstance(configured_path, str):
+                source = _safe_file(root, manifest_dir, configured_path)
+                if source is not None:
+                    return source
+    for relative in (f"tests/{target}.rs", f"tests/{target}/main.rs"):
+        source = _safe_file(root, manifest_dir, relative)
+        if source is not None:
+            return source
+    return None
+
+
+def _cargo_command_resolves(root: Path, reference: str) -> bool:
+    try:
+        tokens = shlex.split(reference)
+    except ValueError:
+        return False
+    if tokens[:2] != ["cargo", "test"]:
+        return False
+    command_tokens = tokens[2:]
+    runner_tokens: list[str] = []
+    if "--" in command_tokens:
+        separator = command_tokens.index("--")
+        runner_tokens = command_tokens[separator + 1 :]
+        command_tokens = command_tokens[:separator]
+    if runner_tokens not in ([], ["--exact"]):
+        return False
+
+    package: str | None = None
+    target: str | None = None
+    selectors: list[str] = []
+    index = 0
+    while index < len(command_tokens):
+        token = command_tokens[index]
+        if token == "--locked":
+            index += 1
+            continue
+        if token in {"-p", "--package", "--test"}:
+            if index + 1 >= len(command_tokens):
+                return False
+            value = command_tokens[index + 1]
+            if not value or value.startswith("-"):
+                return False
+            if token in {"-p", "--package"}:
+                if package is not None:
+                    return False
+                package = value
+            else:
+                if target is not None:
+                    return False
+                target = value
+            index += 2
+            continue
+        if token.startswith("-") or selectors:
+            return False
+        selectors.append(token)
+        index += 1
+    if package is None or target is None or (runner_tokens == ["--exact"] and not selectors):
+        return False
+    source = _cargo_test_source(root, package, target)
+    if source is None:
+        return False
+    test_names = _rust_test_names(source)
+    return selectors[0].rsplit("::", 1)[-1] in test_names if selectors else bool(test_names)
+
+
+def _npm_test_script_is_runner(script: str) -> bool:
+    try:
+        tokens = shlex.split(script)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    executable = Path(tokens[0]).name
+    if executable in {"vitest", "jest", "mocha", "ava"}:
+        return True
+    if executable in {"node", "tsx"} and "--test" in tokens[1:]:
+        return True
+    return False
+
+
+def _npm_command_resolves(root: Path, reference: str) -> bool:
+    try:
+        tokens = shlex.split(reference)
+    except ValueError:
+        return False
+    if len(tokens) < 6 or tokens[:2] != ["npm", "--prefix"]:
+        return False
+    prefix = tokens[2]
+    if tokens[3:5] == ["run", "test"]:
+        remainder = tokens[5:]
+    elif tokens[3] == "test":
+        remainder = tokens[4:]
     else:
+        return False
+    if len(remainder) < 2 or remainder[0] != "--":
+        return False
+    target_reference = remainder[1]
+    selector: str | None = None
+    if len(remainder) == 4 and remainder[2] in {"-t", "--testNamePattern", "--test-name-pattern"}:
+        selector = remainder[3]
+    elif len(remainder) != 2:
+        return False
+
+    package_json = _safe_file(root, root, str(Path(prefix) / "package.json"))
+    if package_json is None:
+        return False
+    try:
+        package_document = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    scripts = package_document.get("scripts") if isinstance(package_document, dict) else None
+    test_script = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(test_script, str) or not _npm_test_script_is_runner(test_script):
+        return False
+    source = _safe_file(root, package_json.parent, target_reference)
+    if source is None or source.suffix not in TYPESCRIPT_SUFFIXES:
+        return False
+    if re.search(r"\.(?:test|spec)\.[^.]+$", source.name) is None:
+        return False
+    test_names = _typescript_test_names(source)
+    return selector in test_names if selector is not None else bool(test_names)
+
+
+def _validate_test(root: Path, reference: str, errors: list[str], row_label: str) -> None:
+    if reference.startswith("cargo "):
+        resolved = _cargo_command_resolves(root, reference)
+    elif reference.startswith("npm "):
+        resolved = _npm_command_resolves(root, reference)
+    elif "::" in reference:
+        path = _inside_root(root, reference, f"{row_label} test", errors)
+        if path is None:
+            return
+        if not path.is_file():
+            resolved = False
+        else:
+            selectors = reference.split("::")[1:]
+            relative_parts = Path(reference.split("::", 1)[0]).parts
+            if path.suffix == ".py":
+                resolved = "tests" in relative_parts and _python_test_selector_exists(path, selectors)
+            elif path.suffix == ".rs":
+                resolved = len(selectors) == 1 and _rust_test_selector_exists(path, selectors[0])
+            elif path.suffix in TYPESCRIPT_SUFFIXES:
+                resolved = len(selectors) == 1 and _typescript_test_selector_exists(path, selectors[0])
+            else:
+                resolved = False
+    else:
+        resolved = False
+    if not resolved:
         _error(errors, f"{row_label}: unresolved executable test {reference}")
 
 
@@ -437,18 +827,57 @@ def _validate_invariant(root: Path, reference: str, errors: list[str], row_label
         _error(errors, f"{row_label}: unresolved documented invariant {reference}")
 
 
-def check_traceability(root: Path, matrix: Path | None = None) -> tuple[list[str], dict[str, int]]:
+def _validate_candidate_scope(
+    scope: Scope,
+    requirements: dict[str, set[str]],
+    criteria: dict[str, dict[str, list[str]]],
+    requirement_features: dict[str, dict[str, str]],
+    task_features: dict[str, dict[str, str]],
+    errors: list[str],
+) -> None:
+    for (prd, requirement), criterion_refs in sorted(scope.items()):
+        qualified_requirement = f"{prd}:{requirement}"
+        if prd not in requirements or requirement not in requirements[prd]:
+            _error(errors, f"candidate scope references unknown requirement {qualified_requirement}")
+            continue
+        requirement_feature = requirement_features.get(prd, {}).get(requirement)
+        for task, criterion_index in sorted(criterion_refs):
+            reference = f"{task}:{criterion_index}"
+            available = criteria.get(prd, {}).get(task, [])
+            if criterion_index > len(available):
+                _error(errors, f"candidate scope references unknown acceptance criterion {prd}:{reference}")
+                continue
+            task_feature = task_features.get(prd, {}).get(task)
+            if requirement_feature is not None and task_feature != requirement_feature:
+                if task_feature is None:
+                    _error(errors, f"candidate scope acceptance criterion {prd}:{reference} has no owning feature")
+                else:
+                    _error(
+                        errors,
+                        f"candidate scope: {qualified_requirement} is owned by {requirement_feature}, but "
+                        f"{prd}:{task} belongs to {task_feature}",
+                    )
+
+
+def check_traceability(
+    root: Path, matrix: Path | None = None, scope_path: Path | None = None
+) -> tuple[list[str], dict[str, int]]:
     """Return all traceability discrepancies and a compact validation summary."""
     root = root.resolve()
     errors: list[str] = []
     matrix_path = matrix or root / "contracts" / "contract-matrix.md"
     if not matrix_path.is_absolute():
         matrix_path = root / matrix_path
+    candidate_scope_path = scope_path or root / "contracts" / "traceability-scope.yaml"
+    if not candidate_scope_path.is_absolute():
+        candidate_scope_path = root / candidate_scope_path
+    _, scope = load_candidate_scope(candidate_scope_path, root, errors)
     rows = parse_matrix(matrix_path, errors)
-    requirements, criteria, requirement_features, task_features = parse_prds(root, errors)
+    requirements, criteria, requirement_features, task_features = parse_prds(root, scope, errors)
+    _validate_candidate_scope(scope, requirements, criteria, requirement_features, task_features, errors)
     operations, events = load_contract_references(root, errors)
     covered: set[tuple[str, str]] = set()
-    covered_criteria: set[tuple[str, str, int]] = set()
+    covered_criteria: set[tuple[str, str, str, int]] = set()
 
     for row in rows:
         line = row["_line"]
@@ -456,12 +885,15 @@ def check_traceability(root: Path, matrix: Path | None = None) -> tuple[list[str
         prd_value = row["prd"].removeprefix("PRD-")
         requirement = row["requirement"]
         qualified_requirement = f"{prd_value}:{requirement}"
+        scope_key = (prd_value, requirement)
         if prd_value not in requirements:
             _error(errors, f"{row_label}: unresolved PRD {row['prd']!r} for {qualified_requirement}")
         elif requirement not in requirements[prd_value]:
             _error(errors, f"{row_label}: unresolved requirement {qualified_requirement}")
+        elif scope_key not in scope:
+            _error(errors, f"{row_label}: out-of-scope requirement {qualified_requirement}")
         else:
-            covered.add((prd_value, requirement))
+            covered.add(scope_key)
 
         acceptance_refs = _split_references(row["acceptance criterion"])
         if not acceptance_refs:
@@ -477,10 +909,13 @@ def check_traceability(root: Path, matrix: Path | None = None) -> tuple[list[str
             if criterion_index > len(available):
                 _error(errors, f"{row_label}: unresolved acceptance criterion {prd_value}:{reference}")
                 continue
+            if (task, criterion_index) not in scope.get(scope_key, set()):
+                _error(errors, f"{row_label}: out-of-scope acceptance criterion {prd_value}:{reference}")
+                continue
             requirement_feature = requirement_features.get(prd_value, {}).get(requirement)
             task_feature = task_features.get(prd_value, {}).get(task)
             if requirement_feature is not None and task_feature == requirement_feature:
-                covered_criteria.add((prd_value, task, criterion_index))
+                covered_criteria.add((prd_value, requirement, task, criterion_index))
             elif requirement_feature is not None and task_feature is not None:
                 _error(
                     errors,
@@ -518,27 +953,20 @@ def check_traceability(root: Path, matrix: Path | None = None) -> tuple[list[str
         for reference in test_refs:
             _validate_test(root, reference, errors, row_label)
 
-    for prd, prd_requirements in sorted(requirements.items()):
-        for requirement in sorted(prd_requirements):
-            if (prd, requirement) not in covered:
-                _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")
-    for prd, prd_tasks in sorted(criteria.items()):
-        for task, task_criteria in sorted(prd_tasks.items()):
-            for criterion_index in range(1, len(task_criteria) + 1):
-                if (prd, task, criterion_index) not in covered_criteria:
-                    _error(
-                        errors,
-                        f"shipping acceptance criterion {prd}:{task}:{criterion_index} "
-                        "is missing from contract-matrix.md",
-                    )
+    for (prd, requirement), criterion_refs in sorted(scope.items()):
+        if (prd, requirement) not in covered:
+            _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")
+        for task, criterion_index in sorted(criterion_refs):
+            if (prd, requirement, task, criterion_index) not in covered_criteria:
+                _error(
+                    errors,
+                    f"shipping acceptance criterion {prd}:{task}:{criterion_index} "
+                    "is missing from contract-matrix.md",
+                )
 
     summary = {
-        "requirements": sum(len(values) for values in requirements.values()),
-        "criteria": sum(
-            len(task_criteria)
-            for prd_tasks in criteria.values()
-            for task_criteria in prd_tasks.values()
-        ),
+        "requirements": len(scope),
+        "criteria": sum(len(values) for values in scope.values()),
         "rows": len(rows),
         "operations": len(operations),
         "events": len(events),
@@ -559,8 +987,16 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Matrix path, absolute or relative to --root (default: contracts/contract-matrix.md).",
     )
+    parser.add_argument(
+        "--scope",
+        type=Path,
+        help=(
+            "Candidate scope path, absolute or relative to --root "
+            "(default: contracts/traceability-scope.yaml)."
+        ),
+    )
     args = parser.parse_args(argv)
-    errors, summary = check_traceability(args.root, args.matrix)
+    errors, summary = check_traceability(args.root, args.matrix, args.scope)
     if errors:
         for error in errors:
             sys.stderr.write(f"traceability error: {error}\n")

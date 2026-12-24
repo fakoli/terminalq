@@ -1,0 +1,15 @@
+version: 1
+candidate: contract-gates-t518
+scope:
+  - prd: terminalq-05-qualification
+    requirement: R001
+    acceptance_criteria:
+      - T518:1
+  - prd: terminalq-05-qualification
+    requirement: R003
+    acceptance_criteria:
+      - T518:3
+  - prd: terminalq-05-qualification
+    requirement: R004
+    acceptance_criteria:
+      - T518:2
