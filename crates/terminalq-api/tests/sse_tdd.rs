@@ -293,6 +293,47 @@ async fn bounded_overflow_never_blocks_publishers_and_resets_the_slow_stream() {
 }
 
 #[tokio::test]
+async fn replay_watermark_filters_duplicate_live_publications_before_queue_capacity() {
+    let context = context().await;
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_handoff_duplicates",
+        1,
+        65,
+    )
+    .await;
+    let committed = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("committed handoff events");
+
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("authorized replay subscription");
+
+    for event in committed {
+        assert_ne!(
+            context.service.publish_committed(event),
+            PublishDisposition::QueueOverflow,
+            "replay duplicates must not consume the bounded live queue"
+        );
+    }
+
+    for expected in 1..=65 {
+        let frame = stream.next_frame().await.expect("replayed event");
+        assert_eq!(frame.id(), Some(expected));
+        assert_ne!(frame.event(), "reset");
+    }
+}
+
+#[tokio::test]
 async fn replay_resumes_after_last_event_id_and_authorization_is_room_scoped() {
     let context = context().await;
     commit_events(&context, "room_night_wire", "submission_replay", 1, 3).await;
@@ -1870,6 +1911,38 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         .expect("unauthorized response");
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
+    for unauthenticated_uri in [
+        "/api/v1/rooms/room_night_wire/events?cursor=secret",
+        "/api/v1/rooms/%FF/events",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(unauthenticated_uri)
+                    .header(HOST, "127.0.0.1:7313")
+                    .body(Body::empty())
+                    .expect("unauthenticated malformed request"),
+            )
+            .await
+            .expect("unauthenticated malformed response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "path and query validation must not precede authentication"
+        );
+        let problem: serde_json::Value = serde_json::from_slice(
+            &response
+                .into_body()
+                .collect()
+                .await
+                .expect("unauthorized problem body")
+                .to_bytes(),
+        )
+        .expect("RFC 9457 unauthorized JSON");
+        assert_eq!(problem["code"], "unauthorized");
+    }
+
     let bootstrap = app
         .clone()
         .oneshot(
@@ -1895,6 +1968,31 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         .next()
         .expect("cookie pair")
         .to_owned();
+
+    let invalid_query = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/events?cursor=secret")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("authenticated query request"),
+        )
+        .await
+        .expect("authenticated query response");
+    assert_eq!(invalid_query.status(), StatusCode::BAD_REQUEST);
+    let query_problem: serde_json::Value = serde_json::from_slice(
+        &invalid_query
+            .into_body()
+            .collect()
+            .await
+            .expect("query problem body")
+            .to_bytes(),
+    )
+    .expect("RFC 9457 query problem JSON");
+    assert_eq!(query_problem["code"], "validation_error");
+    assert_eq!(query_problem["errors"][0]["field"], "$query");
 
     let forbidden_room = app
         .clone()
@@ -1930,6 +2028,7 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         "/api/v1/rooms/room/events",
         "/api/v1/rooms/room_/events",
         "/api/v1/rooms/room_bad%22private-marker/events",
+        "/api/v1/rooms/%FF/events",
     ] {
         let invalid = app
             .clone()

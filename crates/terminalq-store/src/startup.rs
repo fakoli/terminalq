@@ -126,10 +126,17 @@ fn open_private_store_file(path: &Path) -> Result<File, io::Error> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local store path must be a regular file",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if file.metadata()?.nlink() != 1 {
+        if metadata.nlink() != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "local store must have exactly one hard link",
@@ -217,8 +224,14 @@ async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, 
     if version == 0 && application_tables.is_empty() && !has_ledger {
         return Ok(StoreOpenPlan::Empty);
     }
-    if version == 0 && has_ledger {
+    if has_ledger {
+        // SQLx commits each migration and its ledger row atomically, while the
+        // compatibility PRAGMA is updated afterward. A process crash may
+        // therefore leave user_version behind the authoritative ledger.
         let ledger_version = migration_ledger_version(pool).await?;
+        if version > ledger_version {
+            return Err(incompatible_schema());
+        }
         let schema_version = u32::try_from(ledger_version).map_err(|_| incompatible_schema())?;
         validate_exact_application_tables(&application_tables, schema_version)?;
         validate_required_schema(pool, schema_version).await?;
@@ -229,20 +242,13 @@ async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, 
     // Pre-SQLx v0/v1 stores are accepted only when they are the exact immutable
     // initial schema. Baselining records migration 0001's canonical checksum so
     // normal SQLx migration validation remains authoritative afterward.
-    if (version == 0 || version == 1) && !has_ledger {
+    if version == 0 || version == 1 {
         validate_exact_application_tables(&application_tables, 1)?;
         validate_required_schema(pool, 1).await?;
         return Ok(StoreOpenPlan::LegacyBaseline);
     }
 
-    if version == 0 || !has_ledger {
-        return Err(incompatible_schema());
-    }
-    let schema_version = u32::try_from(version).map_err(|_| incompatible_schema())?;
-    validate_exact_application_tables(&application_tables, schema_version)?;
-    validate_required_schema(pool, schema_version).await?;
-    validate_migration_ledger(pool, version).await?;
-    Ok(StoreOpenPlan::Managed)
+    Err(incompatible_schema())
 }
 
 async fn baseline_initial_migration(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -415,10 +421,21 @@ async fn validate_schema_object_definitions(
             .await?;
     }
 
-    let mut objects: Vec<(&str, &str, &str)> = REQUIRED_INDEXES
+    let mut objects: Vec<(&str, &str, &str)> = BASE_TABLES
         .iter()
-        .map(|(name, table)| ("index", *name, *table))
+        .map(|name| ("table", *name, *name))
         .collect();
+    if schema_version >= 2 {
+        objects.extend(V2_TABLES.iter().map(|name| ("table", *name, *name)));
+    }
+    if schema_version >= 3 {
+        objects.extend(V3_TABLES.iter().map(|name| ("table", *name, *name)));
+    }
+    objects.extend(
+        REQUIRED_INDEXES
+            .iter()
+            .map(|(name, table)| ("index", *name, *table)),
+    );
     objects.extend(
         REQUIRED_TRIGGERS
             .iter()

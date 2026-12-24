@@ -3,6 +3,7 @@
 use crate::auth::AuthState;
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
@@ -205,18 +206,10 @@ pub fn router(auth: AuthState, service: SseService) -> Router {
 
 async fn room_events(
     State(state): State<SseRouteState>,
-    Path(room_id): Path<String>,
+    room_path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if uri.query().is_some() {
-        return crate::routes::validation(
-            ROOM_EVENTS_PROBLEM_INSTANCE,
-            "$query",
-            "not_allowed",
-            "Query parameters are not allowed for this operation.",
-        );
-    }
     let Some(credential) = crate::routes::session_cookie(&headers) else {
         return crate::routes::unauthorized(ROOM_EVENTS_PROBLEM_INSTANCE);
     };
@@ -226,6 +219,25 @@ async fn room_events(
     let principal_id = match PrincipalId::parse(session.principal.principal_id) {
         Ok(principal_id) => principal_id,
         Err(_) => return crate::routes::internal_problem(ROOM_EVENTS_PROBLEM_INSTANCE),
+    };
+    if uri.query().is_some() {
+        return crate::routes::validation(
+            ROOM_EVENTS_PROBLEM_INSTANCE,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    let room_id = match room_path {
+        Ok(Path(room_id)) => room_id,
+        Err(_) => {
+            return crate::routes::validation(
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+                "room_id",
+                "invalid_format",
+                "Room identifier format is invalid.",
+            );
+        }
     };
     if !valid_contract_identifier(&room_id) {
         return crate::routes::validation(
@@ -363,6 +375,9 @@ struct Subscriber {
     sender: mpsc::Sender<DurableEvent>,
     reset_signal: Arc<AtomicU8>,
     overflow_generation: Arc<AtomicU64>,
+    delivery_watermark: i64,
+    handoff_suppressed: bool,
+    suppressed_through: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,6 +454,7 @@ impl EventHub {
         &self,
         room_id: &RoomId,
         principal_id: &PrincipalId,
+        delivery_watermark: i64,
     ) -> Result<RegistrationOutcome, SubscribeError> {
         let key = SubscriptionKey::new(room_id, principal_id);
         let mut inner = self
@@ -467,6 +483,9 @@ impl EventHub {
                 sender,
                 reset_signal: Arc::clone(&reset_signal),
                 overflow_generation: Arc::clone(&overflow_generation),
+                delivery_watermark,
+                handoff_suppressed: true,
+                suppressed_through: delivery_watermark,
             },
         );
         Ok(RegistrationOutcome::Registered(Registration {
@@ -482,6 +501,21 @@ impl EventHub {
         if let Ok(mut inner) = self.inner.lock() {
             inner.subscribers.remove(&id);
         }
+    }
+
+    fn complete_handoff(&self, id: u64, replay_watermark: i64) -> Result<i64, SubscribeError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| SubscribeError::DeliveryUnavailable)?;
+        let subscriber = inner
+            .subscribers
+            .get_mut(&id)
+            .ok_or(SubscribeError::DeliveryUnavailable)?;
+        let replay_through = replay_watermark.max(subscriber.suppressed_through);
+        subscriber.delivery_watermark = replay_through;
+        subscriber.handoff_suppressed = false;
+        Ok(replay_through)
     }
 
     fn cancel_registration(&self, registration: Registration) {
@@ -566,8 +600,19 @@ impl EventHub {
             if subscriber.key.room_id != room_id {
                 return true;
             }
+            if event.room_sequence() <= subscriber.delivery_watermark {
+                delivered = true;
+                return true;
+            }
+            if subscriber.handoff_suppressed {
+                subscriber.suppressed_through =
+                    subscriber.suppressed_through.max(event.room_sequence());
+                delivered = true;
+                return true;
+            }
             match subscriber.sender.try_send(event.clone()) {
                 Ok(()) => {
+                    subscriber.delivery_watermark = event.room_sequence();
                     delivered = true;
                     true
                 }
@@ -729,7 +774,7 @@ impl SseService {
             .store
             .replay(principal_id, room_id, after_sequence, replay_limits)
             .await?;
-        match &decision {
+        let delivery_watermark = match &decision {
             ReplayDecision::Reset { reason, .. } => {
                 return Ok(self.terminal_reset_stream(
                     principal_id,
@@ -739,7 +784,7 @@ impl SseService {
                     replay_limits,
                 ));
             }
-            ReplayDecision::Events(_) => {
+            ReplayDecision::Events(window) => {
                 // A reconnect watermark at or above an overflow's recovery floor
                 // confirms that the authoritative snapshot covered every dropped
                 // event. Newer committed events remain eligible for replay.
@@ -749,10 +794,14 @@ impl SseService {
                         sequence,
                     );
                 }
+                window.latest_sequence()
             }
-        }
+        };
 
-        let registration = match self.hub.register(room_id, principal_id)? {
+        let registration = match self
+            .hub
+            .register(room_id, principal_id, delivery_watermark)?
+        {
             RegistrationOutcome::Registered(registration) => registration,
             RegistrationOutcome::PendingOverflow => {
                 return Ok(self.pending_overflow_stream(
@@ -763,6 +812,7 @@ impl SseService {
                 ));
             }
         };
+        let registration_id = registration.id;
         let registration = RegistrationGuard::new(self.hub.clone(), registration);
         let decision = self
             .store
@@ -774,7 +824,9 @@ impl SseService {
         };
         let replay_through = match decision {
             ReplayDecision::Events(window) => {
-                let latest = window.latest_sequence();
+                let latest = self
+                    .hub
+                    .complete_handoff(registration_id, window.latest_sequence())?;
                 (latest > last_sequence).then_some(latest)
             }
             ReplayDecision::Reset { reason, .. } => {
@@ -1207,14 +1259,31 @@ mod tests {
         let room_id = RoomId::parse("room_cancel_burst").expect("room id");
         let principal_id = PrincipalId::parse("prn_cancel_human").expect("principal id");
         let event = committed_test_event(&room_id, &principal_id).await;
-        let outcome = hub.register(&room_id, &principal_id).expect("registration");
+        let outcome = hub
+            .register(&room_id, &principal_id, 0)
+            .expect("registration");
         let RegistrationOutcome::Registered(registration) = outcome else {
             panic!("unexpected pending overflow");
         };
+        let registration_id = registration.id;
         let guard = RegistrationGuard::new(hub.clone(), registration);
+        hub.complete_handoff(registration_id, 0)
+            .expect("finish replay handoff");
+        let sender = hub
+            .inner
+            .lock()
+            .expect("hub lock")
+            .subscribers
+            .values()
+            .next()
+            .expect("registered subscriber")
+            .sender
+            .clone();
 
         for _ in 0..SUBSCRIBER_QUEUE_BOUND {
-            assert_eq!(hub.publish(event.clone()), PublishDisposition::Delivered);
+            sender
+                .try_send(event.clone())
+                .expect("fill replay handoff queue");
         }
         assert_eq!(
             hub.publish(event),
@@ -1224,7 +1293,7 @@ mod tests {
         drop(guard);
 
         let outcome = hub
-            .register(&room_id, &principal_id)
+            .register(&room_id, &principal_id, 0)
             .expect("cancelled replay releases subscriber capacity");
         assert!(
             matches!(outcome, RegistrationOutcome::Registered(_)),
@@ -1243,7 +1312,7 @@ mod tests {
         let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
         let pending = tokio::spawn(async move {
             let outcome = task_hub
-                .register(&task_room, &task_principal)
+                .register(&task_room, &task_principal, 0)
                 .expect("registration");
             let RegistrationOutcome::Registered(registration) = outcome else {
                 panic!("unexpected pending overflow");
@@ -1256,14 +1325,14 @@ mod tests {
             .await
             .expect("registration reached replay wait");
         assert!(matches!(
-            hub.register(&room_id, &principal_id),
+            hub.register(&room_id, &principal_id, 0),
             Err(SubscribeError::SubscriberLimit)
         ));
 
         pending.abort();
         let _ = pending.await;
         let outcome = hub
-            .register(&room_id, &principal_id)
+            .register(&room_id, &principal_id, 0)
             .expect("cancelled replay released registration");
         let RegistrationOutcome::Registered(registration) = outcome else {
             panic!("unexpected pending overflow");

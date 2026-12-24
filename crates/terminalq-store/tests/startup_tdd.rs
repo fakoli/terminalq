@@ -467,3 +467,128 @@ async fn migration_ledger_absence_or_checksum_tamper_fails_before_wal_without_re
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[tokio::test]
+async fn canonical_table_definitions_reject_weakened_legacy_and_managed_tables() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let legacy_root = scratch("legacy-weakened-table");
+    let legacy_store = legacy_root.join("store.sqlite3");
+    let legacy = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&legacy_store)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("create legacy fixture");
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
+        .execute(&legacy)
+        .await
+        .expect("apply immutable legacy migration");
+    sqlx::raw_sql(
+        "DROP TABLE room_mutation_heads; \
+         CREATE TABLE room_mutation_heads (\
+             room_id TEXT, revision INTEGER, last_event_sequence INTEGER\
+         );",
+    )
+    .execute(&legacy)
+    .await
+    .expect("weaken legacy table");
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&legacy)
+        .await
+        .expect("mark legacy schema");
+    legacy.close().await;
+    terminalq_store::startup::open_local(&legacy_store, false)
+        .await
+        .expect_err("legacy baselining must reject weakened table DDL");
+
+    let managed_root = scratch("managed-weakened-table");
+    let managed_store = managed_root.join("store.sqlite3");
+    let managed = terminalq_store::startup::open_local(&managed_store, true)
+        .await
+        .expect("initialize managed store");
+    sqlx::raw_sql(
+        "DROP TABLE event_dispatch_cursors; \
+         CREATE TABLE event_dispatch_cursors (\
+             room_id TEXT, last_dispatched_sequence INTEGER\
+         );",
+    )
+    .execute(&managed)
+    .await
+    .expect("weaken managed dispatch table");
+    managed.close().await;
+    terminalq_store::startup::open_local(&managed_store, false)
+        .await
+        .expect_err("managed startup must reject constraint-free table DDL");
+
+    let _ = std::fs::remove_dir_all(legacy_root);
+    let _ = std::fs::remove_dir_all(managed_root);
+}
+
+#[tokio::test]
+async fn migration_ledger_recovers_a_lagging_user_version_marker() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let root = scratch("lagging-user-version");
+    let store = root.join("store.sqlite3");
+    let initialized = terminalq_store::startup::open_local(&store, true)
+        .await
+        .expect("initialize current store");
+    initialized.close().await;
+
+    let fixture = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&store))
+        .await
+        .expect("open crash-state fixture");
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&fixture)
+        .await
+        .expect("simulate crash before version marker update");
+    fixture.close().await;
+
+    let recovered = terminalq_store::startup::open_local(&store, false)
+        .await
+        .expect("validated migration ledger must recover lagging marker");
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&recovered)
+        .await
+        .expect("read recovered marker");
+    assert_eq!(version, i64::from(terminalq_store::STORE_SCHEMA_VERSION));
+    recovered.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn database_and_ownership_sidecar_must_be_regular_files() {
+    let root = scratch("regular-files");
+    let database_fifo = root.join("database-fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&database_fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "create database FIFO");
+    let error = terminalq_store::startup::open_local(&database_fifo, false)
+        .await
+        .expect_err("database FIFO must be rejected");
+    assert!(error.to_string().contains("regular file"), "{error}");
+
+    let store = root.join("store.sqlite3");
+    let mut sidecar = store.as_os_str().to_os_string();
+    sidecar.push(".owner.lock");
+    let status = std::process::Command::new("mkfifo")
+        .arg(std::path::Path::new(&sidecar))
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "create ownership FIFO");
+    let error = terminalq_store::startup::acquire_local_ownership(&store)
+        .expect_err("ownership FIFO must be rejected");
+    assert!(error.to_string().contains("regular file"), "{error}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
