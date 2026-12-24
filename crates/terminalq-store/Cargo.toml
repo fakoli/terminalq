@@ -1,0 +1,13 @@
+[package]
+name = "terminalq-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "TerminalQ durable store: SQLite WAL persistence, migrations and atomic event log."
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

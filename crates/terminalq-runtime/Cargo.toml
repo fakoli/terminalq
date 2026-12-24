@@ -1,0 +1,13 @@
+[package]
+name = "terminalq-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "TerminalQ runtime: local launcher, lifecycle supervision and deterministic synthetic adapters."
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
