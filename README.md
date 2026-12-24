@@ -33,22 +33,44 @@ what is rebuilt, and what is dropped.
 
 ## PRDs (Anvil State)
 
-Five Anvil State PRDs are authored and parsed as **draft** revisions. Their
-Markdown sources live in `prds/`; the managed revisions live in the Anvil State
-home workspace. **No PRD is approved** — owner review and explicit approval are
-required before planning.
+Five Anvil State PRDs are authored and parsed. Their Markdown sources live in
+`prds/`; managed revisions live in the Anvil State home workspace.
+`terminalq-01-foundation` and `terminalq-05-qualification` are owner-approved
+and planned; `terminalq-02-rooms`, `terminalq-03-runtime` and
+`terminalq-04-memory-services` remain draft PRDs whose prerequisites are still
+open tasks (they need explicit `--force` approval or prerequisite completion).
 
-| PRD ID | Title | Scope | Rev | Open questions |
-|---|---|---|---|---|
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 6 | 0 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 5 | 0 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 6 | 0 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 6 | 0 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 6 | 0 |
+| PRD ID | Title | Scope | Rev | Status | Planned tasks |
+|---|---|---|---|---|---|
+| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 10 | approved + planned | 25 |
+| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 5 | draft | 0 |
+| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 6 | draft | 0 |
+| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 6 | draft | 0 |
+| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 11 | approved + planned | 18 |
 
 **All open decisions are resolved** — no `## Open Questions` remain. Every PRD
-records its full decision log under `## Decisions` and is ready for owner
-approval and planning.
+records its full decision log under `## Decisions`.
+
+## Planned task queue (approved PRDs)
+
+**43 open tasks** — 25 for `terminalq-01-foundation` (9 zero-conflict waves)
+and 18 for `terminalq-05-qualification` (5 waves). All tasks carry a priority
+score and coverage-marked verification commands; `anvil-rs list --waves` reports
+**0 size warnings**.
+
+Scoring rubric: **critical** = release-gating invariant, security, data-loss or
+contract gate; **high** = core user-visible path or integration; **medium** =
+policy/guard support. Tasks were split whenever declared files crossed the
+warning threshold or touched three or more scopes:
+
+- `T101` → `T119`–`T122` (workspace/domain, store+runtime, API+CLI, browser+CI)
+- `T105` → `T123`–`T125` (contract+validator, golden REST examples, SSE transcript+matrix)
+- `T113` → `T126`–`T127` (server persistence/API, browser reopen)
+- `T116` → `T128`–`T129` (visual shell, recovery states)
+- `T501` → `T518`–`T519` (contract/traceability scripts, CI drift gates)
+
+Priority split: `terminalq-01-foundation` 8 critical / 17 high;
+`terminalq-05-qualification` 9 critical / 7 high / 2 medium.
 
 ## Locked decisions (folded into PRDs)
 
@@ -85,16 +107,16 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 anvil-rs status --json                         # workspace state
 anvil-rs prd list --json                      # PRD states, revisions, holders
 anvil-rs prd show --prd terminalq-01-foundation --json
+anvil-rs list --waves --prd terminalq-01-foundation --json
+anvil-rs list --waves --prd terminalq-05-qualification --json
 anvil-rs web                                  # Workbench (edit/read PRDs, answer decisions)
-
-# After owner approval only:
-anvil-rs prd approve --prd <id>
-anvil-rs plan --prd <id>
 ```
 
 The PRD decision logs cover platform rules, limits, retention, CI, visual
 tolerance, accessibility sign-off, service scopes and live-smoke policy. Owner
-approval is a hard human gate before planning.
+approval is a hard human gate before planning; `terminalq-02`–`04` remain
+draft until their prerequisites complete or the owner explicitly forces
+approval.
 
 ## Review provenance
 

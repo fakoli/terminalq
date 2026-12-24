@@ -95,6 +95,390 @@ The executable scenario matrix shall include:
 
 Use schema-driven property testing such as Schemathesis for REST and dedicated streaming tests for SSE. Browser gates must exercise authenticated transport without MSW, intercepted success responses or a parallel mock business engine.
 
+## Features
+
+### F001: Contract-first change control and traceability
+
+Begin every interface change with the contract, keep version 1 additive and let CI reject drift and missing traceability.
+
+**Requirements:** R001, R002, R003, R004
+
+### F002: Deterministic synthetic qualification harness
+
+Qualify production application paths in an isolated, scripted environment with controlled time, identities and ordering.
+
+**Requirements:** R005, R006, R007
+
+### F003: Contract, concurrency and isolation verification suites
+
+Prove valid and invalid behavior, concurrent state transitions and strict principal, room and bot isolation.
+
+**Requirements:** R008, R009, R010
+
+### F004: Recovery, migration and restore qualification
+
+Prove convergence after transport failure, interruption and supported storage upgrade or restoration.
+
+**Requirements:** R011, R012
+
+### F005: Browser journey, accessibility and responsive qualification
+
+Exercise the built browser application against the real synthetic backend and qualify accessibility and responsive presentation.
+
+**Requirements:** R013, R014, R015
+
+### F006: Live authorization, evidence manifest and promotion gate
+
+Require explicit live authorization, publish immutable evidence and block promotion when required evidence is missing.
+
+**Requirements:** R016, R017, R018
+
+## Tasks
+
+### T502: Enforce additive-only v1 compatibility and major-version rules
+
+**Feature:** F001
+**Priority:** critical
+**Type:** feature
+**Likely files:** contracts/check_compat.py, scripts/check-contract-compat, contracts/tests/test_contract_compat.py, contracts/compat-policy.md
+**Dependencies:** T518
+
+Allow additive changes in version 1 and require a new major version for breaking schema, event, authorization or behavioral changes.
+
+**Acceptance criteria:**
+
+- When a schema, event, authorization or behavioral change is breaking, then the compatibility check rejects it and requires a new major interface version.
+- When a change only adds backward-compatible fields or operations within the current version, then the check accepts it and records the additive change.
+
+**Verification:**
+
+- `./scripts/check-contract-compat` (covers 1, 2)
+
+### T503: Build the isolated deterministic synthetic qualification harness
+
+**Feature:** F002
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/Cargo.toml, crates/terminalq-qualification/src/lib.rs, crates/terminalq-qualification/src/harness.rs, crates/terminalq-qualification/src/fixtures.rs, crates/terminalq-qualification/tests/synthetic_harness_tdd.rs
+**Dependencies:** T518
+
+Run production application code against migrated, file-backed demo storage with synthetic principals, scripted adapters and controlled time.
+
+**Acceptance criteria:**
+
+- When qualification runs, then production database access, migrations, authentication, authorization, scheduling, tool brokerage, event persistence, REST and SSE delivery are exercised against isolated demo storage and synthetic principals.
+- When clocks, identifiers, scheduling and scripted adapters are injected, then repeated clean executions from the same initial state and inputs produce identical canonical snapshots and ordered events.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test synthetic_harness_tdd` (covers 1, 2)
+
+### T504: Enforce network and credential isolation during synthetic qualification
+
+**Feature:** F002
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/src/isolation.rs, crates/terminalq-qualification/tests/network_guard_tdd.rs, docs/qualification-isolation.md
+**Dependencies:** T503
+
+Block external networking and real credential access while qualification runs.
+
+**Acceptance criteria:**
+
+- When synthetic qualification runs, then external networking and real credential access are blocked and only local application and test-harness communication is permitted.
+- When a synthetic adapter lacks a requested response, then the scenario fails explicitly rather than falling through to a live integration; an attempted outbound connection fails without exposing private data.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test network_guard_tdd` (covers 1, 2)
+
+### T505: Declare scenarios and compare canonical durable outcomes
+
+**Feature:** F002
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/src/scenario.rs, crates/terminalq-qualification/src/canonical.rs, crates/terminalq-qualification/tests/scenario_matrix_tdd.rs, scenarios/qualification/README.md, scenarios/qualification/night-wire.json
+**Dependencies:** T503
+
+Give every scenario explicit initial state, inputs, execution controls, expected transitions and final durable state.
+
+**Acceptance criteria:**
+
+- When a scenario runs from fresh state, then its canonical API snapshots, durable events and recorded adapter invocations match independently reviewed expectations, preserving identifiers, timestamps, ordering and causation.
+- When a fixture and domain rule disagree or expected output differs, then qualification fails with the mismatch instead of accepting generated output.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test scenario_matrix_tdd` (covers 1, 2)
+
+### T506: Add REST and SSE contract and property verification suites
+
+**Feature:** F003
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/terminalq-api/tests/contract_property_tdd.rs, crates/terminalq-api/tests/sse_framing_tdd.rs
+**Dependencies:** T503
+
+Verify valid and invalid requests, headers, problem responses, state invariants and complete SSE framing.
+
+**Acceptance criteria:**
+
+- When contract and property tests run, then valid and invalid requests, response headers, RFC 9457 problems, state transitions and domain invariants are exercised, including schema-driven property cases.
+- When SSE qualification runs, then event names, identifiers, ordering, payload schemas, heartbeat framing and reset behavior are validated independently of ordinary JSON response validation.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-api --test contract_property_tdd` (covers 1)
+- `cargo test --locked -p terminalq-api --test sse_framing_tdd` (covers 2)
+
+### T507: Add concurrency verification for idempotency, conflicts and bounded collaboration
+
+**Feature:** F003
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/tests/concurrency_tdd.rs, crates/terminalq-runtime/tests/concurrency_tdd.rs
+**Dependencies:** T503
+
+Exercise competing writers, duplicate submissions, stale revisions and bounded handoffs under alternate completion orders.
+
+**Acceptance criteria:**
+
+- When identical submissions race or a client retries after losing acknowledgement, then only the intended work executes and conflicting input is rejected.
+- When concurrent revisions, excessive handoffs, cancellation or late results occur, then atomic state changes, bounded handoffs and late-result rejection hold and the transcript preserves attribution and causation.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test concurrency_tdd` (covers 1, 2)
+- `cargo test --locked -p terminalq-runtime --test concurrency_tdd` (covers 2)
+
+### T508: Add principal, room and bot isolation verification across all surfaces
+
+**Feature:** F003
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/tests/isolation_tdd.rs
+**Dependencies:** T503
+
+Prove that independent authenticated principals, rooms and bot identities remain isolated on every protected surface.
+
+**Acceptance criteria:**
+
+- When isolation tests run, then independent authenticated principals, rooms and bot identities are exercised across reads, writes, context assembly, memory retrieval, service invocation, publication, caching and event replay.
+- When an unauthorized principal requests protected data or delivery, then the request is refused and no private content appears in responses, events, caches or diagnostics.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test isolation_tdd` (covers 1, 2)
+
+### T509: Add event-delivery recovery convergence suite
+
+**Feature:** F004
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/tests/event_recovery_tdd.rs
+**Dependencies:** T503
+
+Prove that snapshots, replayed events and polling converge after interrupted or incomplete delivery.
+
+**Acceptance criteria:**
+
+- When delivery is interrupted, duplicated, missing, expired from retention or interrupted by process restart, then authorized snapshot, replay and polling paths converge without duplicate visible messages or actions.
+- When a membership change occurs during reconnection, then replay evaluates current authorization and a stale cursor cannot restore withdrawn visibility.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test event_recovery_tdd` (covers 1, 2)
+
+### T510: Add migration, backup verification and restore qualification
+
+**Feature:** F004
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/tests/persistence_upgrade_tdd.rs
+**Dependencies:** T503
+
+Qualify fresh migration, supported upgrade, interrupted writes, restart and verified backup restoration.
+
+**Acceptance criteria:**
+
+- When the application migrates a fresh store and upgrades a supported older store, then committed application state, ownership, authorization and execution history remain preserved and uncertain effects are not blindly repeated.
+- When a migration fails or a verified backup is restored, then the prior or restored store reproduces committed state and history; unsupported downgrade fails closed without discarding post-upgrade work.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test persistence_upgrade_tdd` (covers 1, 2)
+
+### T511: Enforce typed fixture-backed props, hooks-owned transport and MSW boundaries
+
+**Feature:** F005
+**Priority:** medium
+**Type:** feature
+**Likely files:** apps/web/tests/component-contract.test.tsx, apps/web/tests/transport-boundary.test.ts, apps/web/src/api/client.ts, apps/web/src/hooks/useRoomStream.ts
+
+Keep browser components testable and ensure end-to-end qualification never relies on development mocks.
+
+**Acceptance criteria:**
+
+- When browser components are inspected, then they render from typed fixture-backed props and no component performs fetch or constructs EventSource; hooks own transport and subscriptions.
+- When qualification configuration runs, then MSW is permitted only for isolated component tests or development and is absent from end-to-end qualification; a guard test fails when a component violates the boundary.
+
+**Verification:**
+
+- `npm --prefix apps/web test` (covers 1, 2)
+
+### T512: Add Playwright journeys against the real synthetic backend
+
+**Feature:** F005
+**Priority:** high
+**Type:** feature
+**Likely files:** apps/web/playwright.config.ts, apps/web/e2e/synthetic-journeys.spec.ts, apps/web/e2e/fixtures.ts, apps/web/package.json, scripts/test-e2e
+**Dependencies:** T503
+
+Exercise the built browser application against the real synthetic backend across happy and failure paths.
+
+**Acceptance criteria:**
+
+- When Playwright runs, then the built browser application completes successful, empty, loading, degraded, failed and recovery journeys against the authenticated real synthetic backend.
+- When qualification uses Playwright, then no MSW, intercepted success response or parallel mock business engine is active, and a failed journey stops with its failing step and evidence.
+
+**Verification:**
+
+- `./scripts/test-e2e` (covers 1, 2)
+
+### T513: Automate browser accessibility and responsive visual qualification
+
+**Feature:** F005
+**Priority:** high
+**Type:** feature
+**Likely files:** apps/web/e2e/accessibility.spec.ts, apps/web/e2e/responsive-visual.spec.ts, apps/web/playwright.config.ts, apps/web/tests/screenshot-policy.test.ts
+**Dependencies:** T512
+
+Automate keyboard, focus, reduced-motion, contrast, axe, responsive-width and perceptual-diff gates.
+
+**Acceptance criteria:**
+
+- When browser accessibility checks run, then keyboard operation, visible focus, reduced motion, contrast and axe checks pass, and updates preserve focus.
+- When responsive visual review runs, then baselines cover 1440, 960 and 390 CSS pixels, reflow is exercised at 320 CSS pixels, and perceptual differences above 0.5% fail unless a reviewer approved the baseline change.
+
+**Verification:**
+
+- `./scripts/test-e2e` (covers 1, 2)
+- `npm --prefix apps/web test` (covers 2)
+
+### T514: Record manual screen-reader and visual baseline review gates
+
+**Feature:** F005
+**Priority:** medium
+**Type:** feature
+**Likely files:** apps/web/tests/a11y-signoff-policy.test.ts, docs/qualification-signoff.md
+**Dependencies:** T513
+
+Make manual accessibility review and baseline approval auditable release gates.
+
+**Acceptance criteria:**
+
+- When a release candidate is reviewed manually, then recorded sign-off covers macOS VoiceOver and Linux Orca against the Chromium-based browser and Firefox, and visual baseline changes name their approving reviewer.
+- When required manual sign-off or baseline approval is missing, then the policy check fails and promotion remains blocked.
+
+**Verification:**
+
+- `npm --prefix apps/web test` (covers 1, 2)
+
+### T515: Add explicit live-verification authorization and opt-in local smoke policy
+
+**Feature:** F006
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/src/live.rs, crates/terminalq-qualification/tests/live_gate_tdd.rs, docs/live-verification.md
+
+Gate every live check behind explicit authorization for capability, destination, data scope and cost.
+
+**Acceptance criteria:**
+
+- When default development or CI runs, then no live provider contact occurs and no charge is incurred; a live request without explicit capability, destination, data-scope and cost authorization is refused.
+- When an authorized per-release smoke runs, then the local Anvil adapter is exercised against a local test book with no paid spending, and unverified capabilities are marked unverified in the evidence.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test live_gate_tdd` (covers 1, 2)
+
+### T516: Emit a reviewable immutable release evidence manifest
+
+**Feature:** F006
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/src/evidence.rs, crates/terminalq-qualification/tests/evidence_manifest_tdd.rs
+**Dependencies:** T503
+
+Bind every candidate's identity, environment, checks, results and gaps into one manifest.
+
+**Acceptance criteria:**
+
+- When a release candidate is evaluated, then its manifest identifies the build, configuration, contract and fixture revisions, environments, executed checks, results, artifacts and unverified capabilities.
+- When evidence is regenerated for the same candidate, then identifiers and digests are stable and any missing or skipped evidence is explicit rather than omitted.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test evidence_manifest_tdd` (covers 1, 2)
+
+### T517: Enforce the release promotion gate on missing or failed evidence
+
+**Feature:** F006
+**Priority:** critical
+**Type:** feature
+**Likely files:** crates/terminalq-qualification/src/promotion.rs, crates/terminalq-qualification/tests/promotion_gate_tdd.rs, .github/workflows/ci.yml
+**Dependencies:** T516
+
+Block promotion whenever any required acceptance check fails, is missing or is skipped.
+
+**Acceptance criteria:**
+
+- When any required acceptance check fails, is missing or is skipped, then promotion is blocked and the blocking requirement is identified.
+- When a candidate has complete passing required evidence, then promotion eligibility is explicit; a limitation note, retry without diagnosis or unrelated passing test cannot substitute for failed evidence.
+
+**Verification:**
+
+- `cargo test --locked -p terminalq-qualification --test promotion_gate_tdd` (covers 1, 2)
+
+### T518: Author contract validation and traceability gate scripts
+
+**Feature:** F001
+**Priority:** critical
+**Type:** feature
+**Likely files:** contracts/validate.py, contracts/check_traceability.py, contracts/tests/test_contract_tools.py, scripts/validate-contracts, scripts/check-traceability, scripts/test-contract-tools
+
+Create reusable contract and traceability checks that exit non-zero on invalid specifications, examples or missing mappings.
+
+**Acceptance criteria:**
+
+- When an invalid specification or unvalidated example is supplied, then the contract validator exits non-zero and identifies the discrepancy.
+- When a shipping requirement lacks its PRD, acceptance criterion, contract operation or event, fixture scenario or executable test mapping, then the traceability check exits non-zero and names the unresolved reference.
+- When the gate tools' own tests run, then they verify both acceptance and rejection paths from controlled fixtures.
+
+**Verification:**
+
+- `./scripts/test-contract-tools` (covers 1, 2, 3)
+
+### T519: Wire contract validation, drift and traceability gates into CI
+
+**Feature:** F001
+**Priority:** critical
+**Type:** feature
+**Likely files:** apps/web/tests/contract-drift.test.ts, apps/web/src/api/schema.d.ts, apps/web/package.json, .github/workflows/ci.yml
+**Dependencies:** T518
+
+Run the contract, generated-type, fixture and traceability gates in continuous integration.
+
+**Acceptance criteria:**
+
+- When an invalid specification, unvalidated example, stale generated client type or missing traceability link appears, then CI fails and identifies the discrepancy.
+- When contract artifacts change without regenerating browser types or fixtures, then the drift test fails instead of passing against stale types.
+
+**Verification:**
+
+- `npm --prefix apps/web test` (covers 1, 2)
+
+
 ## Edge Cases & Failure Modes
 
 - A committed command loses its response: retrying with the same identity, key and input returns the original outcome without another execution. Different input produces a conflict.
