@@ -173,6 +173,37 @@ impl AppConfig {
                 }
             })
             .unwrap_or(false);
+        let stores_safe = [
+            self.synthetic_root.join("store.sqlite3"),
+            self.live_root.join("store.sqlite3"),
+        ]
+        .iter()
+        .all(|path| match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(metadata) => {
+                !metadata.file_type().is_symlink()
+                    && metadata.is_file()
+                    && {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            metadata.nlink() == 1
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
+                    }
+                    && match (
+                        std::fs::canonicalize(&self.home),
+                        std::fs::canonicalize(path),
+                    ) {
+                        (Ok(home), Ok(store)) => store.starts_with(&home),
+                        _ => false,
+                    }
+            }
+            Err(_) => false,
+        });
         let active_root = self.active_root();
         let config_specs = [
             (
@@ -234,6 +265,7 @@ impl AppConfig {
             && roots_safe
             && managed_dirs_safe
             && environment_safe
+            && stores_safe
             && config_safe
             && containment
     }

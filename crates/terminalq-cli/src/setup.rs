@@ -134,6 +134,42 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let synthetic_created =
         create_if_absent(&config.synthetic_root.join("config.toml"), synthetic_config)?;
     let live_created = create_if_absent(&config.live_root.join("config.toml"), live_config)?;
+    let canonical_home = fs::canonicalize(&config.home)?;
+    for root in [&config.synthetic_root, &config.live_root] {
+        let store = root.join("store.sqlite3");
+        match fs::symlink_metadata(&store) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "state store must be a real file, not a symlink or directory",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.nlink() != 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "state store must not be hard-linked to another path",
+                        ));
+                    }
+                }
+                let canonical_store = fs::canonicalize(&store)?;
+                let canonical_root = fs::canonicalize(root)?;
+                if !canonical_store.starts_with(&canonical_home)
+                    || canonical_store.parent() != Some(canonical_root.as_path())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "state store must remain inside its mode root",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let marker = format!(
         "{{\"application_version\":\"{}\",\"schema_version\":{},\"default_mode\":\"synthetic\"}}\n",
         APPLICATION_VERSION, STORE_SCHEMA_VERSION

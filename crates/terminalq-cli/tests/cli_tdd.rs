@@ -458,6 +458,36 @@ fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
     let _ = std::fs::remove_dir_all(&outside);
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_store_path_makes_diagnose_unconfigured() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("store-symlink");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let outside = scratch_home("store-outside");
+    let outside_store = outside.join("outside.sqlite3");
+    std::fs::write(&outside_store, "not-a-db").expect("outside store");
+    let store = home.join("synthetic").join("store.sqlite3");
+    symlink(&outside_store, &store).expect("symlink store");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose store symlink");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(!text.contains("remediation: none"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("store"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn unconfigured_live_start_reports_shared_unconfigured_state() {
     let home = scratch_home("live-unconfigured");
