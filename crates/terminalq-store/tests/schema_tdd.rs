@@ -47,10 +47,11 @@ async fn migration_persists_stable_identities_ownership_and_room_scope() {
         .execute(&pool)
         .await
         .expect("insert room");
-    sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'prn_owner', 'owner')")
-        .execute(&pool)
+    let owner_role: String = sqlx::query_scalar("SELECT role FROM room_members WHERE room_id = 'room_night_wire' AND principal_id = 'prn_owner'")
+        .fetch_one(&pool)
         .await
-        .expect("insert owner member");
+        .expect("owner membership created by trigger");
+    assert_eq!(owner_role, "owner");
     sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'prn_bot', 'member')")
         .execute(&pool)
         .await
@@ -148,4 +149,84 @@ async fn schema_rejects_unknown_kinds_missing_or_dual_scope_and_bad_references()
         duplicate.is_err(),
         "stable resource identity must be unique"
     );
+}
+
+#[tokio::test]
+async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rules() {
+    let pool = migrated_pool().await;
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("owner principal");
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_bot', 'bot', 'Wire Bot', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("bot principal");
+
+    let bad_upper = sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('Bad Upper', 'human', 'Bad', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(
+        bad_upper.is_err(),
+        "uppercase or spaced identifier must fail"
+    );
+    let bad_space = sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES ('res bad', 'prn_owner', NULL, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(bad_space.is_err(), "identifier with whitespace must fail");
+    let blank_name = sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_blank', 'human', ' \t\n', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(
+        blank_name.is_err(),
+        "whitespace-only display name must fail"
+    );
+    let blank_title = sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_blank', 'prn_owner', ' \t\n', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(blank_title.is_err(), "whitespace-only room title must fail");
+    let bot_owner = sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_bot', 'prn_bot', 'Bot Room', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(bot_owner.is_err(), "bot may not own a room");
+
+    sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_night_wire', 'prn_owner', 'Night Wire', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("room with auto owner membership");
+    let owner_member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM room_members WHERE room_id = 'room_night_wire' AND principal_id = 'prn_owner' AND role = 'owner'")
+        .fetch_one(&pool)
+        .await
+        .expect("owner membership count");
+    assert_eq!(owner_member_count, 1);
+
+    let fake_owner_role = sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'prn_bot', 'owner')")
+        .execute(&pool)
+        .await;
+    assert!(
+        fake_owner_role.is_err(),
+        "non-owner may not hold owner role"
+    );
+    let remove_owner = sqlx::query(
+        "DELETE FROM room_members WHERE room_id = 'room_night_wire' AND principal_id = 'prn_owner'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(remove_owner.is_err(), "owner membership may not be deleted");
+    let demote_owner = sqlx::query("UPDATE room_members SET role = 'member' WHERE room_id = 'room_night_wire' AND principal_id = 'prn_owner'")
+        .execute(&pool)
+        .await;
+    assert!(
+        demote_owner.is_err(),
+        "owner membership role may not be changed"
+    );
+    let change_owner =
+        sqlx::query("UPDATE rooms SET owner_principal_id = 'prn_bot' WHERE id = 'room_night_wire'")
+            .execute(&pool)
+            .await;
+    assert!(change_owner.is_err(), "room owner is immutable");
+    sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES ('room_night_wire', 'prn_bot', 'member')")
+        .execute(&pool)
+        .await
+        .expect("bot member is allowed");
 }

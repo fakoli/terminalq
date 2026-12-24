@@ -109,6 +109,12 @@ fn owner_can_read_and_snapshot_private_resource_and_bot_mutation_is_limited() {
         authorize_resource_in_room(&bot, &resource, None, AccessAction::Mutate),
         Err(AuthorizationError::PrivateResourceDenied { .. })
     ));
+    let bot_owned = private_resource("prn_bot_wire");
+    assert!(matches!(
+        authorize_resource_in_room(&bot, &bot_owned, None, AccessAction::Mutate),
+        Err(AuthorizationError::BotMutationDenied { .. })
+    ));
+    assert!(authorize_resource_in_room(&bot, &bot_owned, None, AccessAction::Read).is_ok());
 }
 
 #[test]

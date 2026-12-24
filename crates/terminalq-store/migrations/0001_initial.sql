@@ -3,16 +3,28 @@
 -- or room scope. Human and bot principals are distinguishable.
 
 CREATE TABLE principals (
-    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY
+        CHECK (
+            length(id) > 0
+            AND id GLOB '[a-z]*'
+            AND id NOT GLOB '*[^a-z0-9._-]*'
+        ),
     kind TEXT NOT NULL CHECK (kind IN ('human', 'bot')),
-    display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+    display_name TEXT NOT NULL
+        CHECK (length(trim(display_name, ' ' || char(9) || char(10) || char(13))) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
 );
 
 CREATE TABLE rooms (
-    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY
+        CHECK (
+            length(id) > 0
+            AND id GLOB '[a-z]*'
+            AND id NOT GLOB '*[^a-z0-9._-]*'
+        ),
     owner_principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
-    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    title TEXT NOT NULL
+        CHECK (length(trim(title, ' ' || char(9) || char(10) || char(13))) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
 );
 
@@ -28,7 +40,12 @@ CREATE TABLE room_members (
 CREATE INDEX room_members_principal_idx ON room_members(principal_id);
 
 CREATE TABLE resources (
-    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY
+        CHECK (
+            length(id) > 0
+            AND id GLOB '[a-z]*'
+            AND id NOT GLOB '*[^a-z0-9._-]*'
+        ),
     owner_principal_id TEXT REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     room_id TEXT REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     created_at TEXT NOT NULL CHECK (length(created_at) > 0),
@@ -37,3 +54,53 @@ CREATE TABLE resources (
 
 CREATE INDEX resources_owner_principal_idx ON resources(owner_principal_id);
 CREATE INDEX resources_room_idx ON resources(room_id);
+
+CREATE TRIGGER rooms_owner_is_human
+BEFORE INSERT ON rooms
+WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'human'
+BEGIN
+    SELECT RAISE(ABORT, 'room owner must be a human principal');
+END;
+
+CREATE TRIGGER rooms_owner_immutable
+BEFORE UPDATE OF owner_principal_id ON rooms
+BEGIN
+    SELECT RAISE(ABORT, 'room owner is immutable');
+END;
+
+CREATE TRIGGER rooms_owner_membership
+AFTER INSERT ON rooms
+BEGIN
+    INSERT INTO room_members (room_id, principal_id, role)
+    VALUES (NEW.id, NEW.owner_principal_id, 'owner');
+END;
+
+CREATE TRIGGER room_members_role_owner_only_for_room_owner
+BEFORE INSERT ON room_members
+WHEN NEW.role = 'owner'
+    AND NEW.principal_id IS NOT (
+        SELECT owner_principal_id FROM rooms WHERE id = NEW.room_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'only the room owner may hold the owner role');
+END;
+
+CREATE TRIGGER room_members_protect_owner_delete
+BEFORE DELETE ON room_members
+WHEN OLD.principal_id IS (
+        SELECT owner_principal_id FROM rooms WHERE id = OLD.room_id
+    )
+    AND OLD.role = 'owner'
+BEGIN
+    SELECT RAISE(ABORT, 'room owner membership cannot be removed');
+END;
+
+CREATE TRIGGER room_members_protect_owner_update
+BEFORE UPDATE ON room_members
+WHEN OLD.principal_id IS (
+        SELECT owner_principal_id FROM rooms WHERE id = OLD.room_id
+    )
+    AND OLD.role = 'owner'
+BEGIN
+    SELECT RAISE(ABORT, 'room owner membership cannot be changed');
+END;

@@ -18,7 +18,9 @@ pub enum AccessAction {
 pub enum AuthorizationError {
     PrivateResourceDenied {
         principal: PrincipalId,
-        owner: PrincipalId,
+    },
+    BotMutationDenied {
+        principal: PrincipalId,
     },
     RoomScopeDenied {
         principal: PrincipalId,
@@ -29,10 +31,16 @@ pub enum AuthorizationError {
 impl fmt::Display for AuthorizationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AuthorizationError::PrivateResourceDenied { principal, .. } => {
+            AuthorizationError::PrivateResourceDenied { principal } => {
                 write!(
                     f,
                     "principal {principal} is not authorized for this private resource"
+                )
+            }
+            AuthorizationError::BotMutationDenied { principal } => {
+                write!(
+                    f,
+                    "bot principal {principal} cannot mutate a private resource"
                 )
             }
             AuthorizationError::RoomScopeDenied { principal, room_id } => {
@@ -62,7 +70,6 @@ pub fn authorize_room(
         })
     }
 }
-
 /// Authorizes a resource in the context of an explicit room (room-scoped
 /// resources) or private owner scope. Unauthorized calls return an error and
 /// never produce data.
@@ -70,14 +77,18 @@ pub fn authorize_resource_in_room(
     principal: &Principal,
     resource: &Resource,
     room: Option<&Room>,
-    _action: AccessAction,
+    action: AccessAction,
 ) -> Result<(), AuthorizationError> {
     match &resource.scope {
         ResourceScope::Private { owner } => {
             if owner != &principal.id {
                 return Err(AuthorizationError::PrivateResourceDenied {
                     principal: principal.id.clone(),
-                    owner: owner.clone(),
+                });
+            }
+            if principal.is_bot() && action == AccessAction::Mutate {
+                return Err(AuthorizationError::BotMutationDenied {
+                    principal: principal.id.clone(),
                 });
             }
             Ok(())
