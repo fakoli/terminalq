@@ -1,0 +1,25 @@
+{
+  "name": "terminalq-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "TerminalQ local-first browser application (Vite + React 19 + TypeScript).",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "pretypecheck": "npm ci --no-audit --no-fund --prefer-offline",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  }
+}
