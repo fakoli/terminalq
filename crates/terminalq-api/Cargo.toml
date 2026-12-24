@@ -13,6 +13,7 @@ workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tokio.workspace = true
 terminalq-domain = { path = "../terminalq-domain" }
 terminalq-store = { path = "../terminalq-store" }

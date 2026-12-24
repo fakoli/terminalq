@@ -910,6 +910,30 @@ fn diagnose_reports_mode_config_drift_as_unconfigured() {
         String::from_utf8_lossy(&commented.stdout).contains("startup_stage: prepared"),
         "top-level mode with inline comment is valid"
     );
+    std::fs::write(
+        &config_path,
+        "description = \"\"\"\nmode = \"synthetic\"\n\"\"\"\n",
+    )
+    .expect("multiline string containing mode text");
+    let multiline = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose multiline config");
+    assert!(multiline.status.success());
+    assert!(
+        String::from_utf8_lossy(&multiline.stdout).contains("Configuration drift"),
+        "mode text inside multiline string is not a top-level mode key"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
