@@ -94,29 +94,18 @@ fn main() {
             }
         }
         "diagnose" => {
-            let config =
-                match terminalq_cli::config::CliConfig::resolve_non_server(home, mode.as_deref()) {
-                    Ok(config) => config,
-                    Err(error) => {
-                        eprintln!("error: {error}");
-                        std::process::exit(2);
-                    }
-                };
-            let port_for_diagnose = match port {
-                Some(value) => match value.parse::<u16>() {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        eprintln!("error: port must be an integer between 0 and 65535");
-                        std::process::exit(2);
-                    }
-                },
-                None => std::env::var("TERMINALQ_PORT")
-                    .ok()
-                    .and_then(|value| value.parse::<u16>().ok())
-                    .unwrap_or(terminalq_cli::config::DEFAULT_PORT),
+            let config = match terminalq_cli::config::CliConfig::resolve(
+                home,
+                mode.as_deref(),
+                port.as_deref(),
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::exit(2);
+                }
             };
-            let report =
-                terminalq_cli::diagnose::diagnose(&config.app, &config.live, port_for_diagnose);
+            let report = terminalq_cli::diagnose::diagnose(&config.app, &config.live, config.port);
             for line in terminalq_cli::diagnose::format_report(&report) {
                 println!("{line}");
             }

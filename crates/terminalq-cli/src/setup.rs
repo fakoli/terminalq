@@ -33,27 +33,34 @@ fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
 }
 
 fn reject_unsafe_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "state file must be a real file, not a symlink or directory",
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() != 1 {
+    for attempt in 0..100 {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "state file must not be hard-linked to another path",
+                        "state file must be a real file, not a symlink or directory",
                     ));
                 }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if metadata.nlink() != 1 {
+                        if attempt + 1 < 100 {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "state file must not be hard-linked to another path",
+                        ));
+                    }
+                }
+                return Ok(());
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
     }
     Ok(())
 }

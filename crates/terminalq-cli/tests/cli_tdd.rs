@@ -198,7 +198,18 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
         .expect("run diagnose with bad port env");
     assert!(
         bad_env_port.status.success(),
-        "diagnose ignores TERMINALQ_PORT"
+        "diagnose ignores TERMINALQ_PORT when --port is explicit"
+    );
+    let invalid_env_port = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", "not-a-port")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("run diagnose with invalid env port");
+    assert!(!invalid_env_port.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_env_port.stderr).contains("invalid port"),
+        "diagnose rejects malformed TERMINALQ_PORT like start"
     );
     let port_on_setup = run_tq(&["setup", "--home", &home_arg, "--port", "1234"]);
     assert!(!port_on_setup.status.success());
