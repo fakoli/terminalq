@@ -558,6 +558,36 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
+#[test]
+fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("unsafe-root-missing");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let live_root = home.join("live");
+    let outside = scratch_home("empty-live-target");
+    std::fs::remove_dir_all(&live_root).expect("remove live root");
+    symlink(&outside, &live_root).expect("symlink live root to empty dir");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose unsafe root");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("Remove symlinked or unsafe state paths"));
+    assert!(!text.contains("recreate missing state directories"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
 #[test]
 fn unconfigured_live_start_reports_shared_unconfigured_state() {
     let home = scratch_home("live-unconfigured");

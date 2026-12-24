@@ -48,10 +48,10 @@ pub struct HealthReport {
 
 /// Returns actionable remediation for an unsafe or permission-drifted layout.
 fn state_layout_remediation(config: &AppConfig) -> String {
-    if config.state_paths_have_missing_entries() {
-        "Run `tq setup` to recreate missing state directories and files.".to_owned()
-    } else if config.state_paths_have_unsafe_entries() {
+    if config.state_paths_have_unsafe_entries() {
         "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again.".to_owned()
+    } else if config.state_paths_have_missing_entries() {
+        "Run `tq setup` to recreate missing state directories and files.".to_owned()
     } else {
         "Run `tq setup` to restore private permissions (0700 directories, 0600 files) for managed state paths.".to_owned()
     }
