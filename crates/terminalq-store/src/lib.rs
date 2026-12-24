@@ -8,6 +8,7 @@
 
 pub mod idempotency;
 pub mod preferences;
+pub mod provision;
 pub mod tx;
 
 /// Short identifier of the store crate used in diagnostics.

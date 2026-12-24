@@ -198,6 +198,7 @@ impl PreparedMutation {
             room_id: room_id.clone(),
             resource_id: self.resource_id.clone(),
             expected_room_revision,
+            final_room_revision_json_pointer: None,
             state_json: self.state_json.clone(),
             occurred_at: captured_at.to_string(),
             events: vec![self.event.clone()],

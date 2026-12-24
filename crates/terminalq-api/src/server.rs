@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
+use terminalq_runtime::submission::{NightWireSubmissionService, SyntheticSubmissionStore};
 use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
 
@@ -160,6 +161,25 @@ fn router_with_optional_preferences(
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
 ) -> Router {
+    let submission = match config.mode {
+        crate::config::Mode::Synthetic => SyntheticSubmissionStore::from_isolated_paths(
+            config.store_path(),
+            config.live_root.join("store.sqlite3"),
+        )
+        .ok()
+        .map(NightWireSubmissionService::new),
+        crate::config::Mode::Live => None,
+    };
+    router_with_components(config, live, auth, preferences, submission)
+}
+
+fn router_with_components(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    submission: Option<NightWireSubmissionService>,
+) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -220,9 +240,14 @@ fn router_with_optional_preferences(
         }
     };
 
-    let protected_routes = match preferences {
-        Some(preferences) => crate::routes::router_with_preferences(auth, preferences),
-        None => crate::routes::router(auth),
+    let submission_snapshot = submission.is_some();
+    let protected_routes = if submission_snapshot {
+        crate::routes::router_without_snapshot(auth.clone(), preferences)
+    } else {
+        match preferences {
+            Some(preferences) => crate::routes::router_with_preferences(auth.clone(), preferences),
+            None => crate::routes::router(auth.clone()),
+        }
     };
 
     Router::new()
@@ -232,6 +257,7 @@ fn router_with_optional_preferences(
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
         .merge(protected_routes)
+        .merge(crate::submission::router(auth, submission))
         .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 

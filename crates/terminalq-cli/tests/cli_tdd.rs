@@ -183,7 +183,6 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(ready_line.starts_with("TerminalQ ready: http://127.0.0.1:"));
     assert!(ready_line.contains("mode=synthetic"));
     let url = ready_line
-        .trim()
         .split_whitespace()
         .find(|part| part.starts_with("http://127.0.0.1:"))
         .expect("ready URL");
@@ -337,6 +336,21 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(preferences.contains("\"principal_id\":\"prn_owner_human\""));
     assert!(preferences.contains("\"last_selected_status\":\"none\""));
     assert!(!preferences.contains("<!doctype html>"));
+
+    let submission_body = format!(
+        r#"{{"prompt":{:?},"idempotency_key":"fresh-start:0001","expected_revision":0}}"#,
+        terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT
+    );
+    let submission = http_request(
+        address,
+        &format!(
+            "POST /api/v1/rooms/room_night_wire/submissions HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Type: application/json\r\nCookie: {session_cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{submission_body}",
+            submission_body.len()
+        ),
+    );
+    assert!(submission.starts_with("HTTP/1.1 200"), "{submission}");
+    assert!(submission.contains("\"room_id\":\"room_night_wire\""));
+    assert!(submission.contains("\"status\":\"filed\""));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while handoff_path.exists() && std::time::Instant::now() < deadline {
@@ -559,7 +573,6 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     reader.read_line(&mut ready_line).expect("read readiness");
     assert!(ready_line.contains("mode=live"), "ready line: {ready_line}");
     let url = ready_line
-        .trim()
         .split_whitespace()
         .find(|part| part.starts_with("http://127.0.0.1:"))
         .expect("ready URL");
@@ -769,6 +782,7 @@ fn symlinked_store_path_makes_diagnose_unconfigured() {
     let outside_store = outside.join("outside.sqlite3");
     std::fs::write(&outside_store, "not-a-db").expect("outside store");
     let store = home.join("synthetic").join("store.sqlite3");
+    std::fs::remove_file(&store).expect("remove provisioned store");
     symlink(&outside_store, &store).expect("symlink store");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
@@ -1012,7 +1026,6 @@ fn diagnose_reports_running_terminalq_as_prepared() {
     let mut line = String::new();
     reader.read_line(&mut line).expect("read startup line");
     let url = line
-        .trim()
         .split_whitespace()
         .find(|part| part.starts_with("http://127.0.0.1:"))
         .expect("startup URL");
@@ -1285,7 +1298,6 @@ fn unconfigured_live_start_reports_shared_unconfigured_state() {
     assert!(line.contains("mode=live"));
     assert!(line.contains("status=unconfigured"));
     let url = line
-        .trim()
         .split_whitespace()
         .find(|part| part.starts_with("http://127.0.0.1:"))
         .expect("startup URL");
