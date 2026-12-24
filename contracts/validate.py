@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "4c03dc63bf0866b8a5e8853d6b4fe2194e74246f7346430a95fb092037c78807"
+BASELINE_DIGEST = "2411eca4345ebac9a80008310792e8a120f255ee7c52d5545c67523ab9701bb6"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -147,6 +147,17 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "StaleRevisionConflictProblem": "The preferences revision is stale.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
+}
+PROBLEM_SAFE_TITLES: dict[str, str] = {
+    "ValidationProblem": "Validation failed",
+    "UnauthorizedProblem": "Unauthorized",
+    "BootstrapUnauthorizedProblem": "Unauthorized",
+    "ForbiddenProblem": "Forbidden",
+    "NotFoundProblem": "Not found",
+    "SubmissionConflictProblem": "Conflict",
+    "StaleRevisionConflictProblem": "Conflict",
+    "InternalProblem": "Internal error",
+    "UnavailableProblem": "Service unavailable",
 }
 PROBLEM_SCHEMA_BY_STATUS: dict[str, set[str]] = {}
 OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
@@ -529,6 +540,8 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
     statuses: list[Any] = []
     codes: list[Any] = []
     details: list[Any] = []
+    titles: list[Any] = []
+    forbids_errors = False
     errors_required = False
     errors_min: int | None = None
     has_problem_ref = False
@@ -554,6 +567,12 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
         detail_prop = props.get("detail")
         if isinstance(detail_prop, dict) and "const" in detail_prop:
             details.append(detail_prop["const"])
+        title_prop = props.get("title")
+        if isinstance(title_prop, dict) and "const" in title_prop:
+            titles.append(title_prop["const"])
+        not_schema = branch.get("not")
+        if isinstance(not_schema, dict) and not_schema.get("required") == ["errors"]:
+            forbids_errors = True
         required = branch.get("required")
         if isinstance(required, list) and "errors" in required:
             errors_required = True
@@ -564,6 +583,8 @@ def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
         "statuses": statuses,
         "codes": codes,
         "details": details,
+        "titles": titles,
+        "forbids_errors": forbids_errors,
         "errors_required": errors_required,
         "errors_min": errors_min,
         "has_problem_ref": has_problem_ref,
@@ -634,6 +655,12 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                     errors,
                     "openapi.yaml: Problem.detail description must state it never echoes sensitive input",
                 )
+        title_prop = props.get("title") if isinstance(props.get("title"), dict) else {}
+        if not isinstance(title_prop.get("pattern"), str) or not is_integer(title_prop.get("maxLength")):
+            _error(
+                errors,
+                "openapi.yaml: Problem.title must carry a safe-text pattern and bounded maxLength",
+            )
         instance_prop = props.get("instance") if isinstance(props.get("instance"), dict) else {}
         if not isinstance(instance_prop.get("pattern"), str):
             _error(errors, "openapi.yaml: Problem.instance must carry a path-only pattern (no query/credential)")
@@ -721,6 +748,18 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 f"openapi.yaml: {schema_name} must fix detail to the safe constant {safe_detail!r} "
                 f"(found {summary['details']!r})",
             )
+        safe_title = PROBLEM_SAFE_TITLES.get(schema_name)
+        if safe_title is not None and summary["titles"] != [safe_title]:
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} must fix title to the safe constant {safe_title!r} "
+                f"(found {summary['titles']!r})",
+            )
+        if not errors_required and not summary["forbids_errors"]:
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} must forbid errors on non-validation problems",
+            )
         if summary["errors_required"] != errors_required:
             _error(
                 errors,
@@ -801,6 +840,15 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 errors,
                 f"openapi.yaml: path {path} must not override servers; only the loopback root server is permitted",
             )
+        path_params = methods.get("parameters")
+        if isinstance(path_params, list):
+            for path_param in path_params:
+                if isinstance(path_param, dict) and isinstance(path_param.get("name"), str):
+                    if _is_credential_name(path_param.get("name")):
+                        _error(
+                            errors,
+                            f"openapi.yaml: path {path} parameter {path_param.get('name')!r} looks like a credential parameter",
+                        )
         for method, operation in methods.items():
             if not isinstance(operation, dict):
                 continue
@@ -943,9 +991,16 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             "javascript",
             "may instead use",
             "may expose",
+            "path=/api/v1/session",
+            "path=/api/v1/rooms",
+            "path=/api/v1/preferences",
+            "path=/api/v1/events",
+            "path=/;",
         )
-        if "HttpOnly, SameSite=Strict" not in description or any(
-            phrase in lowered for phrase in forbidden_cookie_phrases
+        if (
+            "HttpOnly, SameSite=Strict" not in description
+            or "Path=/api/v1" not in description
+            or any(phrase in lowered for phrase in forbidden_cookie_phrases)
         ):
             _error(
                 errors,
@@ -1219,9 +1274,16 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             "javascript",
             "may instead use",
             "may expose",
+            "path=/api/v1/session",
+            "path=/api/v1/rooms",
+            "path=/api/v1/preferences",
+            "path=/api/v1/events",
+            "path=/;",
         )
-        if "HttpOnly, SameSite=Strict" not in description or any(
-            phrase in lowered_cookie for phrase in forbidden_cookie_phrases
+        if (
+            "HttpOnly, SameSite=Strict" not in description
+            or "Path=/api/v1" not in description
+            or any(phrase in lowered_cookie for phrase in forbidden_cookie_phrases)
         ):
             _error(
                 errors,

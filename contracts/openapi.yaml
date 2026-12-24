@@ -98,10 +98,10 @@ paths:
             cookie.
           headers:
             Set-Cookie:
-              description: |
+              description: |-
                 HttpOnly, SameSite=Strict session cookie named `tq_session`
                 carrying an opaque random session credential. The credential is
-                never returned in the JSON body, URLs, logs or diagnostics.
+                never returned in the JSON body, URLs, logs or diagnostics. The cookie sets Path=/api/v1 so it is available to all /api/v1 operations and no broader path.
               schema:
                 type: string
             Cache-Control:
@@ -419,12 +419,12 @@ components:
       type: apiKey
       in: cookie
       name: tq_session
-      description: |
+      description: |-
         Opaque random session credential issued by `POST
         /api/v1/session/bootstrap` as an HttpOnly, SameSite=Strict cookie. The
         credential is never returned in JSON, URLs, logs or diagnostics and is
         distinct from the public `session_id` response handle. Never placed in
-        URLs or JS-readable storage.
+        URLs or JS-readable storage. The cookie is scoped Path=/api/v1.
   headers:
     CacheControlNoStore:
       description: Sensitive responses must never be cached; Cache-Control is 
@@ -558,6 +558,10 @@ components:
           type: string
           description: Short human-readable summary of the problem class.
           example: Unauthorized
+          minLength: 1
+          maxLength: 120
+          pattern: 
+            ^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]).*$
         status:
           type: integer
           minimum: 400
@@ -589,6 +593,7 @@ components:
             never a credential.
           example: /api/v1/rooms
           pattern: ^/[A-Za-z0-9_./-]*$
+          maxLength: 240
         errors:
           type: array
           description: Field-level validation failures, present for validation 
@@ -618,6 +623,8 @@ components:
             minItems: 1
             items:
               $ref: '#/components/schemas/ProblemFieldError'
+          title:
+            const: Validation failed
     UnauthorizedProblem:
       description: RFC 9457 authentication failure for protected operations 
         (HTTP 401).
@@ -631,6 +638,11 @@ components:
             enum: [unauthorized]
           detail:
             const: A valid application session is required.
+          title:
+            const: Unauthorized
+        not:
+          required:
+          - errors
     BootstrapUnauthorizedProblem:
       description: RFC 9457 bootstrap exchange failure (HTTP 401); 
         invalid_bootstrap_secret is bootstrap-only.
@@ -644,6 +656,11 @@ components:
             enum: [unauthorized, invalid_bootstrap_secret]
           detail:
             const: Bootstrap exchange failed; no credential was issued.
+          title:
+            const: Unauthorized
+        not:
+          required:
+          - errors
     ForbiddenProblem:
       description: RFC 9457 host/origin or authorization refusal (HTTP 403).
       allOf:
@@ -656,6 +673,11 @@ components:
             enum: [forbidden_host, forbidden_origin, forbidden]
           detail:
             const: Request host, origin or authorization is not permitted.
+          title:
+            const: Forbidden
+        not:
+          required:
+          - errors
     NotFoundProblem:
       description: RFC 9457 missing or invisible resource (HTTP 404).
       allOf:
@@ -668,6 +690,11 @@ components:
             enum: [room_not_found, not_found]
           detail:
             const: The requested resource is not available.
+          title:
+            const: Not found
+        not:
+          required:
+          - errors
     SubmissionConflictProblem:
       description: RFC 9457 conflicting idempotency key reuse or stale 
         conditional submission revision (HTTP 409).
@@ -681,6 +708,11 @@ components:
             enum: [conflicting_idempotency_key, stale_revision]
           detail:
             const: The submission could not be accepted because of a conflict.
+          title:
+            const: Conflict
+        not:
+          required:
+          - errors
     StaleRevisionConflictProblem:
       description: RFC 9457 stale conditional preference update (HTTP 409).
       allOf:
@@ -693,6 +725,11 @@ components:
             enum: [stale_revision]
           detail:
             const: The preferences revision is stale.
+          title:
+            const: Conflict
+        not:
+          required:
+          - errors
     InternalProblem:
       description: RFC 9457 safe internal failure (HTTP 500).
       allOf:
@@ -705,6 +742,11 @@ components:
             enum: [internal_error]
           detail:
             const: An internal error occurred.
+          title:
+            const: Internal error
+        not:
+          required:
+          - errors
     UnavailableProblem:
       description: RFC 9457 store or service unavailability (HTTP 503).
       allOf:
@@ -717,6 +759,11 @@ components:
             enum: [store_unavailable]
           detail:
             const: The store is temporarily unavailable.
+          title:
+            const: Service unavailable
+        not:
+          required:
+          - errors
     Health:
       type: object
       description: Server-owned readiness report shared by health endpoints, 
@@ -1065,6 +1112,28 @@ components:
           description: Honest scope explanation for unsupported synthetic 
             prompts; null when filed.
       additionalProperties: false
+      allOf:
+      - if:
+          properties:
+            status:
+              const: filed
+          required:
+          - status
+        then:
+          properties:
+            scope_explanation:
+              type: 'null'
+      - if:
+          properties:
+            status:
+              const: unsupported
+          required:
+          - status
+        then:
+          properties:
+            scope_explanation:
+              type: string
+              minLength: 1
     DispatchSummary:
       type: object
       required: [contribution_id, author, title, summary, stance]

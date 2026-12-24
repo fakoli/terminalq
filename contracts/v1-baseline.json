@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "4c03dc63bf0866b8a5e8853d6b4fe2194e74246f7346430a95fb092037c78807",
+  "digest": "2411eca4345ebac9a80008310792e8a120f255ee7c52d5545c67523ab9701bb6",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -1148,6 +1148,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -1160,6 +1165,9 @@
             },
             "status": {
               "const": 401
+            },
+            "title": {
+              "const": "Unauthorized"
             }
           },
           "type": "object"
@@ -1451,6 +1459,47 @@
     },
     "FilingProgress": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "filed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "scope_explanation": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "unsupported"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "scope_explanation": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "completed_at": {
           "format": "date-time",
@@ -1550,6 +1599,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -1563,6 +1617,9 @@
             },
             "status": {
               "const": 403
+            },
+            "title": {
+              "const": "Forbidden"
             }
           },
           "type": "object"
@@ -1643,6 +1700,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -1654,6 +1716,9 @@
             },
             "status": {
               "const": 500
+            },
+            "title": {
+              "const": "Internal error"
             }
           },
           "type": "object"
@@ -1865,6 +1930,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -1877,6 +1947,9 @@
             },
             "status": {
               "const": 404
+            },
+            "title": {
+              "const": "Not found"
             }
           },
           "type": "object"
@@ -2255,6 +2328,7 @@
           "type": "array"
         },
         "instance": {
+          "maxLength": 240,
           "pattern": "^/[A-Za-z0-9_./-]*$",
           "type": "string"
         },
@@ -2264,6 +2338,9 @@
           "type": "integer"
         },
         "title": {
+          "maxLength": 120,
+          "minLength": 1,
+          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]).*$",
           "type": "string"
         },
         "type": {
@@ -2580,6 +2657,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -2591,6 +2673,9 @@
             },
             "status": {
               "const": 409
+            },
+            "title": {
+              "const": "Conflict"
             }
           },
           "type": "object"
@@ -2603,6 +2688,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -2615,6 +2705,9 @@
             },
             "status": {
               "const": 409
+            },
+            "title": {
+              "const": "Conflict"
             }
           },
           "type": "object"
@@ -2815,6 +2908,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -2826,6 +2924,9 @@
             },
             "status": {
               "const": 401
+            },
+            "title": {
+              "const": "Unauthorized"
             }
           },
           "type": "object"
@@ -2838,6 +2939,11 @@
           "ref": "Problem"
         },
         {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
           "properties": {
             "code": {
               "enum": [
@@ -2849,6 +2955,9 @@
             },
             "status": {
               "const": 503
+            },
+            "title": {
+              "const": "Service unavailable"
             }
           },
           "type": "object"
@@ -2877,6 +2986,9 @@
             },
             "status": {
               "const": 400
+            },
+            "title": {
+              "const": "Validation failed"
             }
           },
           "required": [
