@@ -1,7 +1,9 @@
 //! `tq diagnose`: readiness, versions, mode and actionable remediation.
 
 use std::fmt;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 
@@ -31,16 +33,41 @@ pub struct DiagnoseReport {
     pub remediation: Option<String>,
 }
 
+fn running_terminalq_is_ready(port: u16, mode: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(100),
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let request =
+        format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut response = String::new();
+    if stream.read_to_string(&mut response).is_err() {
+        return false;
+    }
+    response.contains("\"status\":\"ready\"") && response.contains(&format!("\"mode\":\"{mode}\""))
+}
+
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies, port: u16) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
     let port_available = TcpListener::bind(("127.0.0.1", port)).is_ok();
-    let stage = if report.status == HealthStatus::Ready && port_available {
+    let running = !port_available && running_terminalq_is_ready(port, config.mode.as_str());
+    let stage = if report.status == HealthStatus::Ready && (port_available || running) {
         StartupStage::Prepared
     } else {
         StartupStage::Unconfigured
     };
     let remediation = match stage {
+        StartupStage::Prepared if running => Some(format!(
+            "TerminalQ is already running on http://127.0.0.1:{port}; use the existing instance."
+        )),
         StartupStage::Prepared => None,
         StartupStage::Unconfigured if report.status == HealthStatus::Ready => Some(format!(
             "Port 127.0.0.1:{port} is already in use; stop the process using it or run `tq start --port <free-port>`."

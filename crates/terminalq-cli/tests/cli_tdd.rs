@@ -164,7 +164,15 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     let home = scratch_home("mode");
     let home_arg = home.to_string_lossy().to_string();
     let overridden = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env("TERMINALQ_MODE", "bogus")
         .output()
         .expect("run diagnose with bad env and explicit mode");
@@ -176,7 +184,15 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     assert!(text.contains("mode: synthetic"));
     assert!(!text.contains("bogus"));
     let bad_env_port = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env("TERMINALQ_PORT", "not-a-port")
         .output()
         .expect("run diagnose with bad port env");
@@ -257,7 +273,9 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
     assert!(setup.status.success());
     let unavailable = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
@@ -272,7 +290,9 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     let endpoint_owned = format!("http://127.0.0.1:{live_port}/smoke");
     let endpoint = endpoint_owned.as_str();
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
         .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
         .env_remove("TERMINALQ_MODE")
@@ -335,7 +355,9 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
         .expect("synthetic config");
     symlink(&synthetic_root, &live_root).expect("symlink live root to synthetic root");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
@@ -356,7 +378,9 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     std::fs::write(outside_root.join("config.toml"), "mode = \"live\"\n").expect("outside config");
     symlink(&outside_root, &live_root).expect("symlink live to distinct outside root");
     let distinct_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
@@ -380,7 +404,15 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     std::fs::remove_file(&config_link).expect("remove config");
     symlink(&target_file, &config_link).expect("symlink config");
     let config_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -438,7 +470,15 @@ fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
     std::fs::remove_dir_all(&cache).expect("remove cache dir");
     symlink(&outside, &cache).expect("symlink managed cache leaf");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -458,7 +498,15 @@ fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
     std::fs::remove_file(&live_config).expect("remove live config");
     symlink(&outside_config, &live_config).expect("symlink inactive live config");
     let inactive_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -488,7 +536,15 @@ fn symlinked_store_path_makes_diagnose_unconfigured() {
     let store = home.join("synthetic").join("store.sqlite3");
     symlink(&outside_store, &store).expect("symlink store");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -515,7 +571,15 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
     let cache = home.join("synthetic").join("cache");
     std::fs::remove_dir_all(&cache).expect("remove cache dir");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -532,7 +596,15 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
     std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o666))
         .expect("widen config mode");
     let drift = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -560,7 +632,15 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
         0o600
     );
     let ready = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -604,7 +684,15 @@ fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
     std::fs::remove_dir_all(&live_root).expect("remove live root");
     symlink(&outside, &live_root).expect("symlink live root to empty dir");
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
-        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .output()
@@ -619,6 +707,67 @@ fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
     assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_running_terminalq_as_prepared() {
+    let home = scratch_home("running-server");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let url = line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("startup URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let port = address
+        .rsplit_once(':')
+        .expect("host:port")
+        .1
+        .parse::<u16>()
+        .expect("port");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose running server");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: prepared"));
+    assert!(text.contains("already running"));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[cfg(unix)]
