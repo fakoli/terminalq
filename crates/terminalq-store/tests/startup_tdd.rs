@@ -469,6 +469,147 @@ async fn migration_ledger_absence_or_checksum_tamper_fails_before_wal_without_re
 }
 
 #[tokio::test]
+async fn unmanaged_application_schema_objects_fail_closed_before_wal_startup() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    for (label, tamper_sql) in [
+        (
+            "extra-trigger",
+            "CREATE TRIGGER destroy_new_events AFTER INSERT ON durable_events \
+             BEGIN DELETE FROM durable_events WHERE event_id = NEW.event_id; END;",
+        ),
+        (
+            "extra-view",
+            "CREATE VIEW leaked_room_titles AS SELECT id, title FROM rooms;",
+        ),
+        (
+            "extra-index",
+            "CREATE INDEX untracked_room_title_idx ON rooms(title);",
+        ),
+    ] {
+        let root = scratch(label);
+        let store = root.join("store.sqlite3");
+        let initialized = terminalq_store::startup::open_local(&store, true)
+            .await
+            .expect("initialize managed store");
+        initialized.close().await;
+
+        let options = SqliteConnectOptions::new().filename(&store);
+        let tamper = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("open unmanaged-object fixture");
+        sqlx::raw_sql(tamper_sql)
+            .execute(&tamper)
+            .await
+            .expect("install unmanaged schema object");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&tamper)
+            .await
+            .expect("return fixture to rollback journal");
+        assert_eq!(mode, "delete");
+        tamper.close().await;
+
+        terminalq_store::startup::open_local(&store, false)
+            .await
+            .expect_err("unmanaged application schema object must fail closed");
+        let verify = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("reopen rejected fixture");
+        let preserved_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&verify)
+            .await
+            .expect("preserved journal mode");
+        assert_eq!(preserved_mode, "delete");
+        verify.close().await;
+        assert!(
+            !store.with_extension("sqlite3-wal").exists(),
+            "rejected unmanaged object must not create a WAL sidecar"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[tokio::test]
+async fn constraint_free_migration_ledger_is_rejected_before_it_can_authorize_recovery() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let root = scratch("constraint-free-ledger");
+    let store = root.join("store.sqlite3");
+    let initialized = terminalq_store::startup::open_local(&store, true)
+        .await
+        .expect("initialize managed store");
+    initialized.close().await;
+
+    let options = SqliteConnectOptions::new().filename(&store);
+    let tamper = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .expect("open ledger fixture");
+    sqlx::raw_sql(
+        "ALTER TABLE _sqlx_migrations RENAME TO original_sqlx_migrations; \
+         CREATE TABLE _sqlx_migrations (\
+             version BIGINT, description TEXT, installed_on TIMESTAMP, \
+             success BOOLEAN, checksum BLOB, execution_time BIGINT\
+         ); \
+         INSERT INTO _sqlx_migrations \
+             (version, description, installed_on, success, checksum, execution_time) \
+         SELECT version, description, installed_on, success, checksum, execution_time \
+         FROM original_sqlx_migrations; \
+         DROP TABLE original_sqlx_migrations;",
+    )
+    .execute(&tamper)
+    .await
+    .expect("replace migration ledger without constraints");
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&tamper)
+        .await
+        .expect("simulate lagging version marker");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&tamper)
+        .await
+        .expect("return fixture to rollback journal");
+    assert_eq!(mode, "delete");
+    tamper.close().await;
+
+    terminalq_store::startup::open_local(&store, false)
+        .await
+        .expect_err("constraint-free migration ledger must not be trusted");
+    let verify = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("reopen rejected ledger fixture");
+    let preserved_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&verify)
+        .await
+        .expect("preserved journal mode");
+    assert_eq!(preserved_mode, "delete");
+    let columns: Vec<(String, i64, Option<String>, i64)> = sqlx::query_as(
+        "SELECT name, \"notnull\", dflt_value, pk \
+         FROM pragma_table_info('_sqlx_migrations') ORDER BY cid",
+    )
+    .fetch_all(&verify)
+    .await
+    .expect("read rejected ledger definition");
+    assert!(
+        columns
+            .iter()
+            .all(|(_, not_null, _, pk)| *not_null == 0 && *pk == 0)
+    );
+    verify.close().await;
+    assert!(
+        !store.with_extension("sqlite3-wal").exists(),
+        "rejected ledger must not create a WAL sidecar"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn canonical_table_definitions_reject_weakened_legacy_and_managed_tables() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 

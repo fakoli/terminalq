@@ -11,6 +11,17 @@ use std::path::Path;
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
+const MIGRATION_LEDGER_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    success BOOLEAN NOT NULL,
+    checksum BLOB NOT NULL,
+    execution_time BIGINT NOT NULL
+);
+"#;
+
 const BASE_TABLES: &[&str] = &[
     "principals",
     "rooms",
@@ -225,6 +236,10 @@ async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, 
         return Ok(StoreOpenPlan::Empty);
     }
     if has_ledger {
+        // Validate the ledger table itself before reading any version or
+        // checksum from it. A weakened lookalike must never authorize crash
+        // recovery or schema baselining.
+        validate_migration_ledger_definition(pool).await?;
         // SQLx commits each migration and its ledger row atomically, while the
         // compatibility PRAGMA is updated afterward. A process crash may
         // therefore leave user_version behind the authoritative ledger.
@@ -421,63 +436,121 @@ async fn validate_schema_object_definitions(
             .await?;
     }
 
-    let mut objects: Vec<(&str, &str, &str)> = BASE_TABLES
-        .iter()
-        .map(|name| ("table", *name, *name))
-        .collect();
-    if schema_version >= 2 {
-        objects.extend(V2_TABLES.iter().map(|name| ("table", *name, *name)));
-    }
-    if schema_version >= 3 {
-        objects.extend(V3_TABLES.iter().map(|name| ("table", *name, *name)));
-    }
-    objects.extend(
-        REQUIRED_INDEXES
-            .iter()
-            .map(|(name, table)| ("index", *name, *table)),
-    );
-    objects.extend(
-        REQUIRED_TRIGGERS
-            .iter()
-            .map(|(name, table)| ("trigger", *name, *table)),
-    );
-    if schema_version >= 2 {
-        objects.extend(
-            V2_INDEXES
-                .iter()
-                .map(|(name, table)| ("index", *name, *table)),
-        );
-    }
-
-    let mut result = Ok(());
-    for (object_type, name, table) in objects {
-        let expected = schema_object_sql(&canonical, object_type, name, table).await?;
-        let actual = schema_object_sql(pool, object_type, name, table).await?;
-        if expected.map(normalize_schema_sql) != actual.map(normalize_schema_sql) {
-            result = Err(incompatible_schema());
-            break;
-        }
-    }
+    let expected = application_schema_objects(&canonical).await?;
+    let actual = application_schema_objects(pool).await?;
     canonical.close().await;
-    result
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(incompatible_schema())
+    }
 }
 
-async fn schema_object_sql(
+async fn application_schema_objects(
     pool: &SqlitePool,
-    object_type: &str,
-    name: &str,
-    table: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type = ? AND name = ? AND tbl_name = ?")
-        .bind(object_type)
-        .bind(name)
-        .bind(table)
-        .fetch_optional(pool)
-        .await
+) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
+    let objects: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT type, name, tbl_name, COALESCE(sql, '') \
+         FROM sqlite_schema \
+         WHERE name NOT LIKE 'sqlite_%' \
+           AND name <> '_sqlx_migrations' \
+           AND tbl_name <> '_sqlx_migrations' \
+         ORDER BY type, name, tbl_name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(objects
+        .into_iter()
+        .map(|(object_type, name, table, sql)| {
+            (object_type, name, table, normalize_schema_sql(sql))
+        })
+        .collect())
 }
 
 fn normalize_schema_sql(sql: String) -> String {
-    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut normalized = String::with_capacity(sql.len());
+    let mut characters = sql.chars().peekable();
+    let mut quote = None;
+    let mut pending_space = false;
+
+    while let Some(character) = characters.next() {
+        if let Some(delimiter) = quote {
+            normalized.push(character);
+            if character == delimiter {
+                if characters.peek() == Some(&delimiter) {
+                    normalized.push(characters.next().expect("peeked quote"));
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match character {
+            '\'' | '"' => {
+                if pending_space && !normalized.is_empty() && !normalized.ends_with('(') {
+                    normalized.push(' ');
+                }
+                pending_space = false;
+                quote = Some(character);
+                normalized.push(character);
+            }
+            character if character.is_whitespace() => pending_space = true,
+            '(' | ')' | ',' => {
+                if normalized.ends_with(' ') {
+                    normalized.pop();
+                }
+                normalized.push(character);
+                pending_space = false;
+            }
+            _ => {
+                if pending_space && !normalized.is_empty() && !normalized.ends_with('(') {
+                    normalized.push(' ');
+                }
+                pending_space = false;
+                normalized.push(character);
+            }
+        }
+    }
+
+    normalized
+}
+
+async fn validate_migration_ledger_definition(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let canonical = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    sqlx::raw_sql(MIGRATION_LEDGER_SQL)
+        .execute(&canonical)
+        .await?;
+    let expected = ledger_schema_objects(&canonical).await?;
+    let actual = ledger_schema_objects(pool).await?;
+    canonical.close().await;
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(incompatible_schema())
+    }
+}
+
+async fn ledger_schema_objects(
+    pool: &SqlitePool,
+) -> Result<Vec<(String, String, String, String)>, sqlx::Error> {
+    let objects: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT type, name, tbl_name, COALESCE(sql, '') \
+         FROM sqlite_schema \
+         WHERE name = '_sqlx_migrations' OR tbl_name = '_sqlx_migrations' \
+         ORDER BY type, name, tbl_name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(objects
+        .into_iter()
+        .map(|(object_type, name, table, sql)| {
+            (object_type, name, table, normalize_schema_sql(sql))
+        })
+        .collect())
 }
 
 async fn migration_ledger_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
@@ -495,7 +568,7 @@ async fn validate_migration_ledger(
     pool: &SqlitePool,
     schema_version: i64,
 ) -> Result<(), sqlx::Error> {
-    require_schema_object(pool, "table", "_sqlx_migrations", "_sqlx_migrations").await?;
+    validate_migration_ledger_definition(pool).await?;
     let columns: Vec<String> =
         sqlx::query_scalar("SELECT name FROM pragma_table_info('_sqlx_migrations') ORDER BY cid")
             .fetch_all(pool)

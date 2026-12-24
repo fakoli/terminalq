@@ -413,6 +413,12 @@ enum RegistrationOutcome {
     PendingOverflow,
 }
 
+enum HandoffOutcome {
+    Active(i64),
+    Reset(ResetReason),
+    Aborted,
+}
+
 /// Removes a registration if a subscription future is cancelled mid-replay.
 struct RegistrationGuard {
     hub: EventHub,
@@ -431,6 +437,16 @@ impl RegistrationGuard {
         self.registration
             .take()
             .expect("registration guard is armed")
+    }
+
+    fn reset_signal(&self) -> Arc<AtomicU8> {
+        Arc::clone(
+            &self
+                .registration
+                .as_ref()
+                .expect("registration guard is armed")
+                .reset_signal,
+        )
     }
 }
 
@@ -503,19 +519,44 @@ impl EventHub {
         }
     }
 
-    fn complete_handoff(&self, id: u64, replay_watermark: i64) -> Result<i64, SubscribeError> {
+    fn finish_handoff(
+        &self,
+        id: u64,
+        reset_signal: &AtomicU8,
+        replay_watermark: Option<i64>,
+        fallback_reset: Option<ResetReason>,
+    ) -> Result<HandoffOutcome, SubscribeError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| SubscribeError::DeliveryUnavailable)?;
-        let subscriber = inner
-            .subscribers
-            .get_mut(&id)
-            .ok_or(SubscribeError::DeliveryUnavailable)?;
+        let signaled_reset = ResetReason::from_signal_code(reset_signal.load(Ordering::Acquire));
+
+        if let Some(fallback_reset) = fallback_reset {
+            inner.subscribers.remove(&id);
+            return Ok(HandoffOutcome::Reset(
+                signaled_reset.unwrap_or(fallback_reset),
+            ));
+        }
+
+        let Some(replay_watermark) = replay_watermark else {
+            inner.subscribers.remove(&id);
+            return Ok(match signaled_reset {
+                Some(reason) => HandoffOutcome::Reset(reason),
+                None => HandoffOutcome::Aborted,
+            });
+        };
+
+        let Some(subscriber) = inner.subscribers.get_mut(&id) else {
+            return match signaled_reset {
+                Some(reason) => Ok(HandoffOutcome::Reset(reason)),
+                None => Err(SubscribeError::DeliveryUnavailable),
+            };
+        };
         let replay_through = replay_watermark.max(subscriber.suppressed_through);
         subscriber.delivery_watermark = replay_through;
         subscriber.handoff_suppressed = false;
-        Ok(replay_through)
+        Ok(HandoffOutcome::Active(replay_through))
     }
 
     fn cancel_registration(&self, registration: Registration) {
@@ -814,27 +855,78 @@ impl SseService {
         };
         let registration_id = registration.id;
         let registration = RegistrationGuard::new(self.hub.clone(), registration);
-        let decision = self
+        let reset_signal = registration.reset_signal();
+        let decision = match self
             .store
             .replay(principal_id, room_id, after_sequence, replay_limits)
-            .await?;
+            .await
+        {
+            Ok(decision) => decision,
+            Err(error) => {
+                match self
+                    .hub
+                    .finish_handoff(registration_id, &reset_signal, None, None)?
+                {
+                    HandoffOutcome::Reset(reason) => {
+                        return Ok(self.terminal_reset_stream(
+                            principal_id,
+                            room_id,
+                            after_sequence,
+                            reason,
+                            replay_limits,
+                        ));
+                    }
+                    HandoffOutcome::Aborted => return Err(error.into()),
+                    HandoffOutcome::Active(_) => {
+                        unreachable!("an aborted handoff cannot become active")
+                    }
+                }
+            }
+        };
         let last_sequence = match after_sequence {
             Some(ReplayCursor::Sequence(sequence)) => sequence,
             Some(ReplayCursor::AheadOfStore) | None => 0,
         };
         let replay_through = match decision {
             ReplayDecision::Events(window) => {
-                let latest = self
-                    .hub
-                    .complete_handoff(registration_id, window.latest_sequence())?;
-                (latest > last_sequence).then_some(latest)
+                match self.hub.finish_handoff(
+                    registration_id,
+                    &reset_signal,
+                    Some(window.latest_sequence()),
+                    None,
+                )? {
+                    HandoffOutcome::Active(latest) => (latest > last_sequence).then_some(latest),
+                    HandoffOutcome::Reset(reason) => {
+                        return Ok(self.terminal_reset_stream(
+                            principal_id,
+                            room_id,
+                            after_sequence,
+                            reason,
+                            replay_limits,
+                        ));
+                    }
+                    HandoffOutcome::Aborted => {
+                        unreachable!("a completed replay handoff cannot be aborted")
+                    }
+                }
             }
             ReplayDecision::Reset { reason, .. } => {
+                let reason = match self.hub.finish_handoff(
+                    registration_id,
+                    &reset_signal,
+                    None,
+                    Some(reason.into()),
+                )? {
+                    HandoffOutcome::Reset(reason) => reason,
+                    HandoffOutcome::Active(_) | HandoffOutcome::Aborted => {
+                        unreachable!("a terminal replay decision must reset the handoff")
+                    }
+                };
                 return Ok(self.terminal_reset_stream(
                     principal_id,
                     room_id,
                     after_sequence,
-                    reason.into(),
+                    reason,
                     replay_limits,
                 ));
             }
@@ -1267,8 +1359,11 @@ mod tests {
         };
         let registration_id = registration.id;
         let guard = RegistrationGuard::new(hub.clone(), registration);
-        hub.complete_handoff(registration_id, 0)
-            .expect("finish replay handoff");
+        let reset_signal = guard.reset_signal();
+        assert!(matches!(
+            hub.finish_handoff(registration_id, &reset_signal, Some(0), None),
+            Ok(HandoffOutcome::Active(0))
+        ));
         let sender = hub
             .inner
             .lock()

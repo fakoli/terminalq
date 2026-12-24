@@ -1,3 +1,4 @@
+use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
@@ -6,6 +7,7 @@ use http_body_util::BodyExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
@@ -19,9 +21,11 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
-use terminalq_store::events::{EventStore, EventStoreError};
+use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
-use terminalq_store::tx::{AtomicMutationStore, CreateResourceMutation, NewEvent};
+use terminalq_store::tx::{
+    AtomicMutationStore, CommittedEventPublisher, CreateResourceMutation, NewEvent,
+};
 use tower::ServiceExt;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
@@ -100,6 +104,71 @@ async fn context() -> TestContext {
         mutations,
         service,
     }
+}
+
+async fn authenticated_public_sse(label: &str) -> (Router, SseService, String) {
+    let context = context().await;
+    commit_events(
+        &context,
+        "room_night_wire",
+        &format!("submission_{label}"),
+        1,
+        1,
+    )
+    .await;
+    let app_home = std::env::temp_dir().join(format!(
+        "terminalq-sse-handoff-{label}-{}",
+        std::process::id()
+    ));
+    let secret = "c".repeat(64);
+    let auth = AuthState::from_bootstrap_secret(&secret, Mode::Synthetic);
+    let service = SseService::with_timing(
+        EventStore::new(context.pool.clone()),
+        Duration::from_millis(50),
+        Arc::new(FixedClock),
+    );
+    let app = router_with_auth_and_sse(
+        AppConfig::new(app_home, Mode::Synthetic),
+        LiveDependencies::default(),
+        auth,
+        service.clone(),
+    );
+    let bootstrap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"secret":"{secret}"}}"#)))
+                .expect("bootstrap request"),
+        )
+        .await
+        .expect("bootstrap response");
+    assert_eq!(bootstrap.status(), StatusCode::OK);
+    let cookie = bootstrap
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("ASCII cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    (app, service, cookie)
+}
+
+fn public_sse_request(cookie: &str) -> Request<Body> {
+    Request::builder()
+        .uri("/api/v1/rooms/room_night_wire/events")
+        .header(HOST, "127.0.0.1:7313")
+        .header(COOKIE, cookie)
+        .header("last-event-id", "0")
+        .body(Body::empty())
+        .expect("public SSE request")
 }
 
 fn production_config(label: &str) -> AppConfig {
@@ -1872,6 +1941,95 @@ async fn heartbeat_deadline_is_not_postponed_by_ready_durable_events() {
         }
     };
     assert_eq!(event.id(), Some(1));
+}
+
+async fn assert_public_reset_response(response: axum::response::Response, reason: &str) {
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "mid-handoff reset must stay inside the SSE protocol"
+    );
+    assert_eq!(
+        response.headers().get(CONTENT_TYPE),
+        Some(&axum::http::HeaderValue::from_static("text/event-stream"))
+    );
+    let body = tokio::time::timeout(Duration::from_secs(1), response.into_body().collect())
+        .await
+        .expect("reset stream closes after its terminal frame")
+        .expect("read reset stream")
+        .to_bytes();
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 SSE body");
+    assert!(body.starts_with("event: reset\ndata: "), "{body}");
+    assert!(body.contains(&format!("\"reason\":\"{reason}\"")), "{body}");
+    assert!(
+        body.contains("\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\""),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn public_http_sse_emits_authorization_reset_when_access_changes_mid_handoff() {
+    let (app, service, cookie) = authenticated_public_sse("mid_auth_reset").await;
+    let completed = Arc::new(AtomicBool::new(false));
+    let request_completed = Arc::clone(&completed);
+    let request = tokio::spawn(async move {
+        let response = app
+            .oneshot(public_sse_request(&cookie))
+            .await
+            .expect("public SSE response");
+        request_completed.store(true, Ordering::Release);
+        response
+    });
+
+    let signaling_service = service.clone();
+    let signaling_completed = Arc::clone(&completed);
+    let signal = tokio::spawn(async move {
+        while !signaling_completed.load(Ordering::Acquire) {
+            if signaling_service
+                .authorization_changed(&room("room_night_wire"), &principal("prn_owner_human"))
+                == 1
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("subscription completed before the mid-handoff authorization reset");
+    });
+
+    let response = request.await.expect("request task");
+    signal.await.expect("authorization reset task");
+    assert_public_reset_response(response, "authorization_changed").await;
+}
+
+#[tokio::test]
+async fn public_http_sse_emits_room_reset_when_dispatch_resets_mid_handoff() {
+    let (app, service, cookie) = authenticated_public_sse("mid_room_reset").await;
+    let completed = Arc::new(AtomicBool::new(false));
+    let request_completed = Arc::clone(&completed);
+    let request = tokio::spawn(async move {
+        let response = app
+            .oneshot(public_sse_request(&cookie))
+            .await
+            .expect("public SSE response");
+        request_completed.store(true, Ordering::Release);
+        response
+    });
+
+    let signaling_completed = Arc::clone(&completed);
+    let signal = tokio::spawn(async move {
+        while !signaling_completed.load(Ordering::Acquire) {
+            let _ = CommittedEventPublisher::reset_room(
+                &service,
+                &room("room_night_wire"),
+                ReplayReset::SequenceGap,
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let response = request.await.expect("request task");
+    signal.await.expect("room reset task");
+    assert_public_reset_response(response, "sequence_gap").await;
 }
 
 #[tokio::test]
