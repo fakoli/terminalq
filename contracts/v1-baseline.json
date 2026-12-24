@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "5d0e77ede3f2a9968026f962bfe62107dbf450ddedb3488b75713c1572b65757",
+  "digest": "82ad9e2b2b26cfeb01fb45e9fc090e470dea9cba2ffdcfbe5656a9c7853a40a3",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -49,8 +49,10 @@
       }
     },
     "envelope": {
+      "additionalProperties": false,
       "properties": {
         "cause": {
+          "additionalProperties": false,
           "properties": {
             "actor_principal_id": {
               "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
@@ -152,6 +154,7 @@
       "interval_seconds": 15
     },
     "heartbeat_data": {
+      "additionalProperties": false,
       "properties": {
         "at": {
           "format": "date-time",
@@ -171,7 +174,7 @@
     },
     "identifier_pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
     "initial_handshake": {
-      "application_rule": "Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone.",
+      "application_rule": "Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone. Snapshot application is monotonic: ignore any snapshot response whose watermark.event_seq is below the already-applied watermark (never regress state); concurrent fetches must be serialized or older responses discarded.",
       "duplicate_suppression_keys": [
         "contribution_id",
         "artifact_id",
@@ -199,6 +202,7 @@
     },
     "payloads": {
       "artifact.published": {
+        "additionalProperties": false,
         "properties": {
           "artifact_id": {
             "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
@@ -243,8 +247,10 @@
         "type": "object"
       },
       "contribution.created": {
+        "additionalProperties": false,
         "properties": {
           "author": {
+            "additionalProperties": false,
             "properties": {
               "display_name": {
                 "type": "string"
@@ -326,6 +332,7 @@
         "type": "object"
       },
       "submission.filing": {
+        "additionalProperties": false,
         "properties": {
           "label": {
             "type": "string"
@@ -385,6 +392,7 @@
       "requires_snapshot_before_resume": true
     },
     "reset_data": {
+      "additionalProperties": false,
       "properties": {
         "reason": {
           "enum": [
@@ -422,6 +430,7 @@
     "CacheControlNoStore": {
       "required": false,
       "schema": {
+        "const": "no-store",
         "type": "string"
       }
     }
@@ -570,13 +579,18 @@
           "ref": "RoomId"
         },
         {
+          "allowEmptyValue": false,
+          "allowReserved": false,
+          "deprecated": false,
+          "explode": false,
           "in": "header",
           "name": "Last-Event-ID",
           "required": false,
           "schema": {
             "pattern": "^[0-9]+$",
             "type": "string"
-          }
+          },
+          "style": "form"
         }
       ],
       "path": "/api/v1/rooms/{room_id}/events",
@@ -721,7 +735,7 @@
         "409": {
           "content": {
             "application/problem+json": {
-              "ref": "IdempotencyConflictProblem"
+              "ref": "SubmissionConflictProblem"
             }
           },
           "headers": {
@@ -885,12 +899,17 @@
   },
   "parameter_components": {
     "RoomId": {
+      "allowEmptyValue": false,
+      "allowReserved": false,
+      "deprecated": false,
+      "explode": false,
       "in": "path",
       "name": "room_id",
       "required": true,
       "schema": {
         "ref": "Identifier"
-      }
+      },
+      "style": "simple"
     }
   },
   "paths": {
@@ -1029,6 +1048,7 @@
       ]
     },
     "BookArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -1088,6 +1108,7 @@
       "type": "object"
     },
     "BookTotals": {
+      "additionalProperties": false,
       "properties": {
         "market_value": {
           "type": "number"
@@ -1108,6 +1129,7 @@
       "type": "object"
     },
     "BootstrapRequest": {
+      "additionalProperties": false,
       "properties": {
         "secret": {
           "maxLength": 1024,
@@ -1133,6 +1155,9 @@
                 "unauthorized"
               ]
             },
+            "detail": {
+              "const": "Bootstrap exchange failed; no credential was issued."
+            },
             "status": {
               "const": 401
             }
@@ -1142,6 +1167,7 @@
       ]
     },
     "BriefingArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -1212,6 +1238,7 @@
       "type": "object"
     },
     "Contribution": {
+      "additionalProperties": false,
       "properties": {
         "author": {
           "ref": "PrincipalSummary"
@@ -1300,6 +1327,7 @@
       "type": "object"
     },
     "DispatchSummary": {
+      "additionalProperties": false,
       "properties": {
         "author": {
           "ref": "PrincipalSummary"
@@ -1332,6 +1360,7 @@
       "type": "object"
     },
     "DissentItem": {
+      "additionalProperties": false,
       "properties": {
         "contributor": {
           "ref": "PrincipalSummary"
@@ -1370,6 +1399,7 @@
       "type": "object"
     },
     "EvidenceItem": {
+      "additionalProperties": false,
       "properties": {
         "evidence_id": {
           "ref": "Identifier"
@@ -1420,6 +1450,7 @@
       "type": "object"
     },
     "FilingProgress": {
+      "additionalProperties": false,
       "properties": {
         "completed_at": {
           "format": "date-time",
@@ -1470,6 +1501,7 @@
       "type": "object"
     },
     "FilingStep": {
+      "additionalProperties": false,
       "properties": {
         "completed_at": {
           "format": "date-time",
@@ -1526,6 +1558,9 @@
                 "forbidden_origin"
               ]
             },
+            "detail": {
+              "const": "Request host, origin or authorization is not permitted."
+            },
             "status": {
               "const": 403
             }
@@ -1535,6 +1570,7 @@
       ]
     },
     "Health": {
+      "additionalProperties": false,
       "properties": {
         "app_version": {
           "type": "string"
@@ -1597,26 +1633,6 @@
       ],
       "type": "object"
     },
-    "IdempotencyConflictProblem": {
-      "allOf": [
-        {
-          "ref": "Problem"
-        },
-        {
-          "properties": {
-            "code": {
-              "enum": [
-                "conflicting_idempotency_key"
-              ]
-            },
-            "status": {
-              "const": 409
-            }
-          },
-          "type": "object"
-        }
-      ]
-    },
     "Identifier": {
       "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
       "type": "string"
@@ -1633,6 +1649,9 @@
                 "internal_error"
               ]
             },
+            "detail": {
+              "const": "An internal error occurred."
+            },
             "status": {
               "const": 500
             }
@@ -1642,6 +1661,7 @@
       ]
     },
     "LedgerArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -1686,6 +1706,7 @@
       "type": "object"
     },
     "LedgerEntry": {
+      "additionalProperties": false,
       "properties": {
         "amount": {
           "type": "number"
@@ -1721,6 +1742,7 @@
       "type": "object"
     },
     "MandateArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -1777,6 +1799,7 @@
       "type": "object"
     },
     "MandateCap": {
+      "additionalProperties": false,
       "properties": {
         "cap_detail": {
           "type": "string"
@@ -1805,6 +1828,7 @@
       "type": "object"
     },
     "MandateTarget": {
+      "additionalProperties": false,
       "properties": {
         "detail": {
           "type": "string"
@@ -1848,6 +1872,9 @@
                 "room_not_found"
               ]
             },
+            "detail": {
+              "const": "The requested resource is not available."
+            },
             "status": {
               "const": 404
             }
@@ -1857,6 +1884,7 @@
       ]
     },
     "Participant": {
+      "additionalProperties": false,
       "properties": {
         "display_name": {
           "type": "string"
@@ -1911,6 +1939,7 @@
       "type": "object"
     },
     "Position": {
+      "additionalProperties": false,
       "properties": {
         "market_value": {
           "type": "number"
@@ -1950,6 +1979,7 @@
       "type": "object"
     },
     "Preferences": {
+      "additionalProperties": false,
       "properties": {
         "last_selected_room_id": {
           "type": [
@@ -1993,6 +2023,7 @@
       "type": "object"
     },
     "PreferencesUpdate": {
+      "additionalProperties": false,
       "properties": {
         "expected_revision": {
           "minimum": 0,
@@ -2104,6 +2135,7 @@
       "type": "object"
     },
     "PrincipalSummary": {
+      "additionalProperties": false,
       "properties": {
         "display_name": {
           "type": "string"
@@ -2137,6 +2169,9 @@
           "type": "string"
         },
         "detail": {
+          "maxLength": 240,
+          "minLength": 1,
+          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]).*$",
           "type": "string"
         },
         "errors": {
@@ -2180,10 +2215,15 @@
           "type": "string"
         },
         "field": {
+          "maxLength": 120,
           "minLength": 1,
+          "pattern": "^[$A-Za-z_][A-Za-z0-9_.\\[\\]-]*$",
           "type": "string"
         },
         "message": {
+          "maxLength": 240,
+          "minLength": 1,
+          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]).*$",
           "type": "string"
         }
       },
@@ -2195,6 +2235,7 @@
       "type": "object"
     },
     "RoomDescriptor": {
+      "additionalProperties": false,
       "properties": {
         "created_at": {
           "ref": "Timestamp"
@@ -2231,6 +2272,7 @@
       "type": "object"
     },
     "RoomList": {
+      "additionalProperties": false,
       "properties": {
         "rooms": {
           "items": {
@@ -2245,6 +2287,7 @@
       "type": "object"
     },
     "RoomSnapshot": {
+      "additionalProperties": false,
       "properties": {
         "artifacts": {
           "items": {
@@ -2316,6 +2359,7 @@
       "type": "object"
     },
     "RoomSummary": {
+      "additionalProperties": false,
       "properties": {
         "contribution_count": {
           "minimum": 0,
@@ -2404,6 +2448,7 @@
       "type": "object"
     },
     "SnapshotCounts": {
+      "additionalProperties": false,
       "properties": {
         "bot_participants": {
           "minimum": 0,
@@ -2467,6 +2512,33 @@
                 "stale_revision"
               ]
             },
+            "detail": {
+              "const": "The preferences revision is stale."
+            },
+            "status": {
+              "const": 409
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "SubmissionConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "conflicting_idempotency_key",
+                "stale_revision"
+              ]
+            },
+            "detail": {
+              "const": "The submission could not be accepted because of a conflict."
+            },
             "status": {
               "const": 409
             }
@@ -2476,6 +2548,7 @@
       ]
     },
     "SubmissionRequest": {
+      "additionalProperties": false,
       "properties": {
         "expected_revision": {
           "minimum": 0,
@@ -2500,6 +2573,7 @@
       "type": "object"
     },
     "SubmissionResult": {
+      "additionalProperties": false,
       "properties": {
         "artifact_ids": {
           "items": {
@@ -2580,6 +2654,9 @@
                 "unauthorized"
               ]
             },
+            "detail": {
+              "const": "A valid application session is required."
+            },
             "status": {
               "const": 401
             }
@@ -2600,6 +2677,9 @@
                 "store_unavailable"
               ]
             },
+            "detail": {
+              "const": "The store is temporarily unavailable."
+            },
             "status": {
               "const": 503
             }
@@ -2617,6 +2697,9 @@
           "properties": {
             "code": {
               "const": "validation_error"
+            },
+            "detail": {
+              "const": "Request validation failed; field identifiers and safe messages are listed in errors."
             },
             "errors": {
               "items": {
@@ -2637,6 +2720,7 @@
       ]
     },
     "VerdictArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -2693,6 +2777,7 @@
       "type": "object"
     },
     "WatchlistArtifact": {
+      "additionalProperties": false,
       "properties": {
         "artifact_id": {
           "ref": "Identifier"
@@ -2737,6 +2822,7 @@
       "type": "object"
     },
     "WatchlistItem": {
+      "additionalProperties": false,
       "properties": {
         "evidence_ids": {
           "items": {
@@ -2779,6 +2865,7 @@
       "type": "object"
     },
     "Watermark": {
+      "additionalProperties": false,
       "properties": {
         "captured_at": {
           "ref": "Timestamp"
