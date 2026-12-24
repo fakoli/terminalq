@@ -6,6 +6,7 @@ CREATE TABLE principals (
     id TEXT NOT NULL PRIMARY KEY
         CHECK (
             length(id) > 0
+            AND instr(id, char(0)) = 0
             AND id GLOB '[a-z]*'
             AND id NOT GLOB '*[^a-z0-9._-]*'
         ),
@@ -19,6 +20,7 @@ CREATE TABLE rooms (
     id TEXT NOT NULL PRIMARY KEY
         CHECK (
             length(id) > 0
+            AND instr(id, char(0)) = 0
             AND id GLOB '[a-z]*'
             AND id NOT GLOB '*[^a-z0-9._-]*'
         ),
@@ -43,6 +45,7 @@ CREATE TABLE resources (
     id TEXT NOT NULL PRIMARY KEY
         CHECK (
             length(id) > 0
+            AND instr(id, char(0)) = 0
             AND id GLOB '[a-z]*'
             AND id NOT GLOB '*[^a-z0-9._-]*'
         ),

@@ -289,6 +289,10 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
             .execute(&pool)
             .await;
     assert!(rename_resource.is_err(), "resource identity is immutable");
+    let prefix = sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES ('res_private_02', 'prn_owner', NULL, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(prefix.is_ok(), "seed colliding resource target");
     let replace_resource = sqlx::query(
         "UPDATE OR REPLACE resources SET id = 'res_private_02' WHERE id = 'res_private_01'",
     )
@@ -320,4 +324,20 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         replace_principal.is_err(),
         "UPDATE OR REPLACE principal id collision is rejected"
     );
+    let nul_principal = sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_owner' || char(0) || ' Bad', 'human', 'Nul Principal', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(nul_principal.is_err(), "embedded NUL principal id rejected");
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_nul_room_owner', 'human', 'Nul Room Owner', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await
+        .expect("seed room owner for NUL room check");
+    let nul_room = sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES ('room_nul' || char(0) || ' Bad', 'prn_nul_room_owner', 'Bad Room', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(nul_room.is_err(), "embedded NUL room id rejected");
+    let nul_resource = sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES ('res_priv_01' || char(0) || ' Bad', 'prn_owner', NULL, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(nul_resource.is_err(), "embedded NUL resource id rejected");
 }
