@@ -334,6 +334,14 @@ def parse_prds(
                 current_feature = None
                 reading_criteria = False
                 continue
+            if re.match(r"^\s*#{1,6}\s+", line):
+                # Any non-feature/task heading ends the current ownership scope.
+                # Otherwise later metadata in an appendix can silently mutate the
+                # previously declared feature or task.
+                current_feature = None
+                current_task = None
+                reading_criteria = False
+                continue
             requirements_match = FEATURE_REQUIREMENTS_PATTERN.match(line)
             if requirements_match and current_feature is not None:
                 feature_requirements[current_feature].update(
@@ -621,11 +629,43 @@ def _controlled_fixture_scenario(
     return scenarios.get(fragment) if valid else None
 
 
-def _copy_protocol_directories(root: Path, destination: Path) -> None:
+def _tree_contains_only_regular_entries(path: Path) -> bool:
+    """Reject symlinks and special files before protocol data is copied or written."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    pending = [path]
+    try:
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif not entry.is_file(follow_symlinks=False):
+                        return False
+    except OSError:
+        return False
+    return True
+
+
+def _copy_protocol_directories(root: Path, destination: Path) -> bool:
     for name in ("contracts", "prds", "scenarios", "tests"):
         source = root / name
-        if source.is_dir() and not source.is_symlink():
+        if source.is_symlink():
+            return False
+        if not source.exists():
+            continue
+        if not _tree_contains_only_regular_entries(source):
+            return False
+        try:
             shutil.copytree(source, destination / name, symlinks=True)
+        except OSError:
+            return False
+        if not _tree_contains_only_regular_entries(destination / name):
+            return False
+    return True
 
 
 def _execute_controlled_protocol(
@@ -653,7 +693,8 @@ def _execute_controlled_protocol(
             after = protocol.get("to")
             if not all(isinstance(value, str) and value for value in (target, before, after)):
                 return None
-            _copy_protocol_directories(root, protocol_root)
+            if not _copy_protocol_directories(root, protocol_root):
+                return None
             target_path = _contained_regular_file(
                 protocol_root, protocol_root / str(target), f"{reference} protocol target"
             )
@@ -685,7 +726,8 @@ def _execute_controlled_protocol(
                 or relative.parts[:2] != ("contracts", "examples")
             ):
                 return None
-            _copy_protocol_directories(root, protocol_root)
+            if not _copy_protocol_directories(root, protocol_root):
+                return None
             target_path = protocol_root / relative
             if target_path.exists() or target_path.is_symlink() or not target_path.parent.is_dir():
                 return None
@@ -703,7 +745,8 @@ def _execute_controlled_protocol(
             matrix_row = protocol.get("matrix_row")
             if not isinstance(matrix_row, str) or not matrix_row.strip():
                 return None
-            _copy_protocol_directories(root, protocol_root)
+            if not _copy_protocol_directories(root, protocol_root):
+                return None
             contracts = protocol_root / "contracts"
             contracts.mkdir(exist_ok=True)
             (contracts / "contract-matrix.md").write_text(
@@ -853,10 +896,22 @@ def _validate_controlled_rejection(
             "the expected non-zero result and diagnostic",
         )
         return
-    if not _python_rejection_test_proves_result(
-        root,
-        rejection_test,
-        controlled_reference,
+    if not (
+        _python_rejection_test_proves_result(
+            rejection_test,
+            controlled_reference,
+        )
+        or _runner_test_proves_fixture(
+            root,
+            rejection_test,
+            controlled_reference,
+            {
+                "actual_exit",
+                "actual_diagnostic",
+                "expected_exit",
+                "expected_diagnostic",
+            },
+        )
     ):
         _error(
             errors,
@@ -899,7 +954,23 @@ def _validate_fixture_bindings(
                     f"{row_label}: fixture scenario {reference} is not bound to {label} {required}",
                 )
 
-    if not _python_primary_scenario_is_consumed(reference, test_refs):
+    if not (
+        _python_primary_scenario_is_consumed(reference, test_refs)
+        or any(
+            _runner_test_proves_fixture(
+                root,
+                test_reference,
+                reference,
+                {
+                    "acceptance_criteria",
+                    "contract_references",
+                    "executable_tests",
+                    "verification",
+                },
+            )
+            for test_reference in test_refs
+        )
+    ):
         _error(
             errors,
             f"{row_label}: no active mapped executable test consumes primary fixture scenario {reference}",
@@ -1526,11 +1597,9 @@ def _python_evidence_for_reference(
 
 
 def _python_rejection_test_proves_result(
-    root: Path,
     reference: str,
     controlled_fixture: str,
 ) -> bool:
-    del root
     record = _python_evidence_for_reference("controlled_evidence", reference)
     if record is None or record.get("reference") != controlled_fixture:
         return False
@@ -1873,28 +1942,62 @@ def _typescript_shadowed_bindings(
     tokens: list[tuple[str, str]], bindings: set[str]
 ) -> set[str]:
     shadowed: set[str] = set()
-    declarations = {"class", "const", "function", "let", "var"}
     for index, token in enumerate(tokens[:-1]):
-        if token[0] != "identifier" or token[1] not in declarations:
+        if token not in {("identifier", "class"), ("identifier", "function")}:
             continue
         following = tokens[index + 1]
         if following[0] == "identifier" and following[1] in bindings:
             shadowed.add(following[1])
-            continue
-        if following not in {
-            ("punctuation", "{"),
-            ("punctuation", "["),
+
+    for index, token in enumerate(tokens):
+        if token not in {
+            ("identifier", "const"),
+            ("identifier", "let"),
+            ("identifier", "var"),
         }:
             continue
-        closing = "}" if following[1] == "{" else "]"
-        pattern_end = _matching_typescript_token(tokens, index + 1, following[1], closing)
-        if pattern_end is None:
-            continue
-        shadowed.update(
-            value
-            for kind, value in tokens[index + 2 : pattern_end]
-            if kind == "identifier" and value in bindings
-        )
+        cursor = index + 1
+        binding_start = True
+        depths = {"(": 0, "[": 0, "{": 0}
+        closing = {")": "(", "]": "[", "}": "{"}
+        while cursor < len(tokens):
+            kind, value = tokens[cursor]
+            if binding_start:
+                if kind == "identifier":
+                    if value in bindings:
+                        shadowed.add(value)
+                    binding_start = False
+                elif (kind, value) in {
+                    ("punctuation", "{"),
+                    ("punctuation", "["),
+                }:
+                    closing_value = "}" if value == "{" else "]"
+                    pattern_end = _matching_typescript_token(
+                        tokens, cursor, value, closing_value
+                    )
+                    if pattern_end is None:
+                        break
+                    shadowed.update(
+                        item
+                        for item_kind, item in tokens[cursor + 1 : pattern_end]
+                        if item_kind == "identifier" and item in bindings
+                    )
+                    cursor = pattern_end + 1
+                    binding_start = False
+                    continue
+            if kind == "punctuation":
+                if value in depths:
+                    depths[value] += 1
+                elif value in closing:
+                    opening = closing[value]
+                    if depths[opening] == 0:
+                        break
+                    depths[opening] -= 1
+                elif value == ";" and not any(depths.values()):
+                    break
+                elif value == "," and not any(depths.values()):
+                    binding_start = True
+            cursor += 1
     return shadowed
 
 
@@ -2658,6 +2761,50 @@ def _rust_test_selector_exists(root: Path, source: Path, selector: str) -> bool:
     return resolved
 
 
+def _runner_test_proves_fixture(
+    root: Path,
+    test_reference: str,
+    fixture_reference: str,
+    required_fields: set[str],
+) -> bool:
+    """Accept fixture consumption proven by an active Rust/TS runner selector."""
+    if "::" not in test_reference:
+        return False
+    scratch_errors: list[str] = []
+    source = _inside_root(root, test_reference, test_reference, scratch_errors)
+    if source is None:
+        return False
+    selectors = test_reference.split("::")[1:]
+    if source.suffix == ".rs":
+        selector = "::".join(selectors)
+        resolved, error = _rust_test_selector_resolution(root, source, selector)
+        if not resolved or error is not None:
+            return False
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        evidence_values = {
+            value
+            for value in re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', text)
+        }
+    elif source.suffix in TYPESCRIPT_SUFFIXES and len(selectors) == 1:
+        resolved, error = _typescript_test_selector_resolution(source, selectors[0])
+        if not resolved or error is not None:
+            return False
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        tokens = _typescript_tokens(text)
+        if tokens is None:
+            return False
+        evidence_values = {value for kind, value in tokens if kind == "string"}
+    else:
+        return False
+    return fixture_reference in evidence_values and required_fields.issubset(evidence_values)
+
+
 def _cargo_command_resolution(root: Path, reference: str) -> tuple[bool, str | None]:
     try:
         tokens = shlex.split(reference)
@@ -2796,32 +2943,29 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
         path = _inside_root(root, reference, f"{row_label} test {reference}", errors)
         if path is None:
             return
-        if not path.is_file():
-            resolved = False
-        else:
-            selectors = reference.split("::")[1:]
-            relative_parts = Path(reference.split("::", 1)[0]).parts
-            if path.suffix == ".py":
-                resolved = "tests" in relative_parts and _python_test_selector_exists(
-                    root, path, selectors
+        selectors = reference.split("::")[1:]
+        relative_parts = Path(reference.split("::", 1)[0]).parts
+        if path.suffix == ".py":
+            resolved = "tests" in relative_parts and _python_test_selector_exists(
+                root, path, selectors
+            )
+        elif path.suffix == ".rs":
+            selector = "::".join(selectors)
+            if selector:
+                resolved, resolution_error = _rust_test_selector_resolution(
+                    root, path, selector
                 )
-            elif path.suffix == ".rs":
-                selector = "::".join(selectors)
-                if selector:
-                    resolved, resolution_error = _rust_test_selector_resolution(
-                        root, path, selector
-                    )
-                else:
-                    resolved = False
-            elif path.suffix in TYPESCRIPT_SUFFIXES:
-                if len(selectors) == 1:
-                    resolved, resolution_error = _typescript_test_selector_resolution(
-                        path, selectors[0]
-                    )
-                else:
-                    resolved = False
             else:
                 resolved = False
+        elif path.suffix in TYPESCRIPT_SUFFIXES:
+            if len(selectors) == 1:
+                resolved, resolution_error = _typescript_test_selector_resolution(
+                    path, selectors[0]
+                )
+            else:
+                resolved = False
+        else:
+            resolved = False
     else:
         resolved = False
     if resolution_error is not None:

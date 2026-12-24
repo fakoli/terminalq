@@ -881,6 +881,25 @@ def test_controlled_rejection(traceability_scenario, traceability_rejection):
                 encoding="utf-8",
             )
 
+    def use_runner_only_evidence(self, reference: str) -> None:
+        matrix = self.root / "contracts" / "contract-matrix.md"
+        matrix.write_text(
+            matrix.read_text(encoding="utf-8").replace(
+                f"{reference}; tests/test_rejection_evidence.py::test_controlled_rejection",
+                reference,
+            ),
+            encoding="utf-8",
+        )
+        primary_path = self.root / "scenarios" / "health.json"
+        primary = json.loads(primary_path.read_text(encoding="utf-8"))
+        primary["executable_tests"] = [reference]
+        primary["verification"]["rejection_test"] = reference
+        primary_path.write_text(json.dumps(primary) + "\n", encoding="utf-8")
+        controlled_path = self.root / "scenarios" / "controlled-invalid.json"
+        controlled = json.loads(controlled_path.read_text(encoding="utf-8"))
+        controlled["executable_test"] = reference
+        controlled_path.write_text(json.dumps(controlled) + "\n", encoding="utf-8")
+
     def test_accepts_resolved_requirement_mapping(self) -> None:
         self.write_matrix(
             [
@@ -2044,6 +2063,41 @@ def pytest_collection_modifyitems(items):
 
         self.assertEqual(0, result, stderr)
 
+    def test_accepts_rust_runner_consuming_fixture_evidence(self) -> None:
+        self.write_rust_test_target()
+        reference = "crates/demo/tests/health_tdd.rs::health_contract"
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """#[test]
+fn health_contract() {
+    let evidence = [
+        "scenarios/health.json#health-ok",
+        "scenarios/controlled-invalid.json#health-contract-invalid",
+        "acceptance_criteria",
+        "contract_references",
+        "executable_tests",
+        "verification",
+        "actual_exit",
+        "actual_diagnostic",
+        "expected_exit",
+        "expected_diagnostic",
+    ];
+    assert_eq!(evidence.len(), 10);
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
     def test_accepts_rust_test_after_lifetime_tokens(self) -> None:
         self.write_rust_test_target()
         (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
@@ -2253,6 +2307,42 @@ fn health_contract() {
                 "npm --prefix apps/web test -- tests/health.test.ts |"
             ]
         )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_accepts_typescript_runner_consuming_fixture_evidence(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+test("health contract", () => {
+  const evidence = [
+    "scenarios/health.json#health-ok",
+    "scenarios/controlled-invalid.json#health-contract-invalid",
+    "acceptance_criteria",
+    "contract_references",
+    "executable_tests",
+    "verification",
+    "actual_exit",
+    "actual_diagnostic",
+    "expected_exit",
+    "expected_diagnostic",
+  ];
+  if (evidence.length !== 10) throw new Error("missing evidence");
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
 
         result, _, stderr = self.run_checker()
 
@@ -2521,6 +2611,31 @@ void declareDecoy;
     test: (_name: string, _body: () => void) => undefined,
   };
   test("health contract", () => {});
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_multi_declarator_typescript_test_shadowing(self) -> None:
+        self.write_typescript_test_target()
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+{
+  const harmless = 1, test = (name, callback) => callback();
+  test("health contract", () => harmless);
 }
 """,
             encoding="utf-8",
@@ -3549,6 +3664,58 @@ def test_health_contract(traceability_scenario):
         result, _, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
+
+    def test_prd_section_headings_reset_feature_and_task_context(self) -> None:
+        prd = self.root / "prds" / "demo.md"
+        source = prd.read_text(encoding="utf-8")
+        source = source.replace(
+            "**Requirements:** R001\n\n## Tasks",
+            "**Requirements:** R001\n\n## Feature notes\n\n**Requirements:** R999\n\n## Tasks",
+            1,
+        )
+        source += """
+
+## Appendix
+
+**Feature:** F999
+**Requirements:** R999
+"""
+        prd.write_text(source, encoding="utf-8")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_controlled_protocol_rejects_nested_symlink_destinations(self) -> None:
+        outside = self.root / "outside-matrix.md"
+        outside.write_text("sentinel\n", encoding="utf-8")
+        (self.root / "contracts" / "contract-matrix.md").symlink_to(outside)
+        controlled = {
+            "expected_exit": 1,
+            "expected_diagnostic": "unresolved contract reference",
+            "protocol": {
+                "type": "traceability-matrix-row",
+                "matrix_row": (
+                    "| R001 | demo | T001:1 | operation:notAnOperation | "
+                    "scenarios/missing.json#case | tests/missing.py::test_missing |"
+                ),
+            },
+        }
+
+        result = check_traceability._execute_controlled_protocol(
+            self.root,
+            "scenarios/controlled-invalid.json#health-contract-invalid",
+            controlled,
+        )
+
+        self.assertIsNone(result)
+        self.assertEqual("sentinel\n", outside.read_text(encoding="utf-8"))
 
     def test_rejects_duplicate_prd_feature_ids(self) -> None:
         prd = self.root / "prds" / "demo.md"
