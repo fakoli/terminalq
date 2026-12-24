@@ -1,0 +1,23 @@
+[package]
+name = "terminalq-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "TerminalQ tq command-line binary: local setup, start and diagnose lifecycle."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tq"
+path = "src/main.rs"
+
+[dependencies]
+terminalq-api = { path = "../terminalq-api" }
+terminalq-domain = { path = "../terminalq-domain" }
+terminalq-runtime = { path = "../terminalq-runtime" }
+terminalq-store = { path = "../terminalq-store" }
+
+[dev-dependencies]
+serde_json.workspace = true
