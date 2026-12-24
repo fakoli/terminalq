@@ -304,61 +304,28 @@ impl SyntheticRuntime {
         self.ids.ensure_consumed()?;
         self.adapter.ensure_consumed()?;
 
-        let mut captured_at = None;
-        let mut missing_receipt_count = 0;
-        for mutation in &prepared {
-            let request =
-                mutation.create_request(&actor_principal_id, &room_id, None, &scripted_captured_at);
-            if let Some(outcome) = self.store.preflight_create_resource(&request).await? {
-                let replayed = committed_from_outcome(mutation, &outcome)?;
-                match &captured_at {
-                    Some(timestamp) if timestamp != &replayed.captured_at => {
-                        return Err(SyntheticError::Script(
-                            "synthetic mutation receipts disagree on the capture timestamp"
-                                .to_string(),
-                        ));
-                    }
-                    Some(_) => {}
-                    None => captured_at = Some(replayed.captured_at),
-                }
-            } else {
-                missing_receipt_count += 1;
-            }
-        }
-        let captured_at = match captured_at {
-            Some(timestamp) if missing_receipt_count > 0 && timestamp != scripted_captured_at => {
-                return Err(SyntheticError::Script(
-                    "partially committed synthetic run has a different capture timestamp"
-                        .to_string(),
-                ));
-            }
-            Some(timestamp) => timestamp,
-            None => scripted_captured_at,
-        };
+        let requests = prepared
+            .iter()
+            .map(|mutation| {
+                mutation.create_request(&actor_principal_id, &room_id, None, &scripted_captured_at)
+            })
+            .collect();
+        let outcomes = self.store.create_resources_atomically(requests).await?;
 
         let mut relevant_sequences = BTreeSet::new();
-        let mut committed = Vec::with_capacity(prepared.len());
-        for mutation in &prepared {
-            let expected_room_revision = self.store.room_revision(&room_id).await?;
-            let outcome = self
-                .store
-                .create_resource(mutation.create_request(
-                    &actor_principal_id,
-                    &room_id,
-                    Some(expected_room_revision),
-                    &captured_at,
-                ))
-                .await?;
-            let committed_mutation = committed_from_outcome(mutation, &outcome)?;
-            if committed_mutation.captured_at != captured_at {
-                return Err(SyntheticError::Script(
-                    "synthetic mutation receipt changed after preflight".to_string(),
-                ));
-            }
-            relevant_sequences.insert(committed_mutation.event_sequence);
-            committed.push(committed_mutation);
+        let mut committed: Vec<_> = prepared
+            .iter()
+            .zip(&outcomes)
+            .map(|(mutation, outcome)| committed_from_outcome(mutation, outcome))
+            .collect();
+        for mutation in &committed {
+            relevant_sequences.insert(mutation.event_sequence);
         }
         committed.sort_by_key(|mutation| mutation.event_sequence);
+        let captured_at = committed
+            .first()
+            .map(|mutation| mutation.captured_at.clone())
+            .ok_or_else(|| SyntheticError::Script("synthetic result is empty".to_string()))?;
 
         let durable_events = self.store.committed_events(&room_id, 0).await?;
         let events_by_sequence: BTreeMap<i64, &DurableEvent> = durable_events
@@ -421,19 +388,9 @@ impl SyntheticRuntime {
 fn committed_from_outcome(
     mutation: &PreparedMutation,
     outcome: &CreateResourceOutcome,
-) -> Result<CommittedMutation, SyntheticError> {
+) -> CommittedMutation {
     let receipt = outcome.receipt();
-    if !outcome.replayed() && receipt.resource_id() != &mutation.resource_id {
-        return Err(SyntheticError::Script(
-            "new synthetic commit returned a different resource id".to_string(),
-        ));
-    }
-    if receipt.first_event_sequence() != receipt.last_event_sequence() {
-        return Err(SyntheticError::Script(
-            "synthetic mutation receipt must identify exactly one durable event".to_string(),
-        ));
-    }
-    Ok(CommittedMutation {
+    CommittedMutation {
         job_key: mutation.job_key.clone(),
         event_type: mutation.event_type,
         resource_id: receipt.resource_id().clone(),
@@ -441,7 +398,7 @@ fn committed_from_outcome(
         room_revision: receipt.room_revision().get(),
         event_sequence: receipt.first_event_sequence(),
         captured_at: receipt.occurred_at().to_string(),
-    })
+    }
 }
 
 fn resource_snapshot_from_event(

@@ -7,6 +7,7 @@ use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
+use std::collections::BTreeSet;
 use std::fmt;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
@@ -611,6 +612,26 @@ impl AtomicMutationStore {
         finish_transaction(transaction, result).await
     }
 
+    /// Reconciles an ordered create batch under one SQLite writer transaction.
+    /// Authorization, idempotency replay/conflict checks, identifier availability,
+    /// writes, events, and receipts either all succeed together or all roll back.
+    pub async fn create_resources_atomically(
+        &self,
+        mutations: Vec<CreateResourceMutation>,
+    ) -> Result<Vec<CreateResourceOutcome>, MutationError> {
+        if mutations.is_empty() {
+            return Err(MutationError::InvalidMutation(
+                "atomic create batch must not be empty",
+            ));
+        }
+        for mutation in &mutations {
+            validate_create(mutation)?;
+        }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = create_resources_in_transaction(&mut transaction, &mutations).await;
+        finish_transaction(transaction, result).await
+    }
+
     pub async fn update_resource(
         &self,
         mutation: UpdateResourceMutation,
@@ -837,6 +858,159 @@ fn replayed_create_outcome(
         },
         replayed: true,
     })
+}
+
+fn validate_atomic_create_batch(mutations: &[CreateResourceMutation]) -> Result<(), MutationError> {
+    let captured_at = &mutations[0].occurred_at;
+    let mut resource_ids = BTreeSet::new();
+    let mut event_ids = BTreeSet::new();
+    let mut idempotency_scopes = BTreeSet::new();
+    for mutation in mutations {
+        if mutation.occurred_at != *captured_at {
+            return Err(MutationError::InvalidMutation(
+                "atomic create batch must use one capture timestamp",
+            ));
+        }
+        if !resource_ids.insert(mutation.resource_id.as_str()) {
+            return Err(MutationError::InvalidMutation(
+                "atomic create batch contains a duplicate resource id",
+            ));
+        }
+        if !idempotency_scopes.insert((
+            mutation.actor_principal_id.as_str(),
+            mutation.operation.as_str(),
+            mutation.idempotency_key.as_str(),
+        )) {
+            return Err(MutationError::InvalidMutation(
+                "atomic create batch contains a duplicate idempotency scope",
+            ));
+        }
+        for event in &mutation.events {
+            if !event_ids.insert(event.event_id.as_str()) {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create batch contains a duplicate event id",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_create_outcome(
+    outcome: &CreateResourceOutcome,
+    mutation: &CreateResourceMutation,
+) -> Result<(), MutationError> {
+    let receipt = outcome.receipt();
+    if !outcome.replayed() && receipt.resource_id() != &mutation.resource_id {
+        return Err(MutationError::CorruptData(
+            "new create receipt has an unexpected resource id",
+        ));
+    }
+    let event_count = receipt
+        .last_event_sequence()
+        .checked_sub(receipt.first_event_sequence())
+        .and_then(|difference| difference.checked_add(1))
+        .ok_or(MutationError::CorruptData(
+            "create receipt has an invalid event range",
+        ))?;
+    if usize::try_from(event_count).ok() != Some(mutation.events.len()) {
+        return Err(MutationError::CorruptData(
+            "create receipt event range does not match the request",
+        ));
+    }
+    Ok(())
+}
+
+async fn create_resources_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    mutations: &[CreateResourceMutation],
+) -> Result<Vec<CreateResourceOutcome>, MutationError> {
+    validate_atomic_create_batch(mutations)?;
+    let replayed = {
+        let connection = &mut **transaction;
+        let mut replayed = Vec::with_capacity(mutations.len());
+        let mut existing_timestamp: Option<String> = None;
+        let mut missing_count = 0;
+        for mutation in mutations {
+            ensure_room_exists(connection, &mutation.room_id).await?;
+            authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
+            let outcome = load_record(
+                connection,
+                &mutation.actor_principal_id,
+                &mutation.operation,
+                &mutation.idempotency_key,
+            )
+            .await?
+            .map(|stored| replayed_create_outcome(stored, mutation))
+            .transpose()?;
+            if let Some(outcome) = &outcome {
+                validate_create_outcome(outcome, mutation)?;
+                let timestamp = outcome.receipt().occurred_at();
+                match existing_timestamp.as_deref() {
+                    Some(existing) if existing != timestamp => {
+                        return Err(MutationError::InvalidMutation(
+                            "atomic create batch replay receipts disagree on the capture timestamp",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => existing_timestamp = Some(timestamp.to_string()),
+                }
+            } else {
+                missing_count += 1;
+            }
+            replayed.push(outcome);
+        }
+        if missing_count > 0
+            && existing_timestamp
+                .as_deref()
+                .is_some_and(|timestamp| timestamp != mutations[0].occurred_at)
+        {
+            return Err(MutationError::InvalidMutation(
+                "partially committed atomic create batch has a different capture timestamp",
+            ));
+        }
+
+        for (mutation, outcome) in mutations.iter().zip(&replayed) {
+            if outcome.is_some() {
+                continue;
+            }
+            let resource_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resources WHERE id = ?)")
+                    .bind(mutation.resource_id.as_str())
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if resource_exists {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create batch resource id already exists",
+                ));
+            }
+            for event in &mutation.events {
+                let event_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM durable_events WHERE event_id = ?)",
+                )
+                .bind(event.event_id.as_str())
+                .fetch_one(&mut *connection)
+                .await?;
+                if event_exists {
+                    return Err(MutationError::InvalidMutation(
+                        "atomic create batch event id already exists",
+                    ));
+                }
+            }
+        }
+        replayed
+    };
+
+    let mut outcomes = Vec::with_capacity(mutations.len());
+    for (mutation, replayed) in mutations.iter().zip(replayed) {
+        let outcome = match replayed {
+            Some(outcome) => outcome,
+            None => create_resource_in_transaction(transaction, mutation).await?,
+        };
+        validate_create_outcome(&outcome, mutation)?;
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
 }
 
 async fn create_resource_in_transaction(

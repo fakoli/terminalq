@@ -1,7 +1,7 @@
 use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_domain::ids::{EventId, Revision};
+use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_runtime::adapters::ScriptedAdapter;
 use terminalq_runtime::clock::ScriptedClock;
@@ -10,7 +10,10 @@ use terminalq_runtime::ids::ScriptedIdentifiers;
 use terminalq_runtime::synthetic::{
     ScriptedScheduler, SyntheticEventType, SyntheticJob, SyntheticPlan, SyntheticRuntime,
 };
-use terminalq_store::tx::{AtomicMutationStore, NewEvent, UpdateResourceMutation};
+use terminalq_store::idempotency::RequestFingerprint;
+use terminalq_store::tx::{
+    AtomicMutationStore, CreateResourceMutation, NewEvent, UpdateResourceMutation,
+};
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 
@@ -101,6 +104,47 @@ async fn seed_file_submission_prefix(
     })
     .await
     .expect("seed the committed synthetic prefix")
+}
+
+async fn seed_colliding_contribution(store: &AtomicMutationStore) {
+    store
+        .create_resource(CreateResourceMutation {
+            actor_principal_id: PrincipalId::parse("prn_owner_human").unwrap(),
+            operation: "seed.synthetic_collision".to_string(),
+            idempotency_key: IdempotencyKey::parse("seed:collision1").unwrap(),
+            request_fingerprint: RequestFingerprint::from_bytes(b"seed-collision"),
+            room_id: RoomId::parse("room_night_wire").unwrap(),
+            resource_id: ResourceId::parse("contribution_synthetic_001").unwrap(),
+            expected_room_revision: Some(Revision::zero()),
+            state_json: json!({"seed": true}).to_string(),
+            occurred_at: "2026-01-14T12:00:00Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_seed.collision1").unwrap(),
+                    "contribution.created",
+                    json!({
+                        "contribution_id": "contribution_synthetic_001",
+                        "order": 1,
+                        "author": {
+                            "principal_id": "prn_owner_human",
+                            "kind": "human",
+                            "display_name": "Demo Owner",
+                            "handle": "@owner"
+                        },
+                        "contribution_kind": "message",
+                        "title": "Existing contribution",
+                        "summary": "A pre-existing resource collides with the later synthetic job.",
+                        "status": "filed",
+                        "stance": null
+                    })
+                    .to_string(),
+                    "2026-01-14T12:00:00Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("seed later resource collision");
 }
 
 #[tokio::test]
@@ -457,6 +501,42 @@ async fn artifact_revision_binding_is_validated_before_any_write() {
     let room = RoomId::parse("room_night_wire").unwrap();
     assert_eq!(store.room_revision(&room).await.unwrap().get(), 0);
     assert!(store.committed_events(&room, 0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn preexisting_later_resource_collision_rolls_back_the_entire_synthetic_batch() {
+    let store = initialized_store(true).await;
+    seed_colliding_contribution(&store).await;
+    let room = RoomId::parse("room_night_wire").unwrap();
+    let revision_before = store.room_revision(&room).await.unwrap();
+    let events_before = store.committed_events(&room, 0).await.unwrap();
+
+    let scenario = night_wire_scenario().expect("embedded fixture is valid");
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        scenario.clock,
+        scenario.ids,
+        scenario.scheduler,
+        scenario.adapter,
+    )
+    .run(scenario.plan)
+    .await
+    .expect_err("a later unique collision must reject the complete batch");
+
+    assert!(error.to_string().contains("resource id already exists"));
+    assert_eq!(store.room_revision(&room).await.unwrap(), revision_before);
+    assert_eq!(
+        store.committed_events(&room, 0).await.unwrap(),
+        events_before
+    );
+    assert!(
+        store
+            .resource_state(&ResourceId::parse("submission_synthetic_001").unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "the valid first job must be rolled back with the colliding later job"
+    );
 }
 
 #[tokio::test]
