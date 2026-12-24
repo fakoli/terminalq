@@ -157,6 +157,28 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("symbolic link", stderr)
         self.assertNotIn("examples/nested/ignored.json", stderr)
 
+    def test_rejects_mapped_example_directory_without_crashing(self) -> None:
+        examples = self.root / "contracts" / "examples"
+        examples.mkdir()
+        (examples / "health.json").mkdir()
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("examples/health.json", stderr)
+        self.assertIn("regular file", stderr)
+
+
+class RepositoryTraceabilityTests(unittest.TestCase):
+    def test_default_candidate_scope_has_resolvable_evidence(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = check_traceability.main(["--root", str(REPOSITORY_ROOT)])
+
+        self.assertEqual(0, result, stderr.getvalue())
+        self.assertIn("requirements=3 criteria=3 rows=3", stdout.getvalue())
+
 
 class TraceabilityGateTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -268,13 +290,18 @@ class TraceabilityGateTests(unittest.TestCase):
         (self.root / "Cargo.toml").write_text(
             '[workspace]\nmembers = ["crates/demo"]\nresolver = "2"\n', encoding="utf-8"
         )
+        (self.root / "Cargo.lock").write_text(
+            'version = 3\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
         crate = self.root / "crates" / "demo"
-        (crate / "tests").mkdir(parents=True)
+        (crate / "src").mkdir(parents=True)
+        (crate / "tests").mkdir()
         (crate / "Cargo.toml").write_text(
             '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n', encoding="utf-8"
         )
+        (crate / "src" / "lib.rs").write_text("pub fn ready() -> bool { true }\n", encoding="utf-8")
         (crate / "tests" / "health_tdd.rs").write_text(
-            "#[test]\nfn health_contract() {\n    assert!(true);\n}\n", encoding="utf-8"
+            "#[test]\nfn health_contract() {\n    assert!(demo::ready());\n}\n", encoding="utf-8"
         )
 
     def write_typescript_test_target(self) -> None:
@@ -343,6 +370,64 @@ class TraceabilityGateTests(unittest.TestCase):
         self.assertEqual(1, result)
         self.assertIn("traceability-scope.yaml", stderr)
         self.assertIn("missing required contract artifact", stderr)
+
+    def test_rejects_empty_scope_mapping(self) -> None:
+        (self.root / "contracts" / "traceability-scope.yaml").write_text("{}\n", encoding="utf-8")
+        self.write_matrix([])
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("traceability-scope.yaml", stderr)
+        self.assertIn("must declare version, candidate, and scope", stderr)
+
+    def test_rejects_duplicate_top_level_scope_key(self) -> None:
+        (self.root / "contracts" / "traceability-scope.yaml").write_text(
+            """version: 1
+candidate: demo-v1
+candidate: shadow-v1
+scope:
+  - prd: demo
+    requirement: R001
+    acceptance_criteria: [T001:1, T001:2]
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("duplicate mapping key 'candidate'", stderr)
+
+    def test_rejects_duplicate_scope_entry_key(self) -> None:
+        (self.root / "contracts" / "traceability-scope.yaml").write_text(
+            """version: 1
+candidate: demo-v1
+scope:
+  - prd: demo
+    requirement: R001
+    requirement: R999
+    acceptance_criteria: [T001:1, T001:2]
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("duplicate mapping key 'requirement'", stderr)
 
     def test_rejects_missing_acceptance_criterion_mapping(self) -> None:
         self.write_matrix(
@@ -514,6 +599,137 @@ class TraceabilityGateTests(unittest.TestCase):
 
         self.assertEqual(0, result, stderr)
 
+    def test_accepts_rust_test_after_lifetime_tokens(self) -> None:
+        self.write_rust_test_target()
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """const LABEL: &'static str = "health";
+
+#[test]
+fn health_contract() {
+    assert_eq!(LABEL, "health");
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "crates/demo/tests/health_tdd.rs::health_contract; "
+                "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_commented_rust_test_after_lifetime_token(self) -> None:
+        self.write_rust_test_target()
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """const LABEL: &'static str = "health";
+
+/*
+#[test]
+fn health_contract() {
+    assert_eq!(LABEL, "health");
+}
+*/
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "crates/demo/tests/health_tdd.rs::health_contract; "
+                "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test crates/demo/tests/health_tdd.rs::health_contract", stderr)
+
+    def test_accepts_full_rust_selector_and_exact_cargo_filter(self) -> None:
+        self.write_rust_test_target()
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """mod nested {
+    #[test]
+    fn health_contract() {
+        assert!(demo::ready());
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "crates/demo/tests/health_tdd.rs::nested::health_contract; "
+                "cargo test --locked -p demo --test health_tdd "
+                "nested::health_contract -- --exact |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_ignored_rust_selector_and_exact_cargo_filter(self) -> None:
+        self.write_rust_test_target()
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            "#[test]\n#[ignore]\nfn health_contract() { assert!(demo::ready()); }\n", encoding="utf-8"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "crates/demo/tests/health_tdd.rs::health_contract; "
+                "cargo test --locked -p demo --test health_tdd health_contract -- --exact |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test crates/demo/tests/health_tdd.rs::health_contract", stderr)
+        self.assertIn(
+            "unresolved executable test cargo test --locked -p demo --test health_tdd "
+            "health_contract -- --exact",
+            stderr,
+        )
+
+    def test_rejects_zero_test_exact_cargo_filter(self) -> None:
+        self.write_rust_test_target()
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """mod nested {
+    #[test]
+    fn health_contract() {
+        assert!(demo::ready());
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        command = (
+            "cargo test --locked -p demo --test health_tdd "
+            "nonexistent::health_contract -- --exact"
+        )
+        self.write_matrix(
+            [
+                f"| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json | {command} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {command}", stderr)
+
     def test_rejects_comment_only_rust_selector(self) -> None:
         self.write_rust_test_target()
         (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
@@ -559,6 +775,66 @@ class TraceabilityGateTests(unittest.TestCase):
         result, _, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
+
+    def test_rejects_skipped_and_todo_typescript_tests(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+test.skip("health contract", () => {});
+test.todo("future contract");
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "apps/web/tests/health.test.ts::health contract; "
+                "apps/web/tests/health.test.ts::future contract; "
+                "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::future contract", stderr
+        )
+        self.assertIn(
+            "unresolved executable test npm --prefix apps/web test -- tests/health.test.ts", stderr
+        )
+
+    def test_rejects_typescript_test_declaration_inside_string_literal(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """const lexicalDecoy = 'test("health contract", () => {})';
+void lexicalDecoy;
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "apps/web/tests/health.test.ts::health contract; "
+                "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+        self.assertIn(
+            "unresolved executable test npm --prefix apps/web test -- tests/health.test.ts", stderr
+        )
 
     def test_rejects_comment_only_typescript_selector(self) -> None:
         self.write_typescript_test_target()

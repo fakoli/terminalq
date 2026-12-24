@@ -47,9 +47,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import json
+import os
 import re
 import shlex
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -63,6 +66,34 @@ except ImportError as exc:  # pragma: no cover - environment guard
         f"{exc}\nRun through scripts/check-traceability so uv resolves it.\n"
     )
     raise SystemExit(2) from exc
+
+
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that refuses duplicate mapping keys at every depth."""
+
+    def construct_mapping(self, node: yaml.nodes.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        mapping: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in mapping
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found an unhashable mapping key",
+                    key_node.start_mark,
+                ) from exc
+            if duplicate:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"duplicate mapping key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
 
 REQUIRED_COLUMNS = (
     "requirement",
@@ -277,7 +308,7 @@ def _load_yaml(path: Path, label: str, errors: list[str]) -> dict[str, Any]:
         _error(errors, f"missing required contract artifact: {path}")
         return {}
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
     except yaml.YAMLError as exc:
         message = " ".join(str(exc).split())[:300]
         _error(errors, f"{label}: invalid YAML: {message}")
@@ -298,8 +329,11 @@ def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str
     if path.is_symlink():
         _error(errors, f"candidate scope must not be a symbolic link: {path}")
         return "", {}
+    before_load_errors = len(errors)
     document = _load_yaml(path, path.name, errors)
     if not document:
+        if len(errors) == before_load_errors:
+            _error(errors, f"{path.name}: must declare version, candidate, and scope")
         return "", {}
     expected_keys = {"version", "candidate", "scope"}
     if set(document) != expected_keys:
@@ -503,96 +537,117 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     return False
 
 
-def _rust_test_names(path: Path) -> set[str]:
-    if path.suffix != ".rs" or "tests" not in path.parts:
-        return set()
-    try:
-        text = _without_c_style_comments(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError):
-        return set()
-    names: set[str] = set()
-    pending_test_attribute = False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("//"):
-            continue
-        if re.fullmatch(r"#\[(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*)test(?:\([^]]*\))?\]", line):
-            pending_test_attribute = True
-            continue
-        if line.startswith("#["):
-            continue
-        function = re.match(
-            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-            line,
-        )
-        if function is not None:
-            if pending_test_attribute:
-                names.add(function.group(1))
-            pending_test_attribute = False
-            continue
-        pending_test_attribute = False
-    return names
-
-
-def _rust_test_selector_exists(path: Path, selector: str) -> bool:
-    return selector in _rust_test_names(path)
-
-
-def _without_c_style_comments(text: str) -> str:
-    result: list[str] = []
+def _typescript_tokens(text: str) -> list[tuple[str, str]]:
+    """Tokenize enough TypeScript syntax to resolve static test call expressions."""
+    tokens: list[tuple[str, str]] = []
     index = 0
-    quote: str | None = None
     while index < len(text):
         character = text[index]
         following = text[index + 1] if index + 1 < len(text) else ""
-        if quote is not None:
-            result.append(character)
-            if character == "\\" and following:
-                result.append(following)
-                index += 2
-                continue
-            if character == quote:
-                quote = None
-            index += 1
-            continue
-        if character in {'"', "'", "`"}:
-            quote = character
-            result.append(character)
+        if character.isspace():
             index += 1
             continue
         if character == "/" and following == "/":
+            index += 2
             while index < len(text) and text[index] != "\n":
-                result.append(" ")
                 index += 1
             continue
         if character == "/" and following == "*":
-            result.extend((" ", " "))
-            index += 2
-            while index < len(text):
-                if index + 1 < len(text) and text[index : index + 2] == "*/":
-                    result.extend((" ", " "))
-                    index += 2
-                    break
-                result.append("\n" if text[index] == "\n" else " ")
-                index += 1
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return tokens
+            index = end + 2
             continue
-        result.append(character)
+        if character in {'"', "'", "`"}:
+            quote = character
+            index += 1
+            value: list[str] = []
+            dynamic_template = False
+            closed = False
+            while index < len(text):
+                current = text[index]
+                if current == "\\" and index + 1 < len(text):
+                    value.append(text[index + 1])
+                    index += 2
+                    continue
+                if quote == "`" and text[index : index + 2] == "${":
+                    dynamic_template = True
+                if current == quote:
+                    index += 1
+                    closed = True
+                    break
+                if quote != "`" and current in {"\n", "\r"}:
+                    break
+                value.append(current)
+                index += 1
+            if not closed:
+                return tokens
+            tokens.append(("template" if dynamic_template else "string", "".join(value)))
+            continue
+        if character.isalpha() or character in {"_", "$"}:
+            end = index + 1
+            while end < len(text) and (text[end].isalnum() or text[end] in {"_", "$"}):
+                end += 1
+            tokens.append(("identifier", text[index:end]))
+            index = end
+            continue
+        if character == "/":
+            index += 1
+            in_character_class = False
+            while index < len(text):
+                current = text[index]
+                if current == "\\" and index + 1 < len(text):
+                    index += 2
+                    continue
+                if current == "[":
+                    in_character_class = True
+                elif current == "]":
+                    in_character_class = False
+                elif current == "/" and not in_character_class:
+                    index += 1
+                    while index < len(text) and text[index].isalpha():
+                        index += 1
+                    break
+                index += 1
+            tokens.append(("regex", ""))
+            continue
+        tokens.append(("punctuation", character))
         index += 1
-    return "".join(result)
+    return tokens
 
 
 def _typescript_test_names(path: Path) -> set[str]:
     if path.suffix not in TYPESCRIPT_SUFFIXES or re.search(r"\.(?:test|spec)\.[^.]+$", path.name) is None:
         return set()
     try:
-        text = _without_c_style_comments(path.read_text(encoding="utf-8"))
+        tokens = _typescript_tokens(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return set()
     names: set[str] = set()
-    declaration = r"\b(?:test|it)(?:\.(?:only|skip|todo))?\s*\(\s*"
-    for quote in ('"', "'", "`"):
-        pattern = re.compile(declaration + re.escape(quote) + r"(.*?)" + re.escape(quote))
-        names.update(match.group(1) for match in pattern.finditer(text))
+    index = 0
+    while index < len(tokens):
+        kind, value = tokens[index]
+        if kind != "identifier" or value not in {"test", "it"}:
+            index += 1
+            continue
+        if index > 0 and tokens[index - 1] == ("punctuation", "."):
+            index += 1
+            continue
+        cursor = index + 1
+        if cursor < len(tokens) and tokens[cursor] == ("punctuation", "."):
+            if cursor + 1 >= len(tokens) or tokens[cursor + 1][0] != "identifier":
+                index += 1
+                continue
+            modifier = tokens[cursor + 1][1]
+            if modifier in {"skip", "todo"} or modifier != "only":
+                index += 1
+                continue
+            cursor += 2
+        if cursor + 1 < len(tokens) and tokens[cursor] == ("punctuation", "("):
+            name_kind, name = tokens[cursor + 1]
+            if name_kind == "string":
+                names.add(name)
+        index += 1
     return names
 
 
@@ -618,14 +673,16 @@ def _safe_file(root: Path, base: Path, reference: str) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
-def _cargo_package_manifest(root: Path, package: str) -> tuple[Path, dict[str, Any]] | None:
+def _cargo_workspace_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Return regular, in-repository package manifests declared by the workspace."""
     root_manifest = root / "Cargo.toml"
     if root_manifest.is_symlink() or not root_manifest.is_file():
-        return None
+        return []
     try:
         root_document = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, tomllib.TOMLDecodeError):
-        return None
+        return []
+
     manifests = [root_manifest]
     workspace = root_document.get("workspace")
     members = workspace.get("members") if isinstance(workspace, dict) else None
@@ -635,15 +692,25 @@ def _cargo_package_manifest(root: Path, package: str) -> tuple[Path, dict[str, A
                 continue
             for member_path in root.glob(member):
                 manifests.append(member_path / "Cargo.toml")
-    for manifest in manifests:
+
+    packages: list[tuple[Path, dict[str, Any]]] = []
+    for manifest in dict.fromkeys(manifests):
         if manifest.is_symlink() or not manifest.is_file():
             continue
         try:
+            manifest.resolve().relative_to(root.resolve())
             document = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        except (OSError, ValueError, UnicodeError, tomllib.TOMLDecodeError):
             continue
-        package_table = document.get("package")
-        if isinstance(package_table, dict) and package_table.get("name") == package:
+        if isinstance(document.get("package"), dict):
+            packages.append((manifest, document))
+    return packages
+
+
+def _cargo_package_manifest(root: Path, package: str) -> tuple[Path, dict[str, Any]] | None:
+    for manifest, document in _cargo_workspace_manifests(root):
+        package_table = document["package"]
+        if package_table.get("name") == package:
             return manifest, document
     return None
 
@@ -669,6 +736,101 @@ def _cargo_test_source(root: Path, package: str, target: str) -> Path | None:
         if source is not None:
             return source
     return None
+
+
+def _cargo_target_for_source(root: Path, source: Path) -> tuple[str, str] | None:
+    try:
+        resolved_source = source.resolve()
+    except OSError:
+        return None
+    for manifest, document in _cargo_workspace_manifests(root):
+        package_table = document["package"]
+        package = package_table.get("name")
+        if not isinstance(package, str) or not package:
+            continue
+        configured_tests = document.get("test")
+        if isinstance(configured_tests, list):
+            for entry in configured_tests:
+                if not isinstance(entry, dict):
+                    continue
+                target = entry.get("name")
+                configured_path = entry.get("path")
+                if not isinstance(target, str) or not isinstance(configured_path, str):
+                    continue
+                candidate = _safe_file(root, manifest.parent, configured_path)
+                if candidate == resolved_source:
+                    return package, target
+        tests_dir = manifest.parent / "tests"
+        try:
+            relative = resolved_source.relative_to(tests_dir.resolve())
+        except (OSError, ValueError):
+            continue
+        if len(relative.parts) == 1 and relative.suffix == ".rs":
+            return package, relative.stem
+        if len(relative.parts) == 2 and relative.name == "main.rs":
+            return package, relative.parts[0]
+    return None
+
+
+@functools.lru_cache(maxsize=128)
+def _cargo_listed_tests(root_text: str, package: str, target: str, ignored_only: bool) -> frozenset[str] | None:
+    """Ask the compiled libtest harness for exact test names.
+
+    Cargo/rustc performs the Rust parsing, so comments, lifetimes, attributes,
+    modules, and disabled tests have their real language semantics rather than
+    being approximated with a source regex.
+    """
+    command = [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        package,
+        "--test",
+        target,
+        "--",
+        "--list",
+    ]
+    if ignored_only:
+        command.append("--ignored")
+    environment = os.environ.copy()
+    environment["CARGO_NET_OFFLINE"] = "true"
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=root_text,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    names = {
+        line.removesuffix(": test")
+        for line in completed.stdout.splitlines()
+        if line.endswith(": test")
+    }
+    return frozenset(names)
+
+
+def _cargo_active_tests(root: Path, package: str, target: str) -> set[str]:
+    all_tests = _cargo_listed_tests(str(root.resolve()), package, target, False)
+    ignored_tests = _cargo_listed_tests(str(root.resolve()), package, target, True)
+    if all_tests is None or ignored_tests is None:
+        return set()
+    return set(all_tests - ignored_tests)
+
+
+def _rust_test_selector_exists(root: Path, source: Path, selector: str) -> bool:
+    target = _cargo_target_for_source(root, source)
+    if target is None:
+        return False
+    package, target_name = target
+    return selector in _cargo_active_tests(root, package, target_name)
 
 
 def _cargo_command_resolves(root: Path, reference: str) -> bool:
@@ -718,11 +880,10 @@ def _cargo_command_resolves(root: Path, reference: str) -> bool:
         index += 1
     if package is None or target is None or (runner_tokens == ["--exact"] and not selectors):
         return False
-    source = _cargo_test_source(root, package, target)
-    if source is None:
+    if _cargo_test_source(root, package, target) is None:
         return False
-    test_names = _rust_test_names(source)
-    return selectors[0].rsplit("::", 1)[-1] in test_names if selectors else bool(test_names)
+    active_tests = _cargo_active_tests(root, package, target)
+    return selectors[0] in active_tests if selectors else bool(active_tests)
 
 
 def _npm_test_script_is_runner(script: str) -> bool:
@@ -800,7 +961,8 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
             if path.suffix == ".py":
                 resolved = "tests" in relative_parts and _python_test_selector_exists(path, selectors)
             elif path.suffix == ".rs":
-                resolved = len(selectors) == 1 and _rust_test_selector_exists(path, selectors[0])
+                selector = "::".join(selectors)
+                resolved = bool(selector) and _rust_test_selector_exists(root, path, selector)
             elif path.suffix in TYPESCRIPT_SUFFIXES:
                 resolved = len(selectors) == 1 and _typescript_test_selector_exists(path, selectors[0])
             else:

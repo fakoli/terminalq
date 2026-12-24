@@ -3161,6 +3161,9 @@ def validate_examples(
     for example_path in sorted(examples_dir.glob("*.json")):
         if example_path.is_symlink():
             continue
+        if not example_path.is_file():
+            _error(errors, f"examples/{example_path.name}: mapped example must be a regular file")
+            continue
         stem = example_path.stem
         schema_name = EXAMPLE_SCHEMA_MAP.get(stem)
         if schema_name is None:
