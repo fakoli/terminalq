@@ -77,6 +77,7 @@ pub enum PreferenceError {
     Migration(MigrateError),
     PrivateState(std::io::Error),
     InvalidTimestamp,
+    InvalidRoomIdentifier,
     PrincipalNotFound,
     RoomNotFound,
     RoomForbidden,
@@ -93,6 +94,9 @@ impl fmt::Display for PreferenceError {
             Self::PrivateState(_) => formatter.write_str("private store path is unavailable"),
             Self::InvalidTimestamp => {
                 formatter.write_str("preference timestamp must be canonical UTC")
+            }
+            Self::InvalidRoomIdentifier => {
+                formatter.write_str("room identifier does not match the preference contract")
             }
             Self::PrincipalNotFound => {
                 formatter.write_str("authenticated principal is unavailable")
@@ -254,6 +258,9 @@ impl PreferenceStore {
         expected_revision: Option<i64>,
         updated_at: &str,
     ) -> Result<Preference, PreferenceError> {
+        if room_id.is_some_and(|room_id| !is_contract_room_identifier(room_id.as_str())) {
+            return Err(PreferenceError::InvalidRoomIdentifier);
+        }
         validate_utc_timestamp(updated_at)?;
         if expected_revision.is_some_and(|revision| revision < 0) {
             return Err(PreferenceError::CorruptData("negative expected revision"));
@@ -369,6 +376,11 @@ async fn read_preference(
         .map_err(|_| PreferenceError::CorruptData("preference updated_at is not canonical UTC"))?;
     let room_id = room_id
         .map(|value| {
+            if !is_contract_room_identifier(&value) {
+                return Err(PreferenceError::CorruptData(
+                    "saved room identifier violates the preference contract",
+                ));
+            }
             RoomId::parse(value)
                 .map_err(|_| PreferenceError::CorruptData("invalid saved room identifier"))
         })
@@ -386,6 +398,29 @@ async fn read_preference(
         revision,
         updated_at,
     })
+}
+
+fn is_contract_room_identifier(value: &str) -> bool {
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return false;
+    };
+    let valid_prefix = prefix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit());
+    let valid_suffix = suffix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && suffix.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '_' | '-')
+        });
+    valid_prefix && valid_suffix
 }
 
 fn snapshot_is_bound_to_room(snapshot: &Value, room_id: &RoomId) -> bool {

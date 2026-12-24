@@ -12,7 +12,7 @@ use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{bind, router_with_auth_and_preferences, serve_on_with_auth};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
-use terminalq_store::preferences::PreferenceStore;
+use terminalq_store::preferences::{PreferenceError, PreferenceStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
@@ -550,6 +550,52 @@ async fn preferences_update_requires_exact_application_json_content_type() {
 }
 
 #[tokio::test]
+async fn preferences_update_rejects_explicit_null_expected_revision() {
+    let database = TestDatabase::new("null-expected-revision").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    let app = app(
+        &database.root,
+        "null-expected-revision-bootstrap",
+        database.store.clone(),
+    );
+    let cookie = establish_session(&app, "null-expected-revision-bootstrap").await;
+
+    let response = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({
+            "last_selected_room_id": null,
+            "expected_revision": null
+        })),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+    let response = body_json(response).await;
+    assert_eq!(
+        response["type"],
+        "https://terminalq.local/problems/validation-error"
+    );
+    assert_eq!(response["code"], "validation_error");
+    assert_eq!(response["errors"][0]["field"], "expected_revision");
+    assert_eq!(response["errors"][0]["code"], "invalid_type");
+
+    let current = database
+        .store
+        .read(&PrincipalId::parse(OWNER_ID).expect("owner id"))
+        .await
+        .expect("read unchanged preference");
+    assert_eq!(current.revision(), 0);
+    assert!(current.last_selected_room_id().is_none());
+
+    drop(app);
+    database.store.close().await;
+}
+
+#[tokio::test]
 async fn authorized_snapshot_rejects_payload_bound_to_a_different_room() {
     let database = TestDatabase::new("snapshot-binding").await;
     seed_returning_reader(&database).await;
@@ -883,6 +929,66 @@ async fn concurrent_cas_updates_each_return_the_row_committed_by_that_writer() {
     );
     assert_eq!(second.updated_at(), "2026-01-15T14:31:00Z");
 
+    database.store.close().await;
+}
+
+#[tokio::test]
+async fn preference_store_rejects_non_contract_room_identifiers_on_write_and_read() {
+    let database = TestDatabase::new("store-identifiers").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    database.seed_room("r1", OWNER_ID, "Short Room").await;
+    database
+        .seed_room("a", OWNER_ID, "Single Letter Room")
+        .await;
+    let principal = PrincipalId::parse(OWNER_ID).expect("owner id");
+
+    for invalid in ["r1", "a"] {
+        let room_id = RoomId::parse(invalid).expect("domain-valid room id");
+        let result = database
+            .store
+            .update(&principal, Some(&room_id), None, "2026-01-15T14:32:00Z")
+            .await;
+        assert!(
+            matches!(result, Err(PreferenceError::InvalidRoomIdentifier)),
+            "preference store accepted non-contract room id {invalid}"
+        );
+    }
+
+    sqlx::query(
+        "INSERT INTO user_preferences \
+         (principal_id, last_selected_room_id, revision, updated_at) \
+         VALUES (?, 'r1', 1, '2026-01-15T14:33:00Z')",
+    )
+    .bind(OWNER_ID)
+    .execute(database.store.pool())
+    .await
+    .expect("persist legacy non-contract room preference");
+    let result = database.store.read(&principal).await;
+    assert!(
+        matches!(result, Err(PreferenceError::CorruptData(_))),
+        "preference read exposed a non-contract room id"
+    );
+
+    let app = app(
+        &database.root,
+        "store-identifiers-bootstrap",
+        database.store.clone(),
+    );
+    let cookie = establish_session(&app, "store-identifiers-bootstrap").await;
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/v1/preferences",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_frozen_unavailable_problem(&body, "/api/v1/preferences");
+    assert!(!body.to_string().contains("r1"));
+
+    drop(app);
     database.store.close().await;
 }
 

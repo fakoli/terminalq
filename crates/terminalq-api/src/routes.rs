@@ -55,11 +55,28 @@ struct ProblemFieldError {
     message: &'static str,
 }
 
+#[derive(Default)]
+enum OptionalJsonField {
+    #[default]
+    Missing,
+    Present(serde_json::Value),
+}
+
+impl<'de> Deserialize<'de> for OptionalJsonField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Self::Present)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferencesUpdate {
     last_selected_room_id: serde_json::Value,
-    expected_revision: Option<i64>,
+    #[serde(default)]
+    expected_revision: OptionalJsonField,
 }
 
 #[derive(Serialize)]
@@ -241,17 +258,38 @@ async fn update_preferences(
             "A valid JSON request body is required.",
         );
     };
-    if payload
-        .expected_revision
-        .is_some_and(|revision| revision < 0)
-    {
-        return validation(
-            PREFERENCES_PATH,
-            "expected_revision",
-            "out_of_range",
-            "Expected revision must not be negative.",
-        );
-    }
+    let expected_revision = match payload.expected_revision {
+        OptionalJsonField::Missing => None,
+        OptionalJsonField::Present(serde_json::Value::Number(revision)) => {
+            match revision.as_i64() {
+                Some(revision) if revision >= 0 => Some(revision),
+                Some(_) => {
+                    return validation(
+                        PREFERENCES_PATH,
+                        "expected_revision",
+                        "out_of_range",
+                        "Expected revision must not be negative.",
+                    );
+                }
+                None => {
+                    return validation(
+                        PREFERENCES_PATH,
+                        "expected_revision",
+                        "out_of_range",
+                        "Expected revision is outside the supported integer range.",
+                    );
+                }
+            }
+        }
+        OptionalJsonField::Present(_) => {
+            return validation(
+                PREFERENCES_PATH,
+                "expected_revision",
+                "invalid_type",
+                "Expected revision must be an integer when provided.",
+            );
+        }
+    };
     let room_id = match payload.last_selected_room_id {
         serde_json::Value::String(room_id) => match parse_contract_room_id(room_id) {
             Ok(room_id) => Some(room_id),
@@ -280,12 +318,7 @@ async fn update_preferences(
     let now: DateTime<Utc> = SystemTime::now().into();
     let updated_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     match store
-        .update(
-            &principal,
-            room_id.as_ref(),
-            payload.expected_revision,
-            &updated_at,
-        )
+        .update(&principal, room_id.as_ref(), expected_revision, &updated_at)
         .await
     {
         Ok(preference) => json_response(StatusCode::OK, PreferencesResponse::from(preference)),
@@ -372,6 +405,12 @@ fn preference_error(error: PreferenceError, instance: &'static str) -> Response 
     match error {
         PreferenceError::RoomNotFound => not_found(instance),
         PreferenceError::RoomForbidden => forbidden("forbidden", instance),
+        PreferenceError::InvalidRoomIdentifier => validation(
+            instance,
+            "last_selected_room_id",
+            "invalid_identifier",
+            "Room identifier is invalid.",
+        ),
         PreferenceError::StaleRevision { .. } => stale_revision(instance),
         PreferenceError::Storage(_)
         | PreferenceError::Migration(_)
