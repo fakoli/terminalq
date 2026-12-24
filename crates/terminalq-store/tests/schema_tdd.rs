@@ -83,6 +83,26 @@ async fn schema_rejects_unknown_kinds_missing_or_dual_scope_and_bad_references()
         .await
         .expect("room");
 
+    let null_principal = sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES (NULL, 'human', 'No Id', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(null_principal.is_err(), "NULL principal id must fail");
+    let null_room = sqlx::query("INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES (NULL, 'prn_owner', 'No Id', '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(null_room.is_err(), "NULL room id must fail");
+    let null_member = sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES (NULL, 'prn_owner', 'member')")
+        .execute(&pool)
+        .await;
+    assert!(null_member.is_err(), "NULL member room id must fail");
+    let null_resource = sqlx::query("INSERT INTO resources (id, owner_principal_id, room_id, created_at) VALUES (NULL, 'prn_owner', NULL, '2026-01-01T00:00:00Z')")
+        .execute(&pool)
+        .await;
+    assert!(
+        null_resource.is_err(),
+        "NULL resource id must fail stable identity"
+    );
+
     let bad_kind = sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_bad', 'service', 'Bad', '2026-01-01T00:00:00Z')")
         .execute(&pool)
         .await;

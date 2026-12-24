@@ -3,14 +3,14 @@
 -- or room scope. Human and bot principals are distinguishable.
 
 CREATE TABLE principals (
-    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
     kind TEXT NOT NULL CHECK (kind IN ('human', 'bot')),
     display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
 );
 
 CREATE TABLE rooms (
-    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
     owner_principal_id TEXT NOT NULL REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
     created_at TEXT NOT NULL CHECK (length(created_at) > 0)
@@ -28,7 +28,7 @@ CREATE TABLE room_members (
 CREATE INDEX room_members_principal_idx ON room_members(principal_id);
 
 CREATE TABLE resources (
-    id TEXT PRIMARY KEY CHECK (length(id) > 0),
+    id TEXT NOT NULL PRIMARY KEY CHECK (length(id) > 0),
     owner_principal_id TEXT REFERENCES principals(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     room_id TEXT REFERENCES rooms(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
     created_at TEXT NOT NULL CHECK (length(created_at) > 0),
