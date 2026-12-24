@@ -13,6 +13,10 @@ pub const BOOTSTRAP_LIFETIME: std::time::Duration = std::time::Duration::from_se
 const SESSION_LIFETIME_HOURS: i64 = 8;
 const TOKEN_BYTES: usize = 32;
 const SESSION_ID_BYTES: usize = 16;
+/// Stable local owner identity shared by authentication and durable provisioning.
+pub const LOCAL_OWNER_PRINCIPAL_ID: &str = "prn_owner_human";
+/// Display name reconciled for the authenticated local owner at startup.
+pub const LOCAL_OWNER_DISPLAY_NAME: &str = "Local Owner";
 
 /// Safe authentication failure. No variant carries submitted credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,9 +201,9 @@ impl AuthState {
         let session = Session {
             session_id,
             principal: SessionPrincipal {
-                principal_id: "prn_owner_human",
+                principal_id: LOCAL_OWNER_PRINCIPAL_ID,
                 kind: "human",
-                display_name: "Local Owner",
+                display_name: LOCAL_OWNER_DISPLAY_NAME,
                 role: "owner",
                 owner_principal_id: None,
             },

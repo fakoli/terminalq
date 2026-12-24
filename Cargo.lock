@@ -1452,11 +1452,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "terminalq-domain",
  "terminalq-runtime",
  "terminalq-store",
  "tokio",
  "toml",
+ "tower",
 ]
 
 [[package]]
@@ -1506,6 +1508,7 @@ name = "terminalq-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

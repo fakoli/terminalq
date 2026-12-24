@@ -1,6 +1,6 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
-use crate::auth::AuthState;
+use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
@@ -8,8 +8,11 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
+use chrono::{DateTime, SecondsFormat, Utc};
 use std::net::SocketAddr;
+use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_domain::identity::PrincipalId;
 use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
 
@@ -41,6 +44,7 @@ const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 #[derive(Debug)]
 pub enum ServerError {
     Bind { port: u16, message: String },
+    StoreUnavailable,
     Serve { message: String },
 }
 
@@ -50,6 +54,7 @@ impl std::fmt::Display for ServerError {
             ServerError::Bind { port, message } => {
                 write!(f, "cannot bind 127.0.0.1:{port}: {message}")
             }
+            ServerError::StoreUnavailable => f.write_str("durable store initialization failed"),
             ServerError::Serve { message } => write!(f, "local server failed: {message}"),
         }
     }
@@ -86,6 +91,25 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
+    router_with_optional_preferences(config, live, auth, None)
+}
+
+/// Builds the local router with durable preference and authorized reopen state.
+pub fn router_with_auth_and_preferences(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: terminalq_store::preferences::PreferenceStore,
+) -> Router {
+    router_with_optional_preferences(config, live, auth, Some(preferences))
+}
+
+fn router_with_optional_preferences(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: Option<terminalq_store::preferences::PreferenceStore>,
+) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -159,12 +183,17 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         }
     };
 
+    let protected_routes = match preferences {
+        Some(preferences) => crate::routes::router_with_preferences(auth, preferences),
+        None => crate::routes::router(auth),
+    };
+
     Router::new()
         .route("/", get(index))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
-        .merge(crate::routes::router(auth))
+        .merge(protected_routes)
         .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
@@ -201,9 +230,23 @@ pub async fn serve_on_with_auth(
     live: LiveDependencies,
     auth: AuthState,
 ) -> Result<(), ServerError> {
-    axum::serve(listener, router_with_auth(config, live, auth))
+    let preferences = terminalq_store::preferences::PreferenceStore::open(config.store_path())
         .await
-        .map_err(|error| ServerError::Serve {
-            message: error.to_string(),
-        })
+        .map_err(|_| ServerError::StoreUnavailable)?;
+    let owner =
+        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|_| ServerError::StoreUnavailable)?;
+    let now: DateTime<Utc> = SystemTime::now().into();
+    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    preferences
+        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
+        .await
+        .map_err(|_| ServerError::StoreUnavailable)?;
+    axum::serve(
+        listener,
+        router_with_auth_and_preferences(config, live, auth, preferences),
+    )
+    .await
+    .map_err(|error| ServerError::Serve {
+        message: error.to_string(),
+    })
 }
