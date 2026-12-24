@@ -167,6 +167,16 @@ def _contained_regular_file(
     return candidate_path
 
 
+def _read_utf8(path: Path, label: str, errors: list[str]) -> str | None:
+    """Read a traceability input without turning malformed files into crashes."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        message = " ".join(str(exc).split())[:300]
+        _error(errors, f"{label}: cannot read UTF-8 text: {message}")
+        return None
+
+
 def _normalize_column(value: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", value.lower()).split())
 
@@ -191,7 +201,10 @@ def parse_matrix(root: Path, path: Path, errors: list[str]) -> list[dict[str, st
     matrix_path = _contained_regular_file(root, path, path.name, errors)
     if matrix_path is None:
         return []
-    lines = matrix_path.read_text(encoding="utf-8").splitlines()
+    matrix_text = _read_utf8(matrix_path, path.name, errors)
+    if matrix_text is None:
+        return []
+    lines = matrix_text.splitlines()
     expected = list(REQUIRED_COLUMNS)
     for index, line in enumerate(lines):
         cells = _split_table_row(line)
@@ -260,7 +273,10 @@ def parse_prds(
         current_feature: str | None = None
         current_task: str | None = None
         reading_criteria = False
-        for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
+        prd_text = _read_utf8(source, f"candidate scope PRD prds/{prd}.md", errors)
+        if prd_text is None:
+            continue
+        for line_number, line in enumerate(prd_text.splitlines(), start=1):
             requirement_match = REQUIREMENT_PATTERN.match(line)
             if requirement_match:
                 requirement = requirement_match.group(1)
@@ -270,9 +286,14 @@ def parse_prds(
 
             feature_match = FEATURE_PATTERN.match(line)
             if feature_match:
-                current_feature = feature_match.group(1)
-                declared_features.add(current_feature)
-                feature_requirements.setdefault(current_feature, set())
+                feature = feature_match.group(1)
+                if feature in declared_features:
+                    _error(errors, f"prds/{path.name}:{line_number}: duplicate feature {feature}")
+                    current_feature = None
+                else:
+                    declared_features.add(feature)
+                    current_feature = feature
+                    feature_requirements[feature] = set()
                 current_task = None
                 reading_criteria = False
                 continue
@@ -383,8 +404,11 @@ def _load_yaml(root: Path, path: Path, label: str, errors: list[str]) -> dict[st
     source = _contained_regular_file(root, path, label, errors)
     if source is None:
         return {}
+    text = _read_utf8(source, label, errors)
+    if text is None:
+        return {}
     try:
-        value = yaml.load(source.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
+        value = yaml.load(text, Loader=UniqueKeySafeLoader)
     except yaml.YAMLError as exc:
         message = " ".join(str(exc).split())[:300]
         _error(errors, f"{label}: invalid YAML: {message}")
@@ -513,40 +537,97 @@ def _reject_json_constant(value: str) -> Any:
     raise ValueError(f"non-finite JSON number {value}")
 
 
-def _fixture_ids(path: Path, errors: list[str], reference: str) -> tuple[set[str], bool]:
+def _fixture_scenarios(
+    path: Path, errors: list[str], reference: str
+) -> tuple[dict[str, dict[str, Any]], bool]:
     if path.suffix.lower() not in {".json", ".yaml", ".yml"}:
-        return set(), True
+        return {}, True
+    text = _read_utf8(path, f"fixture {reference}", errors)
+    if text is None:
+        return {}, False
     try:
         if path.suffix.lower() == ".json":
             document = json.loads(
-                path.read_text(encoding="utf-8"),
+                text,
                 object_pairs_hook=_unique_json_object,
                 parse_constant=_reject_json_constant,
             )
         else:
-            document = yaml.load(
-                path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader
-            )
+            document = yaml.load(text, Loader=UniqueKeySafeLoader)
     except (ValueError, yaml.YAMLError) as exc:
         _error(errors, f"fixture {reference}: cannot resolve because the fixture is invalid: {exc}")
-        return set(), False
-    identifiers: set[str] = set()
+        return {}, False
+    scenarios: dict[str, dict[str, Any]] = {}
 
     def walk(value: Any) -> None:
         if isinstance(value, dict):
-            for key, child in value.items():
-                if key in {"id", "scenario_id", "name"} and isinstance(child, str):
-                    identifiers.add(child)
+            identity = next(
+                (
+                    value[key]
+                    for key in ("scenario_id", "id", "name")
+                    if isinstance(value.get(key), str)
+                ),
+                None,
+            )
+            if identity is not None:
+                if identity in scenarios:
+                    _error(errors, f"fixture {reference}: duplicate scenario identity {identity!r}")
+                else:
+                    scenarios[identity] = value
+            for child in value.values():
                 walk(child)
         elif isinstance(value, list):
             for child in value:
                 walk(child)
 
     walk(document)
-    return identifiers, True
+    return scenarios, True
 
 
-def _validate_fixture(root: Path, reference: str, errors: list[str], row_label: str) -> None:
+def _validate_fixture_bindings(
+    scenario: dict[str, Any],
+    reference: str,
+    acceptance_refs: list[str],
+    contract_refs: list[str],
+    test_refs: list[str],
+    errors: list[str],
+    row_label: str,
+) -> None:
+    expected = {
+        "acceptance_criteria": acceptance_refs,
+        "contract_references": contract_refs,
+        "executable_tests": test_refs,
+    }
+    for field, references in expected.items():
+        declared = scenario.get(field)
+        if (
+            not isinstance(declared, list)
+            or not declared
+            or any(not isinstance(item, str) or not item for item in declared)
+        ):
+            _error(
+                errors,
+                f"{row_label}: fixture scenario {reference} must declare non-empty string list {field}",
+            )
+            continue
+        for required in references:
+            if required not in declared:
+                label = field.removesuffix("s").replace("_", " ")
+                _error(
+                    errors,
+                    f"{row_label}: fixture scenario {reference} is not bound to {label} {required}",
+                )
+
+
+def _validate_fixture(
+    root: Path,
+    reference: str,
+    acceptance_refs: list[str],
+    contract_refs: list[str],
+    test_refs: list[str],
+    errors: list[str],
+    row_label: str,
+) -> None:
     path_text, separator, fragment = reference.partition("#")
     path = _inside_root(root, reference, f"{row_label} fixture {reference}", errors)
     if path is None:
@@ -565,16 +646,32 @@ def _validate_fixture(root: Path, reference: str, errors: list[str], row_label: 
     if not is_contract_example and not is_scenario:
         _error(errors, f"{row_label}: unsupported fixture evidence artifact {reference}")
         return
-    fixture_ids, fixture_valid = _fixture_ids(path, errors, reference)
+    scenarios, fixture_valid = _fixture_scenarios(path, errors, reference)
     if not fixture_valid:
         return
-    if is_contract_example and not separator:
+    if is_contract_example:
+        _error(
+            errors,
+            f"{row_label}: contract example {reference} is not semantic scenario evidence; "
+            "use a bound scenarios/ artifact",
+        )
         return
     if not separator or not fragment:
         _error(errors, f"{row_label}: fixture scenario must name an id fragment: {reference}")
         return
-    if fragment not in fixture_ids:
+    scenario = scenarios.get(fragment)
+    if scenario is None:
         _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
+        return
+    _validate_fixture_bindings(
+        scenario,
+        reference,
+        acceptance_refs,
+        contract_refs,
+        test_refs,
+        errors,
+        row_label,
+    )
 
 
 
@@ -594,9 +691,12 @@ def _python_skip_bindings(module: ast.Module) -> dict[str, set[str]]:
         "pytest_modules": {"pytest"},
         "pytest_mark_names": set(),
         "pytest_skip_names": set(),
+        "pytest_xfail_names": set(),
+        "pytest_fixture_names": set(),
         "unittest_modules": {"unittest"},
         "unittest_skip_names": {"skip", "skipIf", "skipUnless"},
         "unittest_skiptest_names": {"SkipTest"},
+        "unittest_expected_failure_names": set(),
     }
     for node in module.body:
         if isinstance(node, ast.Import):
@@ -612,6 +712,10 @@ def _python_skip_bindings(module: ast.Module) -> dict[str, set[str]]:
                     bindings["pytest_mark_names"].add(binding)
                 elif alias.name == "skip":
                     bindings["pytest_skip_names"].add(binding)
+                elif alias.name == "xfail":
+                    bindings["pytest_xfail_names"].add(binding)
+                elif alias.name == "fixture":
+                    bindings["pytest_fixture_names"].add(binding)
         elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
             for alias in node.names:
                 binding = alias.asname or alias.name
@@ -619,18 +723,22 @@ def _python_skip_bindings(module: ast.Module) -> dict[str, set[str]]:
                     bindings["unittest_skip_names"].add(binding)
                 elif alias.name == "SkipTest":
                     bindings["unittest_skiptest_names"].add(binding)
+                elif alias.name == "expectedFailure":
+                    bindings["unittest_expected_failure_names"].add(binding)
     return bindings
 
 
 def _python_skip_expression(node: ast.AST, bindings: dict[str, set[str]]) -> bool:
     name = _qualified_ast_name(node)
     if len(name) == 3 and name[0] in bindings["pytest_modules"] and name[1] == "mark":
-        return name[2].lower() in {"skip", "skipif"}
+        return name[2].lower() in {"skip", "skipif", "xfail"}
     if len(name) == 2 and name[0] in bindings["pytest_mark_names"]:
-        return name[1].lower() in {"skip", "skipif"}
+        return name[1].lower() in {"skip", "skipif", "xfail"}
     if len(name) == 2 and name[0] in bindings["unittest_modules"]:
-        return name[1] in {"skip", "skipIf", "skipUnless"}
-    return len(name) == 1 and name[0] in bindings["unittest_skip_names"]
+        return name[1] in {"skip", "skipIf", "skipUnless", "expectedFailure"}
+    return len(name) == 1 and name[0] in (
+        bindings["unittest_skip_names"] | bindings["unittest_expected_failure_names"]
+    )
 
 
 def _assignment_value(node: ast.Assign | ast.AnnAssign) -> tuple[list[ast.expr], ast.expr | None]:
@@ -674,8 +782,11 @@ def _python_runtime_skip(statements: list[ast.stmt], bindings: dict[str, set[str
                 if (
                     len(name) == 2
                     and name[0] in bindings["pytest_modules"]
-                    and name[1] == "skip"
-                ) or (len(name) == 1 and name[0] in bindings["pytest_skip_names"]):
+                    and name[1] in {"skip", "xfail"}
+                ) or (
+                    len(name) == 1
+                    and name[0] in bindings["pytest_skip_names"] | bindings["pytest_xfail_names"]
+                ) or name == ("self", "skipTest"):
                     return True
             elif isinstance(node, ast.Raise) and node.exc is not None:
                 name = _qualified_ast_name(node.exc)
@@ -685,6 +796,37 @@ def _python_runtime_skip(statements: list[ast.stmt], bindings: dict[str, set[str
                     and name[1] == "SkipTest"
                 ) or (len(name) == 1 and name[0] in bindings["unittest_skiptest_names"]):
                     return True
+    return False
+
+
+def _python_autouse_fixture_skips(
+    statements: list[ast.stmt], bindings: dict[str, set[str]]
+) -> bool:
+    for statement in statements:
+        if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        is_autouse = False
+        for decorator in statement.decorator_list:
+            if not isinstance(decorator, ast.Call):
+                continue
+            name = _qualified_ast_name(decorator.func)
+            is_fixture = (
+                len(name) == 2
+                and name[0] in bindings["pytest_modules"]
+                and name[1] == "fixture"
+            ) or (len(name) == 1 and name[0] in bindings["pytest_fixture_names"])
+            if not is_fixture:
+                continue
+            is_autouse = any(
+                keyword.arg == "autouse"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is True
+                for keyword in decorator.keywords
+            )
+            if is_autouse:
+                break
+        if is_autouse and _python_runtime_skip(statement.body, bindings):
+            return True
     return False
 
 
@@ -705,8 +847,10 @@ def _python_pytestmark_skipped(
 
 
 def _python_module_is_skipped(module: ast.Module, bindings: dict[str, set[str]]) -> bool:
-    if _python_collection_flag_disabled(module.body) or _python_pytestmark_skipped(
-        module.body, bindings
+    if (
+        _python_collection_flag_disabled(module.body)
+        or _python_pytestmark_skipped(module.body, bindings)
+        or _python_autouse_fixture_skips(module.body, bindings)
     ):
         return True
     runtime_statements = [
@@ -718,14 +862,16 @@ def _python_module_is_skipped(module: ast.Module, bindings: dict[str, set[str]])
 
 
 def _python_node_is_active(
-    node: ast.FunctionDef | ast.ClassDef,
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
     module: ast.Module,
     bindings: dict[str, set[str]],
 ) -> bool:
     if any(_python_skip_expression(decorator, bindings) for decorator in node.decorator_list):
         return False
-    if _python_collection_flag_disabled(node.body) or _python_pytestmark_skipped(
-        node.body, bindings
+    if (
+        _python_collection_flag_disabled(node.body)
+        or _python_pytestmark_skipped(node.body, bindings)
+        or _python_autouse_fixture_skips(node.body, bindings)
     ):
         return False
     if _python_collection_flag_disabled(module.body, node.name):
@@ -767,15 +913,18 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
     for node in module.body:
         if not isinstance(node, ast.ClassDef) or node.name != class_name:
             continue
-        is_test_class = class_name.startswith("Test") or any(
-            (isinstance(base, ast.Name) and base.id == "TestCase")
-            or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
-            for base in node.bases
+        base_names = {_qualified_ast_name(base)[-1] for base in node.bases if _qualified_ast_name(base)}
+        is_asyncio_test_class = "IsolatedAsyncioTestCase" in base_names
+        is_test_class = class_name.startswith("Test") or bool(
+            base_names & {"TestCase", "IsolatedAsyncioTestCase"}
         )
         if not is_test_class or not _python_node_is_active(node, module, bindings):
             return False
         return any(
-            isinstance(child, ast.FunctionDef)
+            (
+                isinstance(child, ast.FunctionDef)
+                or (is_asyncio_test_class and isinstance(child, ast.AsyncFunctionDef))
+            )
             and child.name == method
             and _python_node_is_active(child, module, bindings)
             for child in node.body
@@ -1041,18 +1190,32 @@ def _typescript_shadowed_bindings(
 def _typescript_shadowed_function_ranges(
     tokens: list[tuple[str, str]], bindings: set[str]
 ) -> list[tuple[str, int, int]]:
-    """Return callable-body ranges where a runner binding is a parameter.
-
-    This covers declarations, methods, and parenthesized or single-parameter
-    arrow functions. Calls inside those bodies are lexical decoys, not runner
-    registrations through the imported binding.
-    """
+    """Return callable ranges where a runner binding is only a parameter."""
     ranges: list[tuple[str, int, int]] = []
+
+    def concise_body_end(start: int) -> int:
+        depths = {"(": 0, "[": 0, "{": 0}
+        closing = {")": "(", "]": "[", "}": "{"}
+        for cursor in range(start, len(tokens)):
+            kind, value = tokens[cursor]
+            if kind != "punctuation":
+                continue
+            if value in depths:
+                depths[value] += 1
+                continue
+            if value in closing:
+                opening = closing[value]
+                if depths[opening] == 0:
+                    return cursor
+                depths[opening] -= 1
+                continue
+            if value in {",", ";"} and not any(depths.values()):
+                return cursor
+        return len(tokens)
 
     def add_body_ranges(parameters: set[str], cursor: int, *, method_allowed: bool) -> None:
         if not parameters:
             return
-        arrow = False
         while cursor < len(tokens):
             token = tokens[cursor]
             if token == ("punctuation", ";"):
@@ -1062,17 +1225,24 @@ def _typescript_shadowed_function_ranges(
                 and cursor + 1 < len(tokens)
                 and tokens[cursor + 1] == ("punctuation", ">")
             ):
-                arrow = True
-                cursor += 2
-                continue
+                arrow_end = cursor + 1
+                body_start = cursor + 2
+                if body_start < len(tokens) and tokens[body_start] == ("punctuation", "{"):
+                    body_close = _matching_typescript_token(tokens, body_start, "{", "}")
+                    if body_close is not None:
+                        ranges.extend((binding, body_start, body_close) for binding in parameters)
+                else:
+                    body_end = concise_body_end(body_start)
+                    ranges.extend((binding, arrow_end, body_end) for binding in parameters)
+                return
             if token == ("punctuation", "{"):
-                if not arrow and not method_allowed:
+                if not method_allowed:
                     return
                 body_close = _matching_typescript_token(tokens, cursor, "{", "}")
                 if body_close is not None:
                     ranges.extend((binding, cursor, body_close) for binding in parameters)
                 return
-            if token in {("punctuation", ","), ("punctuation", ")")} and not arrow:
+            if token in {("punctuation", ","), ("punctuation", ")")}:
                 return
             cursor += 1
 
@@ -1109,39 +1279,95 @@ def _typescript_shadowed_function_ranges(
 def _typescript_disabled_suite_ranges(
     tokens: list[tuple[str, str]], suite_bindings: set[str]
 ) -> list[tuple[int, int]]:
+    """Return final suite-call ranges disabled by any supported modifier chain."""
     ranges: list[tuple[int, int]] = []
-    for index in range(len(tokens) - 3):
-        if tokens[index][0] != "identifier" or tokens[index][1] not in suite_bindings:
+    for index, token in enumerate(tokens):
+        if token[0] != "identifier" or token[1] not in suite_bindings:
             continue
-        if tokens[index + 1] != ("punctuation", ".") or tokens[index + 2][0] != "identifier":
+        cursor = index + 1
+        disabled = False
+        pending_condition: str | None = None
+        while cursor < len(tokens):
+            if (
+                tokens[cursor] == ("punctuation", ".")
+                and cursor + 1 < len(tokens)
+                and tokens[cursor + 1][0] == "identifier"
+            ):
+                modifier = tokens[cursor + 1][1]
+                if modifier == "skip":
+                    disabled = True
+                elif modifier in {"skipIf", "runIf"}:
+                    pending_condition = modifier
+                cursor += 2
+                continue
+            if tokens[cursor] != ("punctuation", "("):
+                break
+            close = _matching_typescript_token(tokens, cursor, "(", ")")
+            if close is None:
+                break
+            if pending_condition is not None:
+                condition = tokens[cursor + 1 : close]
+                literal = (
+                    condition[0][1]
+                    if len(condition) == 1 and condition[0][0] == "identifier"
+                    else None
+                )
+                if pending_condition == "skipIf":
+                    disabled = disabled or literal != "false"
+                else:
+                    disabled = disabled or literal != "true"
+                pending_condition = None
+                cursor = close + 1
+                continue
+            following = close + 1
+            if following < len(tokens) and tokens[following] in {
+                ("punctuation", "."),
+                ("punctuation", "("),
+            }:
+                cursor = following
+                continue
+            if disabled:
+                ranges.append((cursor, close))
+            break
+    return list(dict.fromkeys(ranges))
+
+
+def _typescript_dead_branch_ranges(
+    tokens: list[tuple[str, str]],
+) -> tuple[list[tuple[int, int]], bool]:
+    """Resolve literal top-level registration branches and fail closed on dynamic ones."""
+    ranges: list[tuple[int, int]] = []
+    for index, token in enumerate(tokens):
+        if token != ("identifier", "if"):
             continue
-        modifier = tokens[index + 2][1]
-        if modifier not in {"skip", "skipIf", "runIf"}:
-            continue
-        condition_open = index + 3
+        condition_open = index + 1
         if condition_open >= len(tokens) or tokens[condition_open] != ("punctuation", "("):
+            return [], False
+        condition_close = _matching_typescript_token(tokens, condition_open, "(", ")")
+        if condition_close is None or condition_close + 1 >= len(tokens):
+            return [], False
+        condition = tokens[condition_open + 1 : condition_close]
+        literal = condition[0][1] if len(condition) == 1 and condition[0][0] == "identifier" else None
+        then_open = condition_close + 1
+        if tokens[then_open] != ("punctuation", "{"):
+            return [], False
+        then_close = _matching_typescript_token(tokens, then_open, "{", "}")
+        if then_close is None:
+            return [], False
+        if literal != "true":
+            ranges.append((then_open, then_close))
+        else_index = then_close + 1
+        if else_index >= len(tokens) or tokens[else_index] != ("identifier", "else"):
             continue
-        suite_open = condition_open
-        if modifier in {"skipIf", "runIf"}:
-            condition_close = _matching_typescript_token(tokens, condition_open, "(", ")")
-            if condition_close is None or condition_close + 1 >= len(tokens):
-                continue
-            condition = tokens[condition_open + 1 : condition_close]
-            literal = condition[0][1] if len(condition) == 1 and condition[0][0] == "identifier" else None
-            disabled = (
-                modifier == "skipIf" and literal != "false"
-            ) or (
-                modifier == "runIf" and literal != "true"
-            )
-            if not disabled:
-                continue
-            suite_open = condition_close + 1
-            if tokens[suite_open] != ("punctuation", "("):
-                continue
-        suite_close = _matching_typescript_token(tokens, suite_open, "(", ")")
-        if suite_close is not None:
-            ranges.append((suite_open, suite_close))
-    return ranges
+        else_open = else_index + 1
+        if else_open >= len(tokens) or tokens[else_open] != ("punctuation", "{"):
+            return [], False
+        else_close = _matching_typescript_token(tokens, else_open, "{", "}")
+        if else_close is None:
+            return [], False
+        if literal != "false":
+            ranges.append((else_open, else_close))
+    return ranges, True
 
 
 def _typescript_test_names(path: Path) -> set[str]:
@@ -1160,6 +1386,10 @@ def _typescript_test_names(path: Path) -> set[str]:
     test_bindings -= _typescript_shadowed_bindings(tokens, test_bindings)
     suite_bindings -= _typescript_shadowed_bindings(tokens, suite_bindings)
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
+    dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(tokens)
+    if not control_flow_resolved:
+        return set()
+    disabled_ranges.extend(dead_branch_ranges)
     names: set[str] = set()
     index = 0
     while index < len(tokens):
@@ -1664,12 +1894,20 @@ def check_traceability(
         fixture_refs = _split_references(row["fixture scenario"])
         if not fixture_refs:
             _error(errors, f"{row_label}: {qualified_requirement} lacks a fixture scenario mapping")
-        for reference in fixture_refs:
-            _validate_fixture(root, reference, errors, row_label)
-
         test_refs = _split_references(row["executable test"])
         if not test_refs:
             _error(errors, f"{row_label}: {qualified_requirement} lacks an executable test mapping")
+        for reference in fixture_refs:
+            _validate_fixture(
+                root,
+                reference,
+                acceptance_refs,
+                contract_refs,
+                test_refs,
+                errors,
+                row_label,
+            )
+
         for reference in test_refs:
             _validate_test(root, reference, errors, row_label)
 

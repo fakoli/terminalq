@@ -1,0 +1,27 @@
+[
+  {
+    "scenario_id": "t518-contract-validation",
+    "acceptance_criteria": [
+      "T518:1",
+      "T518:3"
+    ],
+    "contract_references": [
+      "operation:healthGet"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::RepositoryTraceabilityTests::test_t518_contract_validation_scenario"
+    ]
+  },
+  {
+    "scenario_id": "t518-traceability",
+    "acceptance_criteria": [
+      "T518:2"
+    ],
+    "contract_references": [
+      "operation:healthGet"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::RepositoryTraceabilityTests::test_t518_traceability_scenario"
+    ]
+  }
+]
