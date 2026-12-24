@@ -6,6 +6,7 @@
 #   "jsonschema>=4.20",
 #   "openapi-spec-validator>=0.7",
 #   "referencing>=0.35",
+#   "rfc3339-validator>=0.1.2",
 # ]
 # ///
 """Validate the TerminalQ room-native contract artifacts.
@@ -43,7 +44,7 @@ from typing import Any
 try:
     import jsonschema
     import yaml
-    from jsonschema import Draft202012Validator
+    from jsonschema import Draft202012Validator, FormatChecker
     from openapi_spec_validator import validate as validate_openapi_document
     from referencing import Registry, Resource
     from referencing.jsonschema import DRAFT202012
@@ -53,6 +54,8 @@ except ImportError as exc:  # pragma: no cover - environment guard
         f"{exc}\nRun through scripts/validate-contracts so uv resolves them.\n"
     )
     raise SystemExit(2) from exc
+
+FORMAT_CHECKER = FormatChecker()
 
 OPENAPI_BASE_URI = "urn:terminalq:openapi"
 REQUIRED_OPERATIONS = {
@@ -141,6 +144,19 @@ def _error(errors: list[str], message: str) -> None:
     errors.append(message)
 
 
+def optional_mapping(
+    parent: dict[str, Any], key: str, label: str, errors: list[str]
+) -> dict[str, Any]:
+    """Return ``parent[key]`` when it is a mapping, recording an error otherwise."""
+    value = parent.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _error(errors, f"{label}: {key} must be a mapping (found {type(value).__name__})")
+        return {}
+    return value
+
+
 def load_yaml_file(path: Path, errors: list[str]) -> Any | None:
     if not path.is_file():
         _error(errors, f"missing required file: {path}")
@@ -159,7 +175,11 @@ def safe_yaml_error(exc: Exception) -> str:
 
 def _schema_validator(schema_name: str, registry: Registry) -> Draft202012Validator:
     schema = {"$ref": f"{OPENAPI_BASE_URI}#/components/schemas/{schema_name}"}
-    return Draft202012Validator(schema, registry=registry)
+    return Draft202012Validator(schema, registry=registry, format_checker=FORMAT_CHECKER)
+
+
+def _json_schema_validator(schema: dict[str, Any]) -> Draft202012Validator:
+    return Draft202012Validator(schema, format_checker=FORMAT_CHECKER)
 
 
 def _build_registry(openapi_doc: dict[str, Any]) -> Registry:
@@ -255,8 +275,8 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     "must require cookieAuth",
                 )
 
-    components = openapi_doc.get("components") or {}
-    schemas = components.get("schemas") or {}
+    components = optional_mapping(openapi_doc, "components", "openapi.yaml", errors)
+    schemas = optional_mapping(components, "schemas", "openapi.yaml components", errors)
     for schema_name in REQUIRED_SCHEMAS:
         if schema_name not in schemas:
             _error(errors, f"openapi.yaml: missing component schema {schema_name}")
@@ -271,7 +291,9 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 f"openapi.yaml: Problem schema must require RFC 9457 fields (missing {', '.join(missing)})",
             )
 
-    security_schemes = components.get("securitySchemes") or {}
+    security_schemes = optional_mapping(
+        components, "securitySchemes", "openapi.yaml components", errors
+    )
     cookie = security_schemes.get("cookieAuth")
     if not isinstance(cookie, dict):
         _error(errors, "openapi.yaml: missing cookieAuth security scheme")
@@ -281,47 +303,82 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         if cookie.get("name") != "tq_session":
             _error(errors, "openapi.yaml: cookieAuth cookie name must be tq_session")
 
-    responses = components.get("responses") or {}
+    responses = optional_mapping(components, "responses", "openapi.yaml components", errors)
     for response_name in REQUIRED_PROBLEM_RESPONSES:
         response = responses.get(response_name)
         if not isinstance(response, dict):
             _error(errors, f"openapi.yaml: missing components.responses.{response_name}")
             continue
         content = response.get("content") or {}
-        if "application/problem+json" not in content:
+        if not isinstance(content, dict) or "application/problem+json" not in content:
             _error(
                 errors,
                 f"openapi.yaml: response {response_name} must use application/problem+json",
             )
 
-    # Every failure response across paths must be RFC 9457 problem details.
-    for op_id, (path, method, operation) in operations.items():
-        op_responses = operation.get("responses") or {}
-        for status, response in op_responses.items():
-            ref = response.get("$ref") if isinstance(response, dict) else None
-            if ref is not None:
-                continue  # checked through components.responses
-            if not isinstance(status, str) or not status.startswith(("4", "5")):
-                continue
-            content = (response or {}).get("content") or {}
-            if "application/problem+json" not in content:
+    def _check_failure_response(
+        location: str, status: str, response: Any
+    ) -> None:
+        if not isinstance(status, str) or not status.startswith(("4", "5")):
+            return
+        if not isinstance(response, dict):
+            _error(errors, f"openapi.yaml: {location} failure status {status} has no response object")
+            return
+        ref = response.get("$ref")
+        if ref is not None:
+            if not isinstance(ref, str) or not ref.startswith("#/components/responses/"):
                 _error(
                     errors,
-                    f"openapi.yaml: {method.upper()} {path} failure status {status} "
-                    "must return application/problem+json",
+                    f"openapi.yaml: {location} failure status {status} references unsupported {ref!r}",
                 )
+                return
+            component_name = ref.rsplit("/", 1)[-1]
+            component = responses.get(component_name)
+            if not isinstance(component, dict):
+                _error(
+                    errors,
+                    f"openapi.yaml: {location} failure status {status} references missing response {ref}",
+                )
+                return
+            component_content = component.get("content")
+            if not isinstance(component_content, dict) or "application/problem+json" not in component_content:
+                _error(
+                    errors,
+                    f"openapi.yaml: {location} failure status {status} via {ref} must return application/problem+json",
+                )
+            return
+        content = response.get("content")
+        if not isinstance(content, dict) or "application/problem+json" not in content:
+            _error(
+                errors,
+                f"openapi.yaml: {location} failure status {status} must return application/problem+json",
+            )
+
+    # Every failure response across paths must be RFC 9457 problem details.
+    for op_id, (path, method, operation) in operations.items():
+        op_responses = optional_mapping(
+            operation, "responses", f"openapi.yaml {op_id}", errors
+        )
+        for status, response in op_responses.items():
+            _check_failure_response(
+                f"{method.upper()} {path}", str(status), response
+            )
 
     sse_operation = operations.get("roomEventsStream")
     if sse_operation is not None:
         _, _, operation = sse_operation
-        responses_200 = (operation.get("responses") or {}).get("200") or {}
-        content = responses_200.get("content") or {}
-        if "text/event-stream" not in content:
+        op_responses = optional_mapping(operation, "responses", "openapi.yaml roomEventsStream", errors)
+        responses_200 = op_responses.get("200")
+        content = responses_200.get("content") if isinstance(responses_200, dict) else None
+        if not isinstance(content, dict) or "text/event-stream" not in content:
             _error(
                 errors,
                 "openapi.yaml: roomEventsStream 200 response must declare text/event-stream content",
             )
         params = operation.get("parameters") or []
+        if not isinstance(params, list):
+            _error(errors, "openapi.yaml: roomEventsStream parameters must be a list")
+            params = []
         header_names = {
             p.get("name") for p in params if isinstance(p, dict) and p.get("in") == "header"
         }
@@ -344,13 +401,13 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
     if events_doc.get("endpoint") != SSE_PATH:
         _error(errors, f"events.yaml: endpoint must be {SSE_PATH}")
 
-    cursor = events_doc.get("cursor") or {}
+    cursor = optional_mapping(events_doc, "cursor", "events.yaml", errors)
     if cursor.get("header") != "Last-Event-ID":
         _error(errors, "events.yaml: cursor.header must be Last-Event-ID")
     if cursor.get("frame_field") != "id":
         _error(errors, "events.yaml: cursor.frame_field must be id")
 
-    framing = events_doc.get("framing") or {}
+    framing = optional_mapping(events_doc, "framing", "events.yaml", errors)
     durable_frame = str(framing.get("durable_frame", ""))
     for token in ("id:", "event:", "data:"):
         if token not in durable_frame:
@@ -358,13 +415,13 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
     if not framing.get("control_frame"):
         _error(errors, "events.yaml: framing.control_frame is required")
 
-    ordering = events_doc.get("ordering") or {}
+    ordering = optional_mapping(events_doc, "ordering", "events.yaml", errors)
     if ordering.get("scope") != "room":
         _error(errors, "events.yaml: ordering.scope must be room")
     if ordering.get("strict_increase") is not True:
         _error(errors, "events.yaml: ordering.strict_increase must be true")
 
-    heartbeat = events_doc.get("heartbeat") or {}
+    heartbeat = optional_mapping(events_doc, "heartbeat", "events.yaml", errors)
     if heartbeat.get("event") != "heartbeat":
         _error(errors, "events.yaml: heartbeat.event must be heartbeat")
     interval = heartbeat.get("interval_seconds")
@@ -377,17 +434,22 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         _error(errors, "events.yaml: heartbeat.data_schema is required")
     else:
         _check_json_schema("events.yaml: heartbeat.data_schema", heartbeat_schema, errors)
-        data_required = set(heartbeat_schema.get("required") or [])
+        data_required = set(_required_fields(heartbeat_schema, "events.yaml: heartbeat.data_schema", errors))
         for field in ("at", "room_id"):
             if field not in data_required:
                 _error(errors, f"events.yaml: heartbeat.data_schema must require {field}")
 
-    reset = events_doc.get("reset") or {}
+    reset = optional_mapping(events_doc, "reset", "events.yaml", errors)
     if reset.get("event") != "reset":
         _error(errors, "events.yaml: reset.event must be reset")
     if reset.get("requires_snapshot_before_resume") is not True:
         _error(errors, "events.yaml: reset must require a fresh snapshot before resuming")
-    reasons = set(reset.get("reasons") or [])
+    raw_reasons = reset.get("reasons")
+    if not isinstance(raw_reasons, list):
+        _error(errors, "events.yaml: reset.reasons must be a list")
+        reasons: set[str] = set()
+    else:
+        reasons = {str(reason) for reason in raw_reasons}
     unknown_reasons = sorted(reasons - SSE_RESET_REASONS)
     if unknown_reasons:
         _error(errors, f"events.yaml: reset.reasons contains unknown reasons {unknown_reasons}")
@@ -399,19 +461,19 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         _error(errors, "events.yaml: reset.data_schema is required")
     else:
         _check_json_schema("events.yaml: reset.data_schema", reset_schema, errors)
-        required = set(reset_schema.get("required") or [])
+        required = set(_required_fields(reset_schema, "events.yaml: reset.data_schema", errors))
         for field in ("required", "reason", "snapshot_url"):
             if field not in required:
                 _error(errors, f"events.yaml: reset.data_schema must require {field}")
 
-    queues = events_doc.get("bounded_queues") or {}
+    queues = optional_mapping(events_doc, "bounded_queues", "events.yaml", errors)
     bound = queues.get("subscriber_queue_bound")
     if not isinstance(bound, int) or bound <= 0:
         _error(errors, "events.yaml: bounded_queues.subscriber_queue_bound must be positive")
     if queues.get("writer_blocking") != "forbidden":
         _error(errors, "events.yaml: bounded_queues.writer_blocking must be forbidden")
 
-    retention = events_doc.get("retention") or {}
+    retention = optional_mapping(events_doc, "retention", "events.yaml", errors)
     for field in ("min_hours", "min_events"):
         value = retention.get(field)
         if not isinstance(value, int) or value <= 0:
@@ -419,10 +481,10 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
 
     envelope = events_doc.get("event_envelope_schema")
     if not isinstance(envelope, dict):
-        _error(errors, "events.yaml: event_envelope_schema is required")
+        _error(errors, "events.yaml: event_envelope_schema must be a mapping")
     else:
         _check_json_schema("events.yaml: event_envelope_schema", envelope, errors)
-        required = set(envelope.get("required") or [])
+        required = set(_required_fields(envelope, "events.yaml: event_envelope_schema", errors))
         missing = sorted(REQUIRED_ENVELOPE_FIELDS - required)
         if missing:
             _error(
@@ -452,9 +514,21 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
             _error(errors, f"events.yaml: event {name!r} is missing payload_schema")
             continue
         _check_json_schema(f"events.yaml: {name}.payload_schema", payload_schema, errors)
-        payload_required = set(payload_schema.get("required") or [])
+        payload_required = set(
+            _required_fields(payload_schema, f"events.yaml: {name}.payload_schema", errors)
+        )
         if not payload_required:
             _error(errors, f"events.yaml: event {name!r} payload_schema must require fields")
+
+
+def _required_fields(schema: dict[str, Any], label: str, errors: list[str]) -> list[str]:
+    required = schema.get("required")
+    if required is None:
+        return []
+    if not isinstance(required, list) or not all(isinstance(field, str) for field in required):
+        _error(errors, f"{label}: required must be a list of field names")
+        return []
+    return list(required)
 
 
 def _check_json_schema(label: str, schema: dict[str, Any], errors: list[str]) -> None:
@@ -522,18 +596,31 @@ def validate_transcript(
         return
     summary["transcript"] = "present"
     text = transcript_path.read_text(encoding="utf-8")
-    frames = parse_sse_frames(text, errors)
+    normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized_text.endswith("\n\n"):
+        _error(
+            errors,
+            "events.stream.txt: transcript must terminate its final frame with a blank line",
+        )
+    frames = parse_sse_frames(normalized_text, errors)
     if not frames:
         _error(errors, "events.stream.txt: transcript contains no SSE frames")
         return
 
-    envelope_validator = Draft202012Validator(events_doc.get("event_envelope_schema") or {})
-    heartbeat_schema = (events_doc.get("heartbeat") or {}).get("data_schema") or {}
-    reset_schema = (events_doc.get("reset") or {}).get("data_schema") or {}
-    heartbeat_validator = Draft202012Validator(heartbeat_schema)
-    reset_validator = Draft202012Validator(reset_schema)
+    heartbeat_obj = events_doc.get("heartbeat")
+    heartbeat_obj = heartbeat_obj if isinstance(heartbeat_obj, dict) else {}
+    reset_obj = events_doc.get("reset")
+    reset_obj = reset_obj if isinstance(reset_obj, dict) else {}
+    envelope_schema = events_doc.get("event_envelope_schema")
+    heartbeat_schema = heartbeat_obj.get("data_schema") or {}
+    reset_schema = reset_obj.get("data_schema") or {}
+    envelope_validator = _json_schema_validator(envelope_schema if isinstance(envelope_schema, dict) else {})
+    heartbeat_validator = _json_schema_validator(heartbeat_schema if isinstance(heartbeat_schema, dict) else {})
+    reset_validator = _json_schema_validator(reset_schema if isinstance(reset_schema, dict) else {})
     event_payload_validators = {
-        entry.get("name"): Draft202012Validator(entry.get("payload_schema") or {})
+        entry.get("name"): _json_schema_validator(
+            entry.get("payload_schema") if isinstance(entry.get("payload_schema"), dict) else {}
+        )
         for entry in (events_doc.get("events") or [])
         if isinstance(entry, dict)
     }
