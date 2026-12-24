@@ -246,6 +246,112 @@ async fn retry_with_new_generated_ids_replays_original_resources_and_events() {
 }
 
 #[tokio::test]
+async fn retry_with_changed_clock_returns_byte_identical_original_run() {
+    let store = initialized_store(true).await;
+    let first_scenario = night_wire_scenario().expect("embedded fixture is valid");
+    let first = SyntheticRuntime::new(
+        store.clone(),
+        first_scenario.clock,
+        first_scenario.ids,
+        first_scenario.scheduler,
+        first_scenario.adapter,
+    )
+    .run(first_scenario.plan)
+    .await
+    .expect("initial synthetic operation succeeds");
+
+    let mut retry = night_wire_scenario().expect("embedded fixture is valid");
+    retry.clock = ScriptedClock::new([
+        "2031-04-05T06:07:08Z",
+        "2031-04-05T06:07:09Z",
+        "2031-04-05T06:07:10Z",
+        "2031-04-05T06:07:11Z",
+    ]);
+    let replay = SyntheticRuntime::new(
+        store.clone(),
+        retry.clock,
+        retry.ids,
+        retry.scheduler,
+        retry.adapter,
+    )
+    .run(retry.plan)
+    .await
+    .expect("retry replays the original capture timestamp");
+
+    assert_eq!(
+        serde_json::to_vec(&replay).unwrap(),
+        serde_json::to_vec(&first).unwrap()
+    );
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
+    assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn rescheduled_retry_with_original_keys_returns_original_resource_order() {
+    let store = initialized_store(true).await;
+    let first_scenario = night_wire_scenario().expect("embedded fixture is valid");
+    let first = SyntheticRuntime::new(
+        store.clone(),
+        first_scenario.clock,
+        first_scenario.ids,
+        first_scenario.scheduler,
+        first_scenario.adapter,
+    )
+    .run(first_scenario.plan)
+    .await
+    .expect("initial synthetic operation succeeds");
+
+    let mut retry = night_wire_scenario().expect("embedded fixture is valid");
+    retry.scheduler =
+        ScriptedScheduler::new(["publish_briefing", "file_submission", "publish_dispatch"]);
+    retry.ids = ScriptedIdentifiers::new(
+        [
+            "briefing_retry_rescheduled",
+            "submission_retry_rescheduled",
+            "contribution_retry_rescheduled",
+        ],
+        [
+            "evt_retry.rescheduled1",
+            "evt_retry.rescheduled2",
+            "evt_retry.rescheduled3",
+        ],
+        ["synthetic:0003", "synthetic:0001", "synthetic:0002"],
+    );
+    let replay = SyntheticRuntime::new(
+        store.clone(),
+        retry.clock,
+        retry.ids,
+        retry.scheduler,
+        retry.adapter,
+    )
+    .run(retry.plan)
+    .await
+    .expect("rescheduled retry replays the original run order");
+
+    assert_eq!(
+        serde_json::to_vec(&replay).unwrap(),
+        serde_json::to_vec(&first).unwrap()
+    );
+    assert_eq!(
+        replay
+            .snapshot
+            .resources
+            .iter()
+            .map(|resource| resource.resource_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "submission_synthetic_001",
+            "contribution_synthetic_001",
+            "briefing_synthetic_001"
+        ]
+    );
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
+    assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn retry_reconstructs_original_result_after_resource_is_legally_updated() {
     let store = initialized_store(true).await;
     let first_scenario = night_wire_scenario().expect("embedded fixture is valid");

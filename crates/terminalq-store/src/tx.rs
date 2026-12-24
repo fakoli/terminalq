@@ -376,6 +376,7 @@ pub struct MutationReceipt {
     entity_revision: Revision,
     first_event_sequence: i64,
     last_event_sequence: i64,
+    occurred_at: String,
 }
 
 impl MutationReceipt {
@@ -397,6 +398,10 @@ impl MutationReceipt {
 
     pub const fn last_event_sequence(&self) -> i64 {
         self.last_event_sequence
+    }
+
+    pub fn occurred_at(&self) -> &str {
+        &self.occurred_at
     }
 }
 
@@ -811,6 +816,7 @@ async fn create_resource_in_transaction(
                 entity_revision: persisted_revision(stored.entity_revision)?,
                 first_event_sequence: stored.first_event_sequence,
                 last_event_sequence: stored.last_event_sequence,
+                occurred_at: stored.created_at,
             },
             replayed: true,
         });
@@ -885,6 +891,7 @@ async fn create_resource_in_transaction(
             entity_revision,
             first_event_sequence,
             last_event_sequence,
+            occurred_at: mutation.occurred_at.clone(),
         },
         replayed: false,
     })
@@ -985,6 +992,7 @@ async fn update_resource_in_transaction(
         entity_revision: next_entity_revision,
         first_event_sequence,
         last_event_sequence,
+        occurred_at: mutation.occurred_at.clone(),
     })
 }
 

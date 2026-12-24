@@ -176,7 +176,6 @@ struct PreparedMutation {
     event_type: SyntheticEventType,
     resource_id: ResourceId,
     idempotency_key: IdempotencyKey,
-    occurred_at: String,
     state_json: String,
     request_fingerprint: RequestFingerprint,
     event: NewEvent,
@@ -189,6 +188,7 @@ struct CommittedMutation {
     entity_revision: u64,
     room_revision: u64,
     event_sequence: i64,
+    captured_at: String,
 }
 
 /// Runs synthetic work through the real authorization, atomic mutation,
@@ -269,13 +269,12 @@ impl SyntheticRuntime {
                 event_type: job.event_type,
                 resource_id,
                 idempotency_key,
-                occurred_at,
                 state_json,
                 request_fingerprint: RequestFingerprint::from_bytes(fingerprint),
                 event,
             });
         }
-        let captured_at = self.clock.next_timestamp()?;
+        let scripted_captured_at = self.clock.next_timestamp()?;
         self.clock.ensure_consumed()?;
         self.ids.ensure_consumed()?;
         self.adapter.ensure_consumed()?;
@@ -296,7 +295,7 @@ impl SyntheticRuntime {
                     resource_id: mutation.resource_id,
                     expected_room_revision: Some(expected_room_revision),
                     state_json: mutation.state_json,
-                    occurred_at: mutation.occurred_at,
+                    occurred_at: scripted_captured_at.clone(),
                     events: vec![mutation.event],
                 })
                 .await?;
@@ -320,7 +319,21 @@ impl SyntheticRuntime {
                 entity_revision: receipt.entity_revision().get(),
                 room_revision: receipt.room_revision().get(),
                 event_sequence: receipt.first_event_sequence(),
+                captured_at: receipt.occurred_at().to_string(),
             });
+        }
+        committed.sort_by_key(|mutation| mutation.event_sequence);
+        let captured_at = committed
+            .first()
+            .map(|mutation| mutation.captured_at.clone())
+            .ok_or_else(|| SyntheticError::Script("synthetic result is empty".to_string()))?;
+        if committed
+            .iter()
+            .any(|mutation| mutation.captured_at != captured_at)
+        {
+            return Err(SyntheticError::Script(
+                "synthetic mutation receipts disagree on the capture timestamp".to_string(),
+            ));
         }
 
         let durable_events = self.store.committed_events(&room_id, 0).await?;
