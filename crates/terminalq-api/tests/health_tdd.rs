@@ -121,7 +121,9 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 200"));
     assert!(text.contains("data-mode=\"synthetic\""));
+    assert!(text.contains("data-status=\"ready\""));
     assert!(text.contains("Mode: synthetic"));
+    assert!(text.contains("Status: ready"));
     assert!(
         text.to_ascii_lowercase()
             .contains("cache-control: no-store")

@@ -8,12 +8,22 @@ use terminalq_store::STORE_SCHEMA_VERSION;
 /// Application version reported consistently across surfaces.
 pub const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Health status vocabulary shared with diagnostics and the browser chrome.
+/// Health status vocabulary shared with diagnostics and browser chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
     Ready,
     Unconfigured,
+}
+
+impl HealthStatus {
+    /// Stable lowercase label used in health, diagnostics and chrome.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HealthStatus::Ready => "ready",
+            HealthStatus::Unconfigured => "unconfigured",
+        }
+    }
 }
 
 /// Explicit live dependency description supplied by the runtime configuration.

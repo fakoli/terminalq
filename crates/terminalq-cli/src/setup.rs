@@ -30,6 +30,24 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn tighten_file_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -38,14 +56,16 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
+    let created = match options.open(path) {
         Ok(mut file) => {
             file.write_all(contents.as_bytes())?;
-            Ok(true)
+            true
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
-    }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    tighten_file_permissions(path)?;
+    Ok(created)
 }
 
 /// Prepares isolated synthetic and live directories and default configuration.
@@ -54,10 +74,14 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
 pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
     create_private_dir(&config.home)?;
+    tighten_dir_permissions(&config.home)?;
     for root in [&config.synthetic_root, &config.live_root] {
-        create_private_dir(&root.join("data"))?;
-        create_private_dir(&root.join("cache"))?;
-        create_private_dir(&root.join("runtime"))?;
+        create_private_dir(root)?;
+        tighten_dir_permissions(root)?;
+        for leaf in ["data", "cache", "runtime"] {
+            create_private_dir(&root.join(leaf))?;
+            tighten_dir_permissions(&root.join(leaf))?;
+        }
     }
     let synthetic_config = "mode = \"synthetic\"\n";
     let live_config = "mode = \"live\"\n";

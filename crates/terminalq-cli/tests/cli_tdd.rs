@@ -121,10 +121,7 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     let mut reader = BufReader::new(stdout);
     let mut ready_line = String::new();
     reader.read_line(&mut ready_line).expect("read readiness");
-    assert!(
-        ready_line.starts_with("TerminalQ ready: http://127.0.0.1:"),
-        "ready line: {ready_line}"
-    );
+    assert!(ready_line.starts_with("TerminalQ ready: http://127.0.0.1:"));
     assert!(ready_line.contains("mode=synthetic"));
     let url = ready_line
         .trim()
@@ -194,6 +191,23 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            home.join("synthetic").join("config.toml"),
+            "mode = \"synthetic\"\n",
+        )
+        .expect("seed config");
+        std::fs::set_permissions(
+            home.join("synthetic").join("data"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("make data permissive");
+        std::fs::set_permissions(
+            home.join("synthetic").join("config.toml"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("make config permissive");
+        let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+        assert!(second_setup.status.success());
         let dir_mode = |path: &std::path::Path| {
             std::fs::metadata(path)
                 .expect("metadata")
@@ -279,5 +293,58 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     assert!(health.contains("\"mode\":\"live\""));
     assert!(health.contains("\"store_configured\":true"));
     drop(child);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unconfigured_live_start_reports_shared_unconfigured_state() {
+    let home = scratch_home("live-unconfigured");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
+    assert!(setup.status.success());
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .env_remove("TERMINALQ_LIVE_OPT_IN")
+        .env_remove("TERMINALQ_LIVE_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unconfigured live start");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    assert!(line.starts_with("TerminalQ unconfigured: http://127.0.0.1:"));
+    assert!(line.contains("mode=live"));
+    assert!(line.contains("status=unconfigured"));
+    let url = line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("startup URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let mut stream = TcpStream::connect(address).expect("connect chrome");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write chrome request");
+    let mut chrome = String::new();
+    stream.read_to_string(&mut chrome).expect("read chrome");
+    assert!(chrome.contains("data-mode=\"live\""));
+    assert!(chrome.contains("data-status=\"unconfigured\""));
+    assert!(chrome.contains("Status: unconfigured"));
+    assert!(chrome.contains("Live mode is unconfigured"));
+    let mut stream = TcpStream::connect(address).expect("connect health");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write health request");
+    let mut health = String::new();
+    stream.read_to_string(&mut health).expect("read health");
+    assert!(health.contains("\"status\":\"unconfigured\""));
+    assert!(health.contains("\"mode\":\"live\""));
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -45,8 +45,10 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
             (
                 [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
                 Html(format!(
-                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\">Mode: {mode}</p><p>Local browser application scaffold.</p></main></body></html>",
-                    mode = report.chrome_mode_label()
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main></body></html>",
+                    mode = report.chrome_mode_label(),
+                    status = report.status.as_str(),
+                    remediation = report.remediation.as_deref().unwrap_or("none")
                 )),
             )
         }

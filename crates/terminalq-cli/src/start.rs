@@ -3,7 +3,7 @@
 use crate::setup;
 use std::io::{self, Write};
 use terminalq_api::config::AppConfig;
-use terminalq_api::health::LiveDependencies;
+use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 use terminalq_api::server::{ServerError, bind, serve_on};
 
 /// Starts the local application, printing one readiness line before serving.
@@ -18,12 +18,26 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             .await
             .map_err(|error: ServerError| error.to_string())?;
         let mut stdout = io::stdout().lock();
-        writeln!(
-            stdout,
-            "TerminalQ ready: http://{local} mode={}",
-            config.mode.as_str()
-        )
-        .map_err(|error| format!("cannot write readiness: {error}"))?;
+        let report = HealthReport::for_config(config, live);
+        match report.status {
+            HealthStatus::Ready => {
+                writeln!(
+                    stdout,
+                    "TerminalQ ready: http://{local} mode={} status=ready",
+                    config.mode.as_str()
+                )
+                .map_err(|error| format!("cannot write readiness: {error}"))?;
+            }
+            HealthStatus::Unconfigured => {
+                writeln!(
+                    stdout,
+                    "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
+                    config.mode.as_str(),
+                    report.remediation.as_deref().unwrap_or("none")
+                )
+                .map_err(|error| format!("cannot write readiness: {error}"))?;
+            }
+        }
         stdout
             .flush()
             .map_err(|error| format!("cannot flush readiness: {error}"))?;
