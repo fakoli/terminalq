@@ -16,336 +16,148 @@ pub const CRATE_NAME: &str = "terminalq-domain";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::process::Command;
 
     const DOMAIN_MANIFEST: &str = include_str!("../Cargo.toml");
     const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
-    /// Dependencies that would couple the domain crate to HTTP, browser
-    /// rendering or a bot harness. The domain crate must not declare any,
-    /// directly, under any dependency table, or through a package alias.
-    const FORBIDDEN_DEPENDENCIES: &[&str] = &[
-        "axum",
-        "hyper",
-        "http",
-        "http-body",
-        "http-body-util",
-        "reqwest",
-        "tower",
-        "tower-http",
-        "tokio",
-        "tauri",
-        "gpui",
-        "webkit",
-        "webkit2gtk",
-        "wry",
-        "wasm-bindgen",
-        "leptos",
-        "yew",
-        "egui",
-        "sqlx",
-        "rusqlite",
-        "sqlite",
-    ];
+    /// The domain crate is pure model code. Its resolved dependency graph (via
+    /// `cargo metadata`, which resolves manifest keys, workspace inheritance and
+    /// package aliases) may contain only these serialization/error utilities.
+    /// Any HTTP, browser-rendering, storage or bot-harness package is outside
+    /// this allowlist and fails the test.
+    const ALLOWED_DEPENDENCIES: &[&str] = &["chrono", "serde", "serde_json", "thiserror"];
 
-    fn forbidden_match(name: &str) -> bool {
-        let lowered = name.trim().trim_matches('"').to_ascii_lowercase();
-        FORBIDDEN_DEPENDENCIES.iter().any(|forbidden| {
-            lowered == *forbidden || lowered.starts_with(&format!("{forbidden}-"))
-        })
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DependencyTable {
-        /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` or a
-        /// target-qualified equivalent whose entries are dependency keys.
-        List,
-        /// `[dependencies.<name>]` subtable whose body may declare `package`.
-        Subtable,
-    }
-
-    /// Extract every declared dependency name from a Cargo manifest, covering
-    /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
-    /// target-qualified variants, `[dependencies.<name>]` subtables, dotted
-    /// keys (`axum.workspace = true`, `alias.package = "axum"`) and inline-table
-    /// package aliases (even when other inline values contain commas).
-    fn declared_dependencies(manifest: &str) -> Vec<String> {
-        let mut declared = Vec::new();
-        let mut current_table: Option<DependencyTable> = None;
-
-        for raw_line in manifest.lines() {
-            let line = strip_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                let header = line[1..line.len() - 1].trim();
-                let segments = header_segments(header);
-                let dependency_index = segments.iter().position(|segment| {
-                    matches!(
-                        segment.as_str(),
-                        "dependencies" | "dev-dependencies" | "build-dependencies"
-                    )
-                });
-                current_table = match dependency_index {
-                    Some(index) if segments.len() == index + 1 => Some(DependencyTable::List),
-                    Some(index) if segments.len() == index + 2 => {
-                        declared.push(segments[index + 1].clone());
-                        Some(DependencyTable::Subtable)
-                    }
-                    _ => None,
-                };
-                continue;
-            }
-
-            let Some(table) = current_table else {
-                continue;
-            };
-            let Some((lhs, rhs)) = split_assignment(line) else {
-                continue;
-            };
-            match table {
-                DependencyTable::List => {
-                    let parts = dotted_key_parts(lhs);
-                    if let Some(name) = parts.first() {
-                        if !name.is_empty() {
-                            declared.push(name.clone());
+    fn active_manifest_line(manifest: &str, line: &str) -> bool {
+        manifest
+            .lines()
+            .map(|raw| {
+                let mut quote: Option<char> = None;
+                for (index, ch) in raw.char_indices() {
+                    match quote {
+                        Some(active) if ch == active => quote = None,
+                        Some(_) => {}
+                        None => {
+                            if ch == '"' || ch == '\'' {
+                                quote = Some(ch);
+                            } else if ch == '#' {
+                                return raw[..index].trim();
+                            }
                         }
                     }
-                    if parts.len() >= 2 && parts[1] == "package" {
-                        declared.push(unquote(rhs.trim()));
-                    }
-                    if let Some(alias) = inline_table_package(rhs) {
-                        declared.push(alias);
-                    }
                 }
-                DependencyTable::Subtable => {
-                    if unquote(lhs.trim()) == "package" {
-                        declared.push(unquote(rhs.trim()));
-                    }
-                }
-            }
-        }
-        declared
+                raw.trim()
+            })
+            .any(|candidate| candidate == line)
     }
 
-    fn strip_comment(line: &str) -> &str {
-        let mut quote: Option<char> = None;
-        for (index, ch) in line.char_indices() {
-            match quote {
-                Some(active) => {
-                    if ch == active {
-                        quote = None;
-                    }
-                }
-                None => {
-                    if ch == '"' || ch == '\'' {
-                        quote = Some(ch);
-                    } else if ch == '#' {
-                        return &line[..index];
-                    }
-                }
-            }
-        }
-        line
-    }
-
-    fn unquote(value: &str) -> String {
-        value.trim().trim_matches('"').trim_matches('\'').to_string()
-    }
-
-    /// Split a TOML table header into dotted segments, respecting quoted
-    /// segments (target `cfg(...)` expressions may contain dots).
-    fn header_segments(header: &str) -> Vec<String> {
-        split_dotted(header)
-            .into_iter()
-            .map(|segment| unquote(&segment))
-            .collect()
-    }
-
-    fn dotted_key_parts(key: &str) -> Vec<String> {
-        split_dotted(key)
-            .into_iter()
-            .map(|part| unquote(&part))
-            .collect()
-    }
-
-    fn split_dotted(input: &str) -> Vec<String> {
-        let mut segments = Vec::new();
-        let mut current = String::new();
-        let mut quote: Option<char> = None;
-        for ch in input.chars() {
-            match quote {
-                Some(active) => {
-                    current.push(ch);
-                    if ch == active {
-                        quote = None;
-                    }
-                }
-                None if ch == '"' || ch == '\'' => {
-                    quote = Some(ch);
-                    current.push(ch);
-                }
-                None if ch == '.' => {
-                    segments.push(current.trim().to_string());
-                    current.clear();
-                }
-                None => current.push(ch),
-            }
-        }
-        segments.push(current.trim().to_string());
-        segments
-    }
-
-    fn split_assignment(line: &str) -> Option<(&str, &str)> {
-        let mut quote: Option<char> = None;
-        for (index, ch) in line.char_indices() {
-            match quote {
-                Some(active) => {
-                    if ch == active {
-                        quote = None;
-                    }
-                }
-                None => {
-                    if ch == '"' || ch == '\'' {
-                        quote = Some(ch);
-                    } else if ch == '=' {
-                        return Some((&line[..index], &line[index + 1..]));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Split a comma-separated inline table body at top level, respecting
-    /// quoted strings and nested `[]`/`{}` values, so `features = ["a", "b"]`
-    /// does not terminate the segment early.
-    fn split_top_level(input: &str, delimiter: char) -> Vec<String> {
-        let mut segments = Vec::new();
-        let mut current = String::new();
-        let mut quote: Option<char> = None;
-        let mut depth = 0usize;
-        for ch in input.chars() {
-            match quote {
-                Some(active) => {
-                    current.push(ch);
-                    if ch == active {
-                        quote = None;
-                    }
-                }
-                None => match ch {
-                    '"' | '\'' => {
-                        quote = Some(ch);
-                        current.push(ch);
-                    }
-                    '[' | '{' => {
-                        depth += 1;
-                        current.push(ch);
-                    }
-                    ']' | '}' => {
-                        depth = depth.saturating_sub(1);
-                        current.push(ch);
-                    }
-                    _ if ch == delimiter && depth == 0 => {
-                        segments.push(current.trim().to_string());
-                        current.clear();
-                    }
-                    _ => current.push(ch),
-                },
-            }
-        }
-        if !current.trim().is_empty() {
-            segments.push(current.trim().to_string());
-        }
-        segments
-    }
-
-    fn inline_table_package(value: &str) -> Option<String> {
-        let trimmed = value.trim();
-        let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-        for entry in split_top_level(inner, ',') {
-            let (key, val) = split_assignment(&entry)?;
-            if unquote(key.trim()) == "package" {
-                return Some(unquote(val.trim()));
-            }
-        }
-        None
+    fn cargo_metadata() -> serde_json::Value {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(manifest_dir)
+            .output()
+            .expect("cargo metadata must be runnable from the workspace");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("cargo metadata must emit valid JSON")
     }
 
     #[test]
-    fn workspace_discovers_domain_crate_through_glob() {
+    fn workspace_discovers_domain_crate_through_active_glob() {
         assert!(
-            WORKSPACE_MANIFEST.contains("members = [\"crates/*\"]"),
-            "workspace root must discover crates through the crates/* glob"
+            active_manifest_line(WORKSPACE_MANIFEST, "members = [\"crates/*\"]"),
+            "workspace root must actively declare members = [\"crates/*\"] (not commented)"
         );
         assert!(
-            WORKSPACE_MANIFEST.contains("resolver = \"3\""),
+            active_manifest_line(WORKSPACE_MANIFEST, "resolver = \"3\""),
             "workspace root must declare its dependency resolver"
         );
         // Every crate target shares the workspace package metadata.
-        assert!(DOMAIN_MANIFEST.contains("version.workspace = true"));
-        assert!(DOMAIN_MANIFEST.contains("edition.workspace = true"));
-    }
-
-    #[test]
-    fn domain_crate_has_no_http_browser_or_harness_dependency() {
-        let declared: BTreeSet<String> = declared_dependencies(DOMAIN_MANIFEST)
-            .into_iter()
-            .map(|name| name.to_ascii_lowercase())
-            .collect();
-        for name in &declared {
-            assert!(
-                !forbidden_match(name),
-                "domain crate must not depend on {name} (HTTP, browser rendering or bot harness)"
-            );
-        }
-    }
-
-    #[test]
-    fn dependency_scanner_detects_bypass_attempts() {
-        let synthetic_manifest = r#"
-[package]
-name = "x"
-
-[dependencies]
-safe = "1"
-alias.package = "axum"
-combo = { features = ["a", "b"], package = "tokio" }
-
-[dev-dependencies]
-hyper = "1"
-
-[build-dependencies]
-aliased = { package = "reqwest", version = "0.12" }
-
-[target.'cfg(unix)'.dependencies]
-tower.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies.sqlx]
-package = "sqlx"
-
-[dependencies.rusqlite]
-package = "rusqlite"
-
-[dependencies.leptos]
-features = []
-"#;
-        let declared: BTreeSet<String> = declared_dependencies(synthetic_manifest)
-            .into_iter()
-            .map(|name| name.to_ascii_lowercase())
-            .collect();
-        for forbidden in [
-            "axum", "tokio", "hyper", "reqwest", "tower", "sqlx", "rusqlite", "leptos",
+        for expected in [
+            "version.workspace = true",
+            "edition.workspace = true",
+            "rust-version.workspace = true",
+            "publish.workspace = true",
         ] {
             assert!(
-                declared.contains(forbidden),
-                "scanner must detect {forbidden} regardless of dependency table or alias"
+                DOMAIN_MANIFEST.contains(expected),
+                "domain crate must inherit {expected}"
             );
         }
+
+        let metadata = cargo_metadata();
+        let package = metadata["packages"]
+            .as_array()
+            .expect("metadata contains packages")
+            .iter()
+            .find(|package| package["name"] == CRATE_NAME)
+            .expect("workspace discovery must include terminalq-domain");
+        let package_id = package["id"].as_str().expect("workspace package has an id");
+        let members = metadata["workspace_members"]
+            .as_array()
+            .expect("metadata contains workspace_members");
         assert!(
-            declared.contains("safe"),
-            "scanner must retain allowed dependency names"
+            members
+                .iter()
+                .any(|member| member.as_str() == Some(package_id)),
+            "terminalq-domain must be a workspace member discovered by cargo"
+        );
+        let workspace_root = Path::new(
+            metadata["workspace_root"]
+                .as_str()
+                .expect("metadata contains workspace_root"),
+        );
+        assert!(
+            workspace_root
+                .join("crates/terminalq-domain/Cargo.toml")
+                .is_file(),
+            "cargo must resolve the workspace root above the domain crate"
+        );
+        assert!(
+            workspace_root
+                != Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .unwrap_or(workspace_root),
+            "workspace root must be above the crates directory"
+        );
+    }
+
+    #[test]
+    fn resolved_dependencies_stay_within_pure_domain_allowlist() {
+        let metadata = cargo_metadata();
+        let package = metadata["packages"]
+            .as_array()
+            .expect("metadata contains packages")
+            .iter()
+            .find(|package| package["name"] == CRATE_NAME)
+            .expect("terminalq-domain must be resolved");
+        let dependencies = package["dependencies"]
+            .as_array()
+            .expect("metadata package contains resolved dependencies");
+        for dependency in dependencies {
+            let resolved_name = dependency["name"]
+                .as_str()
+                .expect("resolved dependency carries its real package name");
+            assert!(
+                ALLOWED_DEPENDENCIES.contains(&resolved_name),
+                "terminalq-domain resolved dependency {resolved_name:?} is outside the pure-domain allowlist (no HTTP, browser-rendering or bot-harness crates)"
+            );
+        }
+        // The domain crate must not declare runtime [dependencies] in its
+        // manifest; only allowlisted dev-dependencies may appear.
+        let runtime_dependencies = DOMAIN_MANIFEST
+            .split("\n[dependencies]")
+            .nth(1)
+            .map(|section| section.split("\n[").next().unwrap_or("").trim())
+            .unwrap_or("");
+        assert!(
+            runtime_dependencies.is_empty(),
+            "domain crate must not declare runtime [dependencies]; resolved graph is allowlisted"
         );
     }
 
