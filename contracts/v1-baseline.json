@@ -1,0 +1,3302 @@
+{
+  "cookie_auth": {
+    "in": "cookie",
+    "name": "tq_session",
+    "type": "apiKey"
+  },
+  "digest": "0cd99b2136b26c5735e242fafc0ccde9570067b3cde0dcaff9220b002ccb6fb5",
+  "events": {
+    "auth": {
+      "authorized_only": true,
+      "cookie": "tq_session",
+      "scheme": "cookieAuth",
+      "scope": "room"
+    },
+    "bounded_queues": {
+      "overflow_behavior": "reset",
+      "overflow_delivery": "Server closes the lagging subscriber stream and requires a fresh snapshot before resuming; writers never block.",
+      "overflow_reason": "queue_overflow",
+      "subscriber_queue_bound": 64,
+      "writer_blocking": "forbidden"
+    },
+    "cursor": {
+      "cursor_ahead_rule": "When Last-Event-ID exceeds the room's latest committed room_seq, emit reset (reason sequence_gap) requiring a fresh snapshot before any live event.",
+      "frame_field": "id",
+      "header": "Last-Event-ID",
+      "missing_cursor_rule": "When Last-Event-ID is absent, replay from the earliest retained durable event; if retained replay history is expired, emit reset (reason replay_expired) requiring a fresh snapshot before any live event.",
+      "pattern": "^[0-9]+$",
+      "resume_rule": "Replay durable events for the authorized room with room_seq greater than the cursor, ascending.",
+      "sequence_gap_rule": "Committed room_seq values are contiguous starting at 1; observing expected+1 != observed emits reset (reason sequence_gap) requiring a fresh snapshot before resuming.",
+      "snapshot_watermark_rule": "A fetched snapshot's watermark.event_seq becomes the next subscription cursor; events with room_seq at or below it are already included.",
+      "value": "decimal room sequence of the last observed durable event"
+    },
+    "endpoint": "/api/v1/rooms/{room_id}/events",
+    "entity_bindings": {
+      "artifact.published": {
+        "entity_id_field": "artifact_id",
+        "revision_field": "revision",
+        "rule": "entity_id equals payload.artifact_id and entity_revision equals payload.revision."
+      },
+      "contribution.created": {
+        "entity_id_field": "contribution_id",
+        "revision_field": null,
+        "rule": "entity_id equals payload.contribution_id and entity_revision is the contribution's committed revision."
+      },
+      "submission.filing": {
+        "entity_id_field": "submission_id",
+        "revision_field": null,
+        "rule": "entity_id equals payload.submission_id and entity_revision is the submission's committed revision."
+      }
+    },
+    "envelope": {
+      "additionalProperties": false,
+      "description": "Envelope fields present in the data object of every durable event frame.",
+      "properties": {
+        "cause": {
+          "additionalProperties": false,
+          "properties": {
+            "actor_principal_id": {
+              "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "mutation",
+                "submission",
+                "system"
+              ],
+              "type": "string"
+            },
+            "request_id": {
+              "pattern": "^req_[a-z0-9][a-z0-9_.-]*$",
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "entity_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "entity_revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "event_id": {
+          "pattern": "^evt_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "event_type": {
+          "pattern": "^[a-z][a-z0-9]*(\\.[a-z0-9]+)+$",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": "string"
+        },
+        "payload": {
+          "description": "Per-event payload matching the declared payload schema for event_type.",
+          "type": "object"
+        },
+        "room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "room_seq": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cause",
+        "entity_id",
+        "entity_revision",
+        "event_id",
+        "event_type",
+        "occurred_at",
+        "payload",
+        "room_id",
+        "room_seq"
+      ],
+      "type": "object"
+    },
+    "event_names": [
+      "artifact.published",
+      "contribution.created",
+      "submission.filing"
+    ],
+    "framing": {
+      "blank_line_terminated": true,
+      "comment_behavior": "Ignored client keep-alive lines; they never advance the cursor.",
+      "comment_prefix": ":",
+      "control_frame": "event: <heartbeat|reset>\\ndata: <single-line JSON object>\\n\\n",
+      "data_encoding": "Single-line minified JSON object matching the event payload schema plus envelope fields.",
+      "durable_frame": "id: <room_seq>\\nevent: <event_name>\\ndata: <single-line JSON object>\\n\\n",
+      "field_order": [
+        "id",
+        "event",
+        "data"
+      ]
+    },
+    "heartbeat_controls": {
+      "advances_cursor": false,
+      "durable": false,
+      "event": "heartbeat",
+      "id_field": "absent",
+      "interval_seconds": 15
+    },
+    "heartbeat_data": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "description": "UTC time the heartbeat was emitted.",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": "string"
+        },
+        "room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "room_id"
+      ],
+      "type": "object"
+    },
+    "identifier_pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+    "initial_handshake": {
+      "application_rule": "Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone. Snapshot application is monotonic: ignore any snapshot response whose watermark.event_seq is below the already-applied watermark (never regress state); concurrent fetches must be serialized or older responses discarded.",
+      "duplicate_suppression_keys": [
+        "contribution_id",
+        "artifact_id",
+        "evidence_id",
+        "dissent_id",
+        "submission_id"
+      ],
+      "order": [
+        "authenticate",
+        "fetch_snapshot",
+        "subscribe"
+      ],
+      "snapshot_operation": "roomSnapshotGet",
+      "stale_event_rule": "Ignore any durable event whose room_seq is at or below the applied snapshot watermark; never apply an event twice.",
+      "subscription_cursor": "snapshot watermark.event_seq"
+    },
+    "interface": "terminalq-sse-v1",
+    "media_type": "text/event-stream",
+    "ordering": {
+      "frame_id_matches_envelope": true,
+      "replay_preserves_order": true,
+      "scope": "room",
+      "strict_increase": true,
+      "timestamp_format": "RFC 3339 UTC ending with Z"
+    },
+    "payloads": {
+      "artifact.published": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_id": {
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "artifact_kind": {
+            "enum": [
+              "book",
+              "briefing",
+              "ledger",
+              "mandate",
+              "verdict",
+              "watchlist"
+            ],
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "current",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "artifact_id",
+          "artifact_kind",
+          "revision",
+          "status"
+        ],
+        "type": "object"
+      },
+      "contribution.created": {
+        "additionalProperties": false,
+        "properties": {
+          "author": {
+            "additionalProperties": false,
+            "properties": {
+              "display_name": {
+                "type": "string"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "bot",
+                  "human"
+                ],
+                "type": "string"
+              },
+              "principal_id": {
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "display_name",
+              "kind",
+              "principal_id"
+            ],
+            "type": "object"
+          },
+          "contribution_id": {
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "contribution_kind": {
+            "enum": [
+              "dispatch",
+              "message",
+              "synthesis"
+            ],
+            "type": "string"
+          },
+          "order": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "stance": {
+            "enum": [
+              "challenges",
+              "neutral",
+              "supports",
+              null
+            ],
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "enum": [
+              "filed",
+              "filing",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "author",
+          "contribution_id",
+          "contribution_kind",
+          "order",
+          "status",
+          "summary",
+          "title"
+        ],
+        "type": "object"
+      },
+      "submission.filing": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "complete",
+              "pending",
+              "skipped"
+            ],
+            "type": "string"
+          },
+          "step_id": {
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "submission_id": {
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "status",
+          "step_id",
+          "submission_id"
+        ],
+        "type": "object"
+      }
+    },
+    "polling_fallback": {
+      "convergence_rule": "Replace the room view with the authoritative snapshot and deduplicate contributions by contribution_id and artifacts by artifact_id; never append duplicate visible items.",
+      "endpoint": "/api/v1/rooms/{room_id}/snapshot",
+      "interval_seconds": 5,
+      "resume_rule": "After a successful polled snapshot, reconnect the stream with Last-Event-ID equal to snapshot.watermark.event_seq.",
+      "trigger": [
+        "stream_unavailable",
+        "reconnect_budget_exhausted",
+        "reset_required_without_stream"
+      ]
+    },
+    "reset_controls": {
+      "advances_cursor": false,
+      "authorization_change_rule": "On authorization_changed, or whenever the required snapshot_url fetch fails\nwith HTTP 401, 403 or 404, the client must immediately discard cached room\nstate and derived UI, refresh room discovery via roomsList, and stop\nreconnecting to that room's stream until the server again authorizes the\nroom. The client must not retry snapshot_url while unauthorized.\n",
+      "behavior": "The client must discard incremental state, fetch `snapshot_url`, replace\nits room view from that snapshot, and resume incremental updates only\nafter the snapshot's `watermark.event_seq`.\n",
+      "delivery": "Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.",
+      "durable": false,
+      "event": "reset",
+      "id_field": "absent",
+      "reasons": [
+        "replay_expired",
+        "sequence_gap",
+        "authorization_changed",
+        "queue_overflow"
+      ],
+      "requires_snapshot_before_resume": true
+    },
+    "reset_data": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "enum": [
+            "authorization_changed",
+            "queue_overflow",
+            "replay_expired",
+            "sequence_gap"
+          ],
+          "type": "string"
+        },
+        "required": {
+          "const": true,
+          "type": "boolean"
+        },
+        "snapshot_url": {
+          "description": "Path of the authoritative snapshot operation to fetch.",
+          "pattern": "^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "required",
+        "snapshot_url"
+      ],
+      "type": "object"
+    },
+    "retention": {
+      "expiry_behavior": "reset",
+      "expiry_reason": "replay_expired",
+      "min_events": 10000,
+      "min_hours": 24
+    }
+  },
+  "header_components": {
+    "CacheControlNoStore": {
+      "description": "Sensitive responses must never be cached; Cache-Control is always no-store.",
+      "required": false,
+      "schema": {
+        "const": "no-store",
+        "type": "string"
+      }
+    }
+  },
+  "interface": "terminalq-openapi-v1",
+  "major": "1",
+  "openapi_version": "1.0.0",
+  "operations": {
+    "healthGet": {
+      "description": "Unauthenticated readiness report. Health, diagnostics and visible\napplication chrome must agree on the selected `mode`. No private\ncontent is ever returned.\n",
+      "method": "get",
+      "parameters": [],
+      "path": "/api/v1/health",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Health"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [],
+      "summary": "Report application, store, schema and mode readiness."
+    },
+    "preferencesGet": {
+      "description": "Returns per-user navigation state stored on the principal rather than\nin a process-wide conversation. `last_selected_status` reports whether\nthe saved room is still authorized (`available`), no longer accessible\n(`unavailable`, with a safe notice and no private content), or unset\n(`none`).\n",
+      "method": "get",
+      "parameters": [],
+      "path": "/api/v1/preferences",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Preferences"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Read the authenticated principal's navigation preferences."
+    },
+    "preferencesUpdate": {
+      "description": "Persists the principal's selected room. Selecting a room the principal\nis not authorized to read fails closed with `forbidden`. A stale\n`expected_revision` fails with `stale_revision` and preserves committed\nstate.\n",
+      "method": "put",
+      "parameters": [],
+      "path": "/api/v1/preferences",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "PreferencesUpdate"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Preferences"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "409": {
+          "content": {
+            "application/problem+json": {
+              "ref": "StaleRevisionConflictProblem"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Update the authenticated principal's last selected room."
+    },
+    "roomEventsStream": {
+      "description": "Delivers only committed durable events for one authorized room as\n`text/event-stream` frames. Frame grammar, canonical event names,\nenvelope fields, heartbeat framing, bounded subscriber queues, polling\nfallback, initial handshake and reset behavior are defined in\n`contracts/events.yaml` under interface `terminalq-sse-v1`. Resume with the\n`Last-Event-ID` header carrying the last observed `room_seq`. When\nreplay history has expired, a gap is detected or authorization changed,\nthe stream emits a `reset` frame; the client must fetch a fresh snapshot\nbefore resuming incremental updates.\n",
+      "method": "get",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        },
+        {
+          "allowEmptyValue": false,
+          "allowReserved": false,
+          "deprecated": false,
+          "explode": false,
+          "in": "header",
+          "name": "Last-Event-ID",
+          "required": false,
+          "schema": {
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          },
+          "style": "simple"
+        }
+      ],
+      "path": "/api/v1/rooms/{room_id}/events",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "text/event-stream": {
+              "description": "SSE frame stream governed by `contracts/events.yaml`\n(interface `terminalq-sse-v1`). Payload schemas are declared\nthere independently of ordinary JSON responses.\n",
+              "type": "string"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            },
+            "Content-Type": {
+              "description": "Server-sent events media type.",
+              "required": false,
+              "schema": {
+                "const": "text/event-stream",
+                "type": "string"
+              }
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Subscribe to room-scoped ordered server-sent events."
+    },
+    "roomSnapshotGet": {
+      "description": "Returns participants, ordered contributions, structured artifacts,\nevidence, server-provided counts and an event watermark captured\nconsistently. Unauthorized room reads fail closed without returning\nprivate content.\n",
+      "method": "get",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        }
+      ],
+      "path": "/api/v1/rooms/{room_id}/snapshot",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "RoomSnapshot"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Fetch one authorized room's authoritative snapshot."
+    },
+    "roomSubmissionCreate": {
+      "description": "Creates a scripted demonstration submission. Repeating an identical\nrequest with the same principal-scoped `idempotency_key` returns the\noriginal result. Reusing a key with different input fails with\n`conflicting_idempotency_key`; a stale `expected_revision` fails with\n`stale_revision` without overwriting committed state. Unsupported\nsynthetic prompts return an honest scope explanation instead of\nfabricated analysis.\n",
+      "method": "post",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        }
+      ],
+      "path": "/api/v1/rooms/{room_id}/submissions",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "SubmissionRequest"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "SubmissionResult"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "409": {
+          "content": {
+            "application/problem+json": {
+              "ref": "SubmissionConflictProblem"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Submit a scripted demonstration prompt to a room."
+    },
+    "roomsList": {
+      "description": "Returns only rooms the authenticated principal is authorized to read.\nEach summary carries server-provided counts and the `last_selected`\nmarker for this principal.\n",
+      "method": "get",
+      "parameters": [],
+      "path": "/api/v1/rooms",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "RoomList"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "List rooms visible to the authenticated principal."
+    },
+    "sessionBootstrap": {
+      "description": "Accepts the one-time bootstrap secret created by `tq start` and sets an\nHttpOnly, SameSite=Strict `tq_session` cookie whose value is an opaque\nrandom session credential (distinct from the public `session_id` handle\nin the JSON body). The returned Session never contains the cookie\ncredential. Reusing a consumed or unknown secret fails closed with\n`invalid_bootstrap_secret`. No secret or cookie value is reflected in\nresponses, URLs, logs or diagnostics.\n",
+      "method": "post",
+      "parameters": [],
+      "path": "/api/v1/session/bootstrap",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "BootstrapRequest"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Session"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            },
+            "Set-Cookie": {
+              "description": "HttpOnly, SameSite=Strict session cookie named `tq_session`\ncarrying an opaque random session credential. The credential is\nnever returned in the JSON body, URLs, logs or diagnostics. The cookie sets Path=/api/v1 so it is available to all /api/v1 operations and no broader path.",
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "content": {
+            "application/problem+json": {
+              "ref": "BootstrapUnauthorizedProblem"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [],
+      "summary": "Exchange a one-time bootstrap secret for a session cookie."
+    },
+    "sessionCurrent": {
+      "description": "Protected. Requires a valid `tq_session` cookie and allowed host and origin.",
+      "method": "get",
+      "parameters": [],
+      "path": "/api/v1/session",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Session"
+            }
+          },
+          "headers": {
+            "Cache-Control": {
+              "description": null,
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
+        }
+      },
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ],
+      "summary": "Return the currently authenticated principal and session."
+    }
+  },
+  "parameter_components": {
+    "RoomId": {
+      "allowEmptyValue": false,
+      "allowReserved": false,
+      "deprecated": false,
+      "explode": false,
+      "in": "path",
+      "name": "room_id",
+      "required": true,
+      "schema": {
+        "ref": "Identifier"
+      },
+      "style": "simple"
+    }
+  },
+  "paths": {
+    "/api/v1/health": [
+      "get"
+    ],
+    "/api/v1/preferences": [
+      "get",
+      "put"
+    ],
+    "/api/v1/rooms": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/events": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/snapshot": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/submissions": [
+      "post"
+    ],
+    "/api/v1/session": [
+      "get"
+    ],
+    "/api/v1/session/bootstrap": [
+      "post"
+    ]
+  },
+  "request_body_components": {},
+  "response_components": {
+    "Forbidden": {
+      "content": {
+        "application/problem+json": {
+          "ref": "ForbiddenProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "InternalError": {
+      "content": {
+        "application/problem+json": {
+          "ref": "InternalProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "NotFound": {
+      "content": {
+        "application/problem+json": {
+          "ref": "NotFoundProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "Unauthorized": {
+      "content": {
+        "application/problem+json": {
+          "ref": "UnauthorizedProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "Unavailable": {
+      "content": {
+        "application/problem+json": {
+          "ref": "UnavailableProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "ValidationProblem": {
+      "content": {
+        "application/problem+json": {
+          "ref": "ValidationProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "description": null,
+          "ref": "CacheControlNoStore"
+        }
+      }
+    }
+  },
+  "schemas": {
+    "Artifact": {
+      "discriminator": {
+        "mapping": {
+          "book": "BookArtifact",
+          "briefing": "BriefingArtifact",
+          "ledger": "LedgerArtifact",
+          "mandate": "MandateArtifact",
+          "verdict": "VerdictArtifact",
+          "watchlist": "WatchlistArtifact"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "ref": "BriefingArtifact"
+        },
+        {
+          "ref": "MandateArtifact"
+        },
+        {
+          "ref": "BookArtifact"
+        },
+        {
+          "ref": "LedgerArtifact"
+        },
+        {
+          "ref": "VerdictArtifact"
+        },
+        {
+          "ref": "WatchlistArtifact"
+        }
+      ]
+    },
+    "BookArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "as_of": {
+          "ref": "Timestamp"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "const": "book",
+          "type": "string"
+        },
+        "positions": {
+          "items": {
+            "ref": "Position"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "totals": {
+          "ref": "BookTotals"
+        },
+        "warnings": {
+          "description": "Server-provided warnings rendered verbatim, including missing-data notes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "as_of",
+        "created_at",
+        "kind",
+        "positions",
+        "revision",
+        "room_id",
+        "status",
+        "totals",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "BookTotals": {
+      "additionalProperties": false,
+      "properties": {
+        "market_value": {
+          "type": "number"
+        },
+        "market_value_display": {
+          "type": "string"
+        },
+        "position_count": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "market_value",
+        "market_value_display",
+        "position_count"
+      ],
+      "type": "object"
+    },
+    "BootstrapRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "secret": {
+          "description": "One-time bootstrap secret presented by tq start; consumed on exchange.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object"
+    },
+    "BootstrapUnauthorizedProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "invalid_bootstrap_secret",
+                "unauthorized"
+              ]
+            },
+            "detail": {
+              "const": "Bootstrap exchange failed; no credential was issued."
+            },
+            "status": {
+              "const": 401
+            },
+            "title": {
+              "const": "Unauthorized"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/bootstrap-unauthorized"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 bootstrap exchange failure (HTTP 401); invalid_bootstrap_secret is bootstrap-only."
+    },
+    "BriefingArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "contribution_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "briefing",
+          "type": "string"
+        },
+        "lede": {
+          "description": "Synthesized lede rendered verbatim.",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "supersedes": {
+          "description": "Artifact identifier of the superseded briefing, if any.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "description": "Versioned re-brief count; re-briefs supersede earlier versions.",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "contribution_ids",
+        "created_at",
+        "evidence_ids",
+        "kind",
+        "lede",
+        "revision",
+        "room_id",
+        "status",
+        "title",
+        "version"
+      ],
+      "type": "object"
+    },
+    "Contribution": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "ref": "PrincipalSummary"
+        },
+        "body": {
+          "type": "string"
+        },
+        "contribution_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "description": "Human messages are compact rows; bot contributions are dispatch cards; syntheses are the briefing lede.",
+          "enum": [
+            "dispatch",
+            "message",
+            "synthesis"
+          ],
+          "type": "string"
+        },
+        "linked_contribution_ids": {
+          "description": "Attributed follow-up or handoff references.",
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "order": {
+          "description": "Authoritative display order within the room.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "stance": {
+          "description": "Server-provided stance label; null for human messages.",
+          "enum": [
+            "challenges",
+            "neutral",
+            "supports",
+            null
+          ],
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "filed",
+            "filing",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "body",
+        "contribution_id",
+        "created_at",
+        "evidence_ids",
+        "kind",
+        "order",
+        "revision",
+        "room_id",
+        "status",
+        "summary",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DispatchSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "ref": "PrincipalSummary"
+        },
+        "contribution_id": {
+          "ref": "Identifier"
+        },
+        "stance": {
+          "enum": [
+            "challenges",
+            "neutral",
+            "supports"
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "contribution_id",
+        "stance",
+        "summary",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DissentItem": {
+      "additionalProperties": false,
+      "properties": {
+        "contributor": {
+          "ref": "PrincipalSummary"
+        },
+        "dissent_id": {
+          "ref": "Identifier"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "label": {
+          "description": "Server-provided dissent label.",
+          "enum": [
+            "challenge",
+            "objection"
+          ],
+          "type": "string"
+        },
+        "position": {
+          "description": "Server-provided position text rendered verbatim.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "Server-provided rationale rendered verbatim.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "contributor",
+        "dissent_id",
+        "evidence_ids",
+        "label",
+        "position",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "EvidenceItem": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "ref": "Identifier"
+        },
+        "excerpt": {
+          "description": "Expandable excerpt shown when a reader inspects the evidence.",
+          "type": "string"
+        },
+        "locator": {
+          "description": "Safe source locator (synthetic scheme in synthetic mode); never a credential.",
+          "type": "string"
+        },
+        "observation_time": {
+          "ref": "Timestamp"
+        },
+        "retrieved_at": {
+          "ref": "Timestamp"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "source_kind": {
+          "enum": [
+            "calculation",
+            "document",
+            "filing",
+            "market_data",
+            "portfolio"
+          ],
+          "type": "string"
+        },
+        "source_name": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "excerpt",
+        "locator",
+        "observation_time",
+        "retrieved_at",
+        "room_id",
+        "source_kind",
+        "source_name",
+        "title"
+      ],
+      "type": "object"
+    },
+    "FilingProgress": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "filed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "scope_explanation": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "unsupported"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "scope_explanation": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "completed_at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "scope_explanation": {
+          "description": "Honest scope explanation for unsupported synthetic prompts; null when filed.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "started_at": {
+          "ref": "Timestamp"
+        },
+        "status": {
+          "enum": [
+            "filed",
+            "unsupported"
+          ],
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "ref": "FilingStep"
+          },
+          "type": "array"
+        },
+        "submission_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "completed_at",
+        "room_id",
+        "scope_explanation",
+        "started_at",
+        "status",
+        "steps",
+        "submission_id"
+      ],
+      "type": "object"
+    },
+    "FilingStep": {
+      "additionalProperties": false,
+      "properties": {
+        "completed_at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "label": {
+          "description": "Server-provided filing progress label.",
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "active",
+            "complete",
+            "pending",
+            "skipped"
+          ],
+          "type": "string"
+        },
+        "step_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "completed_at",
+        "label",
+        "started_at",
+        "status",
+        "step_id"
+      ],
+      "type": "object"
+    },
+    "ForbiddenProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "forbidden",
+                "forbidden_host",
+                "forbidden_origin"
+              ]
+            },
+            "detail": {
+              "const": "Request host, origin or authorization is not permitted."
+            },
+            "status": {
+              "const": 403
+            },
+            "title": {
+              "const": "Forbidden"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/forbidden"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 host/origin or authorization refusal (HTTP 403)."
+    },
+    "Health": {
+      "additionalProperties": false,
+      "description": "Server-owned readiness report shared by health endpoints, diagnostics and chrome.",
+      "properties": {
+        "app_version": {
+          "description": "Application version.",
+          "type": "string"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "live_configured": {
+          "description": "True only when live mode has its required local dependencies configured.",
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "Selected operating mode. Startup defaults to synthetic.",
+          "enum": [
+            "live",
+            "synthetic"
+          ],
+          "type": "string"
+        },
+        "remediation": {
+          "description": "Actionable remediation steps; empty when no action is needed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Store schema version currently applied.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startup_stage": {
+          "description": "Startup stage reached by the running application.",
+          "enum": [
+            "degraded",
+            "failed",
+            "initializing",
+            "migrating",
+            "ready"
+          ],
+          "type": "string"
+        },
+        "status": {
+          "description": "Overall readiness of the selected mode.",
+          "enum": [
+            "degraded",
+            "ok",
+            "unconfigured"
+          ],
+          "type": "string"
+        },
+        "synthetic": {
+          "description": "True when operating in deterministic synthetic mode.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "app_version",
+        "generated_at",
+        "live_configured",
+        "mode",
+        "remediation",
+        "schema_version",
+        "startup_stage",
+        "status",
+        "synthetic"
+      ],
+      "type": "object"
+    },
+    "Identifier": {
+      "description": "Stable resource identifier. Format `<prefix>_<body>`, for example\n`prn_owner_human`, `room_night_wire`, `ctb_0001`.\n",
+      "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+      "type": "string"
+    },
+    "InternalProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "internal_error"
+              ]
+            },
+            "detail": {
+              "const": "An internal error occurred."
+            },
+            "status": {
+              "const": 500
+            },
+            "title": {
+              "const": "Internal error"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/internal-error"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 safe internal failure (HTTP 500)."
+    },
+    "LedgerArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "entries": {
+          "items": {
+            "ref": "LedgerEntry"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "ledger",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "created_at",
+        "entries",
+        "kind",
+        "revision",
+        "room_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "LedgerEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "amount": {
+          "type": "number"
+        },
+        "amount_display": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "entry_id": {
+          "ref": "Identifier"
+        },
+        "label": {
+          "type": "string"
+        },
+        "recorded_at": {
+          "ref": "Timestamp"
+        },
+        "status_label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "amount",
+        "amount_display",
+        "detail",
+        "entry_id",
+        "label",
+        "recorded_at",
+        "status_label"
+      ],
+      "type": "object"
+    },
+    "MandateArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "cap": {
+          "ref": "MandateCap"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "const": "mandate",
+          "type": "string"
+        },
+        "mandate_text": {
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "risk_band": {
+          "type": "string"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "targets": {
+          "items": {
+            "ref": "MandateTarget"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "cap",
+        "created_at",
+        "kind",
+        "mandate_text",
+        "revision",
+        "risk_band",
+        "room_id",
+        "status",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "MandateCap": {
+      "additionalProperties": false,
+      "properties": {
+        "cap_detail": {
+          "type": "string"
+        },
+        "cap_label": {
+          "type": "string"
+        },
+        "cap_status": {
+          "enum": [
+            "above_cap",
+            "not_evaluated",
+            "within_cap"
+          ],
+          "type": "string"
+        },
+        "max_weight_pct": {
+          "description": "Server-provided concentration cap percentage.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "cap_detail",
+        "cap_label",
+        "cap_status",
+        "max_weight_pct"
+      ],
+      "type": "object"
+    },
+    "MandateTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "status_label": {
+          "description": "Server-provided status label rendered verbatim.",
+          "type": "string"
+        },
+        "target_display": {
+          "description": "Server-formatted display value rendered verbatim.",
+          "type": "string"
+        },
+        "target_id": {
+          "ref": "Identifier"
+        },
+        "target_pct": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "detail",
+        "label",
+        "status_label",
+        "target_display",
+        "target_id",
+        "target_pct"
+      ],
+      "type": "object"
+    },
+    "NotFoundProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "not_found",
+                "room_not_found"
+              ]
+            },
+            "detail": {
+              "const": "The requested resource is not available."
+            },
+            "status": {
+              "const": 404
+            },
+            "title": {
+              "const": "Not found"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/not-found"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 missing or invisible resource (HTTP 404)."
+    },
+    "Participant": {
+      "additionalProperties": false,
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "joined_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "enum": [
+            "bot",
+            "human"
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "role": {
+          "enum": [
+            "bot",
+            "member",
+            "owner"
+          ],
+          "type": "string"
+        },
+        "specialty": {
+          "description": "Server-provided specialty label for bot participants.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "active",
+            "invited",
+            "removed"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "display_name",
+        "joined_at",
+        "kind",
+        "principal_id",
+        "role",
+        "status"
+      ],
+      "type": "object"
+    },
+    "Position": {
+      "additionalProperties": false,
+      "properties": {
+        "market_value": {
+          "type": "number"
+        },
+        "market_value_display": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position_id": {
+          "ref": "Identifier"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "weight_display": {
+          "type": "string"
+        },
+        "weight_pct": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "market_value",
+        "market_value_display",
+        "name",
+        "position_id",
+        "status_label",
+        "symbol",
+        "weight_display",
+        "weight_pct"
+      ],
+      "type": "object"
+    },
+    "Preferences": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "available"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "unavailable_notice": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "unavailable_notice": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "type": "null"
+              },
+              "unavailable_notice": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "last_selected_room_id": {
+          "description": "Persisted last selected room identifier for this principal.",
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "last_selected_status": {
+          "description": "Server-evaluated availability of the saved room under current authorization.",
+          "enum": [
+            "available",
+            "none",
+            "unavailable"
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unavailable_notice": {
+          "description": "Safe notice when the saved room is unavailable; contains no private content.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "updated_at": {
+          "ref": "Timestamp"
+        }
+      },
+      "required": [
+        "last_selected_room_id",
+        "last_selected_status",
+        "principal_id",
+        "revision",
+        "unavailable_notice",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "PreferencesUpdate": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "Optional compare-and-swap guard against the preference revision.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_selected_room_id": {
+          "description": "Room identifier to remember for this principal, or null to clear.",
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": [
+            "null",
+            "string"
+          ]
+        }
+      },
+      "required": [
+        "last_selected_room_id"
+      ],
+      "type": "object"
+    },
+    "Principal": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "bot"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "owner_principal_id": {
+                "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "role": {
+                "const": "bot"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "human"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "owner_principal_id": {
+                "type": "null"
+              },
+              "role": {
+                "enum": [
+                  "member",
+                  "owner"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "bot",
+            "human"
+          ],
+          "type": "string"
+        },
+        "owner_principal_id": {
+          "description": "For bot principals, the human principal that owns the bot; null for humans.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "role": {
+          "description": "Ownership role of this principal within the local workspace.",
+          "enum": [
+            "bot",
+            "member",
+            "owner"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "display_name",
+        "kind",
+        "owner_principal_id",
+        "principal_id",
+        "role"
+      ],
+      "type": "object"
+    },
+    "PrincipalSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "display_name": {
+          "description": "Server-provided display name.",
+          "type": "string"
+        },
+        "handle": {
+          "description": "Optional server-provided handle.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Human and bot identities are explicitly distinguishable.",
+          "enum": [
+            "bot",
+            "human"
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "display_name",
+        "kind",
+        "principal_id"
+      ],
+      "type": "object"
+    },
+    "Problem": {
+      "additionalProperties": false,
+      "description": "RFC 9457 problem details for failed HTTP requests. HTTP status equals\n`status`; `code` is a stable machine-readable code; `detail` and\n`errors[].message` never echo sensitive input.\n",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable code. Version 1 codes include\n`validation_error`, `invalid_bootstrap_secret`, `unauthorized`,\n`forbidden_host`, `forbidden_origin`, `forbidden`,\n`room_not_found`, `not_found`, `conflicting_idempotency_key`,\n`stale_revision`, `internal_error`, `store_unavailable`.\n",
+          "pattern": "^[a-z][a-z0-9_.]*$",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Safe explanatory text with no sensitive input that never echoes submitted values or credentials.",
+          "maxLength": 240,
+          "minLength": 1,
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
+          "type": "string"
+        },
+        "errors": {
+          "description": "Field-level validation failures, present for validation problems.",
+          "items": {
+            "ref": "ProblemFieldError"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "instance": {
+          "description": "Request instance identifier (path or diagnostic handle), never a credential.",
+          "maxLength": 240,
+          "pattern": "^/[A-Za-z0-9_./-]*$",
+          "type": "string"
+        },
+        "status": {
+          "description": "HTTP status code; matches the response status.",
+          "maximum": 599,
+          "minimum": 400,
+          "type": "integer"
+        },
+        "title": {
+          "description": "Short human-readable summary of the problem class.",
+          "maxLength": 120,
+          "minLength": 1,
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
+          "type": "string"
+        },
+        "type": {
+          "description": "URI identifying the problem class.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail",
+        "instance",
+        "status",
+        "title",
+        "type"
+      ],
+      "type": "object"
+    },
+    "ProblemFieldError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "description": "Stable field-level validation code such as `required` or `too_long`.",
+          "pattern": "^[a-z][a-z0-9_.]*$",
+          "type": "string"
+        },
+        "field": {
+          "description": "JSON pointer or request field name that failed validation; never the submitted value.",
+          "maxLength": 120,
+          "minLength": 1,
+          "pattern": "^[$A-Za-z_][A-Za-z0-9_.\\[\\]-]*$",
+          "type": "string"
+        },
+        "message": {
+          "description": "Safe explanation that never echoes submitted values, credentials or sensitive input.",
+          "maxLength": 240,
+          "minLength": 1,
+          "pattern": "^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss])).*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "field",
+        "message"
+      ],
+      "type": "object"
+    },
+    "RoomDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "owner_principal_id": {
+          "ref": "Identifier"
+        },
+        "profile": {
+          "enum": [
+            "general",
+            "night_wire"
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at",
+        "owner_principal_id",
+        "profile",
+        "revision",
+        "room_id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "RoomList": {
+      "additionalProperties": false,
+      "properties": {
+        "rooms": {
+          "items": {
+            "ref": "RoomSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rooms"
+      ],
+      "type": "object"
+    },
+    "RoomSnapshot": {
+      "additionalProperties": false,
+      "description": "Authoritative room state with authorized participants, ordered\ncontributions, structured artifacts, expandable evidence, server\ncounts and an event watermark captured consistently.\n",
+      "properties": {
+        "artifacts": {
+          "items": {
+            "ref": "Artifact"
+          },
+          "type": "array"
+        },
+        "contributions": {
+          "description": "Ordered by `order` ascending.",
+          "items": {
+            "ref": "Contribution"
+          },
+          "type": "array"
+        },
+        "counts": {
+          "ref": "SnapshotCounts"
+        },
+        "evidence": {
+          "items": {
+            "ref": "EvidenceItem"
+          },
+          "type": "array"
+        },
+        "filing": {
+          "description": "Most recent scripted filing progress, if any.",
+          "ref": "FilingProgress"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "mode": {
+          "enum": [
+            "live",
+            "synthetic"
+          ],
+          "type": "string"
+        },
+        "participants": {
+          "items": {
+            "ref": "Participant"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "room": {
+          "ref": "RoomDescriptor"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "watermark": {
+          "ref": "Watermark"
+        }
+      },
+      "required": [
+        "artifacts",
+        "contributions",
+        "counts",
+        "evidence",
+        "generated_at",
+        "mode",
+        "participants",
+        "revision",
+        "room",
+        "synthetic",
+        "watermark"
+      ],
+      "type": "object"
+    },
+    "RoomSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "contribution_count": {
+          "description": "Server-provided contribution count.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_selected": {
+          "description": "True when this room is the authenticated principal's last selected room.",
+          "type": "boolean"
+        },
+        "participant_count": {
+          "description": "Server-provided participant count.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "profile": {
+          "description": "Room profile; Night Wire is the first finance profile.",
+          "enum": [
+            "general",
+            "night_wire"
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "description": "Authoritative room revision.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "description": "The authenticated principal's role in this room.",
+          "enum": [
+            "bot",
+            "member",
+            "owner"
+          ],
+          "type": "string"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "ref": "Timestamp"
+        }
+      },
+      "required": [
+        "contribution_count",
+        "last_selected",
+        "participant_count",
+        "profile",
+        "revision",
+        "role",
+        "room_id",
+        "title",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "Session": {
+      "additionalProperties": false,
+      "properties": {
+        "expires_at": {
+          "ref": "Timestamp"
+        },
+        "issued_at": {
+          "ref": "Timestamp"
+        },
+        "mode": {
+          "enum": [
+            "live",
+            "synthetic"
+          ],
+          "type": "string"
+        },
+        "principal": {
+          "ref": "Principal"
+        },
+        "session_id": {
+          "description": "Public non-secret session handle for display and diagnostics. It is\ndistinct from the opaque `tq_session` cookie credential and is never\naccepted as an authentication credential.\n",
+          "pattern": "^ses_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expires_at",
+        "issued_at",
+        "mode",
+        "principal",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SnapshotCounts": {
+      "additionalProperties": false,
+      "description": "Server-computed counts rendered verbatim by the browser.",
+      "properties": {
+        "bot_participants": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "contributions": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dispatches": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dissent_items": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "evidence_items": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "human_participants": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "messages": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "participants": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "syntheses": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_participants",
+        "contributions",
+        "dispatches",
+        "dissent_items",
+        "evidence_items",
+        "human_participants",
+        "messages",
+        "participants",
+        "syntheses"
+      ],
+      "type": "object"
+    },
+    "StaleRevisionConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "stale_revision"
+              ]
+            },
+            "detail": {
+              "const": "The preferences revision is stale."
+            },
+            "status": {
+              "const": 409
+            },
+            "title": {
+              "const": "Conflict"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/stale-revision-conflict"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 stale conditional preference update (HTTP 409)."
+    },
+    "SubmissionConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "conflicting_idempotency_key",
+                "stale_revision"
+              ]
+            },
+            "detail": {
+              "const": "The submission could not be accepted because of a conflict."
+            },
+            "status": {
+              "const": 409
+            },
+            "title": {
+              "const": "Conflict"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/submission-conflict"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 conflicting idempotency key reuse or stale conditional submission revision (HTTP 409)."
+    },
+    "SubmissionRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_revision": {
+          "description": "Optional compare-and-swap guard against the room revision.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idempotency_key": {
+          "description": "Principal-scoped idempotency key; identical reuse returns the original result.",
+          "maxLength": 128,
+          "minLength": 8,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$",
+          "type": "string"
+        },
+        "prompt": {
+          "description": "Editable starter prompt submitted by the reader.",
+          "maxLength": 4000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "idempotency_key",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "SubmissionResult": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "filed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "artifact_ids": {
+                "minItems": 1,
+                "type": "array"
+              },
+              "dispatches": {
+                "minItems": 1,
+                "type": "array"
+              },
+              "filing": {
+                "properties": {
+                  "scope_explanation": {
+                    "type": "null"
+                  },
+                  "status": {
+                    "const": "filed"
+                  }
+                },
+                "required": [
+                  "scope_explanation",
+                  "status"
+                ]
+              },
+              "lede": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "scope_explanation": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "unsupported"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "artifact_ids": {
+                "maxItems": 0,
+                "type": "array"
+              },
+              "dispatches": {
+                "maxItems": 0,
+                "type": "array"
+              },
+              "filing": {
+                "properties": {
+                  "scope_explanation": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "unsupported"
+                  }
+                },
+                "required": [
+                  "scope_explanation",
+                  "status"
+                ]
+              },
+              "lede": {
+                "type": "null"
+              },
+              "scope_explanation": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "artifact_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "dispatches": {
+          "items": {
+            "ref": "DispatchSummary"
+          },
+          "type": "array"
+        },
+        "filing": {
+          "ref": "FilingProgress"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "lede": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "revision": {
+          "description": "Authoritative room revision after the submission commits.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "scope_explanation": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "description": "`filed` resolves into attributed dispatches, a synthesized lede,\nlinked dissent and evidence; `unsupported` returns an honest scope\nexplanation without fabricated analysis.\n",
+          "enum": [
+            "filed",
+            "unsupported"
+          ],
+          "type": "string"
+        },
+        "submission_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "artifact_ids",
+        "dispatches",
+        "filing",
+        "generated_at",
+        "lede",
+        "revision",
+        "room_id",
+        "scope_explanation",
+        "status",
+        "submission_id"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "UTC timestamp in RFC 3339 format ending with `Z`.",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "type": "string"
+    },
+    "UnauthorizedProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "unauthorized"
+              ]
+            },
+            "detail": {
+              "const": "A valid application session is required."
+            },
+            "status": {
+              "const": 401
+            },
+            "title": {
+              "const": "Unauthorized"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/unauthorized"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 authentication failure for protected operations (HTTP 401)."
+    },
+    "UnavailableProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "not": {
+            "required": [
+              "errors"
+            ]
+          },
+          "properties": {
+            "code": {
+              "enum": [
+                "store_unavailable"
+              ]
+            },
+            "detail": {
+              "const": "The store is temporarily unavailable."
+            },
+            "status": {
+              "const": 503
+            },
+            "title": {
+              "const": "Service unavailable"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/unavailable"
+            }
+          },
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 store or service unavailability (HTTP 503)."
+    },
+    "ValidationProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "const": "validation_error"
+            },
+            "detail": {
+              "const": "Request validation failed; field identifiers and safe messages are listed in errors."
+            },
+            "errors": {
+              "items": {
+                "ref": "ProblemFieldError"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "status": {
+              "const": 400
+            },
+            "title": {
+              "const": "Validation failed"
+            },
+            "type": {
+              "const": "https://terminalq.local/problems/validation-error"
+            }
+          },
+          "required": [
+            "errors"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "RFC 9457 validation failure. HTTP status is always 400, code is\n`validation_error`, and `errors` names the affected fields with safe\nmessages that never echo submitted values.\n"
+    },
+    "VerdictArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "confidence_label": {
+          "type": "string"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "dissent": {
+          "items": {
+            "ref": "DissentItem"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "verdict",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "verdict": {
+          "description": "Server-provided verdict text rendered verbatim without frontend interpretation.",
+          "type": "string"
+        },
+        "verdict_code": {
+          "description": "Stable machine-readable verdict code.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "confidence_label",
+        "created_at",
+        "dissent",
+        "kind",
+        "revision",
+        "room_id",
+        "status",
+        "verdict",
+        "verdict_code"
+      ],
+      "type": "object"
+    },
+    "WatchlistArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "items": {
+          "items": {
+            "ref": "WatchlistItem"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "watchlist",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "current",
+            "superseded"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "created_at",
+        "items",
+        "kind",
+        "revision",
+        "room_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "WatchlistItem": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "item_id": {
+          "ref": "Identifier"
+        },
+        "label": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "observation_display": {
+          "description": "Server-formatted observation value rendered verbatim.",
+          "type": "string"
+        },
+        "observation_time": {
+          "ref": "Timestamp"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_ids",
+        "item_id",
+        "label",
+        "note",
+        "observation_display",
+        "observation_time",
+        "status_label",
+        "symbol"
+      ],
+      "type": "object"
+    },
+    "Watermark": {
+      "additionalProperties": false,
+      "properties": {
+        "captured_at": {
+          "ref": "Timestamp"
+        },
+        "event_seq": {
+          "description": "Highest committed room event sequence included in this snapshot.",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "captured_at",
+        "event_seq"
+      ],
+      "type": "object"
+    }
+  },
+  "servers": [
+    "http://127.0.0.1:7313"
+  ]
+}

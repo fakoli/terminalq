@@ -1,0 +1,300 @@
+version: 1
+interface: terminalq-sse-v1
+title: TerminalQ Room-Scoped Server-Sent Events
+description: |
+  Canonical SSE delivery definition for TerminalQ, authored independently of
+  ordinary JSON responses in `contracts/openapi.yaml`. Every durable event is
+  committed atomically with the state change and revision it describes; only
+  committed events become observable. The browser resumes with `Last-Event-ID`
+  and converges on an authoritative snapshot after replay expiry, gaps or
+  authorization changes.
+media_type: text/event-stream
+endpoint: /api/v1/rooms/{room_id}/events
+auth:
+  scheme: cookieAuth
+  cookie: tq_session
+  scope: room
+  authorized_only: true
+cursor:
+  header: Last-Event-ID
+  frame_field: id
+  value: decimal room sequence of the last observed durable event
+  pattern: '^[0-9]+$'
+  resume_rule: Replay durable events for the authorized room with room_seq 
+    greater than the cursor, ascending.
+  missing_cursor_rule: When Last-Event-ID is absent, replay from the earliest 
+    retained durable event; if retained replay history is expired, emit reset 
+    (reason replay_expired) requiring a fresh snapshot before any live event.
+  cursor_ahead_rule: When Last-Event-ID exceeds the room's latest committed 
+    room_seq, emit reset (reason sequence_gap) requiring a fresh snapshot before
+    any live event.
+  sequence_gap_rule: Committed room_seq values are contiguous starting at 1; 
+    observing expected+1 != observed emits reset (reason sequence_gap) requiring
+    a fresh snapshot before resuming.
+  snapshot_watermark_rule: A fetched snapshot's watermark.event_seq becomes the 
+    next subscription cursor; events with room_seq at or below it are already 
+    included.
+initial_handshake:
+  order: [authenticate, fetch_snapshot, subscribe]
+  snapshot_operation: roomSnapshotGet
+  subscription_cursor: snapshot watermark.event_seq
+  stale_event_rule: Ignore any durable event whose room_seq is at or below the 
+    applied snapshot watermark; never apply an event twice.
+  application_rule: 'Every durable event is a notification, not a complete REST resource
+    patch; the client refreshes the authoritative snapshot via roomSnapshotGet using
+    the event room_seq as the minimum watermark before rendering new state, and must
+    not reconstruct REST resources from event payloads alone. Snapshot application
+    is monotonic: ignore any snapshot response whose watermark.event_seq is below
+    the already-applied watermark (never regress state); concurrent fetches must be
+    serialized or older responses discarded.'
+  duplicate_suppression_keys: [contribution_id, artifact_id, evidence_id, 
+      dissent_id, submission_id]
+entity_bindings:
+  submission.filing:
+    entity_id_field: submission_id
+    revision_field:
+    rule: entity_id equals payload.submission_id and entity_revision is the 
+      submission's committed revision.
+  contribution.created:
+    entity_id_field: contribution_id
+    revision_field:
+    rule: entity_id equals payload.contribution_id and entity_revision is the 
+      contribution's committed revision.
+  artifact.published:
+    entity_id_field: artifact_id
+    revision_field: revision
+    rule: entity_id equals payload.artifact_id and entity_revision equals 
+      payload.revision.
+polling_fallback:
+  trigger: [stream_unavailable, reconnect_budget_exhausted, 
+      reset_required_without_stream]
+  endpoint: /api/v1/rooms/{room_id}/snapshot
+  interval_seconds: 5
+  convergence_rule: Replace the room view with the authoritative snapshot and 
+    deduplicate contributions by contribution_id and artifacts by artifact_id; 
+    never append duplicate visible items.
+  resume_rule: After a successful polled snapshot, reconnect the stream with 
+    Last-Event-ID equal to snapshot.watermark.event_seq.
+framing:
+  durable_frame: "id: <room_seq>\\nevent: <event_name>\\ndata: <single-line JSON object>\\\
+    n\\n"
+  control_frame: "event: <heartbeat|reset>\\ndata: <single-line JSON object>\\n\\n"
+  data_encoding: Single-line minified JSON object matching the event payload 
+    schema plus envelope fields.
+  comment_prefix: ':'
+  comment_behavior: Ignored client keep-alive lines; they never advance the 
+    cursor.
+  field_order: [id, event, data]
+  blank_line_terminated: true
+ordering:
+  scope: room
+  strict_increase: true
+  replay_preserves_order: true
+  timestamp_format: RFC 3339 UTC ending with Z
+  frame_id_matches_envelope: true
+heartbeat:
+  event: heartbeat
+  durable: false
+  interval_seconds: 15
+  advances_cursor: false
+  id_field: absent
+  data_schema:
+    type: object
+    required: [at, room_id]
+    properties:
+      at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        description: UTC time the heartbeat was emitted.
+      room_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    additionalProperties: false
+reset:
+  event: reset
+  durable: false
+  advances_cursor: false
+  id_field: absent
+  reasons: [replay_expired, sequence_gap, authorization_changed, queue_overflow]
+  requires_snapshot_before_resume: true
+  snapshot_url_template: /api/v1/rooms/{room_id}/snapshot
+  authorization_change_rule: |
+    On authorization_changed, or whenever the required snapshot_url fetch fails
+    with HTTP 401, 403 or 404, the client must immediately discard cached room
+    state and derived UI, refresh room discovery via roomsList, and stop
+    reconnecting to that room's stream until the server again authorizes the
+    room. The client must not retry snapshot_url while unauthorized.
+  delivery: Server emits reset before closing the affected stream; after queue 
+    overflow the lagging stream closes and the next subscription receives reset 
+    (reason queue_overflow) before any live event, or the client uses polling 
+    fallback.
+  behavior: |
+    The client must discard incremental state, fetch `snapshot_url`, replace
+    its room view from that snapshot, and resume incremental updates only
+    after the snapshot's `watermark.event_seq`.
+  data_schema:
+    type: object
+    required: [required, reason, snapshot_url]
+    properties:
+      required:
+        type: boolean
+        const: true
+      reason:
+        type: string
+        enum: [replay_expired, sequence_gap, authorization_changed, 
+            queue_overflow]
+      snapshot_url:
+        type: string
+        pattern: '^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$'
+        description: Path of the authoritative snapshot operation to fetch.
+    additionalProperties: false
+bounded_queues:
+  subscriber_queue_bound: 64
+  overflow_behavior: reset
+  overflow_reason: queue_overflow
+  overflow_delivery: Server closes the lagging subscriber stream and requires a 
+    fresh snapshot before resuming; writers never block.
+  writer_blocking: forbidden
+retention:
+  min_hours: 24
+  min_events: 10000
+  expiry_behavior: reset
+  expiry_reason: replay_expired
+identifier_pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+event_envelope_schema:
+  type: object
+  description: Envelope fields present in the data object of every durable event
+    frame.
+  required: [event_id, room_id, room_seq, event_type, entity_id, entity_revision,
+    cause, occurred_at, payload]
+  properties:
+    event_id:
+      type: string
+      pattern: '^evt_[a-z0-9][a-z0-9_.-]*$'
+    room_id:
+      type: string
+      pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    room_seq:
+      type: integer
+      minimum: 1
+    event_type:
+      type: string
+      pattern: '^[a-z][a-z0-9]*(\.[a-z0-9]+)+$'
+    entity_id:
+      type: string
+      pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    entity_revision:
+      type: integer
+      minimum: 1
+    cause:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [submission, mutation, system]
+        actor_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        request_id:
+          type: [string, 'null']
+          pattern: '^req_[a-z0-9][a-z0-9_.-]*$'
+      additionalProperties: false
+    occurred_at:
+      type: string
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    payload:
+      type: object
+      description: Per-event payload matching the declared payload schema for 
+        event_type.
+  additionalProperties: false
+events:
+- name: submission.filing
+  durable: true
+  description: A scripted filing step changed status for a submission.
+  payload_schema:
+    type: object
+    required: [submission_id, step_id, label, status]
+    properties:
+      submission_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      step_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      label:
+        type: string
+      status:
+        type: string
+        enum: [pending, active, complete, skipped]
+    additionalProperties: false
+- name: contribution.created
+  durable: true
+  description: An attributed contribution (message, dispatch or synthesis) 
+    committed to a room.
+  payload_schema:
+    type: object
+    required: [contribution_id, order, author, contribution_kind, title, summary,
+      status]
+    properties:
+      contribution_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      order:
+        type: integer
+        minimum: 1
+      author:
+        type: object
+        required: [principal_id, kind, display_name]
+        properties:
+          principal_id:
+            type: string
+            pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          kind:
+            type: string
+            enum: [human, bot]
+          display_name:
+            type: string
+          handle:
+            type: string
+        additionalProperties: false
+      contribution_kind:
+        type: string
+        enum: [message, dispatch, synthesis]
+      title:
+        type: string
+      summary:
+        type: string
+      status:
+        type: string
+        enum: [filing, filed, superseded]
+      stance:
+        type: [string, 'null']
+        enum: [supports, challenges, neutral, null]
+    additionalProperties: false
+- name: artifact.published
+  durable: true
+  description: A structured artifact (briefing, mandate, book, ledger, verdict 
+    strip or watchlist) was published or revised.
+  payload_schema:
+    type: object
+    required: [artifact_id, artifact_kind, revision, status]
+    properties:
+      artifact_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      artifact_kind:
+        type: string
+        enum: [briefing, mandate, book, ledger, verdict, watchlist]
+      revision:
+        type: integer
+        minimum: 1
+      version:
+        type: [integer, 'null']
+        minimum: 1
+      status:
+        type: string
+        enum: [current, superseded]
+    additionalProperties: false
