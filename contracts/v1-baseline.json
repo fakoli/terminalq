@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "15ebf20a40d82ecc295c7761242f1da9fce6b27c6fca816aabd9d341ae63648f",
+  "digest": "5d0e77ede3f2a9968026f962bfe62107dbf450ddedb3488b75713c1572b65757",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -53,7 +53,7 @@
         "cause": {
           "properties": {
             "actor_principal_id": {
-              "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+              "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
               "type": [
                 "null",
                 "string"
@@ -201,7 +201,7 @@
       "artifact.published": {
         "properties": {
           "artifact_id": {
-            "pattern": "^art_[a-z0-9][a-z0-9_.-]*$",
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
             "type": "string"
           },
           "artifact_kind": {
@@ -260,7 +260,7 @@
                 "type": "string"
               },
               "principal_id": {
-                "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
                 "type": "string"
               }
             },
@@ -272,7 +272,7 @@
             "type": "object"
           },
           "contribution_id": {
-            "pattern": "^ctb_[a-z0-9][a-z0-9_.-]*$",
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
             "type": "string"
           },
           "contribution_kind": {
@@ -344,7 +344,7 @@
             "type": "string"
           },
           "submission_id": {
-            "pattern": "^sub_[a-z0-9][a-z0-9_.-]*$",
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
             "type": "string"
           }
         },
@@ -370,6 +370,7 @@
     },
     "reset_controls": {
       "advances_cursor": false,
+      "authorization_change_rule": "On authorization_changed, or whenever the required snapshot_url fetch fails\nwith HTTP 401, 403 or 404, the client must immediately discard cached room\nstate and derived UI, refresh room discovery via roomsList, and stop\nreconnecting to that room's stream until the server again authorizes the\nroom. The client must not retry snapshot_url while unauthorized.\n",
       "behavior": "The client must discard incremental state, fetch `snapshot_url`, replace\nits room view from that snapshot, and resume incremental updates only\nafter the snapshot's `watermark.event_seq`.\n",
       "delivery": "Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.",
       "durable": false,
@@ -430,6 +431,7 @@
   "openapi_version": "1.0.0",
   "operations": {
     "healthGet": {
+      "description": "Unauthenticated readiness report. Health, diagnostics and visible\napplication chrome must agree on the selected `mode`. No private\ncontent is ever returned.\n",
       "method": "get",
       "parameters": [],
       "path": "/api/v1/health",
@@ -454,9 +456,11 @@
           "ref": "Unavailable"
         }
       },
-      "security": []
+      "security": [],
+      "summary": "Report application, store, schema and mode readiness."
     },
     "preferencesGet": {
+      "description": "Returns per-user navigation state stored on the principal rather than\nin a process-wide conversation. `last_selected_status` reports whether\nthe saved room is still authorized (`available`), no longer accessible\n(`unavailable`, with a safe notice and no private content), or unset\n(`none`).\n",
       "method": "get",
       "parameters": [],
       "path": "/api/v1/preferences",
@@ -491,9 +495,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Read the authenticated principal's navigation preferences."
     },
     "preferencesUpdate": {
+      "description": "Persists the principal's selected room. Selecting a room the principal\nis not authorized to read fails closed with `forbidden`. A stale\n`expected_revision` fails with `stale_revision` and preserves committed\nstate.\n",
       "method": "put",
       "parameters": [],
       "path": "/api/v1/preferences",
@@ -553,9 +559,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Update the authenticated principal's last selected room."
     },
     "roomEventsStream": {
+      "description": "Delivers only committed durable events for one authorized room as\n`text/event-stream` frames. Frame grammar, canonical event names,\nenvelope fields, heartbeat framing, bounded subscriber queues, polling\nfallback, initial handshake and reset behavior are defined in\n`contracts/events.yaml` under interface `terminalq-sse-v1`. Resume with the\n`Last-Event-ID` header carrying the last observed `room_seq`. When\nreplay history has expired, a gap is detected or authorization changed,\nthe stream emits a `reset` frame; the client must fetch a fresh snapshot\nbefore resuming incremental updates.\n",
       "method": "get",
       "parameters": [
         {
@@ -616,9 +624,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Subscribe to room-scoped ordered server-sent events."
     },
     "roomSnapshotGet": {
+      "description": "Returns participants, ordered contributions, structured artifacts,\nevidence, server-provided counts and an event watermark captured\nconsistently. Unauthorized room reads fail closed without returning\nprivate content.\n",
       "method": "get",
       "parameters": [
         {
@@ -663,9 +673,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Fetch one authorized room's authoritative snapshot."
     },
     "roomSubmissionCreate": {
+      "description": "Creates a scripted demonstration submission. Repeating an identical\nrequest with the same principal-scoped `idempotency_key` returns the\noriginal result. Reusing a key with different input fails with\n`conflicting_idempotency_key`; a stale `expected_revision` fails with\n`stale_revision` without overwriting committed state. Unsupported\nsynthetic prompts return an honest scope explanation instead of\nfabricated analysis.\n",
       "method": "post",
       "parameters": [
         {
@@ -729,9 +741,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Submit a scripted demonstration prompt to a room."
     },
     "roomsList": {
+      "description": "Returns only rooms the authenticated principal is authorized to read.\nEach summary carries server-provided counts and the `last_selected`\nmarker for this principal.\n",
       "method": "get",
       "parameters": [],
       "path": "/api/v1/rooms",
@@ -766,9 +780,11 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "List rooms visible to the authenticated principal."
     },
     "sessionBootstrap": {
+      "description": "Accepts the one-time bootstrap secret created by `tq start` and sets an\nHttpOnly, SameSite=Strict `tq_session` cookie whose value is an opaque\nrandom session credential (distinct from the public `session_id` handle\nin the JSON body). The returned Session never contains the cookie\ncredential. Reusing a consumed or unknown secret fails closed with\n`invalid_bootstrap_secret`. No secret or cookie value is reflected in\nresponses, URLs, logs or diagnostics.\n",
       "method": "post",
       "parameters": [],
       "path": "/api/v1/session/bootstrap",
@@ -824,9 +840,11 @@
           "ref": "Unavailable"
         }
       },
-      "security": []
+      "security": [],
+      "summary": "Exchange a one-time bootstrap secret for a session cookie."
     },
     "sessionCurrent": {
+      "description": "Protected. Requires a valid `tq_session` cookie and allowed host and origin.",
       "method": "get",
       "parameters": [],
       "path": "/api/v1/session",
@@ -861,7 +879,8 @@
         {
           "cookieAuth": []
         }
-      ]
+      ],
+      "summary": "Return the currently authenticated principal and session."
     }
   },
   "parameter_components": {
@@ -2775,5 +2794,8 @@
       ],
       "type": "object"
     }
-  }
+  },
+  "servers": [
+    "http://127.0.0.1:7313"
+  ]
 }

@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "15ebf20a40d82ecc295c7761242f1da9fce6b27c6fca816aabd9d341ae63648f"
+BASELINE_DIGEST = "5d0e77ede3f2a9968026f962bfe62107dbf450ddedb3488b75713c1572b65757"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -164,9 +164,9 @@ FORBIDDEN_CREDENTIAL_PROPERTIES = {
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+LOOPBACK_SERVER_URL = re.compile(r"^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?/?$")
 KNOWN_SCHEMA_KEYWORDS = {
-    "$ref",
-    "type",
+    "$ref",    "type",
     "format",
     "pattern",
     "minimum",
@@ -618,6 +618,18 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     if not isinstance(paths, dict):
         _error(errors, "openapi.yaml: missing paths object")
         return
+    servers = openapi_doc.get("servers")
+    if not isinstance(servers, list) or not servers:
+        _error(errors, "openapi.yaml: servers must declare the local loopback endpoint")
+    else:
+        for server in servers:
+            url = server.get("url") if isinstance(server, dict) else None
+            if not isinstance(url, str) or not LOOPBACK_SERVER_URL.match(url):
+                _error(
+                    errors,
+                    "openapi.yaml: every server URL must be a plaintext HTTP loopback endpoint "
+                    f"(127.0.0.1 or localhost); found {url!r}",
+                )
 
     operations: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for path, methods in paths.items():
@@ -630,6 +642,12 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             continue
         if not isinstance(methods, dict):
             _error(errors, f"openapi.yaml: path {path} has no operation object")
+            continue
+        if "$ref" in methods:
+            _error(
+                errors,
+                f"openapi.yaml: path {path} uses a Path Item $ref; operations must be declared inline for validation",
+            )
             continue
         for method, operation in methods.items():
             if not isinstance(operation, dict):
@@ -1168,6 +1186,21 @@ def validate_events_structure(
         _error(errors, "events.yaml: reset.id_field must be absent")
     if reset.get("requires_snapshot_before_resume") is not True:
         _error(errors, "events.yaml: reset must require a fresh snapshot before resuming")
+    authorization_rule = str(reset.get("authorization_change_rule", ""))
+    authorization_lower = " ".join(str(reset.get("authorization_change_rule", "")).lower().split())
+    if (
+        "authorization_changed" not in authorization_lower
+        or not all(code in authorization_lower for code in ("401", "403", "404"))
+        or "discard" not in authorization_lower
+        or ("room discovery" not in authorization_lower and "roomslist" not in authorization_lower)
+        or "stop reconnecting" not in authorization_lower
+        or "must not retry" not in authorization_lower
+    ):
+        _error(
+            errors,
+            "events.yaml: reset.authorization_change_rule must define discard, 401/403/404 snapshot refusal, "
+            "room discovery refresh and stop-reconnecting behavior",
+        )
     if reset.get("snapshot_url_template") != expected_snapshot:
         _error(
             errors,
@@ -1577,6 +1610,8 @@ def _collect_operations(openapi_doc: dict[str, Any]) -> tuple[dict[str, Any], di
             operations[op_id] = {
                 "path": path,
                 "method": str(method),
+                "summary": operation.get("summary"),
+                "description": operation.get("description"),
                 "security": operation.get("security"),
                 "parameters": parameters,
                 "request_body": request_body_shape,
@@ -1669,6 +1704,7 @@ def build_baseline_snapshot(
                 "id_field",
                 "reasons",
                 "requires_snapshot_before_resume",
+                "authorization_change_rule",
                 "delivery",
                 "behavior",
             )
@@ -1685,6 +1721,11 @@ def build_baseline_snapshot(
         "major": major,
         "operations": operations,
         "paths": path_methods,
+        "servers": [
+            server.get("url")
+            for server in (openapi_doc.get("servers") or [])
+            if isinstance(server, dict)
+        ],
         "cookie_auth": {
             "type": cookie.get("type"),
             "in": cookie.get("in"),
@@ -2101,6 +2142,12 @@ def validate_baseline_compatibility(
         _compat_headers(base_response.get("headers"), current_response.get("headers"), label)
         _compat_content(base_response.get("content"), current_response.get("content"), label)
 
+    if current_snapshot.get("servers") != baseline.get("servers"):
+        _error(
+            errors,
+            f"contracts/{BASELINE_FILE}: breaking change to local loopback servers declaration",
+        )
+
     base_operations = baseline.get("operations") if isinstance(baseline.get("operations"), dict) else {}
     for op_name in sorted(base_operations):
         base_op = base_operations[op_name]
@@ -2111,6 +2158,12 @@ def validate_baseline_compatibility(
             continue
         if current_op.get("path") != base_op.get("path") or current_op.get("method") != base_op.get("method"):
             _error(errors, f"{label}: changed path or method")
+        for normative_field in ("summary", "description"):
+            if current_op.get(normative_field) != base_op.get(normative_field):
+                _error(
+                    errors,
+                    f"{label}: breaking change to normative operation {normative_field}",
+                )
         if current_op.get("security") != base_op.get("security"):
             _error(errors, f"{label}: changed security requirements")
         _compat_parameters(base_op.get("parameters"), current_op.get("parameters"), label)

@@ -91,6 +91,12 @@ reset:
   reasons: [replay_expired, sequence_gap, authorization_changed, queue_overflow]
   requires_snapshot_before_resume: true
   snapshot_url_template: /api/v1/rooms/{room_id}/snapshot
+  authorization_change_rule: |
+    On authorization_changed, or whenever the required snapshot_url fetch fails
+    with HTTP 401, 403 or 404, the client must immediately discard cached room
+    state and derived UI, refresh room discovery via roomsList, and stop
+    reconnecting to that room's stream until the server again authorizes the
+    room. The client must not retry snapshot_url while unauthorized.
   delivery: Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.
   behavior: |
     The client must discard incremental state, fetch `snapshot_url`, replace
@@ -154,7 +160,7 @@ event_envelope_schema:
           enum: [submission, mutation, system]
         actor_principal_id:
           type: [string, 'null']
-          pattern: '^prn_[a-z0-9][a-z0-9_.-]*$'
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
         request_id:
           type: [string, 'null']
           pattern: '^req_[a-z0-9][a-z0-9_.-]*$'
@@ -175,7 +181,7 @@ events:
       properties:
         submission_id:
           type: string
-          pattern: '^sub_[a-z0-9][a-z0-9_.-]*$'
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
         step_id:
           type: string
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
@@ -193,7 +199,7 @@ events:
       properties:
         contribution_id:
           type: string
-          pattern: '^ctb_[a-z0-9][a-z0-9_.-]*$'
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
         order:
           type: integer
           minimum: 1
@@ -203,7 +209,7 @@ events:
           properties:
             principal_id:
               type: string
-              pattern: '^prn_[a-z0-9][a-z0-9_.-]*$'
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
             kind:
               type: string
               enum: [human, bot]
@@ -233,7 +239,7 @@ events:
       properties:
         artifact_id:
           type: string
-          pattern: '^art_[a-z0-9][a-z0-9_.-]*$'
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
         artifact_kind:
           type: string
           enum: [briefing, mandate, book, ledger, verdict, watchlist]
