@@ -88,6 +88,24 @@ pub struct Resource {
     pub scope: ResourceScope,
 }
 
+use crate::identity::{Principal, PrincipalKind};
+
+/// Error returned when a room cannot be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomError {
+    BotOwnerNotAllowed,
+}
+
+impl fmt::Display for RoomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RoomError::BotOwnerNotAllowed => f.write_str("room owners must be human principals"),
+        }
+    }
+}
+
+impl std::error::Error for RoomError {}
+
 /// A room with an owning principal and explicit membership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Room {
@@ -97,14 +115,26 @@ pub struct Room {
 }
 
 impl Room {
-    /// Creates a room; the owner is always an authorized member.
-    pub fn new(id: RoomId, owner: PrincipalId, mut members: Vec<PrincipalId>) -> Self {
-        if !members.contains(&owner) {
-            members.push(owner.clone());
+    /// Creates a room owned by a human principal; the owner is always an authorized member.
+    pub fn new(
+        id: RoomId,
+        owner: &Principal,
+        mut members: Vec<PrincipalId>,
+    ) -> Result<Self, RoomError> {
+        if owner.kind != PrincipalKind::Human {
+            return Err(RoomError::BotOwnerNotAllowed);
+        }
+        let owner_id = owner.id.clone();
+        if !members.contains(&owner_id) {
+            members.push(owner_id.clone());
         }
         members.sort();
         members.dedup();
-        Self { id, owner, members }
+        Ok(Self {
+            id,
+            owner: owner_id,
+            members,
+        })
     }
 
     /// Reports whether a principal is allowed into this room.

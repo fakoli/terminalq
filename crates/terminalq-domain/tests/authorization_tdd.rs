@@ -2,21 +2,23 @@ use terminalq_domain::authorization::{
     AccessAction, AuthorizationError, authorize_resource_in_room, authorize_room, read_snapshot,
 };
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
-use terminalq_domain::room::{Resource, ResourceId, ResourceScope, Room, RoomId};
+use terminalq_domain::room::{Resource, ResourceId, ResourceScope, Room, RoomError, RoomId};
 
 fn principal(id: &str, kind: PrincipalKind, name: &str) -> Principal {
     Principal::new(PrincipalId::parse(id).expect("valid id"), kind, name).expect("valid principal")
 }
 
 fn room(owner: &str, members: &[&str]) -> Room {
+    let owner = principal(owner, PrincipalKind::Human, owner);
     Room::new(
         RoomId::parse("room_night_wire").expect("room id"),
-        PrincipalId::parse(owner).expect("owner id"),
+        &owner,
         members
             .iter()
             .map(|member| PrincipalId::parse(member).expect("member id"))
             .collect(),
     )
+    .expect("human owner room")
 }
 
 fn private_resource(owner: &str) -> Resource {
@@ -51,14 +53,21 @@ fn stable_identifiers_and_human_bot_kinds_are_distinguishable() {
     assert!(PrincipalId::parse("").is_err());
     assert!(RoomId::parse("room_night_wire").is_ok());
     assert!(ResourceId::parse("res_01").is_ok());
+    let owner = principal("prn_owner", PrincipalKind::Human, "Desk Owner");
+    let bot_owner = principal("prn_bot_wire", PrincipalKind::Bot, "Wire Bot");
     assert!(
         Room::new(
             RoomId::parse("r1").unwrap(),
-            PrincipalId::parse("prn_owner").unwrap(),
+            &owner,
             vec![PrincipalId::parse("prn_bot").unwrap()]
         )
+        .expect("human owner room")
         .has_member(&PrincipalId::parse("prn_owner").unwrap())
     );
+    assert!(matches!(
+        Room::new(RoomId::parse("r1").unwrap(), &bot_owner, vec![]),
+        Err(RoomError::BotOwnerNotAllowed)
+    ));
 }
 
 #[test]
