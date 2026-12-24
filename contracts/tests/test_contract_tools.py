@@ -76,6 +76,24 @@ def test_t518_contract_rejection_evidence(
 
 
 @pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-unvalidated-example"
+)
+@pytest.mark.traceability_rejection(
+    "contracts/tests/fixtures/contract-gates-invalid.json#unvalidated-example"
+)
+def test_t518_unvalidated_example_rejection_evidence(
+    traceability_scenario, traceability_rejection
+) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:1", "T518:3"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+
+
+@pytest.mark.traceability_scenario(
     "scenarios/contract-gates-t518.json#t518-traceability"
 )
 def test_t518_traceability_primary_scenario(traceability_scenario) -> None:
@@ -92,6 +110,42 @@ def test_t518_traceability_primary_scenario(traceability_scenario) -> None:
     "contracts/tests/fixtures/contract-gates-invalid.json#missing-contract-reference"
 )
 def test_t518_traceability_rejection_evidence(
+    traceability_scenario, traceability_rejection
+) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:2"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-traceability-missing-prd"
+)
+@pytest.mark.traceability_rejection(
+    "contracts/tests/fixtures/contract-gates-invalid.json#missing-prd-mapping"
+)
+def test_t518_missing_prd_rejection_evidence(
+    traceability_scenario, traceability_rejection
+) -> None:
+    assert traceability_scenario["acceptance_criteria"] == ["T518:2"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    assert traceability_rejection["actual_exit"] != 0
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+
+
+@pytest.mark.traceability_scenario(
+    "scenarios/contract-gates-t518.json#t518-traceability-missing-requirement"
+)
+@pytest.mark.traceability_rejection(
+    "contracts/tests/fixtures/contract-gates-invalid.json#missing-shipping-requirement"
+)
+def test_t518_missing_requirement_rejection_evidence(
     traceability_scenario, traceability_rejection
 ) -> None:
     assert traceability_scenario["acceptance_criteria"] == ["T518:2"]
@@ -197,15 +251,18 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("examples/health.json does not conform to Health", stderr)
 
     def test_rejects_example_file_the_validator_would_otherwise_ignore(self) -> None:
-        examples = self.root / "contracts" / "examples"
-        examples.mkdir()
-        (examples / "unvalidated.yaml").write_text("status: ok\n", encoding="utf-8")
+        controlled_reference = (
+            "contracts/tests/fixtures/contract-gates-invalid.json#unvalidated-example"
+        )
+        fixture = load_controlled_invalid_fixture(controlled_reference)
+        target = self.root / str(fixture["target"])
+        target.parent.mkdir(parents=True)
+        target.write_text(str(fixture["content"]), encoding="utf-8")
 
         result, _, stderr = self.run_validator()
 
-        self.assertEqual(1, result)
-        self.assertIn("examples/unvalidated.yaml", stderr)
-        self.assertIn("is not a recognized contract example", stderr)
+        self.assertEqual(fixture["expected_exit"], result)
+        self.assertIn(str(fixture["expected_diagnostic"]), stderr)
 
     def test_rejects_symlinked_example_file_explicitly(self) -> None:
         examples = self.root / "contracts" / "examples"
@@ -537,6 +594,38 @@ class RepositoryTraceabilityTests(unittest.TestCase):
         self.assertNotEqual(0, result)
         self.assertIn(str(verification["expected_diagnostic"]), stderr.getvalue())
 
+    def test_t518_required_rejection_branches_are_pinned(self) -> None:
+        expected = {
+            "t518-unvalidated-example": (
+                "contracts/tests/fixtures/contract-gates-invalid.json#unvalidated-example",
+                "contracts/tests/test_contract_tools.py::test_t518_unvalidated_example_rejection_evidence",
+                "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_example_file_the_validator_would_otherwise_ignore",
+            ),
+            "t518-traceability-missing-prd": (
+                "contracts/tests/fixtures/contract-gates-invalid.json#missing-prd-mapping",
+                "contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence",
+                "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_unknown_prd_mapping_by_qualified_id",
+            ),
+            "t518-traceability-missing-requirement": (
+                "contracts/tests/fixtures/contract-gates-invalid.json#missing-shipping-requirement",
+                "contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence",
+                "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_missing_requirement_mapping_by_qualified_id",
+            ),
+        }
+        matrix = (CONTRACTS_DIR / "contract-matrix.md").read_text(encoding="utf-8")
+        for scenario_id, (controlled_reference, rejection_test, branch_test) in expected.items():
+            with self.subTest(scenario_id=scenario_id):
+                scenario = self._t518_scenario(scenario_id)
+                verification = scenario["verification"]
+                self.assertIsInstance(verification, dict)
+                self.assertEqual(controlled_reference, verification["controlled_invalid_fixture"])
+                self.assertEqual(rejection_test, verification["rejection_test"])
+                self.assertIn(rejection_test, scenario["executable_tests"])
+                self.assertIn(branch_test, scenario["executable_tests"])
+                self.assertIn(f"scenarios/contract-gates-t518.json#{scenario_id}", matrix)
+                self.assertIn(rejection_test, matrix)
+                self.assertIn(branch_test, matrix)
+
     def test_default_candidate_scope_has_resolvable_evidence(self) -> None:
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -544,7 +633,7 @@ class RepositoryTraceabilityTests(unittest.TestCase):
             result = check_traceability.main(["--root", str(REPOSITORY_ROOT)])
 
         self.assertEqual(0, result, stderr.getvalue())
-        self.assertIn("requirements=2 criteria=3 rows=2", stdout.getvalue())
+        self.assertIn("requirements=2 criteria=3 rows=5", stdout.getvalue())
 
 
 class TraceabilityGateTests(unittest.TestCase):
@@ -1045,13 +1134,29 @@ scope:
         self.assertIn("demo:T002 belongs to F002", stderr)
 
     def test_rejects_missing_requirement_mapping_by_qualified_id(self) -> None:
-        self.write_matrix([])
+        controlled_reference = (
+            "contracts/tests/fixtures/contract-gates-invalid.json#missing-shipping-requirement"
+        )
+        fixture = load_controlled_invalid_fixture(controlled_reference)
+        self.write_matrix([str(fixture["matrix_row"])])
 
         result, _, stderr = self.run_checker()
 
         self.assertEqual(1, result)
         self.assertIn("demo:R001", stderr)
         self.assertIn("missing from contract-matrix.md", stderr)
+
+    def test_rejects_unknown_prd_mapping_by_qualified_id(self) -> None:
+        controlled_reference = (
+            "contracts/tests/fixtures/contract-gates-invalid.json#missing-prd-mapping"
+        )
+        fixture = load_controlled_invalid_fixture(controlled_reference)
+        self.write_matrix([str(fixture["matrix_row"])])
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved PRD 'missing-prd'", stderr)
 
     def test_rejects_and_names_every_unresolved_reference(self) -> None:
         controlled_fixture = (

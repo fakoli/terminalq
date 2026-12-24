@@ -670,6 +670,33 @@ def _execute_controlled_protocol(
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 actual_exit = contract_validate.main(["--root", str(protocol_root)])
             actual_diagnostic = stderr.getvalue()
+        elif protocol_type == "contract-validator-write-example":
+            if set(protocol) != {"type", "target", "content"}:
+                return None
+            target = protocol.get("target")
+            content = protocol.get("content")
+            if not isinstance(target, str) or not isinstance(content, str):
+                return None
+            relative = Path(target)
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or len(relative.parts) != 3
+                or relative.parts[:2] != ("contracts", "examples")
+            ):
+                return None
+            _copy_protocol_directories(root, protocol_root)
+            target_path = protocol_root / relative
+            if target_path.exists() or target_path.is_symlink() or not target_path.parent.is_dir():
+                return None
+            try:
+                target_path.write_text(content, encoding="utf-8")
+            except (OSError, UnicodeError):
+                return None
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                actual_exit = contract_validate.main(["--root", str(protocol_root)])
+            actual_diagnostic = stderr.getvalue()
         elif protocol_type == "traceability-matrix-row":
             if set(protocol) != {"type", "matrix_row"}:
                 return None
