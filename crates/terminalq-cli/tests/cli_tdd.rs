@@ -333,7 +333,7 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     let text = String::from_utf8_lossy(&diagnose.stdout);
     assert!(text.contains("startup_stage: unconfigured"));
     assert!(
-        text.contains("physically isolated") || text.contains("symlinked or unsafe state paths")
+        text.contains("Run `tq setup`") || text.contains("Remove symlinked or unsafe state paths")
     );
     let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(!setup.status.success());
@@ -376,7 +376,11 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     assert!(config_diagnose.status.success());
     let config_text = String::from_utf8_lossy(&config_diagnose.stdout);
     assert!(config_text.contains("startup_stage: unconfigured"));
-    assert!(config_text.contains("symlinked or unsafe state paths"));
+    assert!(!config_text.contains("remediation: none"));
+    assert!(
+        config_text.contains("Run `tq setup`")
+            || config_text.contains("symlinked or unsafe state paths")
+    );
     let setup_link = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(!setup_link.status.success());
     assert!(String::from_utf8_lossy(&setup_link.stderr).contains("real file"));
@@ -486,6 +490,72 @@ fn symlinked_store_path_makes_diagnose_unconfigured() {
     assert!(String::from_utf8_lossy(&second_setup.stderr).contains("store"));
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_and_permission_drifted_state_get_actionable_remediation() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch_home("layout-drift");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let cache = home.join("synthetic").join("cache");
+    std::fs::remove_dir_all(&cache).expect("remove cache dir");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose missing cache");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("recreate missing state directories"));
+    let repaired = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(repaired.status.success());
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777))
+        .expect("widen cache mode");
+    let config_path = home.join("synthetic").join("config.toml");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o666))
+        .expect("widen config mode");
+    let drift = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose permission drift");
+    assert!(drift.status.success());
+    let drift_text = String::from_utf8_lossy(&drift.stdout);
+    assert!(drift_text.contains("startup_stage: unconfigured"));
+    assert!(drift_text.contains("private permissions"));
+    let tightened = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(tightened.status.success());
+    assert_eq!(
+        std::fs::metadata(&cache)
+            .expect("cache meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&config_path)
+            .expect("config meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let ready = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose repaired");
+    assert!(ready.status.success());
+    assert!(String::from_utf8_lossy(&ready.stdout).contains("startup_stage: prepared"));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

@@ -140,27 +140,50 @@ impl AppConfig {
     }
 
     /// True when state paths are real, non-symlinked, singly-linked entries
-    /// under the canonical home directory, matching `tq setup` validation.
+    /// under the canonical home directory with private permissions.
     pub fn state_paths_are_safe(&self) -> bool {
-        let home_safe = self.home.is_dir()
-            && std::fs::symlink_metadata(&self.home)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false);
+        let dir_private = |m: &std::fs::Metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777 == 0o700
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                true
+            }
+        };
+        let file_private = |m: &std::fs::Metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                m.permissions().mode() & 0o777 == 0o600
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = m;
+                true
+            }
+        };
+        let home_safe = std::fs::symlink_metadata(&self.home)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir() && dir_private(&m))
+            .unwrap_or(false);
         let roots_safe = [&self.synthetic_root, &self.live_root].iter().all(|root| {
             std::fs::symlink_metadata(root)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .map(|m| !m.file_type().is_symlink() && m.is_dir() && dir_private(&m))
                 .unwrap_or(false)
         });
         let managed_dirs_safe = [&self.synthetic_root, &self.live_root].iter().all(|root| {
             ["data", "cache", "runtime"].iter().all(|leaf| {
                 std::fs::symlink_metadata(root.join(leaf))
-                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir() && dir_private(&m))
                     .unwrap_or(false)
             })
         });
         let environment_safe = std::fs::symlink_metadata(self.home.join("environment.json"))
             .map(|m| {
-                !m.file_type().is_symlink() && m.is_file() && {
+                !m.file_type().is_symlink() && m.is_file() && file_private(&m) && {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
@@ -183,6 +206,7 @@ impl AppConfig {
             Ok(metadata) => {
                 !metadata.file_type().is_symlink()
                     && metadata.is_file()
+                    && file_private(&metadata)
                     && {
                         #[cfg(unix)]
                         {
@@ -215,7 +239,7 @@ impl AppConfig {
         let config_safe = config_specs.iter().all(|(_, path)| {
             std::fs::symlink_metadata(path)
                 .map(|m| {
-                    !m.file_type().is_symlink() && m.is_file() && {
+                    !m.file_type().is_symlink() && m.is_file() && file_private(&m) && {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::MetadataExt;
@@ -268,6 +292,73 @@ impl AppConfig {
             && stores_safe
             && config_safe
             && containment
+    }
+
+    /// True when any setup-managed directory, configuration or marker is absent.
+    pub fn state_paths_have_missing_entries(&self) -> bool {
+        let mut required = vec![
+            self.home.clone(),
+            self.synthetic_root.clone(),
+            self.live_root.clone(),
+            self.home.join("environment.json"),
+            self.synthetic_root.join("config.toml"),
+            self.live_root.join("config.toml"),
+        ];
+        for root in [&self.synthetic_root, &self.live_root] {
+            for leaf in ["data", "cache", "runtime"] {
+                required.push(root.join(leaf));
+            }
+        }
+        required.iter().any(|path| {
+            matches!(
+                std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+    }
+
+    /// True when any existing managed entry is a symlink, wrong file type or hard link.
+    pub fn state_paths_have_unsafe_entries(&self) -> bool {
+        let mut dir_entries = vec![
+            self.home.clone(),
+            self.synthetic_root.clone(),
+            self.live_root.clone(),
+        ];
+        for root in [&self.synthetic_root, &self.live_root] {
+            for leaf in ["data", "cache", "runtime"] {
+                dir_entries.push(root.join(leaf));
+            }
+        }
+        let dir_unsafe = dir_entries.iter().any(|path| {
+            std::fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(false)
+        });
+        let file_entries = [
+            self.home.join("environment.json"),
+            self.synthetic_root.join("config.toml"),
+            self.live_root.join("config.toml"),
+            self.synthetic_root.join("store.sqlite3"),
+            self.live_root.join("store.sqlite3"),
+        ];
+        let file_unsafe = file_entries.iter().any(|path| {
+            std::fs::symlink_metadata(path)
+                .map(|m| {
+                    m.file_type().is_symlink() || !m.is_file() || {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            m.nlink() != 1
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false)
+        });
+        dir_unsafe || file_unsafe
     }
 }
 

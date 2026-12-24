@@ -187,6 +187,7 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
                         "state store must remain inside its mode root",
                     ));
                 }
+                tighten_file_permissions(&store)?;
             }
             Err(error) => return Err(error),
         }

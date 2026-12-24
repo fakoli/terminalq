@@ -46,6 +46,17 @@ pub struct HealthReport {
     pub remediation: Option<String>,
 }
 
+/// Returns actionable remediation for an unsafe or permission-drifted layout.
+fn state_layout_remediation(config: &AppConfig) -> String {
+    if config.state_paths_have_missing_entries() {
+        "Run `tq setup` to recreate missing state directories and files.".to_owned()
+    } else if config.state_paths_have_unsafe_entries() {
+        "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again.".to_owned()
+    } else {
+        "Run `tq setup` to restore private permissions (0700 directories, 0600 files) for managed state paths.".to_owned()
+    }
+}
+
 impl HealthReport {
     /// Builds a report for the selected mode without reading private content.
     pub fn for_config(config: &AppConfig, live: &LiveDependencies) -> Self {
@@ -76,10 +87,7 @@ impl HealthReport {
                 remediation: if configured {
                     None
                 } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
-                    Some(
-                        "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again."
-                            .to_owned(),
-                    )
+                    Some(state_layout_remediation(config))
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
                         "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
@@ -110,10 +118,7 @@ impl HealthReport {
                     remediation: if configured {
                         None
                     } else if !safe && config.synthetic_root.is_dir() && config.live_root.is_dir() {
-                        Some(
-                            "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again."
-                                .to_owned(),
-                        )
+                        Some(state_layout_remediation(config))
                     } else if !isolated
                         && config.synthetic_root.is_dir()
                         && config.live_root.is_dir()

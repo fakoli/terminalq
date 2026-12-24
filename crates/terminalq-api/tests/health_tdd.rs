@@ -13,19 +13,38 @@ fn scratch_home(label: &str) -> std::path::PathBuf {
 }
 
 fn seed_managed_layout(config: &AppConfig) {
+    #[cfg(unix)]
+    let private_dir = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("dir mode");
+    };
+    #[cfg(not(unix))]
+    let private_dir = |_: &std::path::Path| {};
+    #[cfg(unix)]
+    let private_file = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("file mode");
+    };
+    #[cfg(not(unix))]
+    let private_file = |_: &std::path::Path| {};
+    private_dir(&config.home);
     for root in [&config.synthetic_root, &config.live_root] {
         std::fs::create_dir_all(root).expect("mode root");
+        private_dir(root);
         for leaf in ["data", "cache", "runtime"] {
             std::fs::create_dir_all(root.join(leaf)).expect("managed leaf");
+            private_dir(&root.join(leaf));
         }
     }
-    std::fs::write(
-        config.synthetic_root.join("config.toml"),
-        "mode = \"synthetic\"\n",
-    )
-    .expect("synthetic config");
-    std::fs::write(config.live_root.join("config.toml"), "mode = \"live\"\n").expect("live config");
-    std::fs::write(config.home.join("environment.json"), "{}\n").expect("environment marker");
+    let synthetic_config = config.synthetic_root.join("config.toml");
+    std::fs::write(&synthetic_config, "mode = \"synthetic\"\n").expect("synthetic config");
+    private_file(&synthetic_config);
+    let live_config = config.live_root.join("config.toml");
+    std::fs::write(&live_config, "mode = \"live\"\n").expect("live config");
+    private_file(&live_config);
+    let marker = config.home.join("environment.json");
+    std::fs::write(&marker, "{}\n").expect("environment marker");
+    private_file(&marker);
 }
 
 #[test]
