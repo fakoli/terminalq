@@ -1492,7 +1492,13 @@ dependencies = [
 name = "terminalq-runtime"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "serde",
  "serde_json",
+ "sqlx",
+ "terminalq-domain",
+ "terminalq-store",
+ "tokio",
 ]
 
 [[package]]

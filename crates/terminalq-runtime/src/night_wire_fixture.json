@@ -1,0 +1,84 @@
+{
+  "plan": {
+    "room_id": "room_night_wire",
+    "actor_principal_id": "prn_owner_human",
+    "jobs": [
+      {
+        "key": "publish_briefing",
+        "event_type": "artifact.published"
+      },
+      {
+        "key": "file_submission",
+        "event_type": "submission.filing"
+      },
+      {
+        "key": "publish_dispatch",
+        "event_type": "contribution.created"
+      }
+    ]
+  },
+  "timestamps": [
+    "2026-01-15T14:29:00Z",
+    "2026-01-15T14:29:20Z",
+    "2026-01-15T14:30:00Z",
+    "2026-01-15T14:30:00Z"
+  ],
+  "identifiers": {
+    "resources": [
+      "submission_synthetic_001",
+      "contribution_synthetic_001",
+      "briefing_synthetic_001"
+    ],
+    "events": [
+      "evt_synthetic.0001",
+      "evt_synthetic.0002",
+      "evt_synthetic.0003"
+    ],
+    "idempotency_keys": [
+      "synthetic:0001",
+      "synthetic:0002",
+      "synthetic:0003"
+    ]
+  },
+  "completion_order": [
+    "file_submission",
+    "publish_dispatch",
+    "publish_briefing"
+  ],
+  "adapter_responses": [
+    {
+      "job_key": "file_submission",
+      "output": {
+        "step_id": "step_route_001",
+        "label": "Routing to attributed contributors",
+        "status": "complete"
+      }
+    },
+    {
+      "job_key": "publish_dispatch",
+      "output": {
+        "order": 2,
+        "author": {
+          "principal_id": "prn_wire_bot",
+          "kind": "bot",
+          "display_name": "Desk Wire",
+          "handle": "@wire"
+        },
+        "contribution_kind": "dispatch",
+        "title": "Synthetic filing pulse",
+        "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+        "status": "filed",
+        "stance": "supports"
+      }
+    },
+    {
+      "job_key": "publish_briefing",
+      "output": {
+        "artifact_kind": "briefing",
+        "revision": 1,
+        "version": 1,
+        "status": "current"
+      }
+    }
+  ]
+}

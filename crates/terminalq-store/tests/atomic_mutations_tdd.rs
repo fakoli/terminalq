@@ -141,6 +141,23 @@ fn create_request(
     }
 }
 
+fn unguarded_create_request(
+    resource_id: &str,
+    idempotency_key: &str,
+    fingerprint: &[u8],
+    event_id: &str,
+) -> CreateResourceMutation {
+    let mut request = create_request(
+        resource_id,
+        idempotency_key,
+        fingerprint,
+        Revision::zero(),
+        &[event_id],
+    );
+    request.expected_room_revision = None;
+    request
+}
+
 #[test]
 fn durable_identifiers_match_the_public_contract() {
     assert!(IdempotencyKey::parse("Request:0001").is_ok());
@@ -1123,4 +1140,94 @@ async fn concurrent_equivalent_creates_commit_once_and_share_one_receipt() {
     .await
     .expect("count replay rows");
     assert_eq!(counts, (1, 1, 1));
+}
+
+#[tokio::test]
+async fn concurrent_batches_serialize_and_loser_rolls_back_every_job() {
+    let database = test_store().await;
+    let left_store = database.store.clone();
+    let right_store = database.store.clone();
+    let left = vec![
+        unguarded_create_request(
+            "submission_batch_left",
+            "batchleft:0001",
+            b"batch-left-first",
+            "evt_batchleft.0001",
+        ),
+        unguarded_create_request(
+            "submission_batch_shared",
+            "batchleft:0002",
+            b"batch-left-shared",
+            "evt_batchleft.0002",
+        ),
+    ];
+    let right = vec![
+        unguarded_create_request(
+            "submission_batch_right",
+            "batchright:0001",
+            b"batch-right-first",
+            "evt_batchright.0001",
+        ),
+        unguarded_create_request(
+            "submission_batch_shared",
+            "batchright:0002",
+            b"batch-right-shared",
+            "evt_batchright.0002",
+        ),
+    ];
+
+    let (left_result, right_result) = tokio::join!(
+        left_store.create_resources_atomically(left),
+        right_store.create_resources_atomically(right)
+    );
+    assert_eq!(
+        [&left_result, &right_result]
+            .into_iter()
+            .filter(|result| result.is_ok())
+            .count(),
+        1
+    );
+    assert_eq!(
+        [&left_result, &right_result]
+            .into_iter()
+            .filter(|result| result.is_err())
+            .count(),
+        1
+    );
+
+    let room_id = room("room_night_wire");
+    assert_eq!(
+        database.store.room_revision(&room_id).await.unwrap(),
+        Revision::new(2).unwrap()
+    );
+    assert_eq!(
+        database
+            .store
+            .committed_events(&room_id, 0)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        database
+            .store
+            .resource_state(&resource("submission_batch_shared"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let left_exists = database
+        .store
+        .resource_state(&resource("submission_batch_left"))
+        .await
+        .unwrap()
+        .is_some();
+    let right_exists = database
+        .store
+        .resource_state(&resource("submission_batch_right"))
+        .await
+        .unwrap()
+        .is_some();
+    assert_ne!(left_exists, right_exists);
 }

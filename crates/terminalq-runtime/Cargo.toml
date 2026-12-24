@@ -9,5 +9,13 @@ description = "TerminalQ runtime: local launcher, lifecycle supervision and dete
 [lints]
 workspace = true
 
-[dev-dependencies]
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+terminalq-domain = { path = "../terminalq-domain" }
+terminalq-store = { path = "../terminalq-store" }
+
+[dev-dependencies]
+sqlx.workspace = true
+tokio.workspace = true
