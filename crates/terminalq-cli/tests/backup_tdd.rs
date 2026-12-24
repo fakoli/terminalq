@@ -3,8 +3,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
-    BackupOutcome, RestoreOutcome, create_verified_backup, open_coordinated_pool,
-    restore_verified_backup, verify_backup,
+    BackupOutcome, create_verified_backup, open_coordinated_pool, restore_verified_backup,
+    verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -146,7 +146,9 @@ async fn recovery_snapshot(pool: &sqlx::SqlitePool) -> RecoverySnapshot {
          JOIN idempotency_records
            ON idempotency_records.room_id = rooms.id
           AND idempotency_records.resource_id = resource_states.resource_id
-         WHERE resource_states.resource_id = 'res_brief'",
+         WHERE resource_states.resource_id = 'res_brief'
+         ORDER BY idempotency_records.idempotency_key
+         LIMIT 1",
     )
     .fetch_one(pool)
     .await
@@ -185,7 +187,7 @@ fn assert_ownership_membership_and_idempotency(snapshot: &RecoverySnapshot) {
 }
 
 #[tokio::test]
-async fn verified_pre_upgrade_backup_restores_committed_recovery_snapshot() {
+async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
     let directory = TestDirectory::new();
     let store_path = directory.path().join("store.sqlite3");
     let backup_path = directory.path().join("store-v1.backup.sqlite3");
@@ -222,38 +224,64 @@ async fn verified_pre_upgrade_backup_restores_committed_recovery_snapshot() {
          ) VALUES (
              'evt_after', 'room_wire', 6, 'brief.updated', 'res_brief', 4,
              'mutation', 'prn_owner', '2026-01-01T00:00:04Z', '{\"status\":\"after-upgrade\"}'
+         );
+         INSERT INTO idempotency_records (
+             principal_id, room_id, operation, idempotency_key, request_fingerprint,
+             resource_id, room_revision, entity_revision, first_event_sequence,
+             last_event_sequence, created_at
+         ) VALUES (
+             'prn_owner', 'room_wire', 'brief.update', 'request-0002', zeroblob(32),
+             'res_brief', 4, 4, 6, 6, '2026-01-01T00:00:04Z'
          );",
     )
     .execute(&upgraded)
     .await
     .unwrap();
-    let replaced = recovery_snapshot(&upgraded).await;
     upgraded.close().await;
 
-    let restored = restore_verified_backup(&backup_path, &store_path)
+    let error = restore_verified_backup(&backup_path, &store_path)
         .await
-        .expect("restore verified pre-upgrade backup");
-    assert_eq!(restored.restored.sha256, backup.sha256);
-    assert_eq!(restored.restored.schema_version, 1);
-    assert_eq!(restored.outcome, RestoreOutcome::VerifiedDurable);
-    let recovery = restored.recovery.expect("retain pre-restore recovery");
-    assert_eq!(recovery.schema_version, 2);
-    let recovery_store = connect_read_only(&recovery.path).await;
-    assert_eq!(recovery_snapshot(&recovery_store).await, replaced);
-    recovery_store.close().await;
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("older") || error.contains("downgrade"),
+        "unexpected error: {error}"
+    );
 
-    let recovered = connect(&store_path, false).await;
-    assert_eq!(recovery_snapshot(&recovered).await, expected);
+    let unchanged = connect(&store_path, false).await;
+    assert_eq!(inspect(&unchanged).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        "{\"status\":\"after-upgrade\"}"
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM durable_events")
-            .fetch_one(&recovered)
+            .fetch_one(&unchanged)
             .await
             .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM idempotency_records
+             WHERE idempotency_key = 'request-0002'
+               AND room_revision = 4
+               AND entity_revision = 4
+               AND first_event_sequence = 6
+               AND last_event_sequence = 6",
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
         1
     );
-    migrate(&recovered).await.expect("upgrade restored backup");
-    assert_eq!(inspect(&recovered).await.unwrap().version, 2);
-    assert_eq!(recovery_snapshot(&recovered).await, expected);
+    let ownership = recovery_snapshot(&unchanged).await;
+    assert_ownership_membership_and_idempotency(&ownership);
 }
 
 #[tokio::test]
@@ -474,14 +502,25 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
         .create_if_missing(false)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);
-    let stale_pool = open_coordinated_pool(options.clone())
+    let coordinated_pool = open_coordinated_pool(options)
         .await
-        .expect("open first application-coordinated store pool");
-    let second_pool = open_coordinated_pool(options)
+        .expect("open application-coordinated store pool");
+    let detached_clone = coordinated_pool.clone();
+    let mut detached_connection = detached_clone
+        .acquire()
         .await
-        .expect("open second application-coordinated store pool");
-    let stale_before = recovery_snapshot(stale_pool.pool()).await;
+        .expect("acquire lease-bound connection");
+    let stale_before: String = sqlx::query_scalar(
+        "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
+    )
+    .fetch_one(&mut *detached_connection)
+    .await
+    .unwrap();
 
+    assert!(
+        coordinated_pool.close().await.is_err(),
+        "closing one clone must not release another clone's lease"
+    );
     let error = restore_verified_backup(&backup_path, &destination_path)
         .await
         .unwrap_err()
@@ -490,17 +529,22 @@ async fn restore_requires_coordinated_store_pools_to_close_before_replacement() 
         error.contains("maintenance") || error.contains("open"),
         "unexpected error: {error}"
     );
-    assert_eq!(recovery_snapshot(stale_pool.pool()).await, stale_before);
-    stale_pool.close().await.unwrap();
+    let stale_after: String = sqlx::query_scalar(
+        "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
+    )
+    .fetch_one(&mut *detached_connection)
+    .await
+    .unwrap();
+    assert_eq!(stale_after, stale_before);
+    drop(detached_connection);
 
     assert!(
         restore_verified_backup(&backup_path, &destination_path)
             .await
             .is_err(),
-        "every coordinated pool must close before restore"
+        "detached coordinated pool clone must keep maintenance lease"
     );
-    assert_eq!(recovery_snapshot(second_pool.pool()).await, stale_before);
-    second_pool.close().await.unwrap();
+    detached_clone.close().await.unwrap();
 
     restore_verified_backup(&backup_path, &destination_path)
         .await

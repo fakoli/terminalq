@@ -1,13 +1,16 @@
 //! Consistent SQLite backup verification and atomic restore support.
 
 use sha2::{Digest, Sha256};
+use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Connection, SqliteConnection, SqlitePool};
+use sqlx::{Connection, Sqlite, SqliteConnection, SqlitePool};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use terminalq_store::migrations::{MigrationError, inspect};
 
@@ -176,28 +179,71 @@ impl StoreMaintenanceLock {
     }
 }
 
-/// Application SQLite pool that holds a shared maintenance lease for its full
-/// lifetime. Restore acquires the matching exclusive lease before validation
-/// and replacement, so callers must close every coordinated pool first.
 #[derive(Debug)]
-pub struct CoordinatedStorePool {
+struct CoordinatedStorePoolInner {
     pool: SqlitePool,
-    maintenance_lock: StoreMaintenanceLock,
+    maintenance_lock: Mutex<Option<StoreMaintenanceLock>>,
+}
+
+/// Cloneable application pool handle whose maintenance lease remains live until
+/// every pool clone and acquired connection is gone. Raw `SqlitePool` handles
+/// are never exposed, so a detached handle cannot outlive the lease.
+#[derive(Debug, Clone)]
+pub struct CoordinatedStorePool {
+    inner: Arc<CoordinatedStorePoolInner>,
+}
+
+/// Acquired SQLite connection that retains a clone of its pool's maintenance
+/// lease until the connection itself is dropped.
+#[derive(Debug)]
+pub struct CoordinatedConnection {
+    connection: PoolConnection<Sqlite>,
+    _lease: CoordinatedStorePool,
+}
+
+impl Deref for CoordinatedConnection {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl DerefMut for CoordinatedConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.connection
+    }
 }
 
 impl CoordinatedStorePool {
-    pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+    pub async fn acquire(&self) -> Result<CoordinatedConnection, BackupError> {
+        let connection = self.inner.pool.acquire().await?;
+        Ok(CoordinatedConnection {
+            connection,
+            _lease: self.clone(),
+        })
     }
 
     pub async fn close(self) -> Result<(), BackupError> {
-        self.pool.close().await;
-        self.maintenance_lock.release().await
+        let inner = Arc::try_unwrap(self.inner).map_err(|remaining| {
+            drop(remaining);
+            BackupError::Verification(
+                "cannot close coordinated pool while clones or connections remain".to_owned(),
+            )
+        })?;
+        inner.pool.close().await;
+        let maintenance_lock = inner.maintenance_lock.into_inner().map_err(|_| {
+            BackupError::Verification("coordinated pool maintenance lease is poisoned".to_owned())
+        })?;
+        if let Some(maintenance_lock) = maintenance_lock {
+            maintenance_lock.release().await?;
+        }
+        Ok(())
     }
 }
 
 /// Opens an application pool under the shared side of the restore maintenance
-/// protocol. Do not detach or retain a raw `SqlitePool` clone beyond this guard.
+/// protocol. Every clone and acquired connection retains the lease.
 pub async fn open_coordinated_pool(
     options: SqliteConnectOptions,
 ) -> Result<CoordinatedStorePool, BackupError> {
@@ -208,8 +254,10 @@ pub async fn open_coordinated_pool(
         .await;
     match pool_result {
         Ok(pool) => Ok(CoordinatedStorePool {
-            pool,
-            maintenance_lock,
+            inner: Arc::new(CoordinatedStorePoolInner {
+                pool,
+                maintenance_lock: Mutex::new(Some(maintenance_lock)),
+            }),
         }),
         Err(error) => {
             let _ = maintenance_lock.release().await;
@@ -449,6 +497,18 @@ async fn restore_verified_backup_locked(
         ));
     }
     reject_sqlite_sidecars(destination, "restore destination")?;
+    if destination.exists() {
+        let pool = open_read_only_pool(destination).await?;
+        let current_schema = inspect(&pool).await;
+        pool.close().await;
+        let current_schema = current_schema?;
+        if expected.schema_version < current_schema.version {
+            return Err(BackupError::Verification(format!(
+                "older schema version {} cannot replace existing schema version {}",
+                expected.schema_version, current_schema.version
+            )));
+        }
+    }
 
     let workspace = PrivateWorkspace::create(destination, "restore")?;
     let replacement = workspace.file("replacement.sqlite3");
