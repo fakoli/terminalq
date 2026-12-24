@@ -1,6 +1,7 @@
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import snapshot from "../../../contracts/examples/room-snapshot.json";
 import { useLastRoom } from "../src/hooks/useLastRoom";
 
 const preferences = {
@@ -10,31 +11,6 @@ const preferences = {
   unavailable_notice: null,
   revision: 3,
   updated_at: "2026-01-15T14:30:00Z",
-};
-
-const snapshot = {
-  room: {
-    room_id: "room_night_wire",
-    title: "Night Wire",
-    profile: "night_wire",
-  },
-  revision: 7,
-  contributions: [],
-  artifacts: [
-    {
-      artifact_id: "brief_0001",
-      room_id: "room_night_wire",
-      kind: "briefing",
-      lede: "Saved briefing, returned without regeneration.",
-    },
-  ],
-  evidence: [
-    {
-      evidence_id: "evd_filing_001",
-      room_id: "room_night_wire",
-      excerpt: "Saved evidence.",
-    },
-  ],
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -77,11 +53,11 @@ describe("useLastRoom", () => {
     });
     expect(result.current.snapshot?.artifacts[0]).toMatchObject({
       artifact_id: "brief_0001",
-      lede: "Saved briefing, returned without regeneration.",
+      lede: "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
     });
     expect(result.current.snapshot?.evidence[0]).toMatchObject({
       evidence_id: "evd_filing_001",
-      excerpt: "Saved evidence.",
+      excerpt: "Deterministic fixture excerpt showing stable synthetic revenue and margins.",
     });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -102,6 +78,28 @@ describe("useLastRoom", () => {
         ...preferences,
         last_selected_status: "unavailable",
         unavailable_notice: "The saved room is no longer available.",
+      }),
+    );
+
+    const { result } = renderHook(() => useLastRoom());
+
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    expect(result.current).toEqual({
+      status: "unavailable",
+      roomId: null,
+      snapshot: null,
+      notice: "The saved room is no longer available.",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an unavailable preference with an invalid saved room identifier", async () => {
+    const fetchMock = stubFetch(
+      jsonResponse({
+        ...preferences,
+        last_selected_room_id: "../private-room",
+        last_selected_status: "unavailable",
+        unavailable_notice: "Malformed contract notice must not be trusted.",
       }),
     );
 
@@ -171,7 +169,7 @@ describe("useLastRoom", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects a cross-room or malformed snapshot and clears protected content", async () => {
+  it("rejects a cross-room snapshot and clears protected content", async () => {
     stubFetch(
       jsonResponse(preferences),
       jsonResponse({
@@ -182,12 +180,62 @@ describe("useLastRoom", () => {
 
     const { result } = renderHook(() => useLastRoom());
 
-    await waitFor(() => expect(result.current.status).toBe("error"));
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
     expect(result.current).toEqual({
-      status: "error",
+      status: "unavailable",
       roomId: null,
       snapshot: null,
-      notice: "The saved room could not be restored.",
+      notice: "The saved room is no longer available.",
+    });
+  });
+
+  it.each([
+    ["mode", { ...snapshot, mode: undefined }],
+    ["synthetic marker", { ...snapshot, synthetic: undefined }],
+    ["revision", { ...snapshot, revision: undefined }],
+    ["watermark", { ...snapshot, watermark: undefined }],
+    ["participants", { ...snapshot, participants: undefined }],
+    ["counts", { ...snapshot, counts: undefined }],
+    ["generated timestamp", { ...snapshot, generated_at: undefined }],
+  ])("rejects a snapshot without its required %s", async (_field, malformedSnapshot) => {
+    stubFetch(jsonResponse(preferences), jsonResponse(malformedSnapshot));
+
+    const { result } = renderHook(() => useLastRoom());
+
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    expect(result.current).toEqual({
+      status: "unavailable",
+      roomId: null,
+      snapshot: null,
+      notice: "The saved room is no longer available.",
+    });
+  });
+
+  it.each([
+    ["null contribution", { ...snapshot, contributions: [null] }],
+    ["primitive evidence", { ...snapshot, evidence: [123] }],
+    [
+      "malformed artifact",
+      { ...snapshot, artifacts: [{ room_id: "room_night_wire" }] },
+    ],
+    [
+      "cross-room artifact",
+      {
+        ...snapshot,
+        artifacts: [{ ...snapshot.artifacts[0], room_id: "room_private" }],
+      },
+    ],
+  ])("rejects a snapshot with a %s", async (_case, malformedSnapshot) => {
+    stubFetch(jsonResponse(preferences), jsonResponse(malformedSnapshot));
+
+    const { result } = renderHook(() => useLastRoom());
+
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    expect(result.current).toEqual({
+      status: "unavailable",
+      roomId: null,
+      snapshot: null,
+      notice: "The saved room is no longer available.",
     });
   });
 
