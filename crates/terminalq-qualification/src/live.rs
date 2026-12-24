@@ -1,11 +1,15 @@
-//! Fail-closed authorization for opt-in live verification.
+//! Fail-closed authorization and loopback execution for opt-in live verification.
 //!
-//! This module deliberately contains no network client. The gate validates every
-//! authorization dimension before it hands a bounded, no-spend request to an
-//! injected local Anvil adapter.
+//! Every authorization dimension is validated before the production adapter can
+//! open a socket. The adapter accepts only a concrete loopback destination,
+//! sends a fixed no-credential/no-spend request, and exposes only redacted error
+//! categories.
 
+use serde::Deserialize;
 use std::fmt;
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::Duration;
 
 /// Exact opt-in value required to enable the local smoke gate.
 pub const LOCAL_SMOKE_OPT_IN: &str = "local-anvil-smoke";
@@ -15,6 +19,13 @@ pub const LOCAL_ANVIL_CAPABILITY: &str = "local-anvil-adapter";
 pub const LOCAL_ANVIL_DESTINATION: &str = "local-anvil";
 /// Only data scope permitted by the local smoke policy.
 pub const LOCAL_TEST_BOOK_SCOPE: &str = "local-test-book";
+/// Fixed credential-free endpoint exposed by the local Anvil test-book adapter.
+pub const LOCAL_ANVIL_SMOKE_PATH: &str = "/v1/qualification/local-test-book-smoke";
+
+const LOCAL_SMOKE_REQUEST_BODY: &str =
+    r#"{"capability":"local-anvil-adapter","data_scope":"local-test-book","cost":"no-paid-spend"}"#;
+const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
+const ADAPTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Stable identifier for a capability in release evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -164,9 +175,34 @@ impl SmokeObservation {
     }
 }
 
+/// Credential-free adapter failure categories safe for release evidence and CLI output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterErrorCategory {
+    Connection,
+    Transport,
+    Protocol,
+    Rejected,
+    Execution,
+}
+
+impl AdapterErrorCategory {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Connection => "loopback connection failed",
+            Self::Transport => "loopback transport failed",
+            Self::Protocol => "local smoke protocol failed",
+            Self::Rejected => "local Anvil rejected the smoke request",
+            Self::Execution => "local Anvil smoke execution failed",
+        }
+    }
+}
+
 /// Local adapter seam. Implementations receive a request only after authorization succeeds.
 pub trait LocalAnvilSmokeAdapter {
-    type Error: fmt::Display;
+    type Error;
+
+    /// Maps implementation diagnostics to a credential-free public category.
+    fn error_category(error: &Self::Error) -> AdapterErrorCategory;
 
     fn verify_local_test_book(
         &mut self,
@@ -192,7 +228,7 @@ pub enum LiveGateError {
     NotOptedIn,
     MissingAuthorization(AuthorizationField),
     PolicyViolation(&'static str),
-    Adapter(String),
+    Adapter(AdapterErrorCategory),
     PaidSpendObserved { microunits: u64 },
 }
 
@@ -206,7 +242,13 @@ impl fmt::Display for LiveGateError {
             Self::PolicyViolation(message) => {
                 write!(formatter, "live smoke policy refused: {message}")
             }
-            Self::Adapter(message) => write!(formatter, "local Anvil smoke failed: {message}"),
+            Self::Adapter(category) => {
+                write!(
+                    formatter,
+                    "local Anvil smoke failed: {}",
+                    category.message()
+                )
+            }
             Self::PaidSpendObserved { microunits } => write!(
                 formatter,
                 "local Anvil smoke reported forbidden paid spend: {microunits} microunits"
@@ -284,7 +326,7 @@ impl LiveVerificationGate {
         };
         let observation = adapter
             .verify_local_test_book(&request)
-            .map_err(|error| LiveGateError::Adapter(error.to_string()))?;
+            .map_err(|error| LiveGateError::Adapter(A::error_category(&error)))?;
         if observation.paid_spend_microunits != 0 {
             return Err(LiveGateError::PaidSpendObserved {
                 microunits: observation.paid_spend_microunits,
@@ -307,6 +349,170 @@ impl LiveVerificationGate {
             unverified_capabilities,
             paid_spend_microunits: 0,
         })
+    }
+}
+
+/// Production credential-free HTTP adapter for the loopback Anvil test-book endpoint.
+#[derive(Debug, Default)]
+pub struct LocalAnvilHttpAdapter;
+
+/// Internal adapter failure carrying only a redacted category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalAnvilHttpAdapterError {
+    category: AdapterErrorCategory,
+}
+
+impl LocalAnvilHttpAdapterError {
+    const fn new(category: AdapterErrorCategory) -> Self {
+        Self { category }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalAnvilSmokeResponse {
+    capability: String,
+    data_scope: String,
+    paid_spend_microunits: u64,
+}
+
+impl LocalAnvilSmokeAdapter for LocalAnvilHttpAdapter {
+    type Error = LocalAnvilHttpAdapterError;
+
+    fn error_category(error: &Self::Error) -> AdapterErrorCategory {
+        error.category
+    }
+
+    fn verify_local_test_book(
+        &mut self,
+        request: &LocalAnvilSmokeRequest<'_>,
+    ) -> Result<SmokeObservation, Self::Error> {
+        if request.capability.as_str() != LOCAL_ANVIL_CAPABILITY
+            || request.destination.name() != LOCAL_ANVIL_DESTINATION
+            || !request.destination.address().ip().is_loopback()
+            || request.destination.address().port() == 0
+            || request.data_scope.as_str() != LOCAL_TEST_BOOK_SCOPE
+            || request.cost != CostAuthorization::NoPaidSpend
+        {
+            return Err(LocalAnvilHttpAdapterError::new(
+                AdapterErrorCategory::Protocol,
+            ));
+        }
+
+        let address = request.destination.address();
+        let mut stream = TcpStream::connect_timeout(&address, ADAPTER_TIMEOUT)
+            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Connection))?;
+        stream
+            .set_read_timeout(Some(ADAPTER_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(ADAPTER_TIMEOUT)))
+            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+
+        let http_request = format!(
+            "POST {LOCAL_ANVIL_SMOKE_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LOCAL_SMOKE_REQUEST_BODY}",
+            LOCAL_SMOKE_REQUEST_BODY.len()
+        );
+        stream
+            .write_all(http_request.as_bytes())
+            .and_then(|()| stream.flush())
+            .and_then(|()| stream.shutdown(Shutdown::Write))
+            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+
+        let mut response = Vec::new();
+        stream
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut response)
+            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Transport))?;
+        if response.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(LocalAnvilHttpAdapterError::new(
+                AdapterErrorCategory::Protocol,
+            ));
+        }
+        let body = parse_http_response(&response)?;
+        let parsed: LocalAnvilSmokeResponse = serde_json::from_slice(body)
+            .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Protocol))?;
+        if parsed.capability != LOCAL_ANVIL_CAPABILITY || parsed.data_scope != LOCAL_TEST_BOOK_SCOPE
+        {
+            return Err(LocalAnvilHttpAdapterError::new(
+                AdapterErrorCategory::Protocol,
+            ));
+        }
+        Ok(SmokeObservation::new(parsed.paid_spend_microunits))
+    }
+}
+
+fn parse_http_response(response: &[u8]) -> Result<&[u8], LocalAnvilHttpAdapterError> {
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Protocol))?;
+    let headers = std::str::from_utf8(&response[..header_end])
+        .map_err(|_| LocalAnvilHttpAdapterError::new(AdapterErrorCategory::Protocol))?;
+    let mut lines = headers.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1));
+    if status != Some("200") {
+        return Err(LocalAnvilHttpAdapterError::new(
+            AdapterErrorCategory::Rejected,
+        ));
+    }
+
+    let mut content_type_is_json = false;
+    let mut content_length = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(LocalAnvilHttpAdapterError::new(
+                AdapterErrorCategory::Protocol,
+            ));
+        };
+        if name.eq_ignore_ascii_case("content-type") {
+            content_type_is_json = value
+                .trim()
+                .split(';')
+                .next()
+                .is_some_and(|media_type| media_type == "application/json");
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(LocalAnvilHttpAdapterError::new(
+                AdapterErrorCategory::Protocol,
+            ));
+        }
+    }
+
+    let body = &response[header_end + 4..];
+    if !content_type_is_json || content_length != Some(body.len()) {
+        return Err(LocalAnvilHttpAdapterError::new(
+            AdapterErrorCategory::Protocol,
+        ));
+    }
+    Ok(body)
+}
+
+/// Runnable release-smoke orchestration using the production loopback adapter.
+#[derive(Debug, Default)]
+pub struct ReleaseSmokeRunner {
+    gate: LiveVerificationGate,
+    adapter: LocalAnvilHttpAdapter,
+}
+
+impl ReleaseSmokeRunner {
+    /// Creates a runner that remains disabled unless the exact opt-in value is supplied.
+    pub fn from_opt_in_value(value: Option<&str>) -> Self {
+        Self {
+            gate: LiveVerificationGate::from_opt_in_value(value),
+            adapter: LocalAnvilHttpAdapter,
+        }
+    }
+
+    /// Runs the authorized local smoke and returns reviewable capability evidence.
+    pub fn run(
+        &mut self,
+        authorization: &LiveAuthorization,
+        release_capabilities: &[Capability],
+    ) -> Result<LiveSmokeEvidence, LiveGateError> {
+        self.gate
+            .run_local_anvil_smoke(authorization, release_capabilities, &mut self.adapter)
     }
 }
 

@@ -1,9 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 use terminalq_qualification::live::{
-    AuthorizationField, Capability, CostAuthorization, DataScope, LOCAL_ANVIL_CAPABILITY,
-    LOCAL_ANVIL_DESTINATION, LOCAL_SMOKE_OPT_IN, LOCAL_TEST_BOOK_SCOPE, LiveAuthorization,
-    LiveDestination, LiveGateError, LiveVerificationGate, LocalAnvilSmokeAdapter,
-    LocalAnvilSmokeRequest, SmokeObservation,
+    AdapterErrorCategory, AuthorizationField, Capability, CostAuthorization, DataScope,
+    LOCAL_ANVIL_CAPABILITY, LOCAL_ANVIL_DESTINATION, LOCAL_ANVIL_SMOKE_PATH, LOCAL_SMOKE_OPT_IN,
+    LOCAL_TEST_BOOK_SCOPE, LiveAuthorization, LiveDestination, LiveGateError, LiveVerificationGate,
+    LocalAnvilSmokeAdapter, LocalAnvilSmokeRequest, ReleaseSmokeRunner, SmokeObservation,
 };
 
 #[derive(Default)]
@@ -11,10 +15,15 @@ struct RecordingAdapter {
     calls: usize,
     request: Option<(Capability, LiveDestination, DataScope, CostAuthorization)>,
     observed_paid_spend_microunits: u64,
+    error: Option<&'static str>,
 }
 
 impl LocalAnvilSmokeAdapter for RecordingAdapter {
     type Error = &'static str;
+
+    fn error_category(_error: &Self::Error) -> AdapterErrorCategory {
+        AdapterErrorCategory::Execution
+    }
 
     fn verify_local_test_book(
         &mut self,
@@ -27,6 +36,9 @@ impl LocalAnvilSmokeAdapter for RecordingAdapter {
             request.data_scope.clone(),
             request.cost,
         ));
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         Ok(SmokeObservation::new(self.observed_paid_spend_microunits))
     }
 }
@@ -67,6 +79,33 @@ fn default_and_invalid_opt_in_never_invoke_a_live_adapter() {
             "refusal must happen before adapter access"
         );
     }
+}
+
+#[test]
+fn default_production_runner_refuses_before_opening_a_loopback_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind connection witness");
+    listener
+        .set_nonblocking(true)
+        .expect("make connection witness nonblocking");
+    let address = listener.local_addr().expect("connection witness address");
+    let authorization = LiveAuthorization::default()
+        .authorize_capability(Capability::new(LOCAL_ANVIL_CAPABILITY))
+        .authorize_destination(LiveDestination::new(LOCAL_ANVIL_DESTINATION, address))
+        .authorize_data_scope(DataScope::new(LOCAL_TEST_BOOK_SCOPE))
+        .authorize_cost(CostAuthorization::NoPaidSpend);
+    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let mut runner = ReleaseSmokeRunner::default();
+
+    let error = runner
+        .run(&authorization, &declared)
+        .expect_err("default production runner must be disabled");
+
+    assert_eq!(error, LiveGateError::NotOptedIn);
+    let accept_error = listener
+        .accept()
+        .expect_err("disabled runner must not connect")
+        .kind();
+    assert_eq!(accept_error, std::io::ErrorKind::WouldBlock);
 }
 
 #[test]
@@ -201,4 +240,110 @@ fn smoke_fails_if_adapter_reports_any_paid_spend() {
 
     assert_eq!(error, LiveGateError::PaidSpendObserved { microunits: 1 });
     assert_eq!(adapter.calls, 1);
+}
+
+#[test]
+fn adapter_error_details_are_replaced_with_a_credential_free_category() {
+    let marker = "Bearer release-owner-secret-marker";
+    let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
+    let authorization = complete_authorization();
+    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let mut adapter = RecordingAdapter {
+        error: Some(marker),
+        ..RecordingAdapter::default()
+    };
+
+    let error = gate
+        .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+        .expect_err("adapter failure must be redacted");
+
+    assert_eq!(
+        error,
+        LiveGateError::Adapter(AdapterErrorCategory::Execution)
+    );
+    assert!(!error.to_string().contains(marker));
+    assert!(!format!("{error:?}").contains(marker));
+}
+
+fn read_controlled_request(stream: &mut TcpStream) -> String {
+    const EXPECTED_BODY: &str = r#"{"capability":"local-anvil-adapter","data_scope":"local-test-book","cost":"no-paid-spend"}"#;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set request timeout");
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).expect("read smoke request");
+        assert!(read > 0, "client closed before sending smoke request");
+        request.extend_from_slice(&chunk[..read]);
+        if request
+            .windows(EXPECTED_BODY.len())
+            .any(|window| window == EXPECTED_BODY.as_bytes())
+        {
+            break;
+        }
+        assert!(request.len() <= 8 * 1024, "smoke request exceeded bound");
+    }
+    String::from_utf8(request).expect("smoke request is UTF-8")
+}
+
+#[test]
+fn production_release_runner_exercises_controlled_local_anvil_test_book() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind controlled local Anvil");
+    let address = listener.local_addr().expect("controlled local address");
+    let server = thread::spawn(move || {
+        let (mut stream, peer) = listener.accept().expect("accept release smoke");
+        assert!(peer.ip().is_loopback());
+        let request = read_controlled_request(&mut stream);
+        assert!(request.starts_with(&format!("POST {LOCAL_ANVIL_SMOKE_PATH} HTTP/1.1\r\n")));
+        assert!(request.contains(&format!("Host: {address}\r\n")));
+        assert!(request.contains("Content-Type: application/json\r\n"));
+        let lower = request.to_ascii_lowercase();
+        assert!(!lower.contains("authorization:"));
+        assert!(!lower.contains("cookie:"));
+        assert!(!lower.contains("token"));
+
+        let body = r#"{"capability":"local-anvil-adapter","data_scope":"local-test-book","paid_spend_microunits":0}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("write controlled smoke response");
+    });
+
+    let smoke_binary = std::env::var("CARGO_BIN_EXE_terminalq-live-smoke")
+        .expect("Cargo exposes the production release smoke binary");
+    let output = Command::new(smoke_binary)
+        .args([
+            "--opt-in",
+            LOCAL_SMOKE_OPT_IN,
+            "--capability",
+            LOCAL_ANVIL_CAPABILITY,
+            "--destination",
+            &address.to_string(),
+            "--data-scope",
+            LOCAL_TEST_BOOK_SCOPE,
+            "--cost",
+            "no-paid-spend",
+            "--release-capability",
+            LOCAL_ANVIL_CAPABILITY,
+            "--release-capability",
+            "hosted-model",
+        ])
+        .output()
+        .expect("run production release smoke binary");
+    server.join().expect("controlled local Anvil server");
+
+    assert!(
+        output.status.success(),
+        "release smoke failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("runner output is UTF-8");
+    assert!(stdout.contains("status=verified"));
+    assert!(stdout.contains("capability=local-anvil-adapter"));
+    assert!(stdout.contains("data_scope=local-test-book"));
+    assert!(stdout.contains("paid_spend_microunits=0"));
+    assert!(stdout.contains("unverified=hosted-model"));
 }

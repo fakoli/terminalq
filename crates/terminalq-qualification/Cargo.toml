@@ -8,3 +8,7 @@ description = "TerminalQ deterministic qualification and explicitly authorized l
 
 [lints]
 workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
