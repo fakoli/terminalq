@@ -6,5 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 description = "TerminalQ domain model: identity, ownership, rooms, authorization and ids, independent of HTTP, browser rendering and bot harnesses."
 
+[lints]
+workspace = true
+
 [dev-dependencies]
 serde_json = { workspace = true }

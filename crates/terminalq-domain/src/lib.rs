@@ -36,6 +36,7 @@ mod tests {
         "zmij",
         "chrono",
         "num-traits",
+        "autocfg",
         "thiserror",
         "thiserror-impl",
         "proc-macro2",
@@ -98,6 +99,7 @@ mod tests {
                 "all",
                 "--target",
                 "all",
+                "--all-features",
                 "--prefix",
                 "none",
             ])
@@ -143,9 +145,25 @@ mod tests {
             cleaned_workspace.contains("resolver = \"3\""),
             "workspace root must declare its dependency resolver"
         );
-        let members_index = cleaned_workspace
-            .find("members = [")
-            .expect("workspace root must declare members = [ ... ]");
+        assert!(
+            cleaned_workspace.contains("unsafe_code = \"forbid\""),
+            "workspace must forbid unsafe code for every package target"
+        );
+        let members_index = {
+            let needle = "members = [";
+            let mut search_from = 0usize;
+            let mut found = None;
+            while let Some(offset) = cleaned_workspace[search_from..].find(needle) {
+                let index = search_from + offset;
+                let prefix = cleaned_workspace[..index].trim_end();
+                if !prefix.ends_with('.') {
+                    found = Some(index);
+                    break;
+                }
+                search_from = index + needle.len();
+            }
+            found.expect("workspace root must declare workspace.members = [ ... ]")
+        };
         let members_tail = &cleaned_workspace[members_index..];
         let close_index = members_tail
             .find(']')
@@ -218,6 +236,19 @@ mod tests {
         let dependencies = package["dependencies"]
             .as_array()
             .expect("metadata package contains resolved dependencies");
+        let root_targets = package["targets"]
+            .as_array()
+            .expect("domain package carries targets");
+        assert!(
+            root_targets.iter().all(|target| {
+                target["kind"].as_array().is_some_and(|kinds| {
+                    kinds
+                        .iter()
+                        .all(|kind| kind.as_str() != Some("custom-build"))
+                })
+            }),
+            "terminalq-domain must not define a build script target"
+        );
         for dependency in dependencies {
             let resolved_name = dependency["name"]
                 .as_str()

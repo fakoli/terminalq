@@ -8,6 +8,9 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc", "std", "serde"] }
