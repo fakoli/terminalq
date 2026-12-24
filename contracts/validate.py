@@ -312,7 +312,11 @@ def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dic
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
+        try:
+            duplicate = key in mapping
+        except TypeError as exc:
+            raise yaml.YAMLError(f"YAML mapping key is not a scalar: {key!r}") from exc
+        if duplicate:
             raise yaml.YAMLError(f"duplicate YAML mapping key {key!r}")
         mapping[key] = loader.construct_object(value_node, deep=deep)
     return mapping
@@ -679,7 +683,7 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 errors,
                 "openapi.yaml: ProblemFieldError.field description must state it is never the submitted value",
             )
-        message_desc = str(props.get("message", {}).get("description", "")).lower()
+        message_desc = str(message_props.get("description", "")).lower()
         if "never echo" not in message_desc or "sensitive" not in message_desc:
             _error(
                 errors,
@@ -1021,10 +1025,12 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         media = content.get("application/problem+json") if isinstance(content, dict) else None
         schema = media.get("schema") if isinstance(media, dict) else None
         expected_variants = PROBLEM_SCHEMA_BY_STATUS.get(str(status), set())
-        if expected_schema not in expected_variants:
+        ref_name = schema_ref_name(schema)
+        if expected_schema not in expected_variants or ref_name != expected_schema:
             _error(
                 errors,
-                f"openapi.yaml: response {response_name} (HTTP {status}) must use schema {expected_schema}",
+                f"openapi.yaml: response {response_name} (HTTP {status}) must use schema {expected_schema} "
+                f"(found {ref_name if ref_name is not None else 'inline/unknown schema'})",
             )
 
     def _check_cache_control(headers: Any, location: str) -> None:
