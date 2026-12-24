@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "2411eca4345ebac9a80008310792e8a120f255ee7c52d5545c67523ab9701bb6",
+  "digest": "dcad7f9c32fa691b93bdb8c377e038e5a6a29d881a4d443f2abd5a3ec78dae48",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -50,6 +50,7 @@
     },
     "envelope": {
       "additionalProperties": false,
+      "description": "Envelope fields present in the data object of every durable event frame.",
       "properties": {
         "cause": {
           "additionalProperties": false,
@@ -104,6 +105,7 @@
           "type": "string"
         },
         "payload": {
+          "description": "Per-event payload matching the declared payload schema for event_type.",
           "type": "object"
         },
         "room_id": {
@@ -157,6 +159,7 @@
       "additionalProperties": false,
       "properties": {
         "at": {
+          "description": "UTC time the heartbeat was emitted.",
           "format": "date-time",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
           "type": "string"
@@ -408,6 +411,7 @@
           "type": "boolean"
         },
         "snapshot_url": {
+          "description": "Path of the authoritative snapshot operation to fetch.",
           "pattern": "^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$",
           "type": "string"
         }
@@ -599,6 +603,7 @@
         "200": {
           "content": {
             "text/event-stream": {
+              "description": "SSE frame stream governed by `contracts/events.yaml`\n(interface `terminalq-sse-v1`). Payload schemas are declared\nthere independently of ordinary JSON responses.\n",
               "type": "string"
             }
           },
@@ -1087,6 +1092,7 @@
           "ref": "BookTotals"
         },
         "warnings": {
+          "description": "Server-provided warnings rendered verbatim, including missing-data notes.",
           "items": {
             "type": "string"
           },
@@ -1132,6 +1138,7 @@
       "additionalProperties": false,
       "properties": {
         "secret": {
+          "description": "One-time bootstrap secret presented by tq start; consumed on exchange.",
           "maxLength": 1024,
           "minLength": 1,
           "type": "string"
@@ -1172,7 +1179,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 bootstrap exchange failure (HTTP 401); invalid_bootstrap_secret is bootstrap-only."
     },
     "BriefingArtifact": {
       "additionalProperties": false,
@@ -1200,6 +1208,7 @@
           "type": "string"
         },
         "lede": {
+          "description": "Synthesized lede rendered verbatim.",
           "type": "string"
         },
         "revision": {
@@ -1217,6 +1226,7 @@
           "type": "string"
         },
         "supersedes": {
+          "description": "Artifact identifier of the superseded briefing, if any.",
           "type": [
             "null",
             "string"
@@ -1226,6 +1236,7 @@
           "type": "string"
         },
         "version": {
+          "description": "Versioned re-brief count; re-briefs supersede earlier versions.",
           "minimum": 1,
           "type": "integer"
         }
@@ -1267,6 +1278,7 @@
           "type": "array"
         },
         "kind": {
+          "description": "Human messages are compact rows; bot contributions are dispatch cards; syntheses are the briefing lede.",
           "enum": [
             "dispatch",
             "message",
@@ -1275,12 +1287,14 @@
           "type": "string"
         },
         "linked_contribution_ids": {
+          "description": "Attributed follow-up or handoff references.",
           "items": {
             "ref": "Identifier"
           },
           "type": "array"
         },
         "order": {
+          "description": "Authoritative display order within the room.",
           "minimum": 1,
           "type": "integer"
         },
@@ -1292,6 +1306,7 @@
           "ref": "Identifier"
         },
         "stance": {
+          "description": "Server-provided stance label; null for human messages.",
           "enum": [
             "challenges",
             "neutral",
@@ -1383,6 +1398,7 @@
           "type": "array"
         },
         "label": {
+          "description": "Server-provided dissent label.",
           "enum": [
             "challenge",
             "objection"
@@ -1390,9 +1406,11 @@
           "type": "string"
         },
         "position": {
+          "description": "Server-provided position text rendered verbatim.",
           "type": "string"
         },
         "rationale": {
+          "description": "Server-provided rationale rendered verbatim.",
           "type": "string"
         }
       },
@@ -1413,9 +1431,11 @@
           "ref": "Identifier"
         },
         "excerpt": {
+          "description": "Expandable excerpt shown when a reader inspects the evidence.",
           "type": "string"
         },
         "locator": {
+          "description": "Safe source locator (synthetic scheme in synthetic mode); never a credential.",
           "type": "string"
         },
         "observation_time": {
@@ -1513,6 +1533,7 @@
           "ref": "Identifier"
         },
         "scope_explanation": {
+          "description": "Honest scope explanation for unsupported synthetic prompts; null when filed.",
           "type": [
             "null",
             "string"
@@ -1561,6 +1582,7 @@
           ]
         },
         "label": {
+          "description": "Server-provided filing progress label.",
           "type": "string"
         },
         "started_at": {
@@ -1624,21 +1646,26 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 host/origin or authorization refusal (HTTP 403)."
     },
     "Health": {
       "additionalProperties": false,
+      "description": "Server-owned readiness report shared by health endpoints, diagnostics and chrome.",
       "properties": {
         "app_version": {
+          "description": "Application version.",
           "type": "string"
         },
         "generated_at": {
           "ref": "Timestamp"
         },
         "live_configured": {
+          "description": "True only when live mode has its required local dependencies configured.",
           "type": "boolean"
         },
         "mode": {
+          "description": "Selected operating mode. Startup defaults to synthetic.",
           "enum": [
             "live",
             "synthetic"
@@ -1646,16 +1673,19 @@
           "type": "string"
         },
         "remediation": {
+          "description": "Actionable remediation steps; empty when no action is needed.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "schema_version": {
+          "description": "Store schema version currently applied.",
           "minimum": 0,
           "type": "integer"
         },
         "startup_stage": {
+          "description": "Startup stage reached by the running application.",
           "enum": [
             "degraded",
             "failed",
@@ -1666,6 +1696,7 @@
           "type": "string"
         },
         "status": {
+          "description": "Overall readiness of the selected mode.",
           "enum": [
             "degraded",
             "ok",
@@ -1674,6 +1705,7 @@
           "type": "string"
         },
         "synthetic": {
+          "description": "True when operating in deterministic synthetic mode.",
           "type": "boolean"
         }
       },
@@ -1691,6 +1723,7 @@
       "type": "object"
     },
     "Identifier": {
+      "description": "Stable resource identifier. Format `<prefix>_<body>`, for example\n`prn_owner_human`, `room_night_wire`, `ctb_0001`.\n",
       "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
       "type": "string"
     },
@@ -1723,7 +1756,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 safe internal failure (HTTP 500)."
     },
     "LedgerArtifact": {
       "additionalProperties": false,
@@ -1881,6 +1915,7 @@
           "type": "string"
         },
         "max_weight_pct": {
+          "description": "Server-provided concentration cap percentage.",
           "type": "number"
         }
       },
@@ -1902,9 +1937,11 @@
           "type": "string"
         },
         "status_label": {
+          "description": "Server-provided status label rendered verbatim.",
           "type": "string"
         },
         "target_display": {
+          "description": "Server-formatted display value rendered verbatim.",
           "type": "string"
         },
         "target_id": {
@@ -1954,7 +1991,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 missing or invisible resource (HTTP 404)."
     },
     "Participant": {
       "additionalProperties": false,
@@ -1987,6 +2025,7 @@
           "type": "string"
         },
         "specialty": {
+          "description": "Server-provided specialty label for bot participants.",
           "type": [
             "null",
             "string"
@@ -2126,6 +2165,7 @@
       ],
       "properties": {
         "last_selected_room_id": {
+          "description": "Persisted last selected room identifier for this principal.",
           "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
           "type": [
             "null",
@@ -2133,6 +2173,7 @@
           ]
         },
         "last_selected_status": {
+          "description": "Server-evaluated availability of the saved room under current authorization.",
           "enum": [
             "available",
             "none",
@@ -2148,6 +2189,7 @@
           "type": "integer"
         },
         "unavailable_notice": {
+          "description": "Safe notice when the saved room is unavailable; contains no private content.",
           "type": [
             "null",
             "string"
@@ -2171,10 +2213,12 @@
       "additionalProperties": false,
       "properties": {
         "expected_revision": {
+          "description": "Optional compare-and-swap guard against the preference revision.",
           "minimum": 0,
           "type": "integer"
         },
         "last_selected_room_id": {
+          "description": "Room identifier to remember for this principal, or null to clear.",
           "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
           "type": [
             "null",
@@ -2254,6 +2298,7 @@
           "type": "string"
         },
         "owner_principal_id": {
+          "description": "For bot principals, the human principal that owns the bot; null for humans.",
           "type": [
             "null",
             "string"
@@ -2263,6 +2308,7 @@
           "ref": "Identifier"
         },
         "role": {
+          "description": "Ownership role of this principal within the local workspace.",
           "enum": [
             "bot",
             "member",
@@ -2284,12 +2330,15 @@
       "additionalProperties": false,
       "properties": {
         "display_name": {
+          "description": "Server-provided display name.",
           "type": "string"
         },
         "handle": {
+          "description": "Optional server-provided handle.",
           "type": "string"
         },
         "kind": {
+          "description": "Human and bot identities are explicitly distinguishable.",
           "enum": [
             "bot",
             "human"
@@ -2309,18 +2358,22 @@
     },
     "Problem": {
       "additionalProperties": false,
+      "description": "RFC 9457 problem details for failed HTTP requests. HTTP status equals\n`status`; `code` is a stable machine-readable code; `detail` and\n`errors[].message` never echo sensitive input.\n",
       "properties": {
         "code": {
+          "description": "Stable machine-readable code. Version 1 codes include\n`validation_error`, `invalid_bootstrap_secret`, `unauthorized`,\n`forbidden_host`, `forbidden_origin`, `forbidden`,\n`room_not_found`, `not_found`, `conflicting_idempotency_key`,\n`stale_revision`, `internal_error`, `store_unavailable`.\n",
           "pattern": "^[a-z][a-z0-9_.]*$",
           "type": "string"
         },
         "detail": {
+          "description": "Safe explanatory text with no sensitive input that never echoes submitted values or credentials.",
           "maxLength": 240,
           "minLength": 1,
           "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
           "type": "string"
         },
         "errors": {
+          "description": "Field-level validation failures, present for validation problems.",
           "items": {
             "ref": "ProblemFieldError"
           },
@@ -2328,22 +2381,26 @@
           "type": "array"
         },
         "instance": {
+          "description": "Request instance identifier (path or diagnostic handle), never a credential.",
           "maxLength": 240,
           "pattern": "^/[A-Za-z0-9_./-]*$",
           "type": "string"
         },
         "status": {
+          "description": "HTTP status code; matches the response status.",
           "maximum": 599,
           "minimum": 400,
           "type": "integer"
         },
         "title": {
+          "description": "Short human-readable summary of the problem class.",
           "maxLength": 120,
           "minLength": 1,
           "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]).*$",
           "type": "string"
         },
         "type": {
+          "description": "URI identifying the problem class.",
           "format": "uri",
           "type": "string"
         }
@@ -2362,16 +2419,19 @@
       "additionalProperties": false,
       "properties": {
         "code": {
+          "description": "Stable field-level validation code such as `required` or `too_long`.",
           "pattern": "^[a-z][a-z0-9_.]*$",
           "type": "string"
         },
         "field": {
+          "description": "JSON pointer or request field name that failed validation; never the submitted value.",
           "maxLength": 120,
           "minLength": 1,
           "pattern": "^[$A-Za-z_][A-Za-z0-9_.\\[\\]-]*$",
           "type": "string"
         },
         "message": {
+          "description": "Safe explanation that never echoes submitted values, credentials or sensitive input.",
           "maxLength": 240,
           "minLength": 1,
           "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
@@ -2439,6 +2499,7 @@
     },
     "RoomSnapshot": {
       "additionalProperties": false,
+      "description": "Authoritative room state with authorized participants, ordered\ncontributions, structured artifacts, expandable evidence, server\ncounts and an event watermark captured consistently.\n",
       "properties": {
         "artifacts": {
           "items": {
@@ -2447,6 +2508,7 @@
           "type": "array"
         },
         "contributions": {
+          "description": "Ordered by `order` ascending.",
           "items": {
             "ref": "Contribution"
           },
@@ -2462,6 +2524,7 @@
           "type": "array"
         },
         "filing": {
+          "description": "Most recent scripted filing progress, if any.",
           "ref": "FilingProgress"
         },
         "generated_at": {
@@ -2513,17 +2576,21 @@
       "additionalProperties": false,
       "properties": {
         "contribution_count": {
+          "description": "Server-provided contribution count.",
           "minimum": 0,
           "type": "integer"
         },
         "last_selected": {
+          "description": "True when this room is the authenticated principal's last selected room.",
           "type": "boolean"
         },
         "participant_count": {
+          "description": "Server-provided participant count.",
           "minimum": 0,
           "type": "integer"
         },
         "profile": {
+          "description": "Room profile; Night Wire is the first finance profile.",
           "enum": [
             "general",
             "night_wire"
@@ -2531,10 +2598,12 @@
           "type": "string"
         },
         "revision": {
+          "description": "Authoritative room revision.",
           "minimum": 0,
           "type": "integer"
         },
         "role": {
+          "description": "The authenticated principal's role in this room.",
           "enum": [
             "bot",
             "member",
@@ -2585,6 +2654,7 @@
           "ref": "Principal"
         },
         "session_id": {
+          "description": "Public non-secret session handle for display and diagnostics. It is\ndistinct from the opaque `tq_session` cookie credential and is never\naccepted as an authentication credential.\n",
           "pattern": "^ses_[a-z0-9][a-z0-9_.-]*$",
           "type": "string"
         }
@@ -2600,6 +2670,7 @@
     },
     "SnapshotCounts": {
       "additionalProperties": false,
+      "description": "Server-computed counts rendered verbatim by the browser.",
       "properties": {
         "bot_participants": {
           "minimum": 0,
@@ -2680,7 +2751,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 stale conditional preference update (HTTP 409)."
     },
     "SubmissionConflictProblem": {
       "allOf": [
@@ -2712,22 +2784,26 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 conflicting idempotency key reuse or stale conditional submission revision (HTTP 409)."
     },
     "SubmissionRequest": {
       "additionalProperties": false,
       "properties": {
         "expected_revision": {
+          "description": "Optional compare-and-swap guard against the room revision.",
           "minimum": 0,
           "type": "integer"
         },
         "idempotency_key": {
+          "description": "Principal-scoped idempotency key; identical reuse returns the original result.",
           "maxLength": 128,
           "minLength": 8,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$",
           "type": "string"
         },
         "prompt": {
+          "description": "Editable starter prompt submitted by the reader.",
           "maxLength": 4000,
           "minLength": 1,
           "type": "string"
@@ -2860,6 +2936,7 @@
           ]
         },
         "revision": {
+          "description": "Authoritative room revision after the submission commits.",
           "minimum": 0,
           "type": "integer"
         },
@@ -2873,6 +2950,7 @@
           ]
         },
         "status": {
+          "description": "`filed` resolves into attributed dispatches, a synthesized lede,\nlinked dissent and evidence; `unsupported` returns an honest scope\nexplanation without fabricated analysis.\n",
           "enum": [
             "filed",
             "unsupported"
@@ -2898,6 +2976,7 @@
       "type": "object"
     },
     "Timestamp": {
+      "description": "UTC timestamp in RFC 3339 format ending with `Z`.",
       "format": "date-time",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
       "type": "string"
@@ -2931,7 +3010,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 authentication failure for protected operations (HTTP 401)."
     },
     "UnavailableProblem": {
       "allOf": [
@@ -2962,7 +3042,8 @@
           },
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 store or service unavailability (HTTP 503)."
     },
     "ValidationProblem": {
       "allOf": [
@@ -2996,7 +3077,8 @@
           ],
           "type": "object"
         }
-      ]
+      ],
+      "description": "RFC 9457 validation failure. HTTP status is always 400, code is\n`validation_error`, and `errors` names the affected fields with safe\nmessages that never echo submitted values.\n"
     },
     "VerdictArtifact": {
       "additionalProperties": false,
@@ -3035,9 +3117,11 @@
           "type": "string"
         },
         "verdict": {
+          "description": "Server-provided verdict text rendered verbatim without frontend interpretation.",
           "type": "string"
         },
         "verdict_code": {
+          "description": "Stable machine-readable verdict code.",
           "type": "string"
         }
       },
@@ -3119,6 +3203,7 @@
           "type": "string"
         },
         "observation_display": {
+          "description": "Server-formatted observation value rendered verbatim.",
           "type": "string"
         },
         "observation_time": {
@@ -3150,6 +3235,7 @@
           "ref": "Timestamp"
         },
         "event_seq": {
+          "description": "Highest committed room event sequence included in this snapshot.",
           "minimum": 0,
           "type": "integer"
         }

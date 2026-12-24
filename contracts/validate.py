@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "2411eca4345ebac9a80008310792e8a120f255ee7c52d5545c67523ab9701bb6"
+BASELINE_DIGEST = "dcad7f9c32fa691b93bdb8c377e038e5a6a29d881a4d443f2abd5a3ec78dae48"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -345,9 +345,37 @@ _UniqueKeySafeLoader.add_constructor(
 COMPOSITION_SCHEMA_KEYS = {"allOf", "oneOf", "anyOf", "if", "then", "else", "not"}
 
 
+def _cookie_path_is_exact(description: str, major: str) -> bool:
+    expected = f"Path=/api/v{major}"
+    if not re.search(re.escape(expected) + r"(?=[\s,;.)]|$)", description):
+        return False
+    all_paths = set(re.findall(r"Path=/api/v[0-9]+(?=[/\s,;.)]|$)", description))
+    return all_paths == {expected}
+
+
+def strict_json_loads(text: str) -> Any:
+    def pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON object key {key!r}")
+            result[key] = value
+        return result
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON number {token!r}")
+
+    return json.loads(
+        text,
+        object_pairs_hook=pairs_hook,
+        parse_constant=reject_constant,
+    )
+
+
 def _require_closed_objects(node: Any, label: str, errors: list[str]) -> None:
     if isinstance(node, dict):
-        if isinstance(node.get("properties"), dict) and node.get("additionalProperties") is not False:
+        is_object_schema = node.get("type") == "object" or isinstance(node.get("properties"), dict)
+        if is_object_schema and node.get("additionalProperties") is not False:
             _error(errors, f"{label}: object schema must set additionalProperties: false")
         for key, child in node.items():
             if key in {"allOf", "if", "then", "else", "not"}:
@@ -842,13 +870,24 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             )
         path_params = methods.get("parameters")
         if isinstance(path_params, list):
+            preview_schemas_path = (
+                openapi_doc.get("components", {}).get("schemas", {})
+                if isinstance(openapi_doc.get("components"), dict)
+                else {}
+            )
             for path_param in path_params:
-                if isinstance(path_param, dict) and isinstance(path_param.get("name"), str):
-                    if _is_credential_name(path_param.get("name")):
+                if isinstance(path_param, dict):
+                    if isinstance(path_param.get("name"), str) and _is_credential_name(path_param.get("name")):
                         _error(
                             errors,
                             f"openapi.yaml: path {path} parameter {path_param.get('name')!r} looks like a credential parameter",
                         )
+                    _scan_credential_fields(
+                        path_param,
+                        f"openapi.yaml: path {path} parameter {path_param.get('name')!r}",
+                        errors,
+                        preview_schemas_path,
+                    )
         for method, operation in methods.items():
             if not isinstance(operation, dict):
                 continue
@@ -910,13 +949,19 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             raw_params = operation.get("parameters")
             if isinstance(raw_params, list):
                 for parameter in raw_params:
-                    if isinstance(parameter, dict) and isinstance(parameter.get("name"), str):
-                        if _is_credential_name(parameter.get("name")):
+                    if isinstance(parameter, dict):
+                        if isinstance(parameter.get("name"), str) and _is_credential_name(parameter.get("name")):
                             _error(
                                 errors,
                                 f"openapi.yaml: {method.upper()} {path} parameter "
                                 f"{parameter.get('name')!r} looks like a credential parameter",
                             )
+                        _scan_credential_fields(
+                            parameter,
+                            f"openapi.yaml: {method.upper()} {path} parameter",
+                            errors,
+                            preview_schemas,
+                        )
         security = operation.get("security")
         if op_id in PUBLIC_OPERATIONS:
             if security != []:
@@ -999,7 +1044,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         )
         if (
             "HttpOnly, SameSite=Strict" not in description
-            or "Path=/api/v1" not in description
+            or not _cookie_path_is_exact(description, major)
             or any(phrase in lowered for phrase in forbidden_cookie_phrases)
         ):
             _error(
@@ -1282,7 +1327,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         )
         if (
             "HttpOnly, SameSite=Strict" not in description
-            or "Path=/api/v1" not in description
+            or not _cookie_path_is_exact(description, major)
             or any(phrase in lowered_cookie for phrase in forbidden_cookie_phrases)
         ):
             _error(
@@ -1653,9 +1698,14 @@ def validate_events_structure(
         _error(errors, "events.yaml: event_envelope_schema must be a mapping")
     else:
         _check_json_schema("events.yaml: event_envelope_schema", envelope, errors)
-        _require_closed_objects(
-            envelope, "events.yaml: event_envelope_schema", errors
-        )
+        envelope_properties = envelope.get("properties") if isinstance(envelope.get("properties"), dict) else {}
+        envelope_closure_view = dict(envelope)
+        envelope_closure_view["properties"] = {
+            **envelope_properties,
+            # The generic payload slot is closed per event payload_schema below.
+            "payload": {"type": "object", "additionalProperties": False},
+        }
+        _require_closed_objects(envelope_closure_view, "events.yaml: event_envelope_schema", errors)
         required = set(_required_fields(envelope, "events.yaml: event_envelope_schema", errors))
         missing = sorted(REQUIRED_ENVELOPE_FIELDS - required)
         if missing:
@@ -1853,7 +1903,7 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
             out["type"] = sorted(str(part) for part in value)
         else:
             out["type"] = str(value)
-    for key in ("format", "pattern"):
+    for key in ("format", "pattern", "description"):
         if key in schema:
             out[key] = schema[key]
     for key in (
@@ -2206,6 +2256,7 @@ def _compat_shape(
         "type",
         "format",
         "pattern",
+        "description",
         "minimum",
         "maximum",
         "minItems",
@@ -2381,9 +2432,9 @@ def validate_baseline_compatibility(
         )
         return
     try:
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        _error(errors, f"contracts/{BASELINE_FILE}: invalid JSON: {exc}")
+        baseline = strict_json_loads(baseline_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        _error(errors, f"contracts/{BASELINE_FILE}: invalid or ambiguous JSON: {exc}")
         return
     if not isinstance(baseline, dict) or baseline.get("interface") != EXPECTED_BASELINE_INTERFACE:
         _error(
@@ -2836,9 +2887,9 @@ def validate_examples(
             )
             continue
         try:
-            payload = json.loads(example_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            _error(errors, f"examples/{example_path.name}: invalid JSON: {exc}")
+            payload = strict_json_loads(example_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            _error(errors, f"examples/{example_path.name}: invalid or ambiguous JSON: {exc}")
             continue
         try:
             validator = _schema_validator(schema_name, registry)
@@ -2954,9 +3005,9 @@ def validate_transcript(
             continue
         event_name = fields["event"]
         try:
-            payload = json.loads(fields["data"])
-        except json.JSONDecodeError as exc:
-            _error(errors, f"{label}: data is not valid single-line JSON: {exc}")
+            payload = strict_json_loads(fields["data"])
+        except ValueError as exc:
+            _error(errors, f"{label}: data is not valid single-line strict JSON: {exc}")
             continue
         if not isinstance(payload, dict):
             _error(errors, f"{label}: data must be a JSON object")
