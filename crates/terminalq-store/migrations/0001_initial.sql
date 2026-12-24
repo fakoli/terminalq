@@ -104,3 +104,20 @@ WHEN OLD.principal_id IS (
 BEGIN
     SELECT RAISE(ABORT, 'room owner membership cannot be changed');
 END;
+
+CREATE TRIGGER room_members_role_owner_only_for_room_owner_update
+BEFORE UPDATE OF room_id, principal_id, role ON room_members
+WHEN NEW.role = 'owner'
+    AND NEW.principal_id IS NOT (
+        SELECT owner_principal_id FROM rooms WHERE id = NEW.room_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'only the room owner may hold the owner role');
+END;
+
+CREATE TRIGGER principals_kind_immutable
+BEFORE UPDATE OF kind ON principals
+WHEN NEW.kind IS NOT OLD.kind
+BEGIN
+    SELECT RAISE(ABORT, 'principal kind is immutable');
+END;

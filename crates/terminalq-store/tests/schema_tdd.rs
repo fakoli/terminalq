@@ -229,4 +229,20 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         .execute(&pool)
         .await
         .expect("bot member is allowed");
+    let promote_member_to_owner =
+        sqlx::query("UPDATE room_members SET role = 'owner' WHERE room_id = 'room_night_wire' AND principal_id = 'prn_bot'")
+            .execute(&pool)
+            .await;
+    assert!(
+        promote_member_to_owner.is_err(),
+        "a non-owner member may not be promoted to owner role"
+    );
+    let change_owner_kind =
+        sqlx::query("UPDATE principals SET kind = 'bot' WHERE id = 'prn_owner'")
+            .execute(&pool)
+            .await;
+    assert!(
+        change_owner_kind.is_err(),
+        "principal kind must be immutable after room ownership is established"
+    );
 }
