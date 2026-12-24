@@ -190,6 +190,10 @@ FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "authorization",
     "authtoken",
     "cookie",
+    "apitoken",
+    "accesskey",
+    "secretkey",
+    "privatekey",
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -330,11 +334,11 @@ _UniqueKeySafeLoader.add_constructor(
 
 
 def _cookie_path_is_exact(description: str, major: str) -> bool:
-    expected = f"Path=/api/v{major}"
-    if not re.search(re.escape(expected) + r"(?=[\s,;.)]|$)", description):
+    expected = f"/api/v{major}"
+    if not re.search(re.escape(f"Path={expected}") + r"(?=[\s,;.)]|$)", description):
         return False
-    all_paths = set(re.findall(r"Path=/api/v[0-9]+(?=[/\s,;.)]|$)", description))
-    return all_paths == {expected}
+    mention_paths = set(re.findall(r"Path=([^\s,;.)`]+)", description))
+    return mention_paths == {expected}
 
 
 def _cookie_description_is_safe(description: str, major: str) -> bool:
@@ -390,18 +394,22 @@ def strict_json_loads(text: str) -> Any:
     )
 
 
-def _require_closed_objects(node: Any, label: str, errors: list[str]) -> None:
+def _require_closed_objects(
+    node: Any, label: str, errors: list[str], allow_open_allof: bool = False
+) -> None:
     if isinstance(node, dict):
         is_object_schema = node.get("type") == "object" or isinstance(node.get("properties"), dict)
         if is_object_schema and node.get("additionalProperties") is not False:
             _error(errors, f"{label}: object schema must set additionalProperties: false")
         for key, child in node.items():
-            if key in {"allOf", "if", "then", "else", "not"}:
+            if key == "allOf" and allow_open_allof:
                 continue
-            _require_closed_objects(child, label, errors)
+            if key in {"if", "then", "else", "not"}:
+                continue
+            _require_closed_objects(child, label, errors, allow_open_allof)
     elif isinstance(node, list):
         for child in node:
-            _require_closed_objects(child, label, errors)
+            _require_closed_objects(child, label, errors, allow_open_allof)
 
 
 def _error(errors: list[str], message: str) -> None:
@@ -500,6 +508,7 @@ def _is_credential_name(name: Any) -> bool:
         "cookievalue",
         "password",
         "apikey",
+        "apitoken",
         "authtoken",
         "credential",
         "secret",
@@ -1068,7 +1077,12 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         _scan_credential_fields(
             schema, f"openapi.yaml: schema {schema_name}", errors, schemas
         )
-        _require_closed_objects(schema, f"openapi.yaml: schema {schema_name}", errors)
+        _require_closed_objects(
+            schema,
+            f"openapi.yaml: schema {schema_name}",
+            errors,
+            allow_open_allof=schema_name in PROBLEM_SCHEMA_SPECS,
+        )
     principal_schema = schemas.get("Principal")
     if isinstance(principal_schema, dict):
         if principal_schema.get("additionalProperties") is not False:
@@ -1294,6 +1308,51 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                         errors,
                         f"openapi.yaml: {method.upper()} {path} success status {status} must be an inline cache-controlled response",
                     )
+        component_responses = (
+            components.get("responses") if isinstance(components.get("responses"), dict) else {}
+        )
+        for status, response in op_responses.items():
+            effective_response: Any = response
+            if isinstance(response, dict) and isinstance(response.get("$ref"), str):
+                effective_response = component_responses.get(response["$ref"].rsplit("/", 1)[-1])
+            headers = (
+                effective_response.get("headers")
+                if isinstance(effective_response, dict) and isinstance(effective_response.get("headers"), dict)
+                else {}
+            )
+            set_cookie_headers = [
+                name for name in headers if isinstance(name, str) and name.lower() == "set-cookie"
+            ]
+            if op_id == "sessionBootstrap" and str(status) == "200":
+                if len(set_cookie_headers) != 1 or set_cookie_headers != ["Set-Cookie"]:
+                    _error(
+                        errors,
+                        "openapi.yaml: sessionBootstrap 200 must declare exactly one canonical Set-Cookie header",
+                    )
+                header_schema = (
+                    headers.get("Set-Cookie", {}).get("schema")
+                    if isinstance(headers.get("Set-Cookie"), dict)
+                    else None
+                )
+                if not isinstance(header_schema, dict) or header_schema.get("type") != "string":
+                    _error(
+                        errors,
+                        "openapi.yaml: sessionBootstrap Set-Cookie header schema must be a string",
+                    )
+            elif set_cookie_headers:
+                _error(
+                    errors,
+                    f"openapi.yaml: {method.upper()} {path} {status} must not declare Set-Cookie "
+                    "(session cookies are issued only by sessionBootstrap 200)",
+                )
+
+    header_components_check = components.get("headers") if isinstance(components.get("headers"), dict) else {}
+    for header_name in header_components_check:
+        if isinstance(header_name, str) and header_name.lower() == "set-cookie":
+            _error(
+                errors,
+                "openapi.yaml: shared header components must not declare Set-Cookie",
+            )
 
     bootstrap = operations.get("sessionBootstrap")
     if bootstrap is not None:
