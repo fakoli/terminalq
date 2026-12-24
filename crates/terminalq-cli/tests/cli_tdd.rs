@@ -868,6 +868,48 @@ fn diagnose_reports_mode_config_drift_as_unconfigured() {
     let text = String::from_utf8_lossy(&diagnose.stdout);
     assert!(text.contains("startup_stage: unconfigured"));
     assert!(text.contains("Configuration drift"));
+    std::fs::write(&config_path, "[other]\nmode = \"synthetic\"\n")
+        .expect("table-scoped config drift");
+    let tabled = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose table-scoped config");
+    assert!(tabled.status.success());
+    assert!(
+        String::from_utf8_lossy(&tabled.stdout).contains("Configuration drift"),
+        "mode inside a table is not top-level mode"
+    );
+    std::fs::write(&config_path, "mode = \"synthetic\" # selected mode\n")
+        .expect("commented valid config");
+    let commented = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose commented config");
+    assert!(commented.status.success());
+    assert!(
+        String::from_utf8_lossy(&commented.stdout).contains("startup_stage: prepared"),
+        "top-level mode with inline comment is valid"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 

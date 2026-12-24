@@ -59,6 +59,34 @@ pub fn instance_identity(config: &AppConfig) -> String {
     format!("{hash:016x}")
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(active) => {
+                if ch == '\\' && active == '"' {
+                    escaped = true;
+                } else if ch == active {
+                    quote = None;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '#' {
+                    return &line[..index];
+                }
+            }
+        }
+    }
+    line
+}
+
 fn selected_config_matches_mode(config: &AppConfig) -> bool {
     let path = match config.mode {
         Mode::Synthetic => config.synthetic_root.join("config.toml"),
@@ -69,18 +97,44 @@ fn selected_config_matches_mode(config: &AppConfig) -> bool {
     };
     let expected = config.mode.as_str();
     let mut found = 0;
+    let mut top_level = true;
     for line in contents.lines() {
+        let line = strip_toml_comment(line);
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("mode") {
-            let rest = rest.trim_start();
-            let Some(value) = rest.strip_prefix('=') else {
-                continue;
-            };
-            found += 1;
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if value != expected {
-                return false;
-            }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            top_level = false;
+            continue;
+        }
+        if !top_level {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("mode") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(value) = rest.strip_prefix('=') else {
+            continue;
+        };
+        found += 1;
+        let value = value.trim();
+        let value = if let Some(inner) = value
+            .strip_prefix('"')
+            .and_then(|part| part.strip_suffix('"'))
+        {
+            inner
+        } else if let Some(inner) = value
+            .strip_prefix('\'')
+            .and_then(|part| part.strip_suffix('\''))
+        {
+            inner
+        } else {
+            return false;
+        };
+        if value != expected {
+            return false;
         }
     }
     found == 1
@@ -88,15 +142,21 @@ fn selected_config_matches_mode(config: &AppConfig) -> bool {
 
 /// Returns true when the local live smoke endpoint accepts a TCP connection.
 fn live_endpoint_available(endpoint: &str) -> bool {
-    let rest = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+    let Some(rest) = endpoint.strip_prefix("http://") else {
+        return false;
+    };
     let host_port = rest.split('/').next().unwrap_or("");
-    let Ok(mut addrs) = host_port.to_socket_addrs() else {
+    let Ok(addrs) = host_port.to_socket_addrs() else {
         return false;
     };
-    let Some(addr) = addrs.next() else {
-        return false;
-    };
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok()
+    for addr in addrs {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Returns actionable remediation for an unsafe or permission-drifted layout.
