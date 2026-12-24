@@ -10,7 +10,10 @@ use std::time::Duration;
 use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
-use terminalq_api::server::router_with_auth_and_sse;
+use terminalq_api::server::{
+    ServerError, bind, initialize_services, router_with_auth_and_sse,
+    serve_on_with_auth_and_services,
+};
 use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeError, UtcClock};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
@@ -91,6 +94,20 @@ async fn context() -> TestContext {
         mutations,
         service,
     }
+}
+
+fn production_config(label: &str) -> AppConfig {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!(
+        "terminalq-sse-{label}-{}-{nonce}",
+        std::process::id()
+    ));
+    let config = AppConfig::new(home, Mode::Synthetic);
+    std::fs::create_dir_all(config.active_root()).expect("create active state root");
+    config
 }
 
 fn principal(value: &str) -> PrincipalId {
@@ -483,6 +500,75 @@ async fn reconnect_after_an_unobserved_overflow_receives_reset_before_replay() {
 }
 
 #[tokio::test]
+async fn pending_overflow_reset_stream_is_unregistered_until_transport_ack() {
+    let context = context().await;
+    let slow = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("slow subscription");
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_pending_reset",
+        1,
+        65,
+    )
+    .await;
+    let events = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("committed overflow events");
+    assert!(events.iter().cloned().any(|event| {
+        context.service.publish_committed(event) == PublishDisposition::QueueOverflow
+    }));
+    drop(slow);
+
+    let mut resetting = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("65"),
+        )
+        .await
+        .expect("pending overflow reconnect");
+    for event in events.iter().cloned() {
+        assert_eq!(
+            context.service.publish_committed(event),
+            PublishDisposition::NoSubscribers,
+            "a pending reset must not leave a bounded live queue registered"
+        );
+    }
+
+    let reset = resetting.next_frame().await.expect("pending reset frame");
+    assert_eq!(reset.data()["reason"], "queue_overflow");
+    assert!(
+        resetting.next_frame().await.is_none(),
+        "the next transport poll commits the reset generation"
+    );
+
+    let live = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("65"),
+        )
+        .await
+        .expect("acknowledged reset leaves no stranded overflow generation");
+    assert_eq!(
+        context.service.publish_committed(events[0].clone()),
+        PublishDisposition::Delivered
+    );
+    drop(live);
+}
+
+#[tokio::test]
 async fn malformed_last_event_id_is_rejected_without_opening_a_stream() {
     let context = context().await;
     for cursor in ["", "-1", "+1", "1.0", " 1"] {
@@ -624,8 +710,14 @@ async fn older_overflow_ack_cannot_clear_a_newer_subscriber_generation() {
         .expect("first overflow batch");
     for event in first_batch {
         context.service.publish_committed(event);
-        let delivered = newer.next_frame().await.expect("newer subscriber drains");
-        assert_eq!(delivered.event(), "submission.filing");
+        loop {
+            let delivered = newer.next_frame().await.expect("newer subscriber drains");
+            if delivered.event() == "heartbeat" {
+                continue;
+            }
+            assert_eq!(delivered.event(), "submission.filing");
+            break;
+        }
     }
     let old_reset = older.next_frame().await.expect("older overflow reset");
     assert_eq!(old_reset.data()["reason"], "queue_overflow");
@@ -752,6 +844,279 @@ async fn empty_replay_page_still_enforces_room_existence_and_authorization() {
         )
         .await;
     assert!(matches!(missing, Err(EventStoreError::RoomNotFound)));
+}
+
+#[tokio::test]
+async fn terminal_reset_stream_never_registers_and_precedes_a_due_heartbeat() {
+    let context = context().await;
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_terminal_reset",
+        1,
+        1,
+    )
+    .await;
+    let service = SseService::with_limits(
+        EventStore::new(context.pool.clone()),
+        Duration::from_millis(5),
+        Arc::new(FixedClock),
+        SseLimits {
+            replay_event_cap: 8,
+            replay_byte_cap: 1_000_000,
+            subscriber_cap: 1,
+        },
+    );
+
+    let mut resetting = service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("999"),
+        )
+        .await
+        .expect("ahead cursor returns a terminal reset stream");
+    let event = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("committed event")
+        .pop()
+        .expect("one event");
+    assert_eq!(
+        service.publish_committed(event),
+        PublishDisposition::NoSubscribers,
+        "a terminal reset stream must never consume a live queue slot"
+    );
+    let live = service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("1"),
+        )
+        .await
+        .expect("reset-only stream does not consume the subscriber cap");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let reset = resetting.next_frame().await.expect("terminal reset frame");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "sequence_gap");
+    assert!(resetting.next_frame().await.is_none());
+    drop(live);
+}
+
+#[tokio::test]
+async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history() {
+    let context = context().await;
+    commit_events(&context, "room_night_wire", "submission_retained_gap", 1, 3).await;
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("3"),
+        )
+        .await
+        .expect("live stream at current durable cursor");
+    sqlx::query(
+        "DELETE FROM durable_events WHERE room_id = 'room_night_wire' AND room_sequence = 1",
+    )
+    .execute(&context.pool)
+    .await
+    .expect("prune oldest undispatched event");
+
+    let dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_millis(5),
+    );
+    let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
+    let reset = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("retention reset is dispatched")
+        .expect("reset frame");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "replay_expired");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let cursor: Option<i64> = sqlx::query_scalar(
+            "SELECT last_dispatched_sequence FROM event_dispatch_cursors WHERE room_id = 'room_night_wire'",
+        )
+        .fetch_optional(&context.pool)
+        .await
+        .expect("read durable dispatch cursor");
+        if cursor == Some(3) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retention gap permanently stalled dispatch at {cursor:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut reconnected = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("3"),
+        )
+        .await
+        .expect("reconnect after retention reset");
+    commit_events_with(
+        &context.pool,
+        &mutations,
+        "room_night_wire",
+        "submission_after_retention_gap",
+        4,
+        1,
+    )
+    .await;
+    let event = tokio::time::timeout(Duration::from_millis(500), reconnected.next_frame())
+        .await
+        .expect("dispatch resumes after retained gap")
+        .expect("event frame");
+    assert_eq!(event.id(), Some(4));
+}
+
+#[tokio::test]
+async fn second_service_for_same_store_cannot_steal_first_server_dispatch() {
+    let config = production_config("exclusive-owner");
+    let prepared = initialize_services(&config)
+        .await
+        .expect("first service owns store");
+    let second = initialize_services(&config).await;
+    assert!(
+        matches!(
+            second,
+            Err(ServerError::Store { ref message }) if message.contains("already in use")
+        ),
+        "second service must fail while the first owns the store: {second:?}"
+    );
+
+    let (listener, _) = bind(0).await.expect("bind first server");
+    let services = prepared.start_dispatcher();
+    let sse = services.sse().clone();
+    let mutations = services.mutations().clone();
+    let mut stream = sse
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("first server stream");
+    let server = tokio::spawn(serve_on_with_auth_and_services(
+        listener,
+        config.clone(),
+        LiveDependencies::default(),
+        AuthState::from_bootstrap_secret(&"a".repeat(64), Mode::Synthetic),
+        services,
+    ));
+
+    let pool = terminalq_store::startup::open_local(&config.store_path(), true)
+        .await
+        .expect("open owned store through SQLite");
+    commit_events_with(
+        &pool,
+        &mutations,
+        "room_night_wire",
+        "submission_exclusive_owner",
+        1,
+        1,
+    )
+    .await;
+    let event = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("first server receives committed event")
+        .expect("event frame");
+    assert_eq!(event.id(), Some(1));
+    assert_eq!(event.event(), "submission.filing");
+
+    server.abort();
+    let _ = server.await;
+    pool.close().await;
+    drop(stream);
+    drop(mutations);
+    drop(sse);
+    let _ = std::fs::remove_dir_all(&config.home);
+}
+
+#[tokio::test]
+async fn failed_bind_never_starts_dispatch_or_consumes_the_durable_cursor() {
+    let config = production_config("failed-bind");
+    let prepared = initialize_services(&config)
+        .await
+        .expect("prepare services without dispatch");
+    let pool = terminalq_store::startup::open_local(&config.store_path(), true)
+        .await
+        .expect("open prepared store through SQLite");
+    commit_events_with(
+        &pool,
+        prepared.mutations(),
+        "room_night_wire",
+        "submission_before_failed_bind",
+        1,
+        1,
+    )
+    .await;
+
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("reserve failed-bind port");
+    let occupied_port = occupied.local_addr().expect("occupied address").port();
+    let failed = bind(occupied_port).await;
+    assert!(matches!(failed, Err(ServerError::Bind { .. })));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cursor: Option<i64> = sqlx::query_scalar(
+        "SELECT last_dispatched_sequence FROM event_dispatch_cursors WHERE room_id = 'room_night_wire'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read durable dispatch cursor");
+    assert_eq!(cursor, None, "failed bind must not start dispatcher");
+
+    drop(occupied);
+    let (listener, _) = bind(0).await.expect("bind first server after retry");
+    let mut stream = prepared
+        .sse()
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("1"),
+        )
+        .await
+        .expect("first server stream");
+    let services = prepared.start_dispatcher();
+    let mutations = services.mutations().clone();
+    let server = tokio::spawn(serve_on_with_auth_and_services(
+        listener,
+        config.clone(),
+        LiveDependencies::default(),
+        AuthState::from_bootstrap_secret(&"a".repeat(64), Mode::Synthetic),
+        services,
+    ));
+    commit_events_with(
+        &pool,
+        &mutations,
+        "room_night_wire",
+        "submission_after_successful_bind",
+        2,
+        1,
+    )
+    .await;
+    let event = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
+        .await
+        .expect("first server stream receives event after successful bind")
+        .expect("event frame");
+    assert_eq!(event.id(), Some(2));
+    assert_eq!(event.event(), "submission.filing");
+
+    server.abort();
+    let _ = server.await;
+    pool.close().await;
+    drop(stream);
+    drop(mutations);
+    let _ = std::fs::remove_dir_all(&config.home);
 }
 
 #[tokio::test]

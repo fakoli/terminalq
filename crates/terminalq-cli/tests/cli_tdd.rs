@@ -388,6 +388,100 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
 
 #[cfg(unix)]
 #[test]
+fn second_tq_start_for_same_home_fails_before_browser_or_readiness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch_home("exclusive-start");
+    let home_arg = home.to_string_lossy().to_string();
+    let browser_launcher = home.join("exclusive-start-browser");
+    std::fs::write(&browser_launcher, "#!/bin/sh\nexit 0\n").expect("write fake browser launcher");
+    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake browser executable");
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env("TERMINALQ_BROWSER", &browser_launcher)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn first tq start");
+    let first_stdout = first.stdout.take().expect("first stdout");
+    let mut first = ChildGuard(first);
+    let mut first_reader = BufReader::new(first_stdout);
+    let mut ready = String::new();
+    first_reader
+        .read_line(&mut ready)
+        .expect("read first readiness");
+    assert!(ready.starts_with("TerminalQ ready: http://127.0.0.1:"));
+    let first_port = ready
+        .split_once("http://127.0.0.1:")
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .expect("first server port")
+        .to_owned();
+
+    let second_browser_marker = home.join("second-browser-launched");
+    let second_browser = home.join("second-start-browser");
+    std::fs::write(
+        &second_browser,
+        "#!/bin/sh\nprintf launched > \"$TERMINALQ_BROWSER_MARKER\"\n",
+    )
+    .expect("write second browser launcher");
+    std::fs::set_permissions(&second_browser, std::fs::Permissions::from_mode(0o700))
+        .expect("make second browser executable");
+    let second = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &first_port,
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env("TERMINALQ_BROWSER", &second_browser)
+        .env("TERMINALQ_BROWSER_MARKER", &second_browser_marker)
+        .output()
+        .expect("run second tq start");
+    assert!(
+        !second.status.success(),
+        "second start unexpectedly succeeded"
+    );
+    assert!(
+        !String::from_utf8_lossy(&second.stdout).contains("TerminalQ ready"),
+        "second start reported false readiness"
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr)
+            .contains("local store is already in use by another TerminalQ server"),
+        "second start did not report exclusive ownership: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !second_browser_marker.exists(),
+        "second start launched a browser without store ownership"
+    );
+
+    first.0.kill().expect("stop first tq start");
+    first.0.wait().expect("wait for first tq start");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
 fn start_fails_before_browser_or_readiness_for_invalid_store_shapes() {
     use std::os::unix::fs::PermissionsExt;
 

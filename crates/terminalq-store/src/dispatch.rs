@@ -5,7 +5,7 @@
 //! Periodic polling makes commit delivery independent of request cancellation
 //! and closes the lost-wakeup window.
 
-use crate::events::EventStore;
+use crate::events::{EventStore, ReplayReset};
 use crate::tx::{CommittedEventPublisher, DispatchPublishResult};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -156,6 +156,37 @@ async fn dispatch_pending(
             if faults.consume_read_failure() {
                 break;
             }
+            let Some(expected_sequence) = cursor.checked_add(1) else {
+                break;
+            };
+            let next_retained: Option<i64> = match sqlx::query_scalar(
+                "SELECT MIN(room_sequence) FROM durable_events \
+                 WHERE room_id = ? AND room_sequence >= ?",
+            )
+            .bind(room_id.as_str())
+            .bind(expected_sequence)
+            .fetch_one(pool)
+            .await
+            {
+                Ok(sequence) => sequence,
+                Err(_) => return,
+            };
+            if next_retained != Some(expected_sequence) {
+                if publisher.reset_room(&room_id, ReplayReset::ReplayExpired)
+                    == DispatchPublishResult::Retry
+                {
+                    return;
+                }
+                let skip_to = next_retained
+                    .and_then(|sequence| sequence.checked_sub(1))
+                    .unwrap_or(latest);
+                if !advance_cursor(pool, &room_id, skip_to).await {
+                    return;
+                }
+                cursor = skip_to;
+                continue;
+            }
+
             let Some(batch_end) = cursor
                 .checked_add(DISPATCH_BATCH_SIZE)
                 .map(|end| end.min(latest))
@@ -163,11 +194,21 @@ async fn dispatch_pending(
                 break;
             };
             let events = match event_store
-                .committed_range(&room_id, cursor + 1, batch_end)
+                .committed_range(&room_id, expected_sequence, batch_end)
                 .await
             {
                 Ok(events) => events,
-                Err(_) => break,
+                // A gap later in the batch may have been retention-pruned.
+                // Publish the present next event, then detect the gap on the
+                // following iteration. Other read failures retry on the next
+                // durable polling cadence.
+                Err(_) => match event_store
+                    .committed_range(&room_id, expected_sequence, expected_sequence)
+                    .await
+                {
+                    Ok(events) => events,
+                    Err(_) => return,
+                },
             };
             for event in events {
                 if event.room_sequence() != cursor + 1 {
@@ -177,22 +218,26 @@ async fn dispatch_pending(
                     return;
                 }
                 let next_cursor = cursor + 1;
-                let advanced = sqlx::query(
-                    "INSERT INTO event_dispatch_cursors (room_id, last_dispatched_sequence) \
-                     VALUES (?, ?) \
-                     ON CONFLICT(room_id) DO UPDATE \
-                     SET last_dispatched_sequence = excluded.last_dispatched_sequence \
-                     WHERE event_dispatch_cursors.last_dispatched_sequence < excluded.last_dispatched_sequence",
-                )
-                .bind(room_id.as_str())
-                .bind(next_cursor)
-                .execute(pool)
-                .await;
-                if advanced.is_err() {
+                if !advance_cursor(pool, &room_id, next_cursor).await {
                     return;
                 }
                 cursor = next_cursor;
             }
         }
     }
+}
+
+async fn advance_cursor(pool: &SqlitePool, room_id: &RoomId, sequence: i64) -> bool {
+    sqlx::query(
+        "INSERT INTO event_dispatch_cursors (room_id, last_dispatched_sequence) \
+         VALUES (?, ?) \
+         ON CONFLICT(room_id) DO UPDATE \
+         SET last_dispatched_sequence = excluded.last_dispatched_sequence \
+         WHERE event_dispatch_cursors.last_dispatched_sequence < excluded.last_dispatched_sequence",
+    )
+    .bind(room_id.as_str())
+    .bind(sequence)
+    .execute(pool)
+    .await
+    .is_ok()
 }

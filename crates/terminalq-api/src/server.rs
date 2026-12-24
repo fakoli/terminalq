@@ -66,17 +66,75 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+/// Store-validated services that retain exclusive ownership without starting
+/// background dispatch. Production startup must bind its listener before
+/// consuming this value.
+#[derive(Debug)]
+pub struct PreparedServerServices {
+    sse: crate::sse::SseService,
+    pool: sqlx::SqlitePool,
+    mutations: AtomicMutationStore,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+}
+
+impl PreparedServerServices {
+    /// Read handle used by startup integration tests and pre-bind wiring.
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    /// Non-publishing mutation handle. Commits remain in the durable outbox
+    /// until dispatch is started after a successful listener bind.
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+
+    /// Starts the sole durable dispatcher after the listener is bound.
+    pub fn start_dispatcher(self) -> ServerServices {
+        let dispatcher = Arc::new(EventDispatcher::start(
+            self.pool.clone(),
+            Arc::new(self.sse.clone()),
+            DEFAULT_DISPATCH_RETRY_INTERVAL,
+        ));
+        let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
+        ServerServices {
+            sse: self.sse,
+            mutations,
+            dispatcher,
+            ownership: self.ownership,
+        }
+    }
+}
+
 /// Fully initialized production services retained for the server lifetime.
 #[derive(Debug, Clone)]
 pub struct ServerServices {
     sse: crate::sse::SseService,
     mutations: AtomicMutationStore,
     dispatcher: Arc<EventDispatcher>,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
 }
 
-/// Opens and validates the store and starts durable publication before the
-/// listener is advertised or a browser is launched.
-pub async fn initialize_services(config: &AppConfig) -> Result<ServerServices, ServerError> {
+impl ServerServices {
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+}
+
+/// Acquires exclusive store ownership, then opens and validates services
+/// without starting the dispatcher. The caller binds first and only then calls
+/// `PreparedServerServices::start_dispatcher`.
+pub async fn initialize_services(
+    config: &AppConfig,
+) -> Result<PreparedServerServices, ServerError> {
+    let ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
     let pool = terminalq_store::startup::open_local(
         &config.store_path(),
         matches!(config.mode, crate::config::Mode::Synthetic),
@@ -85,24 +143,19 @@ pub async fn initialize_services(config: &AppConfig) -> Result<ServerServices, S
     .map_err(|error| ServerError::Store {
         message: error.to_string(),
     })?;
-    let schema_probe = AtomicMutationStore::new(pool.clone());
-    schema_probe
+    let mutations = AtomicMutationStore::new(pool.clone());
+    mutations
         .initialize()
         .await
         .map_err(|error| ServerError::Store {
             message: error.to_string(),
         })?;
     let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
-    let dispatcher = Arc::new(EventDispatcher::start(
-        pool.clone(),
-        Arc::new(sse.clone()),
-        DEFAULT_DISPATCH_RETRY_INTERVAL,
-    ));
-    let mutations = AtomicMutationStore::with_dispatcher(pool, dispatcher.handle());
-    Ok(ServerServices {
+    Ok(PreparedServerServices {
         sse,
+        pool,
         mutations,
-        dispatcher,
+        ownership: Arc::new(ownership),
     })
 }
 
@@ -160,10 +213,12 @@ pub fn router_with_auth_and_services(
         sse,
         mutations,
         dispatcher,
+        ownership,
     } = services;
     router_with_optional_sse(config, live, auth, Some(sse))
         .layer(Extension(mutations))
         .layer(Extension(dispatcher))
+        .layer(Extension(ownership))
 }
 
 fn router_with_optional_sse(
@@ -290,7 +345,8 @@ pub async fn serve_on_with_auth(
     live: LiveDependencies,
     auth: AuthState,
 ) -> Result<(), ServerError> {
-    let services = initialize_services(&config).await?;
+    let prepared = initialize_services(&config).await?;
+    let services = prepared.start_dispatcher();
     serve_on_with_auth_and_services(listener, config, live, auth, services).await
 }
 

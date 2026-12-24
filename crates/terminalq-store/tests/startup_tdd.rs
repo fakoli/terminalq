@@ -49,3 +49,66 @@ async fn local_store_open_rejects_symlinks_and_tightens_existing_permissions() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn unknown_or_partial_schema_is_rejected_without_mutating_the_database() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    for (label, version) in [("future", 99_i64), ("partial", 0_i64)] {
+        let root = scratch(label);
+        let store = root.join("store.sqlite3");
+        let options = SqliteConnectOptions::new()
+            .filename(&store)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await
+            .expect("create incompatible database");
+        sqlx::query("CREATE TABLE future_only (value TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .expect("create sentinel table");
+        sqlx::query(&format!("PRAGMA user_version = {version}"))
+            .execute(&pool)
+            .await
+            .expect("set incompatible version");
+        pool.close().await;
+
+        let error = terminalq_store::startup::open_local(&store, true)
+            .await
+            .expect_err("incompatible database must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("incompatible") || message.contains("partial"),
+            "unexpected startup error: {message}"
+        );
+
+        let verify = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("reopen preserved incompatible database");
+        let actual_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&verify)
+            .await
+            .expect("read preserved version");
+        assert_eq!(actual_version, version);
+        let future_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'future_only'",
+        )
+        .fetch_one(&verify)
+        .await
+        .expect("read sentinel table");
+        let principals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'principals'",
+        )
+        .fetch_one(&verify)
+        .await
+        .expect("check migration table");
+        assert_eq!(future_table, 1, "sentinel schema must be preserved");
+        assert_eq!(principals, 0, "startup must not overlay the migration");
+        verify.close().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

@@ -126,7 +126,7 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
-        let services = initialize_services(config)
+        let prepared = initialize_services(config)
             .await
             .map_err(|error| error.to_string())?;
         let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
@@ -134,6 +134,7 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         let (listener, local) = bind(port)
             .await
             .map_err(|error: ServerError| error.to_string())?;
+        let services = prepared.start_dispatcher();
         let handoff = BrowserHandoff::create(config, local, &bootstrap)?;
         drop(bootstrap);
         let cleanup_path = handoff.path.clone();

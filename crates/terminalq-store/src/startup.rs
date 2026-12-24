@@ -1,16 +1,63 @@
 //! Production SQLite opening, initial migration and local owner seed.
 
+use fs2::FileExt;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use std::fs::OpenOptions;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::Path;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 
-/// Opens the private local database and installs the current foundation schema.
-/// Synthetic startup also seeds the deterministic owner and Night Wire room used
-/// by the local browser contract.
-pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool, sqlx::Error> {
+/// Exclusive process lifetime ownership of one local store.
+///
+/// The advisory sidecar lock is released automatically when the owning server
+/// drops this value, including process termination. SQLite connections remain
+/// separate from this descriptor.
+#[derive(Debug)]
+pub struct LocalStoreOwnership {
+    _file: File,
+}
+
+/// Failure to acquire exclusive ownership of a local store.
+#[derive(Debug)]
+pub enum StoreOwnershipError {
+    AlreadyOwned,
+    Io(io::Error),
+}
+
+impl fmt::Display for StoreOwnershipError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyOwned => {
+                formatter.write_str("local store is already in use by another TerminalQ server")
+            }
+            Self::Io(error) => write!(formatter, "cannot lock local store: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreOwnershipError {}
+
+/// Opens a private sidecar without following symlinks and acquires a
+/// non-blocking exclusive ownership lock before any dispatcher or listener can
+/// start. Keeping ownership separate avoids interfering with SQLite's own
+/// locking protocol.
+pub fn acquire_local_ownership(path: &Path) -> Result<LocalStoreOwnership, StoreOwnershipError> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".owner.lock");
+    let file = open_private_store_file(Path::new(&lock_name)).map_err(StoreOwnershipError::Io)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(LocalStoreOwnership { _file: file }),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(StoreOwnershipError::AlreadyOwned)
+        }
+        Err(error) => Err(StoreOwnershipError::Io(error)),
+    }
+}
+
+fn open_private_store_file(path: &Path) -> Result<File, io::Error> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -20,14 +67,26 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let file = options.open(path).map_err(sqlx::Error::Io)?;
+    let file = options.open(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(sqlx::Error::Io)?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if file.metadata()?.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local store must have exactly one hard link",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    drop(file);
+    Ok(file)
+}
+
+/// Opens the private local database and installs the current foundation schema.
+/// Synthetic startup also seeds the deterministic owner and Night Wire room used
+/// by the local browser contract.
+pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool, sqlx::Error> {
+    drop(open_private_store_file(path).map_err(sqlx::Error::Io)?);
 
     let connect = SqliteConnectOptions::new()
         .filename(path)
@@ -39,13 +98,26 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
         .connect_with(connect)
         .await?;
 
-    let initialized: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'principals')",
-    )
-    .fetch_one(&pool)
-    .await?;
-    if !initialized {
-        sqlx::raw_sql(INITIAL_MIGRATION).execute(&pool).await?;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&pool)
+        .await?;
+    if version == 0 {
+        let application_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if application_tables != 0 {
+            return Err(sqlx::Error::Protocol(
+                "local store schema is partial or incompatible".to_owned(),
+            ));
+        }
+        let mut transaction = pool.begin().await?;
+        sqlx::raw_sql(INITIAL_MIGRATION)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
     }
     validate_schema(&pool).await?;
 

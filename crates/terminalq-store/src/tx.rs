@@ -2,7 +2,7 @@
 
 use crate::dispatch::EventDispatchHandle;
 pub use crate::events::DurableEvent;
-use crate::events::{EventStore, EventStoreError};
+use crate::events::{EventStore, EventStoreError, ReplayReset};
 use crate::idempotency::{
     NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
 };
@@ -514,6 +514,10 @@ pub enum DispatchPublishResult {
 /// Non-blocking sink called by the single durable event dispatcher.
 pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
     fn publish_committed(&self, event: DurableEvent) -> DispatchPublishResult;
+
+    /// Terminates active room streams when retained outbox history no longer
+    /// contains the next sequence required by the durable dispatch cursor.
+    fn reset_room(&self, room_id: &RoomId, reason: ReplayReset) -> DispatchPublishResult;
 }
 
 /// Cloneable store handle. `BEGIN IMMEDIATE` acquires SQLite's single-writer
