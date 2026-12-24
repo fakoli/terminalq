@@ -55,62 +55,74 @@ mod tests {
         })
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DependencyTable {
+        /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]` or a
+        /// target-qualified equivalent whose entries are dependency keys.
+        List,
+        /// `[dependencies.<name>]` subtable whose body may declare `package`.
+        Subtable,
+    }
+
     /// Extract every declared dependency name from a Cargo manifest, covering
     /// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
-    /// target-specific `[...dependencies]` tables, `[dependencies.<name>]`
-    /// tables, dotted keys (`axum.workspace = true`) and `package = "<name>"`
-    /// aliases.
+    /// target-qualified variants, `[dependencies.<name>]` subtables, dotted
+    /// keys (`axum.workspace = true`, `alias.package = "axum"`) and inline-table
+    /// package aliases (even when other inline values contain commas).
     fn declared_dependencies(manifest: &str) -> Vec<String> {
         let mut declared = Vec::new();
-        let mut in_dependencies_table = false;
+        let mut current_table: Option<DependencyTable> = None;
 
         for raw_line in manifest.lines() {
             let line = strip_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
-            if let Some(header) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-                let section = header.trim();
-                in_dependencies_table = section == "dependencies"
-                    || section == "dev-dependencies"
-                    || section == "build-dependencies"
-                    || section.ends_with(".dependencies")
-                    || section.ends_with(".dev-dependencies")
-                    || section.ends_with(".build-dependencies");
-                let mut table_dependency: Option<String> = None;
-                for prefix in [
-                    "dependencies.",
-                    "dev-dependencies.",
-                    "build-dependencies.",
-                ] {
-                    if let Some(name) = section.strip_prefix(prefix) {
-                        table_dependency = Some(name.trim().to_string());
-                        break;
+            if line.starts_with('[') && line.ends_with(']') {
+                let header = line[1..line.len() - 1].trim();
+                let segments = header_segments(header);
+                let dependency_index = segments.iter().position(|segment| {
+                    matches!(
+                        segment.as_str(),
+                        "dependencies" | "dev-dependencies" | "build-dependencies"
+                    )
+                });
+                current_table = match dependency_index {
+                    Some(index) if segments.len() == index + 1 => Some(DependencyTable::List),
+                    Some(index) if segments.len() == index + 2 => {
+                        declared.push(segments[index + 1].clone());
+                        Some(DependencyTable::Subtable)
                     }
-                    let nested = format!(".{prefix}");
-                    if let Some(name) = section.strip_prefix(&nested) {
-                        table_dependency = Some(name.trim().to_string());
-                        break;
-                    }
-                }
-                if let Some(name) = &table_dependency {
-                    declared.push(name.clone());
-                }
+                    _ => None,
+                };
                 continue;
             }
-            if !in_dependencies_table {
+
+            let Some(table) = current_table else {
                 continue;
-            }
-            // Dependency assignment line.
-            if let Some((lhs, rhs)) = line.split_once('=') {
-                let key = lhs.trim().trim_matches('"').to_string();
-                let name = key.split('.').next().unwrap_or("").trim().to_string();
-                if !name.is_empty() {
-                    declared.push(name);
+            };
+            let Some((lhs, rhs)) = split_assignment(line) else {
+                continue;
+            };
+            match table {
+                DependencyTable::List => {
+                    let parts = dotted_key_parts(lhs);
+                    if let Some(name) = parts.first() {
+                        if !name.is_empty() {
+                            declared.push(name.clone());
+                        }
+                    }
+                    if parts.len() >= 2 && parts[1] == "package" {
+                        declared.push(unquote(rhs.trim()));
+                    }
+                    if let Some(alias) = inline_table_package(rhs) {
+                        declared.push(alias);
+                    }
                 }
-                // Inline tables may alias the real package: `x = { package = "axum" }`.
-                if let Some(alias) = extract_package_alias(rhs) {
-                    declared.push(alias);
+                DependencyTable::Subtable => {
+                    if unquote(lhs.trim()) == "package" {
+                        declared.push(unquote(rhs.trim()));
+                    }
                 }
             }
         }
@@ -118,20 +130,144 @@ mod tests {
     }
 
     fn strip_comment(line: &str) -> &str {
-        // Manifests here use simple `#` comments without embedded `#` in strings.
-        match line.find('#') {
-            Some(index) => &line[..index],
-            None => line,
+        let mut quote: Option<char> = None;
+        for (index, ch) in line.char_indices() {
+            match quote {
+                Some(active) => {
+                    if ch == active {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                    } else if ch == '#' {
+                        return &line[..index];
+                    }
+                }
+            }
         }
+        line
     }
 
-    fn extract_package_alias(value: &str) -> Option<String> {
+    fn unquote(value: &str) -> String {
+        value.trim().trim_matches('"').trim_matches('\'').to_string()
+    }
+
+    /// Split a TOML table header into dotted segments, respecting quoted
+    /// segments (target `cfg(...)` expressions may contain dots).
+    fn header_segments(header: &str) -> Vec<String> {
+        split_dotted(header)
+            .into_iter()
+            .map(|segment| unquote(&segment))
+            .collect()
+    }
+
+    fn dotted_key_parts(key: &str) -> Vec<String> {
+        split_dotted(key)
+            .into_iter()
+            .map(|part| unquote(&part))
+            .collect()
+    }
+
+    fn split_dotted(input: &str) -> Vec<String> {
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        for ch in input.chars() {
+            match quote {
+                Some(active) => {
+                    current.push(ch);
+                    if ch == active {
+                        quote = None;
+                    }
+                }
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                None if ch == '.' => {
+                    segments.push(current.trim().to_string());
+                    current.clear();
+                }
+                None => current.push(ch),
+            }
+        }
+        segments.push(current.trim().to_string());
+        segments
+    }
+
+    fn split_assignment(line: &str) -> Option<(&str, &str)> {
+        let mut quote: Option<char> = None;
+        for (index, ch) in line.char_indices() {
+            match quote {
+                Some(active) => {
+                    if ch == active {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                    } else if ch == '=' {
+                        return Some((&line[..index], &line[index + 1..]));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Split a comma-separated inline table body at top level, respecting
+    /// quoted strings and nested `[]`/`{}` values, so `features = ["a", "b"]`
+    /// does not terminate the segment early.
+    fn split_top_level(input: &str, delimiter: char) -> Vec<String> {
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        let mut depth = 0usize;
+        for ch in input.chars() {
+            match quote {
+                Some(active) => {
+                    current.push(ch);
+                    if ch == active {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '"' | '\'' => {
+                        quote = Some(ch);
+                        current.push(ch);
+                    }
+                    '[' | '{' => {
+                        depth += 1;
+                        current.push(ch);
+                    }
+                    ']' | '}' => {
+                        depth = depth.saturating_sub(1);
+                        current.push(ch);
+                    }
+                    _ if ch == delimiter && depth == 0 => {
+                        segments.push(current.trim().to_string());
+                        current.clear();
+                    }
+                    _ => current.push(ch),
+                },
+            }
+        }
+        if !current.trim().is_empty() {
+            segments.push(current.trim().to_string());
+        }
+        segments
+    }
+
+    fn inline_table_package(value: &str) -> Option<String> {
         let trimmed = value.trim();
-        let without_braces = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-        for entry in without_braces.split(',') {
-            let (key, val) = entry.split_once('=')?;
-            if key.trim() == "package" {
-                return Some(val.trim().trim_matches('"').to_string());
+        let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+        for entry in split_top_level(inner, ',') {
+            let (key, val) = split_assignment(&entry)?;
+            if unquote(key.trim()) == "package" {
+                return Some(unquote(val.trim()));
             }
         }
         None
@@ -174,29 +310,43 @@ name = "x"
 
 [dependencies]
 safe = "1"
+alias.package = "axum"
+combo = { features = ["a", "b"], package = "tokio" }
 
 [dev-dependencies]
 hyper = "1"
 
 [build-dependencies]
-aliased = { package = "axum", version = "0.8" }
+aliased = { package = "reqwest", version = "0.12" }
 
 [target.'cfg(unix)'.dependencies]
-tokio.workspace = true
+tower.workspace = true
 
-[dependencies.reqwest]
+[target.'cfg(target_os = "linux")'.dependencies.sqlx]
+package = "sqlx"
+
+[dependencies.rusqlite]
+package = "rusqlite"
+
+[dependencies.leptos]
 features = []
 "#;
         let declared: BTreeSet<String> = declared_dependencies(synthetic_manifest)
             .into_iter()
             .map(|name| name.to_ascii_lowercase())
             .collect();
-        for forbidden in ["hyper", "axum", "tokio", "reqwest"] {
+        for forbidden in [
+            "axum", "tokio", "hyper", "reqwest", "tower", "sqlx", "rusqlite", "leptos",
+        ] {
             assert!(
                 declared.contains(forbidden),
                 "scanner must detect {forbidden} regardless of dependency table or alias"
             );
         }
+        assert!(
+            declared.contains("safe"),
+            "scanner must retain allowed dependency names"
+        );
     }
 
     #[test]
