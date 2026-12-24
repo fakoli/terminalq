@@ -6,6 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapters;
+pub mod clock;
+pub mod fixture;
+pub mod ids;
+pub mod synthetic;
+
 /// Short identifier of the runtime crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-runtime";
 
