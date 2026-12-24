@@ -12,20 +12,6 @@ const SESSION_LIFETIME_HOURS: i64 = 8;
 const TOKEN_BYTES: usize = 32;
 const SESSION_ID_BYTES: usize = 16;
 
-/// The one-time bootstrap value created for a single `tq start` process.
-///
-/// The type deliberately implements neither `Debug` nor `Display` so ordinary
-/// diagnostics cannot accidentally emit the credential.
-pub struct BootstrapSecret(String);
-
-impl BootstrapSecret {
-    /// Exposes the value only to the launcher transport that submits the
-    /// bootstrap request body. Never place this value in a URL or log record.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
 /// Safe authentication failure. No variant carries submitted credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthError {
@@ -73,6 +59,7 @@ struct SessionRecord {
 
 struct AuthInner {
     bootstrap_digest: Option<[u8; TOKEN_BYTES]>,
+    launch_secret: Option<String>,
     sessions: HashMap<[u8; TOKEN_BYTES], SessionRecord>,
 }
 
@@ -91,11 +78,17 @@ pub(crate) struct EstablishedSession {
 }
 
 impl AuthState {
-    /// Creates a state and cryptographically random one-time bootstrap value.
-    pub fn generate(mode: Mode) -> Result<(Self, BootstrapSecret), AuthError> {
+    /// Creates state with a cryptographically random one-time browser launch value.
+    pub fn generate(mode: Mode) -> Result<Self, AuthError> {
         let secret = random_token(TOKEN_BYTES)?;
-        let state = Self::from_bootstrap_secret(&secret, mode);
-        Ok((state, BootstrapSecret(secret)))
+        Ok(Self {
+            inner: Arc::new(Mutex::new(AuthInner {
+                bootstrap_digest: Some(digest(secret.as_bytes())),
+                launch_secret: Some(secret),
+                sessions: HashMap::new(),
+            })),
+            mode,
+        })
     }
 
     /// Creates state from a caller-supplied bootstrap value.
@@ -106,6 +99,7 @@ impl AuthState {
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
                 bootstrap_digest: Some(digest(secret.as_bytes())),
+                launch_secret: None,
                 sessions: HashMap::new(),
             })),
             mode,
@@ -117,10 +111,16 @@ impl AuthState {
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
                 bootstrap_digest: None,
+                launch_secret: None,
                 sessions: HashMap::new(),
             })),
             mode,
         }
+    }
+
+    /// Returns the pending value only for the narrow HttpOnly browser launch cookie.
+    pub(crate) fn pending_launch_secret(&self) -> Option<String> {
+        self.inner.lock().ok()?.launch_secret.clone()
     }
 
     /// Atomically consumes the bootstrap value and creates one opaque session.
@@ -152,6 +152,7 @@ impl AuthState {
             expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
         };
         inner.bootstrap_digest = None;
+        inner.launch_secret = None;
         inner.sessions.insert(
             digest(credential.as_bytes()),
             SessionRecord {
@@ -224,8 +225,12 @@ mod tests {
 
     #[test]
     fn generated_credentials_are_distinct_and_not_debuggable() {
-        let (state, bootstrap) = AuthState::generate(Mode::Synthetic).expect("secure entropy");
-        let established = state.exchange(bootstrap.expose()).expect("first exchange");
+        let state = AuthState::generate(Mode::Synthetic).expect("secure entropy");
+        let bootstrap = state
+            .pending_launch_secret()
+            .expect("pending launch transport");
+        let established = state.exchange(&bootstrap).expect("first exchange");
+        assert!(state.pending_launch_secret().is_none());
         assert_eq!(established.credential.len(), TOKEN_BYTES * 2);
         assert!(
             !established

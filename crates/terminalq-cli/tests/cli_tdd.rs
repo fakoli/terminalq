@@ -36,6 +36,32 @@ fn run_tq(args: &[&str]) -> std::process::Output {
         .expect("run tq")
 }
 
+fn http_request(address: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).expect("connect tq server");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write HTTP request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read HTTP response");
+    response
+}
+
+fn header_values<'a>(response: &'a str, name: &str) -> Vec<&'a str> {
+    response
+        .split("\r\n")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| {
+            let (header_name, value) = line.split_once(':')?;
+            header_name
+                .eq_ignore_ascii_case(name)
+                .then_some(value.trim())
+        })
+        .collect()
+}
+
 #[test]
 fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let home = scratch_home("setup");
@@ -130,15 +156,65 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
         .expect("ready URL");
     let address = url.strip_prefix("http://").expect("http URL");
 
-    let mut stream = TcpStream::connect(address).expect("connect tq start");
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .expect("write chrome request");
-    let mut chrome = String::new();
-    stream.read_to_string(&mut chrome).expect("read chrome");
+    let chrome = http_request(
+        address,
+        &format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+    );
     assert!(chrome.starts_with("HTTP/1.1 200"));
     assert!(chrome.contains("TerminalQ"));
     assert!(chrome.contains("data-mode=\"synthetic\""));
+    let launch_cookies = header_values(&chrome, "set-cookie");
+    assert_eq!(
+        launch_cookies.len(),
+        1,
+        "startup exposes one narrow launch cookie"
+    );
+    let bootstrap_secret = launch_cookies[0]
+        .strip_prefix("tq_bootstrap=")
+        .and_then(|value| {
+            value.strip_suffix("; HttpOnly; SameSite=Strict; Path=/api/v1/session/bootstrap")
+        })
+        .expect("credential-safe one-time browser bootstrap cookie");
+    assert_eq!(bootstrap_secret.len(), 64);
+    let chrome_body = chrome.split_once("\r\n\r\n").expect("chrome body").1;
+    assert!(!chrome_body.contains(bootstrap_secret));
+    assert!(!ready_line.contains(bootstrap_secret));
+    assert!(chrome_body.contains("/api/v1/session/bootstrap"));
+
+    let bootstrap_request = format!(
+        "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nCookie: tq_bootstrap={bootstrap_secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let established = http_request(address, &bootstrap_request);
+    assert!(established.starts_with("HTTP/1.1 200"), "{established}");
+    let session_cookies = header_values(&established, "set-cookie");
+    assert_eq!(session_cookies.len(), 1);
+    let session_cookie = session_cookies[0]
+        .strip_suffix("; HttpOnly; SameSite=Strict; Path=/api/v1")
+        .expect("canonical authenticated session cookie");
+    assert!(session_cookie.starts_with("tq_session="));
+    assert!(!established.contains(bootstrap_secret));
+
+    let reused = http_request(address, &bootstrap_request);
+    assert!(reused.starts_with("HTTP/1.1 401"), "{reused}");
+    assert!(!reused.contains(bootstrap_secret));
+    assert!(header_values(&reused, "set-cookie").is_empty());
+
+    let session = http_request(
+        address,
+        &format!(
+            "GET /api/v1/session HTTP/1.1\r\nHost: {address}\r\nCookie: {session_cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(session.starts_with("HTTP/1.1 200"), "{session}");
+    assert!(!session.contains(bootstrap_secret));
+    assert!(!session.contains(session_cookie));
+
+    let after_bootstrap = http_request(
+        address,
+        &format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+    );
+    assert!(header_values(&after_bootstrap, "set-cookie").is_empty());
+    assert!(!after_bootstrap.contains(bootstrap_secret));
 
     let mut stream = TcpStream::connect(address).expect("connect health");
     stream

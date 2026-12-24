@@ -15,7 +15,7 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
-        let (auth, _bootstrap_secret) = AuthState::generate(config.mode)
+        let auth = AuthState::generate(config.mode)
             .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)
             .await

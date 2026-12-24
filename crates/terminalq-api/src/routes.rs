@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 const BOOTSTRAP_PATH: &str = "/api/v1/session/bootstrap";
 const SESSION_PATH: &str = "/api/v1/session";
 const COOKIE_NAME: &str = "tq_session";
+const LAUNCH_COOKIE_NAME: &str = "tq_bootstrap";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
 
 #[derive(Deserialize)]
@@ -30,6 +31,15 @@ struct Problem<'a> {
     detail: &'static str,
     code: &'static str,
     instance: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<Vec<ProblemFieldError>>,
+}
+
+#[derive(Serialize)]
+struct ProblemFieldError {
+    field: &'static str,
+    code: &'static str,
+    message: &'static str,
 }
 
 /// Builds the one-time bootstrap and protected current-session routes.
@@ -52,19 +62,51 @@ pub async fn enforce_local_request(request: Request, next: Next) -> Response {
 async fn bootstrap(
     State(auth): State<AuthState>,
     uri: Uri,
+    headers: HeaderMap,
     payload: Result<Json<BootstrapRequest>, JsonRejection>,
 ) -> Response {
     if uri.query().is_some() {
-        return validation(uri.path());
-    }
-    let Ok(Json(payload)) = payload else {
-        return validation(uri.path());
-    };
-    if payload.secret.is_empty() || payload.secret.len() > 1024 {
-        return validation(uri.path());
+        return validation(
+            uri.path(),
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
     }
 
-    match auth.exchange(&payload.secret) {
+    let submitted = if headers.get(CONTENT_TYPE).is_none() {
+        match named_cookie(&headers, LAUNCH_COOKIE_NAME) {
+            Some(secret) => secret.to_owned(),
+            None => {
+                return validation(
+                    uri.path(),
+                    "$body",
+                    "invalid_json",
+                    "A valid JSON request body is required.",
+                );
+            }
+        }
+    } else {
+        let Ok(Json(payload)) = payload else {
+            return validation(
+                uri.path(),
+                "$body",
+                "invalid_json",
+                "A valid JSON request body is required.",
+            );
+        };
+        if payload.secret.is_empty() || payload.secret.len() > 1024 {
+            return validation(
+                uri.path(),
+                "secret",
+                "invalid_length",
+                "Required value is missing or outside accepted bounds.",
+            );
+        }
+        payload.secret
+    };
+
+    match auth.exchange(&submitted) {
         Ok(established) => bootstrap_success(established.session, &established.credential),
         Err(AuthError::InvalidBootstrapSecret) => problem(
             StatusCode::UNAUTHORIZED,
@@ -74,14 +116,9 @@ async fn bootstrap(
             "invalid_bootstrap_secret",
             uri.path(),
         ),
-        Err(AuthError::EntropyUnavailable | AuthError::StateUnavailable) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "https://terminalq.local/problems/internal-error",
-            "Internal error",
-            "The request could not be completed.",
-            "internal_error",
-            uri.path(),
-        ),
+        Err(AuthError::EntropyUnavailable | AuthError::StateUnavailable) => {
+            internal_problem(uri.path())
+        }
     }
 }
 
@@ -99,14 +136,7 @@ fn bootstrap_success(session: Session, credential: &str) -> Response {
     let mut response = json_response(StatusCode::OK, session);
     let cookie = format!("{COOKIE_NAME}={credential}{COOKIE_SUFFIX}");
     let Ok(value) = HeaderValue::from_str(&cookie) else {
-        return problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "https://terminalq.local/problems/internal-error",
-            "Internal error",
-            "The request could not be completed.",
-            "internal_error",
-            BOOTSTRAP_PATH,
-        );
+        return internal_problem(BOOTSTRAP_PATH);
     };
     response.headers_mut().insert(SET_COOKIE, value);
     response
@@ -120,13 +150,35 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response {
     response
 }
 
-fn validation(instance: &str) -> Response {
+fn validation(
+    instance: &str,
+    field: &'static str,
+    code: &'static str,
+    message: &'static str,
+) -> Response {
+    let body = Problem {
+        r#type: "https://terminalq.local/problems/validation-error",
+        title: "Validation failed",
+        status: StatusCode::BAD_REQUEST.as_u16(),
+        detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+        code: "validation_error",
+        instance,
+        errors: Some(vec![ProblemFieldError {
+            field,
+            code,
+            message,
+        }]),
+    };
+    problem_response(StatusCode::BAD_REQUEST, body)
+}
+
+fn internal_problem(instance: &str) -> Response {
     problem(
-        StatusCode::BAD_REQUEST,
-        "https://terminalq.local/problems/validation-error",
-        "Validation failed",
-        "Request validation failed; field identifiers and safe messages are listed in errors.",
-        "validation_error",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "https://terminalq.local/problems/internal-error",
+        "Internal error",
+        "An internal error occurred.",
+        "internal_error",
         instance,
     )
 }
@@ -168,7 +220,12 @@ fn problem(
         detail,
         code,
         instance,
+        errors: None,
     };
+    problem_response(status, body)
+}
+
+fn problem_response(status: StatusCode, body: Problem<'_>) -> Response {
     let mut response = (status, Json(body)).into_response();
     response.headers_mut().insert(
         CONTENT_TYPE,
@@ -244,12 +301,16 @@ fn normalize_authority(value: &str) -> Option<String> {
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    named_cookie(headers, COOKIE_NAME)
+}
+
+fn named_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {
     let mut found = None;
     for header in headers.get_all(COOKIE) {
         let header = header.to_str().ok()?;
         for part in header.split(';') {
             let (name, value) = part.trim().split_once('=')?;
-            if name == COOKIE_NAME {
+            if name == cookie_name {
                 if found.is_some() || value.is_empty() {
                     return None;
                 }
@@ -263,6 +324,19 @@ fn session_cookie(headers: &HeaderMap) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn internal_problem_matches_frozen_contract_detail() {
+        let response = internal_problem(BOOTSTRAP_PATH);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("problem body");
+        let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem JSON");
+        assert_eq!(problem["detail"], "An internal error occurred.");
+        assert_eq!(problem["code"], "internal_error");
+        assert!(problem.get("errors").is_none());
+    }
 
     #[test]
     fn authority_parser_accepts_only_explicit_loopback_names() {

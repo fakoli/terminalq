@@ -4,9 +4,10 @@ use crate::auth::AuthState;
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::HeaderValue;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, SET_COOKIE};
 use axum::middleware;
-use axum::response::Html;
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use std::net::SocketAddr;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
@@ -57,9 +58,7 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
 /// Builds the local router with a fresh fail-closed authentication state.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
     let mode = config.mode;
-    let auth = AuthState::generate(mode)
-        .map(|(state, _)| state)
-        .unwrap_or_else(|_| AuthState::disabled(mode));
+    let auth = AuthState::generate(mode).unwrap_or_else(|_| AuthState::disabled(mode));
     router_with_auth(config, live, auth)
 }
 
@@ -67,20 +66,38 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
+    let index_auth = auth.clone();
     let index = move || {
         let config = index_config.clone();
         let live = index_live.clone();
+        let auth = index_auth.clone();
         async move {
             let report = compute_report(config, live).await;
-            (
+            let launch_secret = auth.pending_launch_secret();
+            let bootstrap_script = if launch_secret.is_some() {
+                r#"<script>fetch("/api/v1/session/bootstrap",{method:"POST",credentials:"same-origin"}).then(response=>{if(response.ok){location.reload()}})</script>"#
+            } else {
+                ""
+            };
+            let mut response = (
                 [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
                 Html(format!(
-                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main></body></html>",
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main>{bootstrap_script}</body></html>",
                     mode = report.chrome_mode_label(),
                     status = report.status.as_str(),
                     remediation = report.remediation.as_deref().unwrap_or("none")
                 )),
             )
+                .into_response();
+            if let Some(secret) = launch_secret {
+                let cookie = format!(
+                    "tq_bootstrap={secret}; HttpOnly; SameSite=Strict; Path=/api/v1/session/bootstrap"
+                );
+                if let Ok(value) = HeaderValue::from_str(&cookie) {
+                    response.headers_mut().insert(SET_COOKIE, value);
+                }
+            }
+            response
         }
     };
 
@@ -168,9 +185,7 @@ pub async fn serve_on(
     live: LiveDependencies,
 ) -> Result<(), ServerError> {
     let mode = config.mode;
-    let auth = AuthState::generate(mode)
-        .map(|(state, _)| state)
-        .unwrap_or_else(|_| AuthState::disabled(mode));
+    let auth = AuthState::generate(mode).unwrap_or_else(|_| AuthState::disabled(mode));
     serve_on_with_auth(listener, config, live, auth).await
 }
 

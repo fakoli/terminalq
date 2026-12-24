@@ -91,6 +91,15 @@ fn header_values<'a>(response: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
+fn assert_safe_validation_problem(response: &str) {
+    assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    let body = response_body(response);
+    assert!(body.contains("\"code\":\"validation_error\""));
+    assert!(body.contains("\"errors\":[{"), "{body}");
+    assert!(body.contains("\"field\":"), "{body}");
+    assert!(body.contains("\"message\":"), "{body}");
+}
+
 async fn exchange(server: &TestServer, secret: &str) -> String {
     let authority = server.addr.to_string();
     let origin = format!("http://{authority}");
@@ -270,9 +279,31 @@ async fn credentials_are_not_accepted_in_urls_or_exposed_by_public_surfaces() {
         ),
     )
     .await;
-    assert!(query_attempt.starts_with("HTTP/1.1 400"), "{query_attempt}");
+    assert_safe_validation_problem(&query_attempt);
     assert!(!query_attempt.contains(secret));
     assert!(header_values(&query_attempt, "set-cookie").is_empty());
+
+    let malformed = request(
+        server.addr,
+        post("/api/v1/session/bootstrap", &authority, Some(&origin), "{"),
+    )
+    .await;
+    assert_safe_validation_problem(&malformed);
+
+    let private_marker = "PRIVATE-UNKNOWN-FIELD-VALUE";
+    let unknown_field = request(
+        server.addr,
+        post(
+            "/api/v1/session/bootstrap",
+            &authority,
+            Some(&origin),
+            &format!(r#"{{"secret":"{secret}","unexpected":"{private_marker}"}}"#),
+        ),
+    )
+    .await;
+    assert_safe_validation_problem(&unknown_field);
+    assert!(!unknown_field.contains(private_marker));
+    assert!(!unknown_field.contains(secret));
 
     let established = exchange(&server, secret).await;
     assert!(established.starts_with("HTTP/1.1 200"), "{established}");
