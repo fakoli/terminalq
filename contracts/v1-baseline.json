@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "ac7c7cca29d214a61425aefb60a7c65489200f28c0f776425dffb66d0438540d",
+  "digest": "a4926c03d56911a015b32309043c221b00c53f06a22e6d3e67f285571cbdea8b",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -432,6 +432,7 @@
   },
   "header_components": {
     "CacheControlNoStore": {
+      "description": "Sensitive responses must never be cached; Cache-Control is always no-store.",
       "required": false,
       "schema": {
         "const": "no-store",
@@ -612,6 +613,7 @@
               "ref": "CacheControlNoStore"
             },
             "Content-Type": {
+              "description": "Server-sent events media type.",
               "required": false,
               "schema": {
                 "const": "text/event-stream",
@@ -827,6 +829,7 @@
               "ref": "CacheControlNoStore"
             },
             "Set-Cookie": {
+              "description": "HttpOnly, SameSite=Strict session cookie named `tq_session`\ncarrying an opaque random session credential. The credential is\nnever returned in the JSON body, URLs, logs or diagnostics. The cookie sets Path=/api/v1 so it is available to all /api/v1 operations and no broader path.",
               "required": false,
               "schema": {
                 "type": "string"

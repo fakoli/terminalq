@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "ac7c7cca29d214a61425aefb60a7c65489200f28c0f776425dffb66d0438540d"
+BASELINE_DIGEST = "a4926c03d56911a015b32309043c221b00c53f06a22e6d3e67f285571cbdea8b"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -207,6 +207,8 @@ FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "privatekey",
     "tqsession",
     "authorizationtoken",
+    "idtoken",
+    "jwt",
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -361,6 +363,9 @@ def _cookie_path_is_exact(description: str, major: str) -> bool:
 
 def _cookie_description_is_safe(description: str, major: str) -> bool:
     lowered = description.lower()
+    rfc6265_forbidden_attribute = re.search(
+        r"(?i)(?<![a-z0-9])(max-age|domain|expires|secure)\s*=", description
+    )
     forbidden_phrases = (
         "not httponly",
         "not samesite",
@@ -389,6 +394,7 @@ def _cookie_description_is_safe(description: str, major: str) -> bool:
     return (
         "HttpOnly, SameSite=Strict" in description
         and _cookie_path_is_exact(description, major)
+        and rfc6265_forbidden_attribute is None
         and not any(phrase in lowered for phrase in forbidden_phrases)
     )
 
@@ -534,6 +540,8 @@ def _is_credential_name(name: Any) -> bool:
         "sessiontoken",
         "tqsession",
         "authorizationtoken",
+        "idtoken",
+        "jwt",
         "authtoken",
         "credential",
         "secret",
@@ -2152,6 +2160,7 @@ def _normalize_header(header: Any) -> dict[str, Any]:
     return {
         "schema": normalize_schema(header.get("schema")),
         "required": bool(header.get("required", False)),
+        "description": header.get("description"),
     }
 
 
@@ -2821,6 +2830,8 @@ def validate_baseline_compatibility(
             base_header.get("required", False)
         ):
             _error(errors, f"{label}: breaking header required flag change")
+        if current_header.get("description") != base_header.get("description"):
+            _error(errors, f"{label}: breaking header description change")
         _compat_shape(
             base_header.get("schema") or {},
             current_header.get("schema") or {},
