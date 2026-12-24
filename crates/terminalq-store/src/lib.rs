@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod idempotency;
+pub mod tx;
+
 /// Short identifier of the store crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-store";
 
