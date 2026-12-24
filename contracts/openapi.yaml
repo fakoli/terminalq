@@ -11,9 +11,12 @@ info:
 
     Authentication: `POST /api/v1/session/bootstrap` exchanges a one-time
     bootstrap secret supplied by `tq start` for an HttpOnly, SameSite=Strict
-    `tq_session` cookie. Every protected operation requires that cookie; no
-    long-lived bearer token is present in browser assets, URLs, logs or
-    diagnostics.
+    `tq_session` cookie. The cookie value is an opaque random session credential
+    and is never returned in JSON, URLs, logs or diagnostics; the public
+    `session_id` handle in responses is a separate non-secret display id and is
+    never accepted as a credential. Every protected operation requires the
+    cookie; no long-lived bearer token is present in browser assets, URLs, logs
+    or diagnostics.
 
     Errors: every failed request returns RFC 9457 `application/problem+json`
     with matching HTTP status, a stable machine-readable `code`, safe
@@ -72,11 +75,13 @@ paths:
       tags: [session]
       summary: Exchange a one-time bootstrap secret for a session cookie.
       description: |
-        Accepts the one-time bootstrap secret created by `tq start`. On success
-        the server sets an HttpOnly, SameSite=Strict `tq_session` cookie and
-        returns the authenticated session. Reusing a consumed or unknown secret
-        fails closed with `invalid_bootstrap_secret`. No secret value is
-        reflected in responses, URLs or diagnostics.
+        Accepts the one-time bootstrap secret created by `tq start` and sets an
+        HttpOnly, SameSite=Strict `tq_session` cookie whose value is an opaque
+        random session credential (distinct from the public `session_id` handle
+        in the JSON body). The returned Session never contains the cookie
+        credential. Reusing a consumed or unknown secret fails closed with
+        `invalid_bootstrap_secret`. No secret or cookie value is reflected in
+        responses, URLs, logs or diagnostics.
       security: []
       requestBody:
         required: true
@@ -91,7 +96,8 @@ paths:
             Set-Cookie:
               description: |
                 HttpOnly, SameSite=Strict session cookie named `tq_session`
-                carrying an opaque session identifier.
+                carrying an opaque random session credential. The credential is
+                never returned in the JSON body, URLs, logs or diagnostics.
               schema:
                 type: string
             Cache-Control:
@@ -110,7 +116,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/Problem'
+                $ref: '#/components/schemas/UnauthorizedProblem'
         '403':
           $ref: '#/components/responses/Forbidden'
   /api/v1/session:
@@ -239,7 +245,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/Problem'
+                $ref: '#/components/schemas/ConflictProblem'
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/rooms/{room_id}/events:
@@ -250,8 +256,9 @@ paths:
       description: |
         Delivers only committed durable events for one authorized room as
         `text/event-stream` frames. Frame grammar, canonical event names,
-        envelope fields, heartbeat framing, bounded subscriber queues and reset
-        behavior are defined in `contracts/events.yaml`. Resume with the
+        envelope fields, heartbeat framing, bounded subscriber queues, polling
+        fallback, initial handshake and reset behavior are defined in
+        `contracts/events.yaml` under interface `terminalq-sse-v1`. Resume with the
         `Last-Event-ID` header carrying the last observed `room_seq`. When
         replay history has expired, a gap is detected or authorization changed,
         the stream emits a `reset` frame; the client must fetch a fresh snapshot
@@ -365,7 +372,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/Problem'
+                $ref: '#/components/schemas/ConflictProblem'
 components:
   securitySchemes:
     cookieAuth:
@@ -373,9 +380,11 @@ components:
       in: cookie
       name: tq_session
       description: |
-        Opaque session identifier issued by `POST /api/v1/session/bootstrap`
-        as an HttpOnly, SameSite=Strict cookie. Never placed in URLs or JS
-        readable storage.
+        Opaque random session credential issued by `POST
+        /api/v1/session/bootstrap` as an HttpOnly, SameSite=Strict cookie. The
+        credential is never returned in JSON, URLs, logs or diagnostics and is
+        distinct from the public `session_id` response handle. Never placed in
+        URLs or JS-readable storage.
   headers:
     CacheControlNoStore:
       description: Sensitive responses must not be cached by browsers or intermediaries.
@@ -399,7 +408,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/ValidationProblem'
     Unauthorized:
       description: Missing, expired or unknown application session.
       headers:
@@ -408,7 +417,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/UnauthorizedProblem'
     Forbidden:
       description: Disallowed host or origin, or the authenticated principal lacks authorization.
       headers:
@@ -417,7 +426,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/ForbiddenProblem'
     NotFound:
       description: Resource does not exist or is not visible to the authenticated principal.
       headers:
@@ -426,7 +435,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/NotFoundProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -435,7 +444,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/InternalProblem'
   schemas:
     Identifier:
       type: string
@@ -513,6 +522,75 @@ components:
           description: Field-level validation failures, present for validation problems.
           items:
             $ref: '#/components/schemas/ProblemFieldError'
+    ValidationProblem:
+      description: |
+        RFC 9457 validation failure. HTTP status is always 400, code is
+        `validation_error`, and `errors` names the affected fields with safe
+        messages that never echo submitted values.
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [errors]
+          properties:
+            status:
+              const: 400
+            code:
+              const: validation_error
+            errors:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/ProblemFieldError'
+    UnauthorizedProblem:
+      description: RFC 9457 authentication failure (HTTP 401).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 401
+            code:
+              enum: [unauthorized, invalid_bootstrap_secret]
+    ForbiddenProblem:
+      description: RFC 9457 host/origin or authorization refusal (HTTP 403).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 403
+            code:
+              enum: [forbidden_host, forbidden_origin, forbidden]
+    NotFoundProblem:
+      description: RFC 9457 missing or invisible resource (HTTP 404).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 404
+            code:
+              enum: [room_not_found, not_found]
+    ConflictProblem:
+      description: RFC 9457 conflicting idempotency key reuse or stale conditional update (HTTP 409).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 409
+            code:
+              enum: [conflicting_idempotency_key, stale_revision]
+    InternalProblem:
+      description: RFC 9457 safe internal failure (HTTP 500).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 500
+            code:
+              enum: [internal_error]
     Health:
       type: object
       description: Server-owned readiness report shared by health endpoints, diagnostics and chrome.
@@ -603,7 +681,12 @@ components:
       required: [session_id, principal, mode, issued_at, expires_at]
       properties:
         session_id:
-          $ref: '#/components/schemas/Identifier'
+          type: string
+          pattern: '^ses_[a-z0-9][a-z0-9_.-]*$'
+          description: |
+            Public non-secret session handle for display and diagnostics. It is
+            distinct from the opaque `tq_session` cookie credential and is never
+            accepted as an authentication credential.
         principal:
           $ref: '#/components/schemas/Principal'
         mode:

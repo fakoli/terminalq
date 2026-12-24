@@ -1,0 +1,2178 @@
+{
+  "cookie_auth": {
+    "in": "cookie",
+    "name": "tq_session",
+    "type": "apiKey"
+  },
+  "events": {
+    "auth": {
+      "authorized_only": true,
+      "cookie": "tq_session",
+      "scheme": "cookieAuth",
+      "scope": "room"
+    },
+    "bounded_queues": {
+      "overflow_behavior": "reset",
+      "overflow_delivery": "Server closes the lagging subscriber stream and requires a fresh snapshot before resuming; writers never block.",
+      "overflow_reason": "queue_overflow",
+      "subscriber_queue_bound": 64,
+      "writer_blocking": "forbidden"
+    },
+    "cursor": {
+      "frame_field": "id",
+      "header": "Last-Event-ID",
+      "missing_cursor_rule": "When Last-Event-ID is absent, replay from the earliest retained durable event; if retained replay history is expired, emit reset (reason replay_expired) requiring a fresh snapshot before any live event.",
+      "pattern": "^[0-9]+$",
+      "resume_rule": "Replay durable events for the authorized room with room_seq greater than the cursor, ascending.",
+      "snapshot_watermark_rule": "A fetched snapshot's watermark.event_seq becomes the next subscription cursor; events with room_seq at or below it are already included.",
+      "value": "decimal room sequence of the last observed durable event"
+    },
+    "endpoint": "/api/v1/rooms/{room_id}/events",
+    "envelope": {
+      "properties": {
+        "cause": {
+          "properties": {
+            "actor_principal_id": {
+              "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+              "type": [
+                "null",
+                "string"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "\"mutation\"",
+                "\"submission\"",
+                "\"system\""
+              ],
+              "type": "string"
+            },
+            "request_id": {
+              "pattern": "^req_[a-z0-9][a-z0-9_.-]*$",
+              "type": [
+                "null",
+                "string"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "entity_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "entity_revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "event_id": {
+          "pattern": "^evt_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "event_type": {
+          "pattern": "^[a-z][a-z0-9]*(\\.[a-z0-9]+)+$",
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": "string"
+        },
+        "payload": {
+          "type": "object"
+        },
+        "room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        },
+        "room_seq": {
+          "minimum": "1",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cause",
+        "entity_id",
+        "entity_revision",
+        "event_id",
+        "event_type",
+        "occurred_at",
+        "payload",
+        "room_id",
+        "room_seq"
+      ],
+      "type": "object"
+    },
+    "event_names": [
+      "artifact.published",
+      "contribution.created",
+      "submission.filing"
+    ],
+    "framing": {
+      "blank_line_terminated": true,
+      "comment_behavior": "Ignored client keep-alive lines; they never advance the cursor.",
+      "comment_prefix": ":",
+      "control_frame": "event: <heartbeat|reset>\\ndata: <single-line JSON object>\\n\\n",
+      "data_encoding": "Single-line minified JSON object matching the event payload schema plus envelope fields.",
+      "durable_frame": "id: <room_seq>\\nevent: <event_name>\\ndata: <single-line JSON object>\\n\\n",
+      "field_order": [
+        "id",
+        "event",
+        "data"
+      ]
+    },
+    "heartbeat_controls": {
+      "advances_cursor": false,
+      "durable": false,
+      "event": "heartbeat",
+      "id_field": "absent",
+      "interval_seconds": 15
+    },
+    "heartbeat_data": {
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+          "type": "string"
+        },
+        "room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "room_id"
+      ],
+      "type": "object"
+    },
+    "initial_handshake": {
+      "duplicate_suppression_keys": [
+        "contribution_id",
+        "artifact_id",
+        "evidence_id",
+        "dissent_id",
+        "submission_id"
+      ],
+      "order": [
+        "authenticate",
+        "fetch_snapshot",
+        "subscribe"
+      ],
+      "snapshot_operation": "roomSnapshotGet",
+      "stale_event_rule": "Ignore any durable event whose room_seq is at or below the applied snapshot watermark; never apply an event twice.",
+      "subscription_cursor": "snapshot watermark.event_seq"
+    },
+    "interface": "terminalq-sse-v1",
+    "media_type": "text/event-stream",
+    "ordering": {
+      "frame_id_matches_envelope": true,
+      "replay_preserves_order": true,
+      "scope": "room",
+      "strict_increase": true,
+      "timestamp_format": "RFC 3339 UTC ending with Z"
+    },
+    "payloads": {
+      "artifact.published": {
+        "properties": {
+          "artifact_id": {
+            "pattern": "^art_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "artifact_kind": {
+            "enum": [
+              "\"book\"",
+              "\"briefing\"",
+              "\"ledger\"",
+              "\"mandate\"",
+              "\"verdict\"",
+              "\"watchlist\""
+            ],
+            "type": "string"
+          },
+          "revision": {
+            "minimum": "1",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "\"current\"",
+              "\"superseded\""
+            ],
+            "type": "string"
+          },
+          "version": {
+            "minimum": "1",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "artifact_id",
+          "artifact_kind",
+          "revision",
+          "status"
+        ],
+        "type": "object"
+      },
+      "contribution.created": {
+        "properties": {
+          "author": {
+            "properties": {
+              "display_name": {
+                "type": "string"
+              },
+              "handle": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "\"bot\"",
+                  "\"human\""
+                ],
+                "type": "string"
+              },
+              "principal_id": {
+                "pattern": "^prn_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "display_name",
+              "kind",
+              "principal_id"
+            ],
+            "type": "object"
+          },
+          "contribution_id": {
+            "pattern": "^ctb_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "contribution_kind": {
+            "enum": [
+              "\"dispatch\"",
+              "\"message\"",
+              "\"synthesis\""
+            ],
+            "type": "string"
+          },
+          "order": {
+            "minimum": "1",
+            "type": "integer"
+          },
+          "stance": {
+            "enum": [
+              "\"challenges\"",
+              "\"neutral\"",
+              "\"supports\"",
+              "null"
+            ],
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "enum": [
+              "\"filed\"",
+              "\"filing\"",
+              "\"superseded\""
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "author",
+          "contribution_id",
+          "contribution_kind",
+          "order",
+          "status",
+          "summary",
+          "title"
+        ],
+        "type": "object"
+      },
+      "submission.filing": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "\"active\"",
+              "\"complete\"",
+              "\"pending\"",
+              "\"skipped\""
+            ],
+            "type": "string"
+          },
+          "step_id": {
+            "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "submission_id": {
+            "pattern": "^sub_[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "status",
+          "step_id",
+          "submission_id"
+        ],
+        "type": "object"
+      }
+    },
+    "polling_fallback": {
+      "convergence_rule": "Replace the room view with the authoritative snapshot and deduplicate contributions by contribution_id and artifacts by artifact_id; never append duplicate visible items.",
+      "endpoint": "/api/v1/rooms/{room_id}/snapshot",
+      "interval_seconds": 5,
+      "resume_rule": "After a successful polled snapshot, reconnect the stream with Last-Event-ID equal to snapshot.watermark.event_seq.",
+      "trigger": [
+        "stream_unavailable",
+        "reconnect_budget_exhausted",
+        "reset_required_without_stream"
+      ]
+    },
+    "reset_controls": {
+      "advances_cursor": false,
+      "behavior": "The client must discard incremental state, fetch `snapshot_url`, replace\nits room view from that snapshot, and resume incremental updates only\nafter the snapshot's `watermark.event_seq`.\n",
+      "delivery": "Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.",
+      "durable": false,
+      "event": "reset",
+      "id_field": "absent",
+      "reasons": [
+        "replay_expired",
+        "sequence_gap",
+        "authorization_changed",
+        "queue_overflow"
+      ],
+      "requires_snapshot_before_resume": true
+    },
+    "reset_data": {
+      "properties": {
+        "reason": {
+          "enum": [
+            "\"authorization_changed\"",
+            "\"queue_overflow\"",
+            "\"replay_expired\"",
+            "\"sequence_gap\""
+          ],
+          "type": "string"
+        },
+        "required": {
+          "const": "true",
+          "type": "boolean"
+        },
+        "snapshot_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "required",
+        "snapshot_url"
+      ],
+      "type": "object"
+    },
+    "retention": {
+      "expiry_behavior": "reset",
+      "expiry_reason": "replay_expired",
+      "min_events": 10000,
+      "min_hours": 24
+    }
+  },
+  "interface": "terminalq-openapi-v1",
+  "major": "1",
+  "openapi_version": "1.0.0",
+  "operations": {
+    "healthGet": {
+      "method": "get",
+      "path": "/api/v1/health",
+      "security": []
+    },
+    "preferencesGet": {
+      "method": "get",
+      "path": "/api/v1/preferences",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "preferencesUpdate": {
+      "method": "put",
+      "path": "/api/v1/preferences",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "roomEventsStream": {
+      "method": "get",
+      "path": "/api/v1/rooms/{room_id}/events",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "roomSnapshotGet": {
+      "method": "get",
+      "path": "/api/v1/rooms/{room_id}/snapshot",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "roomSubmissionCreate": {
+      "method": "post",
+      "path": "/api/v1/rooms/{room_id}/submissions",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "roomsList": {
+      "method": "get",
+      "path": "/api/v1/rooms",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    },
+    "sessionBootstrap": {
+      "method": "post",
+      "path": "/api/v1/session/bootstrap",
+      "security": []
+    },
+    "sessionCurrent": {
+      "method": "get",
+      "path": "/api/v1/session",
+      "security": [
+        {
+          "cookieAuth": []
+        }
+      ]
+    }
+  },
+  "paths": {
+    "/api/v1/health": [
+      "get"
+    ],
+    "/api/v1/preferences": [
+      "get",
+      "put"
+    ],
+    "/api/v1/rooms": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/events": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/snapshot": [
+      "get"
+    ],
+    "/api/v1/rooms/{room_id}/submissions": [
+      "post"
+    ],
+    "/api/v1/session": [
+      "get"
+    ],
+    "/api/v1/session/bootstrap": [
+      "post"
+    ]
+  },
+  "schemas": {
+    "Artifact": {
+      "discriminator": {
+        "mapping": {
+          "book": "BookArtifact",
+          "briefing": "BriefingArtifact",
+          "ledger": "LedgerArtifact",
+          "mandate": "MandateArtifact",
+          "verdict": "VerdictArtifact",
+          "watchlist": "WatchlistArtifact"
+        },
+        "propertyName": "kind"
+      },
+      "oneOf": [
+        {
+          "ref": "BriefingArtifact"
+        },
+        {
+          "ref": "MandateArtifact"
+        },
+        {
+          "ref": "BookArtifact"
+        },
+        {
+          "ref": "LedgerArtifact"
+        },
+        {
+          "ref": "VerdictArtifact"
+        },
+        {
+          "ref": "WatchlistArtifact"
+        }
+      ]
+    },
+    "BookArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "as_of": {
+          "ref": "Timestamp"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "const": "\"book\"",
+          "type": "string"
+        },
+        "positions": {
+          "items": {
+            "ref": "Position"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        },
+        "totals": {
+          "ref": "BookTotals"
+        },
+        "warnings": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "as_of",
+        "created_at",
+        "kind",
+        "positions",
+        "revision",
+        "room_id",
+        "status",
+        "totals",
+        "warnings"
+      ],
+      "type": "object"
+    },
+    "BookTotals": {
+      "properties": {
+        "market_value": {
+          "type": "number"
+        },
+        "market_value_display": {
+          "type": "string"
+        },
+        "position_count": {
+          "minimum": "0",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "market_value",
+        "market_value_display",
+        "position_count"
+      ],
+      "type": "object"
+    },
+    "BootstrapRequest": {
+      "properties": {
+        "secret": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object"
+    },
+    "BriefingArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "contribution_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "\"briefing\"",
+          "type": "string"
+        },
+        "lede": {
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        },
+        "supersedes": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "version": {
+          "minimum": "1",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "contribution_ids",
+        "created_at",
+        "evidence_ids",
+        "kind",
+        "lede",
+        "revision",
+        "room_id",
+        "status",
+        "title",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ConflictProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "\"conflicting_idempotency_key\"",
+                "\"stale_revision\""
+              ]
+            },
+            "status": {
+              "const": "409"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "Contribution": {
+      "properties": {
+        "author": {
+          "ref": "PrincipalSummary"
+        },
+        "body": {
+          "type": "string"
+        },
+        "contribution_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "\"dispatch\"",
+            "\"message\"",
+            "\"synthesis\""
+          ],
+          "type": "string"
+        },
+        "linked_contribution_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "order": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "stance": {
+          "enum": [
+            "\"challenges\"",
+            "\"neutral\"",
+            "\"supports\"",
+            "null"
+          ],
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "\"filed\"",
+            "\"filing\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "body",
+        "contribution_id",
+        "created_at",
+        "evidence_ids",
+        "kind",
+        "order",
+        "revision",
+        "room_id",
+        "status",
+        "summary",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DispatchSummary": {
+      "properties": {
+        "author": {
+          "ref": "PrincipalSummary"
+        },
+        "contribution_id": {
+          "ref": "Identifier"
+        },
+        "stance": {
+          "enum": [
+            "\"challenges\"",
+            "\"neutral\"",
+            "\"supports\""
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "contribution_id",
+        "stance",
+        "summary",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DissentItem": {
+      "properties": {
+        "contributor": {
+          "ref": "PrincipalSummary"
+        },
+        "dissent_id": {
+          "ref": "Identifier"
+        },
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "label": {
+          "enum": [
+            "\"challenge\"",
+            "\"objection\""
+          ],
+          "type": "string"
+        },
+        "position": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "contributor",
+        "dissent_id",
+        "evidence_ids",
+        "label",
+        "position",
+        "rationale"
+      ],
+      "type": "object"
+    },
+    "EvidenceItem": {
+      "properties": {
+        "evidence_id": {
+          "ref": "Identifier"
+        },
+        "excerpt": {
+          "type": "string"
+        },
+        "locator": {
+          "type": "string"
+        },
+        "observation_time": {
+          "ref": "Timestamp"
+        },
+        "retrieved_at": {
+          "ref": "Timestamp"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "source_kind": {
+          "enum": [
+            "\"calculation\"",
+            "\"document\"",
+            "\"filing\"",
+            "\"market_data\"",
+            "\"portfolio\""
+          ],
+          "type": "string"
+        },
+        "source_name": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "excerpt",
+        "locator",
+        "observation_time",
+        "retrieved_at",
+        "room_id",
+        "source_kind",
+        "source_name",
+        "title"
+      ],
+      "type": "object"
+    },
+    "FilingProgress": {
+      "properties": {
+        "completed_at": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "scope_explanation": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "started_at": {
+          "ref": "Timestamp"
+        },
+        "status": {
+          "enum": [
+            "\"filed\"",
+            "\"unsupported\""
+          ],
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "ref": "FilingStep"
+          },
+          "type": "array"
+        },
+        "submission_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "completed_at",
+        "room_id",
+        "scope_explanation",
+        "started_at",
+        "status",
+        "steps",
+        "submission_id"
+      ],
+      "type": "object"
+    },
+    "FilingStep": {
+      "properties": {
+        "completed_at": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "\"active\"",
+            "\"complete\"",
+            "\"pending\"",
+            "\"skipped\""
+          ],
+          "type": "string"
+        },
+        "step_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "completed_at",
+        "label",
+        "started_at",
+        "status",
+        "step_id"
+      ],
+      "type": "object"
+    },
+    "ForbiddenProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "\"forbidden\"",
+                "\"forbidden_host\"",
+                "\"forbidden_origin\""
+              ]
+            },
+            "status": {
+              "const": "403"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "Health": {
+      "properties": {
+        "app_version": {
+          "type": "string"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "live_configured": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "\"live\"",
+            "\"synthetic\""
+          ],
+          "type": "string"
+        },
+        "remediation": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "startup_stage": {
+          "enum": [
+            "\"degraded\"",
+            "\"failed\"",
+            "\"initializing\"",
+            "\"migrating\"",
+            "\"ready\""
+          ],
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "\"degraded\"",
+            "\"ok\"",
+            "\"unconfigured\""
+          ],
+          "type": "string"
+        },
+        "synthetic": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "app_version",
+        "generated_at",
+        "live_configured",
+        "mode",
+        "remediation",
+        "schema_version",
+        "startup_stage",
+        "status",
+        "synthetic"
+      ],
+      "type": "object"
+    },
+    "Identifier": {
+      "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+      "type": "string"
+    },
+    "InternalProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "\"internal_error\""
+              ]
+            },
+            "status": {
+              "const": "500"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "LedgerArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "entries": {
+          "items": {
+            "ref": "LedgerEntry"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "\"ledger\"",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "created_at",
+        "entries",
+        "kind",
+        "revision",
+        "room_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "LedgerEntry": {
+      "properties": {
+        "amount": {
+          "type": "number"
+        },
+        "amount_display": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "entry_id": {
+          "ref": "Identifier"
+        },
+        "label": {
+          "type": "string"
+        },
+        "recorded_at": {
+          "ref": "Timestamp"
+        },
+        "status_label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "amount",
+        "amount_display",
+        "detail",
+        "entry_id",
+        "label",
+        "recorded_at",
+        "status_label"
+      ],
+      "type": "object"
+    },
+    "MandateArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "cap": {
+          "ref": "MandateCap"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "const": "\"mandate\"",
+          "type": "string"
+        },
+        "mandate_text": {
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "risk_band": {
+          "type": "string"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        },
+        "targets": {
+          "items": {
+            "ref": "MandateTarget"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "cap",
+        "created_at",
+        "kind",
+        "mandate_text",
+        "revision",
+        "risk_band",
+        "room_id",
+        "status",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "MandateCap": {
+      "properties": {
+        "cap_detail": {
+          "type": "string"
+        },
+        "cap_label": {
+          "type": "string"
+        },
+        "cap_status": {
+          "enum": [
+            "\"above_cap\"",
+            "\"not_evaluated\"",
+            "\"within_cap\""
+          ],
+          "type": "string"
+        },
+        "max_weight_pct": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "cap_detail",
+        "cap_label",
+        "cap_status",
+        "max_weight_pct"
+      ],
+      "type": "object"
+    },
+    "MandateTarget": {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "target_display": {
+          "type": "string"
+        },
+        "target_id": {
+          "ref": "Identifier"
+        },
+        "target_pct": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "detail",
+        "label",
+        "status_label",
+        "target_display",
+        "target_id",
+        "target_pct"
+      ],
+      "type": "object"
+    },
+    "NotFoundProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "\"not_found\"",
+                "\"room_not_found\""
+              ]
+            },
+            "status": {
+              "const": "404"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "Participant": {
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "joined_at": {
+          "ref": "Timestamp"
+        },
+        "kind": {
+          "enum": [
+            "\"bot\"",
+            "\"human\""
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "role": {
+          "enum": [
+            "\"bot\"",
+            "\"member\"",
+            "\"owner\""
+          ],
+          "type": "string"
+        },
+        "specialty": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "\"active\"",
+            "\"invited\"",
+            "\"removed\""
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "display_name",
+        "joined_at",
+        "kind",
+        "principal_id",
+        "role",
+        "status"
+      ],
+      "type": "object"
+    },
+    "Position": {
+      "properties": {
+        "market_value": {
+          "type": "number"
+        },
+        "market_value_display": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position_id": {
+          "ref": "Identifier"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "weight_display": {
+          "type": "string"
+        },
+        "weight_pct": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "market_value",
+        "market_value_display",
+        "name",
+        "position_id",
+        "status_label",
+        "symbol",
+        "weight_display",
+        "weight_pct"
+      ],
+      "type": "object"
+    },
+    "Preferences": {
+      "properties": {
+        "last_selected_room_id": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "last_selected_status": {
+          "enum": [
+            "\"available\"",
+            "\"none\"",
+            "\"unavailable\""
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "unavailable_notice": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "updated_at": {
+          "ref": "Timestamp"
+        }
+      },
+      "required": [
+        "last_selected_room_id",
+        "last_selected_status",
+        "principal_id",
+        "revision",
+        "unavailable_notice",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "PreferencesUpdate": {
+      "properties": {
+        "expected_revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "last_selected_room_id": {
+          "type": [
+            "null",
+            "string"
+          ]
+        }
+      },
+      "required": [
+        "last_selected_room_id"
+      ],
+      "type": "object"
+    },
+    "Principal": {
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "\"bot\"",
+            "\"human\""
+          ],
+          "type": "string"
+        },
+        "owner_principal_id": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        },
+        "role": {
+          "enum": [
+            "\"bot\"",
+            "\"member\"",
+            "\"owner\""
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "display_name",
+        "kind",
+        "principal_id",
+        "role"
+      ],
+      "type": "object"
+    },
+    "PrincipalSummary": {
+      "properties": {
+        "display_name": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "\"bot\"",
+            "\"human\""
+          ],
+          "type": "string"
+        },
+        "principal_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "display_name",
+        "kind",
+        "principal_id"
+      ],
+      "type": "object"
+    },
+    "Problem": {
+      "properties": {
+        "code": {
+          "pattern": "^[a-z][a-z0-9_.]*$",
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "errors": {
+          "items": {
+            "ref": "ProblemFieldError"
+          },
+          "type": "array"
+        },
+        "instance": {
+          "type": "string"
+        },
+        "status": {
+          "maximum": "599",
+          "minimum": "400",
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "type": {
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "detail",
+        "instance",
+        "status",
+        "title",
+        "type"
+      ],
+      "type": "object"
+    },
+    "ProblemFieldError": {
+      "properties": {
+        "code": {
+          "pattern": "^[a-z][a-z0-9_.]*$",
+          "type": "string"
+        },
+        "field": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "field",
+        "message"
+      ],
+      "type": "object"
+    },
+    "RoomDescriptor": {
+      "properties": {
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "owner_principal_id": {
+          "ref": "Identifier"
+        },
+        "profile": {
+          "enum": [
+            "\"general\"",
+            "\"night_wire\""
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at",
+        "owner_principal_id",
+        "profile",
+        "revision",
+        "room_id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "RoomList": {
+      "properties": {
+        "rooms": {
+          "items": {
+            "ref": "RoomSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rooms"
+      ],
+      "type": "object"
+    },
+    "RoomSnapshot": {
+      "properties": {
+        "artifacts": {
+          "items": {
+            "ref": "Artifact"
+          },
+          "type": "array"
+        },
+        "contributions": {
+          "items": {
+            "ref": "Contribution"
+          },
+          "type": "array"
+        },
+        "counts": {
+          "ref": "SnapshotCounts"
+        },
+        "evidence": {
+          "items": {
+            "ref": "EvidenceItem"
+          },
+          "type": "array"
+        },
+        "filing": {
+          "ref": "FilingProgress"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "mode": {
+          "enum": [
+            "\"live\"",
+            "\"synthetic\""
+          ],
+          "type": "string"
+        },
+        "participants": {
+          "items": {
+            "ref": "Participant"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "room": {
+          "ref": "RoomDescriptor"
+        },
+        "synthetic": {
+          "type": "boolean"
+        },
+        "watermark": {
+          "ref": "Watermark"
+        }
+      },
+      "required": [
+        "artifacts",
+        "contributions",
+        "counts",
+        "evidence",
+        "generated_at",
+        "mode",
+        "participants",
+        "revision",
+        "room",
+        "synthetic",
+        "watermark"
+      ],
+      "type": "object"
+    },
+    "RoomSummary": {
+      "properties": {
+        "contribution_count": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "last_selected": {
+          "type": "boolean"
+        },
+        "participant_count": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "profile": {
+          "enum": [
+            "\"general\"",
+            "\"night_wire\""
+          ],
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "role": {
+          "enum": [
+            "\"bot\"",
+            "\"member\"",
+            "\"owner\""
+          ],
+          "type": "string"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "ref": "Timestamp"
+        }
+      },
+      "required": [
+        "contribution_count",
+        "last_selected",
+        "participant_count",
+        "profile",
+        "revision",
+        "role",
+        "room_id",
+        "title",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "Session": {
+      "properties": {
+        "expires_at": {
+          "ref": "Timestamp"
+        },
+        "issued_at": {
+          "ref": "Timestamp"
+        },
+        "mode": {
+          "enum": [
+            "\"live\"",
+            "\"synthetic\""
+          ],
+          "type": "string"
+        },
+        "principal": {
+          "ref": "Principal"
+        },
+        "session_id": {
+          "pattern": "^ses_[a-z0-9][a-z0-9_.-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expires_at",
+        "issued_at",
+        "mode",
+        "principal",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SnapshotCounts": {
+      "properties": {
+        "bot_participants": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "contributions": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "dispatches": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "dissent_items": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "evidence_items": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "human_participants": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "messages": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "participants": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "syntheses": {
+          "minimum": "0",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_participants",
+        "contributions",
+        "dispatches",
+        "dissent_items",
+        "evidence_items",
+        "human_participants",
+        "messages",
+        "participants",
+        "syntheses"
+      ],
+      "type": "object"
+    },
+    "SubmissionRequest": {
+      "properties": {
+        "expected_revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "idempotency_key": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$",
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "idempotency_key",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "SubmissionResult": {
+      "properties": {
+        "artifact_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "dispatches": {
+          "items": {
+            "ref": "DispatchSummary"
+          },
+          "type": "array"
+        },
+        "filing": {
+          "ref": "FilingProgress"
+        },
+        "generated_at": {
+          "ref": "Timestamp"
+        },
+        "lede": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "revision": {
+          "minimum": "0",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "scope_explanation": {
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "status": {
+          "enum": [
+            "\"filed\"",
+            "\"unsupported\""
+          ],
+          "type": "string"
+        },
+        "submission_id": {
+          "ref": "Identifier"
+        }
+      },
+      "required": [
+        "artifact_ids",
+        "dispatches",
+        "filing",
+        "generated_at",
+        "lede",
+        "revision",
+        "room_id",
+        "scope_explanation",
+        "status",
+        "submission_id"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$",
+      "type": "string"
+    },
+    "UnauthorizedProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "\"invalid_bootstrap_secret\"",
+                "\"unauthorized\""
+              ]
+            },
+            "status": {
+              "const": "401"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "ValidationProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "const": "\"validation_error\""
+            },
+            "errors": {
+              "items": {
+                "ref": "ProblemFieldError"
+              },
+              "minItems": "1",
+              "type": "array"
+            },
+            "status": {
+              "const": "400"
+            }
+          },
+          "required": [
+            "errors"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "VerdictArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "confidence_label": {
+          "type": "string"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "dissent": {
+          "items": {
+            "ref": "DissentItem"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "\"verdict\"",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "verdict_code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "confidence_label",
+        "created_at",
+        "dissent",
+        "kind",
+        "revision",
+        "room_id",
+        "status",
+        "verdict",
+        "verdict_code"
+      ],
+      "type": "object"
+    },
+    "WatchlistArtifact": {
+      "properties": {
+        "artifact_id": {
+          "ref": "Identifier"
+        },
+        "created_at": {
+          "ref": "Timestamp"
+        },
+        "items": {
+          "items": {
+            "ref": "WatchlistItem"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "\"watchlist\"",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": "1",
+          "type": "integer"
+        },
+        "room_id": {
+          "ref": "Identifier"
+        },
+        "status": {
+          "enum": [
+            "\"current\"",
+            "\"superseded\""
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "created_at",
+        "items",
+        "kind",
+        "revision",
+        "room_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "WatchlistItem": {
+      "properties": {
+        "evidence_ids": {
+          "items": {
+            "ref": "Identifier"
+          },
+          "type": "array"
+        },
+        "item_id": {
+          "ref": "Identifier"
+        },
+        "label": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "observation_display": {
+          "type": "string"
+        },
+        "observation_time": {
+          "ref": "Timestamp"
+        },
+        "status_label": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_ids",
+        "item_id",
+        "label",
+        "note",
+        "observation_display",
+        "observation_time",
+        "status_label",
+        "symbol"
+      ],
+      "type": "object"
+    },
+    "Watermark": {
+      "properties": {
+        "captured_at": {
+          "ref": "Timestamp"
+        },
+        "event_seq": {
+          "minimum": "0",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "captured_at",
+        "event_seq"
+      ],
+      "type": "object"
+    }
+  }
+}

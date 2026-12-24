@@ -14,12 +14,17 @@
 Validates, with exit code 0 for success and 1 for any discrepancy:
 
 * ``contracts/openapi.yaml`` — OpenAPI 3.1 structure, versioned ``/api/v1``
-  operations, required operations/schemas/security and RFC 9457 problem
-  responses.
-* ``contracts/events.yaml`` — machine-readable SSE definitions: canonical event
-  names, envelope, ordering, cursor, heartbeat framing, reset behavior,
-  bounded queues and retention, with JSON Schema validation of every declared
+  operations, strict cookie authentication, RFC 9457 problem variants whose
+  HTTP status and machine code are bound by schema, and SSE delivery linkage.
+* ``contracts/events.yaml`` — machine-readable SSE definitions: interface
+  identity, canonical durable event names, envelope, ordering, cursor, initial
+  handshake, polling fallback, heartbeat framing, reset behavior, bounded
+  queues, retention floors and JSON Schema validation of every declared
   payload schema (independent of ordinary JSON responses).
+* ``contracts/v1-baseline.json`` — frozen v1 interface baseline. Additive
+  changes (new optional fields, new operations, new event types) pass;
+  breaking schema, event, authorization or behavioral changes are rejected
+  unless the contract declares a new major interface version.
 * Every golden payload under ``contracts/examples/*.json`` against the
   OpenAPI schema named by ``EXAMPLE_SCHEMA_MAP``. Unknown, malformed or
   non-conforming examples are reported by filename and never accepted.
@@ -58,6 +63,10 @@ except ImportError as exc:  # pragma: no cover - environment guard
 FORMAT_CHECKER = FormatChecker()
 
 OPENAPI_BASE_URI = "urn:terminalq:openapi"
+EXPECTED_SSE_INTERFACE = "terminalq-sse-v1"
+EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
+BASELINE_FILE = "v1-baseline.json"
+
 REQUIRED_OPERATIONS = {
     "healthGet": ("/api/v1/health", "get"),
     "sessionBootstrap": ("/api/v1/session/bootstrap", "post"),
@@ -72,6 +81,12 @@ REQUIRED_OPERATIONS = {
 REQUIRED_SCHEMAS = [
     "Problem",
     "ProblemFieldError",
+    "ValidationProblem",
+    "UnauthorizedProblem",
+    "ForbiddenProblem",
+    "NotFoundProblem",
+    "ConflictProblem",
+    "InternalProblem",
     "Health",
     "BootstrapRequest",
     "Session",
@@ -84,15 +99,26 @@ REQUIRED_SCHEMAS = [
     "PreferencesUpdate",
 ]
 REQUIRED_PROBLEM_FIELDS = {"type", "title", "status", "detail", "code", "instance"}
-REQUIRED_PROBLEM_RESPONSES = [
-    "ValidationProblem",
-    "Unauthorized",
-    "Forbidden",
-    "NotFound",
-    "InternalError",
-]
+# schema name -> (HTTP status, allowed machine codes, errors required?, min errors)
+PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
+    "ValidationProblem": (400, {"validation_error"}, True, 1),
+    "UnauthorizedProblem": (401, {"unauthorized", "invalid_bootstrap_secret"}, False, None),
+    "ForbiddenProblem": (403, {"forbidden_host", "forbidden_origin", "forbidden"}, False, None),
+    "NotFoundProblem": (404, {"room_not_found", "not_found"}, False, None),
+    "ConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
+    "InternalProblem": (500, {"internal_error"}, False, None),
+}
+PROBLEM_SCHEMA_BY_STATUS = {str(spec[0]): name for name, spec in PROBLEM_SCHEMA_SPECS.items()}
+REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
+    "ValidationProblem": (400, "ValidationProblem"),
+    "Unauthorized": (401, "UnauthorizedProblem"),
+    "Forbidden": (403, "ForbiddenProblem"),
+    "NotFound": (404, "NotFoundProblem"),
+    "InternalError": (500, "InternalProblem"),
+}
 PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap"}
 SSE_PATH = "/api/v1/rooms/{room_id}/events"
+SNAPSHOT_PATH = "/api/v1/rooms/{room_id}/snapshot"
 
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
@@ -110,6 +136,8 @@ REQUIRED_EVENT_TOP_LEVEL = [
     "endpoint",
     "auth",
     "cursor",
+    "initial_handshake",
+    "polling_fallback",
     "framing",
     "ordering",
     "heartbeat",
@@ -119,6 +147,18 @@ REQUIRED_EVENT_TOP_LEVEL = [
     "event_envelope_schema",
     "events",
 ]
+CANONICAL_EVENT_PAYLOADS = {
+    "submission.filing": {"submission_id", "step_id", "label", "status"},
+    "contribution.created": {
+        "contribution_id",
+        "order",
+        "author",
+        "contribution_kind",
+        "title",
+        "status",
+    },
+    "artifact.published": {"artifact_id", "artifact_kind", "revision", "status"},
+}
 REQUIRED_ENVELOPE_FIELDS = {
     "event_id",
     "room_id",
@@ -138,6 +178,7 @@ SSE_RESET_REASONS = {
     "authorization_changed",
     "queue_overflow",
 }
+CAUSE_KINDS = {"submission", "mutation", "system"}
 
 
 def _error(errors: list[str], message: str) -> None:
@@ -151,19 +192,6 @@ def is_integer(value: Any) -> bool:
 
 def is_positive_integer(value: Any) -> bool:
     return is_integer(value) and value > 0
-
-
-def is_problem_schema(schema: Any) -> bool:
-    """True when a response schema is RFC 9457 Problem (by reference or inline)."""
-    if not isinstance(schema, dict):
-        return False
-    reference = schema.get("$ref")
-    if isinstance(reference, str):
-        return reference.rsplit("/", 1)[-1] == "Problem"
-    required = schema.get("required")
-    if not isinstance(required, list):
-        return False
-    return REQUIRED_PROBLEM_FIELDS.issubset({str(field) for field in required})
 
 
 def optional_mapping(
@@ -191,7 +219,7 @@ def load_yaml_file(path: Path, errors: list[str]) -> Any | None:
 
 
 def safe_yaml_error(exc: Exception) -> str:
-    # Keep YAML diagnostics short and free of file contents.
+    # Keep diagnostics short and free of file contents.
     return " ".join(str(exc).split())[:400]
 
 
@@ -218,6 +246,171 @@ def _jsonschema_errors(validator: Any, instance: Any) -> list[str]:
         location = "/".join(str(part) for part in err.absolute_path) or "<root>"
         messages.append(f"{location}: {err.message}")
     return messages
+
+
+def schema_ref_name(schema: Any) -> str | None:
+    if isinstance(schema, dict):
+        reference = schema.get("$ref")
+        if isinstance(reference, str) and reference.startswith("#/components/schemas/"):
+            return reference.rsplit("/", 1)[-1]
+    return None
+
+
+def _required_fields(schema: dict[str, Any], label: str, errors: list[str]) -> list[str]:
+    required = schema.get("required")
+    if required is None:
+        return []
+    if not isinstance(required, list) or not all(isinstance(field, str) for field in required):
+        _error(errors, f"{label}: required must be a list of field names")
+        return []
+    return list(required)
+
+
+def _check_json_schema(label: str, schema: dict[str, Any], errors: list[str]) -> None:
+    try:
+        Draft202012Validator.check_schema(schema)
+    except jsonschema.SchemaError as exc:
+        _error(errors, f"{label}: invalid JSON Schema: {' '.join(exc.message.split())[:300]}")
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI structure validation
+# ---------------------------------------------------------------------------
+
+
+def _variant_summary(schema: dict[str, Any]) -> dict[str, Any]:
+    branches = schema.get("allOf")
+    if not isinstance(branches, list):
+        branches = [schema]
+    statuses: list[Any] = []
+    codes: list[Any] = []
+    errors_required = False
+    errors_min: int | None = None
+    has_problem_ref = False
+    for branch in branches:
+        if not isinstance(branch, dict):
+            continue
+        reference = branch.get("$ref")
+        if isinstance(reference, str) and reference.rsplit("/", 1)[-1] == "Problem":
+            has_problem_ref = True
+        props = branch.get("properties") if isinstance(branch.get("properties"), dict) else {}
+        status = props.get("status")
+        if isinstance(status, dict):
+            if "const" in status:
+                statuses.append(status["const"])
+            if isinstance(status.get("enum"), list):
+                statuses.extend(status["enum"])
+        code = props.get("code")
+        if isinstance(code, dict):
+            if "const" in code:
+                codes.append(code["const"])
+            if isinstance(code.get("enum"), list):
+                codes.extend(code["enum"])
+        required = branch.get("required")
+        if isinstance(required, list) and "errors" in required:
+            errors_required = True
+            errors_prop = props.get("errors")
+            if isinstance(errors_prop, dict) and is_integer(errors_prop.get("minItems")):
+                errors_min = errors_prop["minItems"]
+    return {
+        "statuses": statuses,
+        "codes": codes,
+        "errors_required": errors_required,
+        "errors_min": errors_min,
+        "has_problem_ref": has_problem_ref,
+    }
+
+
+def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None:
+    problem = schemas.get("Problem")
+    if not isinstance(problem, dict):
+        _error(errors, "openapi.yaml: Problem schema must be a mapping")
+    else:
+        required = set(_required_fields(problem, "openapi.yaml: Problem", errors))
+        missing = sorted(REQUIRED_PROBLEM_FIELDS - required)
+        if missing:
+            _error(
+                errors,
+                f"openapi.yaml: Problem schema must require RFC 9457 fields (missing {', '.join(missing)})",
+            )
+        props = problem.get("properties") if isinstance(problem.get("properties"), dict) else {}
+
+        def _expect_type(name: str, expected: str) -> dict[str, Any]:
+            prop = props.get(name)
+            if not isinstance(prop, dict):
+                _error(errors, f"openapi.yaml: Problem.{name} must be a schema");
+                return {}
+            if prop.get("type") != expected:
+                _error(errors, f"openapi.yaml: Problem.{name} must have type {expected}")
+            return prop
+
+        status_prop = _expect_type("status", "integer")
+        if status_prop:
+            if status_prop.get("minimum") != 400 or status_prop.get("maximum") != 599:
+                _error(errors, "openapi.yaml: Problem.status must bound HTTP failures to 400..599")
+        code_prop = _expect_type("code", "string")
+        if code_prop and not isinstance(code_prop.get("pattern"), str):
+            _error(errors, "openapi.yaml: Problem.code must declare a machine-code pattern")
+        _expect_type("title", "string")
+        _expect_type("detail", "string")
+        _expect_type("instance", "string")
+        type_prop = _expect_type("type", "string")
+        if type_prop and type_prop.get("format") != "uri":
+            _error(errors, "openapi.yaml: Problem.type must be a uri")
+        errors_prop = props.get("errors")
+        if errors_prop is not None:
+            if not isinstance(errors_prop, dict) or errors_prop.get("type") != "array":
+                _error(errors, "openapi.yaml: Problem.errors must be an array schema")
+            elif schema_ref_name(errors_prop.get("items")) != "ProblemFieldError":
+                _error(errors, "openapi.yaml: Problem.errors items must reference ProblemFieldError")
+
+    field_error = schemas.get("ProblemFieldError")
+    if not isinstance(field_error, dict):
+        _error(errors, "openapi.yaml: ProblemFieldError schema must be a mapping")
+    else:
+        required = set(_required_fields(field_error, "openapi.yaml: ProblemFieldError", errors))
+        for field in ("field", "code", "message"):
+            if field not in required:
+                _error(errors, f"openapi.yaml: ProblemFieldError must require {field}")
+        props = field_error.get("properties") if isinstance(field_error.get("properties"), dict) else {}
+        for field in ("field", "code", "message"):
+            prop = props.get(field)
+            if not isinstance(prop, dict) or prop.get("type") != "string":
+                _error(errors, f"openapi.yaml: ProblemFieldError.{field} must be a string")
+
+    for schema_name, (status, codes, errors_required, errors_min) in PROBLEM_SCHEMA_SPECS.items():
+        schema = schemas.get(schema_name)
+        if not isinstance(schema, dict):
+            _error(errors, f"openapi.yaml: missing derived problem schema {schema_name}")
+            continue
+        summary = _variant_summary(schema)
+        if not summary["has_problem_ref"]:
+            _error(errors, f"openapi.yaml: {schema_name} must compose the base Problem schema")
+        statuses = summary["statuses"]
+        if not statuses or any(not is_integer(value) or value != status for value in statuses):
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} must bind payload status to {status} "
+                f"(found {statuses!r})",
+            )
+        observed_codes = {str(value) for value in summary["codes"]}
+        if observed_codes != codes:
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} must allow exactly codes {sorted(codes)} "
+                f"(found {sorted(observed_codes)})",
+            )
+        if summary["errors_required"] != errors_required:
+            _error(
+                errors,
+                f"openapi.yaml: {schema_name} errors requirement must be {errors_required}",
+            )
+        if errors_required:
+            if summary["errors_min"] is None or summary["errors_min"] < (errors_min or 1):
+                _error(
+                    errors,
+                    f"openapi.yaml: {schema_name} must require at least {errors_min} field error(s)",
+                )
 
 
 def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -> None:
@@ -291,13 +484,11 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             if security != []:
                 _error(errors, f"openapi.yaml: public operation {op_id} must declare security: []")
         else:
-            if not isinstance(security, list) or not any(
-                isinstance(entry, dict) and "cookieAuth" in entry for entry in security
-            ):
+            if security != [{"cookieAuth": []}]:
                 _error(
                     errors,
                     f"openapi.yaml: protected operation {op_id} ({method.upper()} {path}) "
-                    "must require cookieAuth",
+                    "must require exactly [{cookieAuth: []}] with no anonymous or bearer alternatives",
                 )
 
     components = optional_mapping(openapi_doc, "components", "openapi.yaml", errors)
@@ -305,16 +496,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     for schema_name in REQUIRED_SCHEMAS:
         if schema_name not in schemas:
             _error(errors, f"openapi.yaml: missing component schema {schema_name}")
-
-    problem = schemas.get("Problem")
-    if isinstance(problem, dict):
-        required = set(problem.get("required") or [])
-        missing = sorted(REQUIRED_PROBLEM_FIELDS - required)
-        if missing:
-            _error(
-                errors,
-                f"openapi.yaml: Problem schema must require RFC 9457 fields (missing {', '.join(missing)})",
-            )
+    validate_problem_schemas(schemas, errors)
 
     security_schemes = optional_mapping(
         components, "securitySchemes", "openapi.yaml components", errors
@@ -327,31 +509,40 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             _error(errors, "openapi.yaml: cookieAuth must be an apiKey cookie scheme")
         if cookie.get("name") != "tq_session":
             _error(errors, "openapi.yaml: cookieAuth cookie name must be tq_session")
-
-    def _check_problem_content(location: str, content: Any) -> None:
-        if not isinstance(content, dict) or "application/problem+json" not in content:
+        description = str(cookie.get("description", "")).lower()
+        if "httponly" not in description or "samesite=strict" not in description:
             _error(
                 errors,
-                f"openapi.yaml: {location} must return application/problem+json",
-            )
-            return
-        media = content.get("application/problem+json")
-        schema = media.get("schema") if isinstance(media, dict) else None
-        if not is_problem_schema(schema):
-            _error(
-                errors,
-                f"openapi.yaml: {location} application/problem+json must use the Problem schema",
+                "openapi.yaml: cookieAuth description must state HttpOnly and SameSite=Strict",
             )
 
     responses = optional_mapping(components, "responses", "openapi.yaml components", errors)
-    for response_name in REQUIRED_PROBLEM_RESPONSES:
+    for response_name, (status, expected_schema) in REQUIRED_PROBLEM_RESPONSES.items():
         response = responses.get(response_name)
         if not isinstance(response, dict):
             _error(errors, f"openapi.yaml: missing components.responses.{response_name}")
             continue
-        _check_problem_content(
-            f"response {response_name}", response.get("content")
-        )
+        content = response.get("content")
+        media = content.get("application/problem+json") if isinstance(content, dict) else None
+        schema = media.get("schema") if isinstance(media, dict) else None
+        if schema_ref_name(schema) != expected_schema:
+            _error(
+                errors,
+                f"openapi.yaml: response {response_name} (HTTP {status}) must use schema {expected_schema}",
+            )
+
+    def _check_cache_control(headers: Any, location: str) -> None:
+        if not isinstance(headers, dict):
+            _error(errors, f"openapi.yaml: {location} must declare response headers")
+            return
+        header = headers.get("Cache-Control")
+        reference = header.get("$ref") if isinstance(header, dict) else None
+        ok = isinstance(reference, str) and reference.rsplit("/", 1)[-1] == "CacheControlNoStore"
+        if not ok:
+            _error(
+                errors,
+                f"openapi.yaml: {location} must declare Cache-Control referencing CacheControlNoStore",
+            )
 
     def _check_failure_response(
         location: str, status: str, response: Any
@@ -362,49 +553,105 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             _error(errors, f"openapi.yaml: {location} failure status {status} has no response object")
             return
         ref = response.get("$ref")
+        effective: Any = response
+        label = f"{location} failure status {status}"
         if ref is not None:
             if not isinstance(ref, str) or not ref.startswith("#/components/responses/"):
                 _error(
                     errors,
-                    f"openapi.yaml: {location} failure status {status} references unsupported {ref!r}",
+                    f"openapi.yaml: {label} references unsupported response {ref!r}",
                 )
                 return
             component_name = ref.rsplit("/", 1)[-1]
-            component = responses.get(component_name)
-            if not isinstance(component, dict):
+            effective = responses.get(component_name)
+            if not isinstance(effective, dict):
                 _error(
                     errors,
-                    f"openapi.yaml: {location} failure status {status} references missing response {ref}",
+                    f"openapi.yaml: {label} references missing response {ref}",
                 )
                 return
-            _check_problem_content(
-                f"{location} failure status {status} via {ref}", component.get("content")
+            label = f"{label} via {ref}"
+        content = effective.get("content")
+        media = content.get("application/problem+json") if isinstance(content, dict) else None
+        schema = media.get("schema") if isinstance(media, dict) else None
+        expected_schema = PROBLEM_SCHEMA_BY_STATUS.get(status)
+        if expected_schema is None:
+            _error(
+                errors,
+                f"openapi.yaml: {label} has no declared RFC 9457 problem variant for HTTP {status}",
             )
             return
-        _check_problem_content(
-            f"{location} failure status {status}", response.get("content")
-        )
+        if not is_problem_schema(schema):
+            _error(
+                errors,
+                f"openapi.yaml: {label} must return application/problem+json with Problem schema",
+            )
+            return
+        ref_name = schema_ref_name(schema)
+        if ref_name is not None and ref_name != expected_schema:
+            _error(
+                errors,
+                f"openapi.yaml: {label} must use {expected_schema} for HTTP {status} (found {ref_name})",
+            )
 
-    # Every failure response across paths must be RFC 9457 problem details.
     for op_id, (path, method, operation) in operations.items():
         op_responses = optional_mapping(
             operation, "responses", f"openapi.yaml {op_id}", errors
         )
         for status, response in op_responses.items():
-            _check_failure_response(
-                f"{method.upper()} {path}", str(status), response
+            _check_failure_response(f"{method.upper()} {path}", str(status), response)
+        success = op_responses.get("200")
+        if isinstance(success, dict) and "$ref" not in success:
+            _check_cache_control(
+                success.get("headers"), f"{method.upper()} {path} 200 response"
+            )
+
+    bootstrap = operations.get("sessionBootstrap")
+    if bootstrap is not None:
+        _, _, operation = bootstrap
+        op_responses = optional_mapping(
+            operation, "responses", "openapi.yaml sessionBootstrap", errors
+        )
+        success = op_responses.get("200")
+        headers = success.get("headers") if isinstance(success, dict) else None
+        cookie_header = headers.get("Set-Cookie") if isinstance(headers, dict) else None
+        description = (
+            str(cookie_header.get("description", "")).lower()
+            if isinstance(cookie_header, dict)
+            else ""
+        )
+        if "httponly" not in description or "samesite=strict" not in description:
+            _error(
+                errors,
+                "openapi.yaml: sessionBootstrap 200 Set-Cookie header must describe "
+                "HttpOnly and SameSite=Strict",
             )
 
     sse_operation = operations.get("roomEventsStream")
     if sse_operation is not None:
         _, _, operation = sse_operation
-        op_responses = optional_mapping(operation, "responses", "openapi.yaml roomEventsStream", errors)
-        responses_200 = op_responses.get("200")
-        content = responses_200.get("content") if isinstance(responses_200, dict) else None
+        if EXPECTED_SSE_INTERFACE not in str(operation.get("description", "")):
+            _error(
+                errors,
+                f"openapi.yaml: roomEventsStream description must name interface {EXPECTED_SSE_INTERFACE}",
+            )
+        op_responses = optional_mapping(
+            operation, "responses", "openapi.yaml roomEventsStream", errors
+        )
+        success = op_responses.get("200")
+        content = success.get("content") if isinstance(success, dict) else None
         if not isinstance(content, dict) or "text/event-stream" not in content:
             _error(
                 errors,
                 "openapi.yaml: roomEventsStream 200 response must declare text/event-stream content",
+            )
+        headers = success.get("headers") if isinstance(success, dict) else None
+        content_type = headers.get("Content-Type") if isinstance(headers, dict) else None
+        ct_schema = content_type.get("schema") if isinstance(content_type, dict) else None
+        if not isinstance(ct_schema, dict) or ct_schema.get("const") != "text/event-stream":
+            _error(
+                errors,
+                "openapi.yaml: roomEventsStream 200 Content-Type header must be const text/event-stream",
             )
         params = operation.get("parameters") or []
         if not isinstance(params, list):
@@ -420,6 +667,28 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             )
 
 
+def is_problem_schema(schema: Any, schemas: dict[str, Any] | None = None) -> bool:
+    """True when a response schema is RFC 9457 Problem or a named problem variant."""
+    if not isinstance(schema, dict):
+        return False
+    ref_name = schema_ref_name(schema)
+    if ref_name is not None:
+        if ref_name == "Problem":
+            return True
+        if schemas is not None and ref_name in PROBLEM_SCHEMA_SPECS:
+            return isinstance(schemas.get(ref_name), dict)
+        return ref_name.endswith("Problem")
+    required = schema.get("required")
+    if not isinstance(required, list):
+        return False
+    return REQUIRED_PROBLEM_FIELDS.issubset({str(field) for field in required})
+
+
+# ---------------------------------------------------------------------------
+# SSE event definitions validation
+# ---------------------------------------------------------------------------
+
+
 def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> None:
     for key in REQUIRED_EVENT_TOP_LEVEL:
         if key not in events_doc:
@@ -427,54 +696,167 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
 
     if not is_integer(events_doc.get("version")) or events_doc.get("version") != 1:
         _error(errors, f"events.yaml: version must be 1 (found {events_doc.get('version')!r})")
+    if events_doc.get("interface") != EXPECTED_SSE_INTERFACE:
+        _error(
+            errors,
+            f"events.yaml: interface must be {EXPECTED_SSE_INTERFACE} "
+            f"(found {events_doc.get('interface')!r})",
+        )
     if events_doc.get("media_type") != "text/event-stream":
         _error(errors, "events.yaml: media_type must be text/event-stream")
     if events_doc.get("endpoint") != SSE_PATH:
         _error(errors, f"events.yaml: endpoint must be {SSE_PATH}")
+
+    auth = optional_mapping(events_doc, "auth", "events.yaml", errors)
+    if auth.get("scheme") != "cookieAuth":
+        _error(errors, "events.yaml: auth.scheme must be cookieAuth")
+    if auth.get("cookie") != "tq_session":
+        _error(errors, "events.yaml: auth.cookie must be tq_session")
+    if auth.get("scope") != "room":
+        _error(errors, "events.yaml: auth.scope must be room")
+    if auth.get("authorized_only") is not True:
+        _error(errors, "events.yaml: auth.authorized_only must be true")
 
     cursor = optional_mapping(events_doc, "cursor", "events.yaml", errors)
     if cursor.get("header") != "Last-Event-ID":
         _error(errors, "events.yaml: cursor.header must be Last-Event-ID")
     if cursor.get("frame_field") != "id":
         _error(errors, "events.yaml: cursor.frame_field must be id")
+    if cursor.get("pattern") != "^[0-9]+$":
+        _error(errors, "events.yaml: cursor.pattern must be ^[0-9]+$")
+    if not isinstance(cursor.get("value"), str) or not cursor.get("value"):
+        _error(errors, "events.yaml: cursor.value must describe the decimal room sequence")
+    resume_rule = str(cursor.get("resume_rule", "")).lower()
+    if "greater than" not in resume_rule or "ascending" not in resume_rule:
+        _error(errors, "events.yaml: cursor.resume_rule must replay room_seq greater than cursor, ascending")
+    missing_rule = str(cursor.get("missing_cursor_rule", "")).lower()
+    for token in ("reset", "snapshot", "replay_expired"):
+        if token not in missing_rule:
+            _error(errors, f"events.yaml: cursor.missing_cursor_rule must define {token} behavior")
+    watermark_rule = str(cursor.get("snapshot_watermark_rule", ""))
+    if "watermark.event_seq" not in watermark_rule:
+        _error(errors, "events.yaml: cursor.snapshot_watermark_rule must reference watermark.event_seq")
+
+    handshake = optional_mapping(events_doc, "initial_handshake", "events.yaml", errors)
+    if handshake.get("order") != ["authenticate", "fetch_snapshot", "subscribe"]:
+        _error(
+            errors,
+            "events.yaml: initial_handshake.order must be [authenticate, fetch_snapshot, subscribe]",
+        )
+    if handshake.get("snapshot_operation") != "roomSnapshotGet":
+        _error(errors, "events.yaml: initial_handshake.snapshot_operation must be roomSnapshotGet")
+    if "watermark.event_seq" not in str(handshake.get("subscription_cursor", "")):
+        _error(errors, "events.yaml: initial_handshake.subscription_cursor must be snapshot watermark.event_seq")
+    if "at or below" not in str(handshake.get("stale_event_rule", "")).lower():
+        _error(errors, "events.yaml: initial_handshake.stale_event_rule must ignore events at or below watermark")
+    duplicate_keys = handshake.get("duplicate_suppression_keys")
+    if not isinstance(duplicate_keys, list) or not {"contribution_id", "artifact_id", "evidence_id"}.issubset(
+        {str(key) for key in duplicate_keys}
+    ):
+        _error(
+            errors,
+            "events.yaml: initial_handshake.duplicate_suppression_keys must include "
+            "contribution_id, artifact_id and evidence_id",
+        )
+
+    polling = optional_mapping(events_doc, "polling_fallback", "events.yaml", errors)
+    triggers = polling.get("trigger")
+    if not isinstance(triggers, list) or not {"stream_unavailable", "reconnect_budget_exhausted"}.issubset(
+        {str(trigger) for trigger in triggers}
+    ):
+        _error(
+            errors,
+            "events.yaml: polling_fallback.trigger must include stream_unavailable and "
+            "reconnect_budget_exhausted",
+        )
+    if polling.get("endpoint") != SNAPSHOT_PATH:
+        _error(errors, f"events.yaml: polling_fallback.endpoint must be {SNAPSHOT_PATH}")
+    if not is_positive_integer(polling.get("interval_seconds")):
+        _error(errors, "events.yaml: polling_fallback.interval_seconds must be a positive integer")
+    convergence = str(polling.get("convergence_rule", "")).lower()
+    if "deduplicate" not in convergence or "never append duplicate" not in convergence:
+        _error(
+            errors,
+            "events.yaml: polling_fallback.convergence_rule must deduplicate and forbid duplicate append",
+        )
+    resume = str(polling.get("resume_rule", ""))
+    if "Last-Event-ID" not in resume or "watermark.event_seq" not in resume:
+        _error(
+            errors,
+            "events.yaml: polling_fallback.resume_rule must reconnect with Last-Event-ID = watermark.event_seq",
+        )
 
     framing = optional_mapping(events_doc, "framing", "events.yaml", errors)
     durable_frame = str(framing.get("durable_frame", ""))
     for token in ("id:", "event:", "data:"):
         if token not in durable_frame:
             _error(errors, f"events.yaml: framing.durable_frame must define {token}")
-    if not framing.get("control_frame"):
-        _error(errors, "events.yaml: framing.control_frame is required")
+    control_frame = str(framing.get("control_frame", ""))
+    for token in ("heartbeat", "reset"):
+        if token not in control_frame:
+            _error(errors, f"events.yaml: framing.control_frame must define {token}")
+    if framing.get("comment_prefix") != ":":
+        _error(errors, "events.yaml: framing.comment_prefix must be ':'")
+    if framing.get("blank_line_terminated") is not True:
+        _error(errors, "events.yaml: framing.blank_line_terminated must be true")
+    if "JSON" not in str(framing.get("data_encoding", "")):
+        _error(errors, "events.yaml: framing.data_encoding must describe single-line JSON objects")
 
     ordering = optional_mapping(events_doc, "ordering", "events.yaml", errors)
     if ordering.get("scope") != "room":
         _error(errors, "events.yaml: ordering.scope must be room")
     if ordering.get("strict_increase") is not True:
         _error(errors, "events.yaml: ordering.strict_increase must be true")
+    if ordering.get("replay_preserves_order") is not True:
+        _error(errors, "events.yaml: ordering.replay_preserves_order must be true")
+    if ordering.get("frame_id_matches_envelope") is not True:
+        _error(errors, "events.yaml: ordering.frame_id_matches_envelope must be true")
+    timestamp_format = str(ordering.get("timestamp_format", ""))
+    if "RFC 3339" not in timestamp_format or "Z" not in timestamp_format:
+        _error(errors, "events.yaml: ordering.timestamp_format must be RFC 3339 UTC ending with Z")
 
     heartbeat = optional_mapping(events_doc, "heartbeat", "events.yaml", errors)
     if heartbeat.get("event") != "heartbeat":
         _error(errors, "events.yaml: heartbeat.event must be heartbeat")
-    interval = heartbeat.get("interval_seconds")
-    if not is_positive_integer(interval):
-        _error(errors, "events.yaml: heartbeat.interval_seconds must be a positive integer")
     if heartbeat.get("durable") is not False:
         _error(errors, "events.yaml: heartbeat must be non-durable")
+    if heartbeat.get("advances_cursor") is not False:
+        _error(errors, "events.yaml: heartbeat.advances_cursor must be false")
+    if heartbeat.get("id_field") != "absent":
+        _error(errors, "events.yaml: heartbeat.id_field must be absent")
+    if not is_positive_integer(heartbeat.get("interval_seconds")):
+        _error(errors, "events.yaml: heartbeat.interval_seconds must be a positive integer")
     heartbeat_schema = heartbeat.get("data_schema")
     if not isinstance(heartbeat_schema, dict):
         _error(errors, "events.yaml: heartbeat.data_schema is required")
     else:
         _check_json_schema("events.yaml: heartbeat.data_schema", heartbeat_schema, errors)
-        data_required = set(_required_fields(heartbeat_schema, "events.yaml: heartbeat.data_schema", errors))
+        data_required = set(
+            _required_fields(heartbeat_schema, "events.yaml: heartbeat.data_schema", errors)
+        )
         for field in ("at", "room_id"):
             if field not in data_required:
                 _error(errors, f"events.yaml: heartbeat.data_schema must require {field}")
+        at_prop = ((heartbeat_schema.get("properties") or {}).get("at"))
+        if not isinstance(at_prop, dict) or at_prop.get("format") != "date-time":
+            _error(errors, "events.yaml: heartbeat.data_schema.at must be format date-time")
 
     reset = optional_mapping(events_doc, "reset", "events.yaml", errors)
     if reset.get("event") != "reset":
         _error(errors, "events.yaml: reset.event must be reset")
+    if reset.get("durable") is not False:
+        _error(errors, "events.yaml: reset must be non-durable")
+    if reset.get("advances_cursor") is not False:
+        _error(errors, "events.yaml: reset.advances_cursor must be false")
+    if reset.get("id_field") != "absent":
+        _error(errors, "events.yaml: reset.id_field must be absent")
     if reset.get("requires_snapshot_before_resume") is not True:
         _error(errors, "events.yaml: reset must require a fresh snapshot before resuming")
+    if not isinstance(reset.get("delivery"), str) or "closes" not in reset["delivery"].lower():
+        _error(errors, "events.yaml: reset.delivery must explain stream close/reset delivery")
+    behavior = str(reset.get("behavior", "")).lower()
+    if "discard" not in behavior or "watermark.event_seq" not in behavior:
+        _error(errors, "events.yaml: reset.behavior must discard state and resume after watermark.event_seq")
     raw_reasons = reset.get("reasons")
     if not isinstance(raw_reasons, list):
         _error(errors, "events.yaml: reset.reasons must be a list")
@@ -484,9 +866,9 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
     unknown_reasons = sorted(reasons - SSE_RESET_REASONS)
     if unknown_reasons:
         _error(errors, f"events.yaml: reset.reasons contains unknown reasons {unknown_reasons}")
-    for required_reason in ("replay_expired", "sequence_gap"):
-        if required_reason not in reasons:
-            _error(errors, f"events.yaml: reset.reasons must include {required_reason}")
+    missing_reasons = sorted(SSE_RESET_REASONS - reasons)
+    if missing_reasons:
+        _error(errors, f"events.yaml: reset.reasons must include {missing_reasons}")
     reset_schema = reset.get("data_schema")
     if not isinstance(reset_schema, dict):
         _error(errors, "events.yaml: reset.data_schema is required")
@@ -496,19 +878,46 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         for field in ("required", "reason", "snapshot_url"):
             if field not in required:
                 _error(errors, f"events.yaml: reset.data_schema must require {field}")
+        props = reset_schema.get("properties") if isinstance(reset_schema.get("properties"), dict) else {}
+        req_prop = props.get("required")
+        if not isinstance(req_prop, dict) or req_prop.get("const") is not True:
+            _error(errors, "events.yaml: reset.data_schema.required must be const true")
+        reason_prop = props.get("reason")
+        reason_enum = reason_prop.get("enum") if isinstance(reason_prop, dict) else None
+        if not isinstance(reason_enum, list) or {str(r) for r in reason_enum} != SSE_RESET_REASONS:
+            _error(errors, "events.yaml: reset.data_schema.reason enum must match reset reasons exactly")
+        snapshot_prop = props.get("snapshot_url")
+        if not isinstance(snapshot_prop, dict) or snapshot_prop.get("type") != "string":
+            _error(errors, "events.yaml: reset.data_schema.snapshot_url must be a string")
 
     queues = optional_mapping(events_doc, "bounded_queues", "events.yaml", errors)
-    bound = queues.get("subscriber_queue_bound")
-    if not is_positive_integer(bound):
+    if not is_positive_integer(queues.get("subscriber_queue_bound")):
         _error(errors, "events.yaml: bounded_queues.subscriber_queue_bound must be positive")
+    if queues.get("overflow_behavior") != "reset":
+        _error(errors, "events.yaml: bounded_queues.overflow_behavior must be reset")
+    if queues.get("overflow_reason") != "queue_overflow":
+        _error(errors, "events.yaml: bounded_queues.overflow_reason must be queue_overflow")
+    overflow_delivery = str(queues.get("overflow_delivery", "")).lower()
+    if "closes" not in overflow_delivery or "snapshot" not in overflow_delivery:
+        _error(
+            errors,
+            "events.yaml: bounded_queues.overflow_delivery must close the lagging stream "
+            "and require a fresh snapshot",
+        )
     if queues.get("writer_blocking") != "forbidden":
         _error(errors, "events.yaml: bounded_queues.writer_blocking must be forbidden")
 
     retention = optional_mapping(events_doc, "retention", "events.yaml", errors)
-    for field in ("min_hours", "min_events"):
-        value = retention.get(field)
-        if not is_positive_integer(value):
-            _error(errors, f"events.yaml: retention.{field} must be a positive integer")
+    min_hours = retention.get("min_hours")
+    min_events = retention.get("min_events")
+    if not is_positive_integer(min_hours) or min_hours < 24:
+        _error(errors, "events.yaml: retention.min_hours must be at least 24")
+    if not is_positive_integer(min_events) or min_events < 10000:
+        _error(errors, "events.yaml: retention.min_events must be at least 10000")
+    if retention.get("expiry_behavior") != "reset":
+        _error(errors, "events.yaml: retention.expiry_behavior must be reset")
+    if retention.get("expiry_reason") != "replay_expired":
+        _error(errors, "events.yaml: retention.expiry_reason must be replay_expired")
 
     envelope = events_doc.get("event_envelope_schema")
     if not isinstance(envelope, dict):
@@ -522,12 +931,58 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
                 errors,
                 f"events.yaml: event_envelope_schema must require {', '.join(missing)}",
             )
+        props = envelope.get("properties") if isinstance(envelope.get("properties"), dict) else {}
+        event_type_prop = props.get("event_type")
+        if (
+            not isinstance(event_type_prop, dict)
+            or not isinstance(event_type_prop.get("pattern"), str)
+            or event_type_prop["pattern"] != EVENT_NAME_PATTERN.pattern
+        ):
+            _error(errors, "events.yaml: event_envelope_schema.event_type pattern must match event names")
+        event_id_prop = props.get("event_id")
+        if (
+            not isinstance(event_id_prop, dict)
+            or not isinstance(event_id_prop.get("pattern"), str)
+            or not event_id_prop["pattern"].startswith("^evt_")
+        ):
+            _error(errors, "events.yaml: event_envelope_schema.event_id must use evt_ prefix pattern")
+        for field in ("room_seq", "entity_revision"):
+            prop = props.get(field)
+            if (
+                not isinstance(prop, dict)
+                or prop.get("type") != "integer"
+                or prop.get("minimum") != 1
+            ):
+                _error(errors, f"events.yaml: event_envelope_schema.{field} must be integer >= 1")
+        occurred = props.get("occurred_at")
+        if (
+            not isinstance(occurred, dict)
+            or occurred.get("format") != "date-time"
+            or "Z" not in str(occurred.get("pattern", ""))
+        ):
+            _error(errors, "events.yaml: event_envelope_schema.occurred_at must be UTC RFC 3339")
+        cause = props.get("cause")
+        if not isinstance(cause, dict):
+            _error(errors, "events.yaml: event_envelope_schema.cause must be a schema")
+        else:
+            cause_required = set(_required_fields(cause, "events.yaml: cause", errors))
+            if "kind" not in cause_required:
+                _error(errors, "events.yaml: event_envelope_schema.cause must require kind")
+            cause_props = cause.get("properties") if isinstance(cause.get("properties"), dict) else {}
+            kind = cause_props.get("kind")
+            kind_enum = kind.get("enum") if isinstance(kind, dict) else None
+            if not isinstance(kind_enum, list) or {str(v) for v in kind_enum} != CAUSE_KINDS:
+                _error(errors, "events.yaml: event_envelope_schema.cause.kind enum must be submission/mutation/system")
+        payload_prop = props.get("payload")
+        if not isinstance(payload_prop, dict) or payload_prop.get("type") != "object":
+            _error(errors, "events.yaml: event_envelope_schema.payload must be an object schema")
 
     events = events_doc.get("events")
     if not isinstance(events, list) or not events:
         _error(errors, "events.yaml: events must be a non-empty list")
         return
     seen_names: set[str] = set()
+    payload_required_by_name: dict[str, set[str]] = {}
     for entry in events:
         if not isinstance(entry, dict):
             _error(errors, "events.yaml: every events entry must be an object")
@@ -550,30 +1005,459 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         )
         if not payload_required:
             _error(errors, f"events.yaml: event {name!r} payload_schema must require fields")
+        payload_required_by_name[name] = payload_required
+
+    for canonical_name, required_fields in CANONICAL_EVENT_PAYLOADS.items():
+        if canonical_name not in seen_names:
+            _error(errors, f"events.yaml: canonical event {canonical_name!r} is missing")
+            continue
+        missing = sorted(required_fields - payload_required_by_name.get(canonical_name, set()))
+        if missing:
+            _error(
+                errors,
+                f"events.yaml: canonical event {canonical_name!r} payload_schema must require {missing}",
+            )
 
 
-def _required_fields(schema: dict[str, Any], label: str, errors: list[str]) -> list[str]:
-    required = schema.get("required")
-    if required is None:
-        return []
-    if not isinstance(required, list) or not all(isinstance(field, str) for field in required):
-        _error(errors, f"{label}: required must be a list of field names")
-        return []
-    return list(required)
+# ---------------------------------------------------------------------------
+# Frozen v1 baseline and additive-only compatibility checks
+# ---------------------------------------------------------------------------
 
 
-def _check_json_schema(label: str, schema: dict[str, Any], errors: list[str]) -> None:
+def _canon(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def normalize_schema(schema: Any) -> dict[str, Any]:
+    if not isinstance(schema, dict):
+        return {"invalid": True}
+    out: dict[str, Any] = {}
+    reference = schema.get("$ref")
+    if isinstance(reference, str):
+        out["ref"] = reference.rsplit("/", 1)[-1] if reference.startswith("#/components/schemas/") else reference
+    if "type" in schema:
+        value = schema["type"]
+        if isinstance(value, list):
+            out["type"] = sorted(str(part) for part in value)
+        else:
+            out["type"] = str(value)
+    for key in ("format", "pattern"):
+        if key in schema:
+            out[key] = schema[key]
+    for key in ("minimum", "maximum", "minItems", "maxItems", "additionalProperties"):
+        if key in schema:
+            out[key] = _canon(schema[key])
+    if "const" in schema:
+        out["const"] = _canon(schema["const"])
+    if "enum" in schema and isinstance(schema["enum"], list):
+        out["enum"] = sorted(_canon(value) for value in schema["enum"])
+    if "required" in schema:
+        required = schema["required"]
+        if isinstance(required, list):
+            out["required"] = sorted(str(field) for field in required)
+    if isinstance(schema.get("properties"), dict):
+        out["properties"] = {
+            str(name): normalize_schema(prop) for name, prop in schema["properties"].items()
+        }
+    if isinstance(schema.get("items"), dict):
+        out["items"] = normalize_schema(schema["items"])
+    if isinstance(schema.get("allOf"), list):
+        out["allOf"] = [normalize_schema(branch) for branch in schema["allOf"]]
+    if isinstance(schema.get("oneOf"), list):
+        out["oneOf"] = [normalize_schema(branch) for branch in schema["oneOf"]]
+    if isinstance(schema.get("discriminator"), dict):
+        discriminator = schema["discriminator"]
+        mapping = discriminator.get("mapping") if isinstance(discriminator.get("mapping"), dict) else {}
+        out["discriminator"] = {
+            "propertyName": discriminator.get("propertyName"),
+            "mapping": {
+                str(key): (
+                    str(value).rsplit("/", 1)[-1]
+                    if isinstance(value, str) and value.startswith("#/components/schemas/")
+                    else value
+                )
+                for key, value in sorted(mapping.items())
+            },
+        }
+    return out
+
+
+def build_baseline_snapshot(
+    openapi_doc: dict[str, Any], events_doc: dict[str, Any]
+) -> dict[str, Any]:
+    info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
+    version = str(info.get("version", ""))
+    major = version.split(".", 1)[0] if "." in version else "1"
+    paths = openapi_doc.get("paths") if isinstance(openapi_doc.get("paths"), dict) else {}
+    operations: dict[str, Any] = {}
+    path_methods: dict[str, list[str]] = {}
+    for path, methods in paths.items():
+        if not isinstance(path, str) or not isinstance(methods, dict):
+            continue
+        method_names = sorted(str(m) for m in methods.keys())
+        path_methods[path] = method_names
+        for method, operation in methods.items():
+            if not isinstance(operation, dict):
+                continue
+            op_id = operation.get("operationId")
+            if not isinstance(op_id, str):
+                continue
+            operations[op_id] = {
+                "path": path,
+                "method": str(method),
+                "security": operation.get("security"),
+            }
+    components = openapi_doc.get("components") if isinstance(openapi_doc.get("components"), dict) else {}
+    schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
+    security_schemes = (
+        components.get("securitySchemes") if isinstance(components.get("securitySchemes"), dict) else {}
+    )
+    cookie = security_schemes.get("cookieAuth") if isinstance(security_schemes.get("cookieAuth"), dict) else {}
+    events_list = events_doc.get("events") if isinstance(events_doc.get("events"), list) else []
+    event_names = [
+        str(entry.get("name"))
+        for entry in events_list
+        if isinstance(entry, dict) and entry.get("name") is not None
+    ]
+    payloads = {
+        str(entry.get("name")): normalize_schema(entry.get("payload_schema"))
+        for entry in events_list
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    }
+    heartbeat = events_doc.get("heartbeat") if isinstance(events_doc.get("heartbeat"), dict) else {}
+    reset = events_doc.get("reset") if isinstance(events_doc.get("reset"), dict) else {}
+    events_snapshot = {
+        "interface": events_doc.get("interface"),
+        "media_type": events_doc.get("media_type"),
+        "endpoint": events_doc.get("endpoint"),
+        "auth": events_doc.get("auth"),
+        "cursor": events_doc.get("cursor"),
+        "initial_handshake": events_doc.get("initial_handshake"),
+        "polling_fallback": events_doc.get("polling_fallback"),
+        "framing": events_doc.get("framing"),
+        "ordering": events_doc.get("ordering"),
+        "bounded_queues": events_doc.get("bounded_queues"),
+        "retention": events_doc.get("retention"),
+        "heartbeat_controls": {
+            key: heartbeat.get(key)
+            for key in ("event", "durable", "interval_seconds", "advances_cursor", "id_field")
+        },
+        "reset_controls": {
+            key: reset.get(key)
+            for key in (
+                "event",
+                "durable",
+                "advances_cursor",
+                "id_field",
+                "reasons",
+                "requires_snapshot_before_resume",
+                "delivery",
+                "behavior",
+            )
+        },
+        "event_names": sorted(event_names),
+        "envelope": normalize_schema(events_doc.get("event_envelope_schema")),
+        "payloads": payloads,
+        "heartbeat_data": normalize_schema(heartbeat.get("data_schema")),
+        "reset_data": normalize_schema(reset.get("data_schema")),
+    }
+    return {
+        "interface": EXPECTED_BASELINE_INTERFACE,
+        "openapi_version": version,
+        "major": major,
+        "operations": operations,
+        "paths": path_methods,
+        "cookie_auth": {
+            "type": cookie.get("type"),
+            "in": cookie.get("in"),
+            "name": cookie.get("name"),
+        },
+        "schemas": {str(name): normalize_schema(schema) for name, schema in schemas.items()},
+        "events": events_snapshot,
+    }
+
+
+def _compatible_branch(base: dict[str, Any], current: dict[str, Any]) -> bool:
+    temp: list[str] = []
+    _compat_shape(base, current, "", temp, 0)
+    return not temp
+
+
+def _compat_shape(
+    base: dict[str, Any], current: Any, label: str, errors: list[str], depth: int
+) -> None:
+    if depth > 40 or not isinstance(base, dict) or not base:
+        return
+    if not isinstance(current, dict):
+        _error(errors, f"{label}: breaking schema shape change (expected mapping)")
+        return
+    if "ref" in base:
+        if current.get("ref") != base["ref"]:
+            _error(
+                errors,
+                f"{label}: breaking $ref change {base['ref']!r} -> {current.get('ref')!r}",
+            )
+    elif "ref" in current:
+        _error(errors, f"{label}: breaking change from inline schema to $ref {current['ref']!r}")
+
+    scalar_keys = [
+        "type",
+        "format",
+        "pattern",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "additionalProperties",
+        "const",
+        "enum",
+    ]
+    for key in scalar_keys:
+        if key in base:
+            if current.get(key) != base.get(key):
+                _error(
+                    errors,
+                    f"{label}: breaking {key} change {base[key]!r} -> {current.get(key)!r}",
+                )
+        elif key in current:
+            _error(errors, f"{label}: breaking added {key} constraint {current[key]!r}")
+
+    base_required = base.get("required", [])
+    current_required = current.get("required", [])
+    if base_required != current_required:
+        removed = sorted(set(base_required) - set(current_required))
+        added = sorted(set(current_required) - set(base_required))
+        _error(
+            errors,
+            f"{label}: breaking required-field change (removed={removed}, added={added})",
+        )
+
+    base_props = base.get("properties") if isinstance(base.get("properties"), dict) else {}
+    current_props = current.get("properties") if isinstance(current.get("properties"), dict) else {}
+    for prop_name in sorted(base_props):
+        if prop_name not in current_props:
+            _error(errors, f"{label}: breaking removed property {prop_name!r}")
+            continue
+        _compat_shape(base_props[prop_name], current_props[prop_name], f"{label}.{prop_name}", errors, depth + 1)
+
+    if "items" in base:
+        if "items" not in current:
+            _error(errors, f"{label}: breaking removed array items schema")
+        else:
+            _compat_shape(base["items"], current["items"], f"{label}.items", errors, depth + 1)
+    elif "items" in current:
+        _error(errors, f"{label}: breaking added array items constraint")
+
+    for keyword in ("allOf", "oneOf"):
+        base_branches = base.get(keyword)
+        current_branches = current.get(keyword)
+        if isinstance(base_branches, list):
+            if not isinstance(current_branches, list):
+                _error(errors, f"{label}: breaking removed {keyword} constraints")
+                continue
+            for index, branch in enumerate(base_branches):
+                if not any(_compatible_branch(branch, candidate) for candidate in current_branches):
+                    _error(
+                        errors,
+                        f"{label}: breaking {keyword} branch {index} is no longer compatible",
+                    )
+        elif isinstance(current_branches, list):
+            _error(errors, f"{label}: breaking added {keyword} constraint")
+
+    if "discriminator" in base:
+        base_disc = base["discriminator"]
+        current_disc = current.get("discriminator")
+        if not isinstance(current_disc, dict):
+            _error(errors, f"{label}: breaking removed discriminator")
+        else:
+            if base_disc.get("propertyName") != current_disc.get("propertyName"):
+                _error(errors, f"{label}: breaking discriminator propertyName change")
+            base_mapping = base_disc.get("mapping") if isinstance(base_disc.get("mapping"), dict) else {}
+            current_mapping = current_disc.get("mapping") if isinstance(current_disc.get("mapping"), dict) else {}
+            for key, value in base_mapping.items():
+                if current_mapping.get(key) != value:
+                    _error(
+                        errors,
+                        f"{label}: breaking discriminator mapping change for {key!r}",
+                    )
+    elif "discriminator" in current:
+        _error(errors, f"{label}: breaking added discriminator")
+
+
+def validate_baseline_compatibility(
+    contract_root: Path,
+    openapi_doc: dict[str, Any],
+    events_doc: dict[str, Any],
+    errors: list[str],
+    summary: dict[str, Any],
+) -> None:
+    baseline_path = contract_root / BASELINE_FILE
+    summary["baseline"] = "missing"
+    if not baseline_path.is_file():
+        _error(
+            errors,
+            f"missing required compatibility baseline: contracts/{BASELINE_FILE}",
+        )
+        return
     try:
-        Draft202012Validator.check_schema(schema)
-    except jsonschema.SchemaError as exc:
-        _error(errors, f"{label}: invalid JSON Schema: {' '.join(exc.message.split())[:300]}")
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        _error(errors, f"contracts/{BASELINE_FILE}: invalid JSON: {exc}")
+        return
+    if not isinstance(baseline, dict) or baseline.get("interface") != EXPECTED_BASELINE_INTERFACE:
+        _error(
+            errors,
+            f"contracts/{BASELINE_FILE}: interface must be {EXPECTED_BASELINE_INTERFACE}",
+        )
+        return
+    summary["baseline"] = "checked"
+
+    info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
+    current_version = str(info.get("version", ""))
+    current_major = current_version.split(".", 1)[0] if "." in current_version else "1"
+    baseline_major = str(baseline.get("major", "1"))
+    baseline_events = baseline.get("events") if isinstance(baseline.get("events"), dict) else {}
+
+    if current_major != baseline_major:
+        # A breaking change is permitted only under a new major interface
+        # version with a distinct SSE interface definition.
+        if events_doc.get("interface") == baseline_events.get("interface"):
+            _error(
+                errors,
+                f"contracts/{BASELINE_FILE}: major version bump requires a new SSE interface "
+                f"identifier (still {events_doc.get('interface')!r})",
+            )
+        summary["baseline"] = f"new-major-v{current_major}"
+        return
+
+    # Operations and paths must retain their baseline identity and security.
+    paths = openapi_doc.get("paths") if isinstance(openapi_doc.get("paths"), dict) else {}
+    current_operations: dict[str, Any] = {}
+    current_path_methods: dict[str, set[str]] = {}
+    for path, methods in paths.items():
+        if isinstance(path, str) and isinstance(methods, dict):
+            current_path_methods[path] = {str(m) for m in methods.keys()}
+            for method, operation in methods.items():
+                if isinstance(operation, dict) and isinstance(operation.get("operationId"), str):
+                    current_operations[operation["operationId"]] = {
+                        "path": path,
+                        "method": str(method),
+                        "security": operation.get("security"),
+                    }
+
+    base_operations = baseline.get("operations") if isinstance(baseline.get("operations"), dict) else {}
+    for op_name in sorted(base_operations):
+        base_op = base_operations[op_name]
+        current_op = current_operations.get(op_name)
+        if not isinstance(current_op, dict):
+            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} was removed")
+            continue
+        if current_op.get("path") != base_op.get("path") or current_op.get("method") != base_op.get("method"):
+            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} changed path or method")
+        if current_op.get("security") != base_op.get("security"):
+            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} changed security requirements")
+
+    base_paths = baseline.get("paths") if isinstance(baseline.get("paths"), dict) else {}
+    for path, methods in base_paths.items():
+        if path not in current_path_methods:
+            _error(errors, f"contracts/{BASELINE_FILE}: path {path} was removed")
+            continue
+        missing_methods = sorted(set(methods) - current_path_methods[path])
+        if missing_methods:
+            _error(errors, f"contracts/{BASELINE_FILE}: path {path} removed method(s) {missing_methods}")
+
+    components = openapi_doc.get("components") if isinstance(openapi_doc.get("components"), dict) else {}
+    security_schemes = components.get("securitySchemes") if isinstance(components.get("securitySchemes"), dict) else {}
+    cookie = security_schemes.get("cookieAuth") if isinstance(security_schemes.get("cookieAuth"), dict) else {}
+    base_cookie = baseline.get("cookie_auth") if isinstance(baseline.get("cookie_auth"), dict) else {}
+    for key in ("type", "in", "name"):
+        if cookie.get(key) != base_cookie.get(key):
+            _error(errors, f"contracts/{BASELINE_FILE}: cookieAuth {key} changed")
+
+    schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
+    base_schemas = baseline.get("schemas") if isinstance(baseline.get("schemas"), dict) else {}
+    for schema_name in sorted(base_schemas):
+        if schema_name not in schemas:
+            _error(errors, f"contracts/{BASELINE_FILE}: component schema {schema_name} was removed")
+            continue
+        _compat_shape(
+            base_schemas[schema_name],
+            normalize_schema(schemas[schema_name]),
+            f"v1 baseline schema {schema_name}",
+            errors,
+            0,
+        )
+
+    # SSE normatives must remain identical; payloads may only add optional fields.
+    if events_doc.get("interface") != baseline_events.get("interface"):
+        _error(errors, f"contracts/{BASELINE_FILE}: SSE interface identifier changed")
+    current_events_snapshot = build_baseline_snapshot(openapi_doc, events_doc)["events"]
+    for key in (
+        "interface",
+        "media_type",
+        "endpoint",
+        "auth",
+        "cursor",
+        "initial_handshake",
+        "polling_fallback",
+        "framing",
+        "ordering",
+        "bounded_queues",
+        "retention",
+        "heartbeat_controls",
+        "reset_controls",
+    ):
+        if events_doc.get("interface") == baseline_events.get("interface") and (
+            current_events_snapshot.get(key) != baseline_events.get(key)
+        ):
+            _error(errors, f"contracts/{BASELINE_FILE}: breaking SSE change to {key}")
+
+    current_names = set(current_events_snapshot.get("event_names") or [])
+    base_names = baseline_events.get("event_names") if isinstance(baseline_events.get("event_names"), list) else []
+    for name in base_names:
+        if name not in current_names:
+            _error(errors, f"contracts/{BASELINE_FILE}: event {name!r} was removed")
+
+    _compat_shape(
+        baseline_events.get("envelope") if isinstance(baseline_events.get("envelope"), dict) else {},
+        current_events_snapshot.get("envelope") or {},
+        "v1 baseline SSE envelope",
+        errors,
+        0,
+    )
+    base_payloads = baseline_events.get("payloads") if isinstance(baseline_events.get("payloads"), dict) else {}
+    current_payloads = current_events_snapshot.get("payloads") or {}
+    for name in sorted(base_payloads):
+        if name not in current_payloads:
+            _error(errors, f"contracts/{BASELINE_FILE}: payload schema for event {name!r} was removed")
+            continue
+        _compat_shape(
+            base_payloads[name],
+            current_payloads[name],
+            f"v1 baseline event payload {name}",
+            errors,
+            0,
+        )
+    for key, label in (("heartbeat_data", "heartbeat data"), ("reset_data", "reset data")):
+        _compat_shape(
+            baseline_events.get(key) if isinstance(baseline_events.get(key), dict) else {},
+            current_events_snapshot.get(key) or {},
+            f"v1 baseline SSE {label}",
+            errors,
+            0,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Golden examples and SSE transcript validation
+# ---------------------------------------------------------------------------
 
 
 def validate_examples(
     contract_root: Path, openapi_doc: dict[str, Any], errors: list[str], summary: dict[str, Any]
 ) -> None:
     examples_dir = contract_root / "examples"
-    summary["examples"] = 0
+    summary.setdefault("examples", 0)
     if not examples_dir.is_dir():
         return
     registry = _build_registry(openapi_doc)
@@ -621,7 +1505,7 @@ def validate_examples(
             summary["examples"] += 1
 
 
-def parse_sse_frames(text: str, errors: list[str]) -> list[list[str]]:
+def parse_sse_frames(text: str) -> list[list[str]]:
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     blocks = re.split(r"\n\n+", normalized.strip("\n"))
     frames: list[list[str]] = []
@@ -650,7 +1534,7 @@ def validate_transcript(
             errors,
             "events.stream.txt: transcript must terminate its final frame with a blank line",
         )
-    frames = parse_sse_frames(normalized_text, errors)
+    frames = parse_sse_frames(normalized_text)
     if not frames:
         _error(errors, "events.stream.txt: transcript contains no SSE frames")
         return
@@ -714,8 +1598,7 @@ def validate_transcript(
             if "id" in fields:
                 _error(errors, f"{label}: heartbeat frame must not carry an id")
             heartbeat_count += 1
-            problems = _jsonschema_errors(heartbeat_validator, payload)
-            for problem in problems:
+            for problem in _jsonschema_errors(heartbeat_validator, payload):
                 _error(errors, f"{label}: heartbeat data invalid: {problem}")
             room_id = payload.get("room_id")
             if transcript_room is None and isinstance(room_id, str):
@@ -728,8 +1611,7 @@ def validate_transcript(
             if "id" in fields:
                 _error(errors, f"{label}: reset frame must not carry an id")
             reset_count += 1
-            problems = _jsonschema_errors(reset_validator, payload)
-            for problem in problems:
+            for problem in _jsonschema_errors(reset_validator, payload):
                 _error(errors, f"{label}: reset data invalid: {problem}")
             if payload.get("required") is not True:
                 _error(errors, f"{label}: reset must require a fresh snapshot")
@@ -752,8 +1634,7 @@ def validate_transcript(
                         f"{label}: room sequence {frame_seq} is not strictly greater than {previous_seq}",
                     )
                 previous_seq = frame_seq
-        problems = _jsonschema_errors(envelope_validator, payload)
-        for problem in problems:
+        for problem in _jsonschema_errors(envelope_validator, payload):
             _error(errors, f"{label}: envelope invalid: {problem}")
         if payload.get("event_type") != event_name:
             _error(
@@ -786,10 +1667,20 @@ def validate_transcript(
         _error(errors, "events.stream.txt: transcript must demonstrate reset behavior")
 
 
+# ---------------------------------------------------------------------------
+# Orchestration and CLI
+# ---------------------------------------------------------------------------
+
+
 def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
     """Validate every contract artifact under ``root/contracts``."""
     errors: list[str] = []
-    summary: dict[str, Any] = {"root": str(root)}
+    summary: dict[str, Any] = {
+        "root": str(root),
+        "examples": 0,
+        "transcript": "absent",
+        "baseline": "missing",
+    }
     contract_root = root / "contracts"
 
     openapi_doc = load_yaml_file(contract_root / "openapi.yaml", errors)
@@ -810,7 +1701,30 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
     elif events_doc is not None:
         _error(errors, "events.yaml: document root must be a mapping")
 
+    if isinstance(openapi_doc, dict) and isinstance(events_doc, dict):
+        validate_baseline_compatibility(contract_root, openapi_doc, events_doc, errors, summary)
+
     return errors, summary
+
+
+def write_baseline(root: Path) -> int:
+    errors: list[str] = []
+    contract_root = root / "contracts"
+    openapi_doc = load_yaml_file(contract_root / "openapi.yaml", errors)
+    events_doc = load_yaml_file(contract_root / "events.yaml", errors)
+    if errors or not isinstance(openapi_doc, dict) or not isinstance(events_doc, dict):
+        for error in errors:
+            sys.stderr.write(f"contract error: {error}\n")
+        return 1
+    snapshot = build_baseline_snapshot(openapi_doc, events_doc)
+    baseline_path = contract_root / BASELINE_FILE
+    baseline_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(
+        f"baseline written: contracts/{BASELINE_FILE} "
+        f"(openapi {snapshot['openapi_version']}, {len(snapshot['schemas'])} schemas, "
+        f"{len(snapshot['events']['payloads'])} event payloads)"
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -821,8 +1735,16 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent.parent,
         help="Repository root containing contracts/ (defaults to this script's parent).",
     )
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="Write contracts/v1-baseline.json from the current contract (maintainer use).",
+    )
     args = parser.parse_args(argv)
-    errors, summary = validate_contracts(args.root.resolve())
+    root = args.root.resolve()
+    if args.write_baseline:
+        return write_baseline(root)
+    errors, summary = validate_contracts(root)
     if errors:
         for error in errors:
             sys.stderr.write(f"contract error: {error}\n")
@@ -833,7 +1755,8 @@ def main(argv: list[str] | None = None) -> int:
         f"openapi={summary.get('openapi_version')} "
         f"events={len(summary.get('events') or [])} "
         f"examples={summary.get('examples', 0)} "
-        f"transcript={summary.get('transcript', 'absent')}"
+        f"transcript={summary.get('transcript', 'absent')} "
+        f"baseline={summary.get('baseline', 'missing')}"
     )
     return 0
 

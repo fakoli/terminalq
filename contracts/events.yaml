@@ -21,7 +21,20 @@ cursor:
   value: decimal room sequence of the last observed durable event
   pattern: '^[0-9]+$'
   resume_rule: Replay durable events for the authorized room with room_seq greater than the cursor, ascending.
-  missing_cursor_rule: Start from the earliest retained durable event for the room (or halt until live events when replay is expired).
+  missing_cursor_rule: When Last-Event-ID is absent, replay from the earliest retained durable event; if retained replay history is expired, emit reset (reason replay_expired) requiring a fresh snapshot before any live event.
+  snapshot_watermark_rule: A fetched snapshot's watermark.event_seq becomes the next subscription cursor; events with room_seq at or below it are already included.
+initial_handshake:
+  order: [authenticate, fetch_snapshot, subscribe]
+  snapshot_operation: roomSnapshotGet
+  subscription_cursor: snapshot watermark.event_seq
+  stale_event_rule: Ignore any durable event whose room_seq is at or below the applied snapshot watermark; never apply an event twice.
+  duplicate_suppression_keys: [contribution_id, artifact_id, evidence_id, dissent_id, submission_id]
+polling_fallback:
+  trigger: [stream_unavailable, reconnect_budget_exhausted, reset_required_without_stream]
+  endpoint: /api/v1/rooms/{room_id}/snapshot
+  interval_seconds: 5
+  convergence_rule: Replace the room view with the authoritative snapshot and deduplicate contributions by contribution_id and artifacts by artifact_id; never append duplicate visible items.
+  resume_rule: After a successful polled snapshot, reconnect the stream with Last-Event-ID equal to snapshot.watermark.event_seq.
 framing:
   durable_frame: "id: <room_seq>\\nevent: <event_name>\\ndata: <single-line JSON object>\\n\\n"
   control_frame: "event: <heartbeat|reset>\\ndata: <single-line JSON object>\\n\\n"
@@ -61,6 +74,7 @@ reset:
   id_field: absent
   reasons: [replay_expired, sequence_gap, authorization_changed, queue_overflow]
   requires_snapshot_before_resume: true
+  delivery: Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.
   behavior: |
     The client must discard incremental state, fetch `snapshot_url`, replace
     its room view from that snapshot, and resume incremental updates only
@@ -82,6 +96,7 @@ bounded_queues:
   subscriber_queue_bound: 64
   overflow_behavior: reset
   overflow_reason: queue_overflow
+  overflow_delivery: Server closes the lagging subscriber stream and requires a fresh snapshot before resuming; writers never block.
   writer_blocking: forbidden
 retention:
   min_hours: 24
