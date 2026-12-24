@@ -177,7 +177,6 @@ struct PreparedMutation {
     state_json: String,
     request_fingerprint: RequestFingerprint,
     event: NewEvent,
-    event_id: String,
 }
 
 /// Runs synthetic work through the real authorization, atomic mutation,
@@ -243,6 +242,7 @@ impl SyntheticRuntime {
             let state = json!({
                 "event_type": job.event_type.as_str(),
                 "job_key": job.key,
+                "occurred_at": occurred_at,
                 "output": response,
                 "synthetic": true
             });
@@ -260,7 +260,6 @@ impl SyntheticRuntime {
                 state_json,
                 request_fingerprint: RequestFingerprint::from_bytes(fingerprint),
                 event,
-                event_id: event_id_text,
             });
         }
         let captured_at = self.clock.next_timestamp()?;
@@ -272,7 +271,6 @@ impl SyntheticRuntime {
         let mut resources = Vec::with_capacity(prepared.len());
         let mut event_times = BTreeMap::new();
         for mutation in prepared {
-            event_times.insert(mutation.event_id.clone(), mutation.occurred_at.clone());
             let expected_room_revision = self.store.room_revision(&room_id).await?;
             let outcome = self
                 .store
@@ -282,30 +280,41 @@ impl SyntheticRuntime {
                     idempotency_key: mutation.idempotency_key,
                     request_fingerprint: mutation.request_fingerprint,
                     room_id: room_id.clone(),
-                    resource_id: mutation.resource_id.clone(),
+                    resource_id: mutation.resource_id,
                     expected_room_revision: Some(expected_room_revision),
                     state_json: mutation.state_json,
                     occurred_at: mutation.occurred_at,
                     events: vec![mutation.event],
                 })
                 .await?;
-            for sequence in
-                outcome.receipt().first_event_sequence()..=outcome.receipt().last_event_sequence()
-            {
-                relevant_sequences.insert(sequence);
-            }
+            let persisted_resource_id = outcome.receipt().resource_id().clone();
             let state = self
                 .store
-                .resource_state(&mutation.resource_id)
+                .resource_state(&persisted_resource_id)
                 .await?
                 .ok_or_else(|| {
                     SyntheticError::Script("committed synthetic state is missing".to_string())
                 })?;
+            let state_json: Value = serde_json::from_str(state.state_json())
+                .map_err(|error| SyntheticError::Script(error.to_string()))?;
+            let persisted_occurred_at = state_json["occurred_at"]
+                .as_str()
+                .ok_or_else(|| {
+                    SyntheticError::Script(
+                        "committed synthetic state is missing its timestamp".to_string(),
+                    )
+                })?
+                .to_string();
+            for sequence in
+                outcome.receipt().first_event_sequence()..=outcome.receipt().last_event_sequence()
+            {
+                relevant_sequences.insert(sequence);
+                event_times.insert(sequence, persisted_occurred_at.clone());
+            }
             resources.push(SyntheticResourceSnapshot {
-                resource_id: mutation.resource_id.to_string(),
+                resource_id: persisted_resource_id.to_string(),
                 revision: state.revision().get(),
-                state: serde_json::from_str(state.state_json())
-                    .map_err(|error| SyntheticError::Script(error.to_string()))?,
+                state: state_json,
             });
         }
 
@@ -318,12 +327,15 @@ impl SyntheticRuntime {
             .into_iter()
             .filter(|event| relevant_sequences.contains(&event.room_sequence()))
             .map(|event| {
-                let occurred_at = event_times.get(event.event_id()).cloned().ok_or_else(|| {
-                    SyntheticError::Script(format!(
-                        "scripted timestamp is missing for durable event {}",
-                        event.event_id()
-                    ))
-                })?;
+                let occurred_at = event_times
+                    .get(&event.room_sequence())
+                    .cloned()
+                    .ok_or_else(|| {
+                        SyntheticError::Script(format!(
+                            "scripted timestamp is missing for durable event sequence {}",
+                            event.room_sequence()
+                        ))
+                    })?;
                 Ok(SyntheticEvent {
                     event_id: event.event_id().to_string(),
                     room_sequence: event.room_sequence(),

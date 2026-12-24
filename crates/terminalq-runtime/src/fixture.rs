@@ -85,13 +85,19 @@ fn validate_offline_fixture(value: &Value) -> Result<(), SyntheticError> {
     match value {
         Value::Object(object) => {
             for (key, child) in object {
-                let normalized = key.to_ascii_lowercase();
+                let normalized: String = key
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|character| character.to_ascii_lowercase())
+                    .collect();
                 if [
-                    "api_key",
-                    "access_token",
+                    "apikey",
+                    "accesstoken",
                     "authorization",
                     "password",
                     "secret",
+                    "clientsecret",
+                    "bearertoken",
                 ]
                 .contains(&normalized.as_str())
                 {
@@ -118,4 +124,22 @@ fn validate_offline_fixture(value: &Value) -> Result<(), SyntheticError> {
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_offline_fixture;
+    use serde_json::json;
+
+    #[test]
+    fn credential_guard_normalizes_common_key_spellings() {
+        for fixture in [
+            json!({"apiKey": "credential"}),
+            json!({"Access-Token": "credential"}),
+            json!({"client_secret": "credential"}),
+            json!({"BearerToken": "credential"}),
+        ] {
+            assert!(validate_offline_fixture(&fixture).is_err());
+        }
+    }
 }

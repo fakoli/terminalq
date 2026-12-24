@@ -172,6 +172,118 @@ async fn injected_clock_identifiers_adapter_and_scheduler_control_completion() {
 }
 
 #[tokio::test]
+async fn captured_at_rejects_invalid_or_non_utc_scripted_timestamps() {
+    for invalid in ["not-a-timestamp", "2030-02-03T05:05:09+01:00"] {
+        let mut scenario = night_wire_scenario().expect("embedded fixture is valid");
+        scenario.clock = ScriptedClock::new([
+            "2030-02-03T04:05:06Z",
+            "2030-02-03T04:05:07Z",
+            "2030-02-03T04:05:08Z",
+            invalid,
+        ]);
+        let error = SyntheticRuntime::new(
+            initialized_store(true).await,
+            scenario.clock,
+            scenario.ids,
+            scenario.scheduler,
+            scenario.adapter,
+        )
+        .run(scenario.plan)
+        .await
+        .expect_err("snapshot capture time must be canonical UTC");
+
+        assert!(error.to_string().contains("RFC 3339 UTC"));
+    }
+}
+
+#[tokio::test]
+async fn retry_with_new_generated_ids_replays_original_resources_and_events() {
+    let store = initialized_store(true).await;
+    let first_scenario = night_wire_scenario().expect("embedded fixture is valid");
+    let first = SyntheticRuntime::new(
+        store.clone(),
+        first_scenario.clock,
+        first_scenario.ids,
+        first_scenario.scheduler,
+        first_scenario.adapter,
+    )
+    .run(first_scenario.plan)
+    .await
+    .expect("initial synthetic operation succeeds");
+
+    let mut retry = night_wire_scenario().expect("embedded fixture is valid");
+    retry.ids = ScriptedIdentifiers::new(
+        [
+            "submission_retry_generated",
+            "contribution_retry_generated",
+            "briefing_retry_generated",
+        ],
+        [
+            "evt_retry.generated1",
+            "evt_retry.generated2",
+            "evt_retry.generated3",
+        ],
+        ["synthetic:0001", "synthetic:0002", "synthetic:0003"],
+    );
+    let replay = SyntheticRuntime::new(
+        store.clone(),
+        retry.clock,
+        retry.ids,
+        retry.scheduler,
+        retry.adapter,
+    )
+    .run(retry.plan)
+    .await
+    .expect("retry replays the original durable result");
+
+    assert_eq!(replay, first);
+    let room = terminalq_domain::room::RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
+    assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn retry_with_conflicting_script_and_same_keys_is_rejected_without_new_writes() {
+    let store = initialized_store(true).await;
+    let first = night_wire_scenario().expect("embedded fixture is valid");
+    SyntheticRuntime::new(
+        store.clone(),
+        first.clock,
+        first.ids,
+        first.scheduler,
+        first.adapter,
+    )
+    .run(first.plan)
+    .await
+    .expect("initial synthetic operation succeeds");
+
+    let mut conflict = night_wire_scenario().expect("embedded fixture is valid");
+    conflict.adapter.replace_response(
+        "file_submission",
+        json!({
+            "step_id": "step_route_001",
+            "label": "Conflicting retry",
+            "status": "complete"
+        }),
+    );
+    let error = SyntheticRuntime::new(
+        store.clone(),
+        conflict.clock,
+        conflict.ids,
+        conflict.scheduler,
+        conflict.adapter,
+    )
+    .run(conflict.plan)
+    .await
+    .expect_err("same idempotency key cannot represent a different script");
+
+    assert!(error.to_string().contains("different request"));
+    let room = terminalq_domain::room::RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
+    assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn synthetic_mode_uses_real_authorization_and_persists_nothing_on_denial() {
     let mut scenario = night_wire_scenario().expect("embedded fixture is valid");
     scenario.plan.actor_principal_id = "prn_outsider_human".to_string();

@@ -10,6 +10,7 @@ description = "TerminalQ runtime: local launcher, lifecycle supervision and dete
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 terminalq-domain = { path = "../terminalq-domain" }
