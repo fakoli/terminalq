@@ -44,6 +44,21 @@ mod tests {
         "unicode-ident",
     ];
 
+    const APPROVED_CUSTOM_BUILD_PACKAGES: &[&str] = &[
+        "proc-macro2",
+        "quote",
+        "syn",
+        "serde_derive",
+        "serde",
+        "serde_json",
+        "serde_core",
+        "chrono",
+        "zmij",
+        "memchr",
+        "itoa",
+        "num-traits",
+    ];
+
     fn stripped_manifest(manifest: &str) -> String {
         let mut out = String::new();
         for raw in manifest.lines() {
@@ -246,12 +261,19 @@ mod tests {
                     let targets = candidate["targets"]
                         .as_array()
                         .expect("package carries targets");
-                    assert!(
-                        targets
-                            .iter()
-                            .all(|target| target["kind"] != "custom-build"),
-                        "closure package {resolved_name:?} must not carry a custom build script"
-                    );
+                    let has_custom_build = targets.iter().any(|target| {
+                        target["kind"].as_array().is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .any(|kind| kind.as_str() == Some("custom-build"))
+                        })
+                    });
+                    if has_custom_build {
+                        assert!(
+                            APPROVED_CUSTOM_BUILD_PACKAGES.contains(&resolved_name.as_str()),
+                            "closure package {resolved_name:?} carries a custom build script that is not explicitly approved"
+                        );
+                    }
                 }
             }
         }
