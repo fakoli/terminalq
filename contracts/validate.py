@@ -68,16 +68,36 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 
 REQUIRED_OPERATIONS = {
-    "healthGet": ("/api/v1/health", "get"),
-    "sessionBootstrap": ("/api/v1/session/bootstrap", "post"),
-    "sessionCurrent": ("/api/v1/session", "get"),
-    "roomsList": ("/api/v1/rooms", "get"),
-    "roomSnapshotGet": ("/api/v1/rooms/{room_id}/snapshot", "get"),
-    "roomSubmissionCreate": ("/api/v1/rooms/{room_id}/submissions", "post"),
-    "roomEventsStream": ("/api/v1/rooms/{room_id}/events", "get"),
-    "preferencesGet": ("/api/v1/preferences", "get"),
-    "preferencesUpdate": ("/api/v1/preferences", "put"),
+    "healthGet": ("/health", "get"),
+    "sessionBootstrap": ("/session/bootstrap", "post"),
+    "sessionCurrent": ("/session", "get"),
+    "roomsList": ("/rooms", "get"),
+    "roomSnapshotGet": ("/rooms/{room_id}/snapshot", "get"),
+    "roomSubmissionCreate": ("/rooms/{room_id}/submissions", "post"),
+    "roomEventsStream": ("/rooms/{room_id}/events", "get"),
+    "preferencesGet": ("/preferences", "get"),
+    "preferencesUpdate": ("/preferences", "put"),
 }
+
+
+def api_prefix(major: str) -> str:
+    return f"/api/v{major}/"
+
+
+def expected_operation_path(major: str, suffix: str) -> str:
+    return api_prefix(major) + suffix.lstrip("/")
+
+
+def sse_interface(major: str) -> str:
+    return f"terminalq-sse-v{major}"
+
+
+def sse_path(major: str) -> str:
+    return api_prefix(major) + "rooms/{room_id}/events"
+
+
+def snapshot_path(major: str) -> str:
+    return api_prefix(major) + "rooms/{room_id}/snapshot"
 REQUIRED_SCHEMAS = [
     "Problem",
     "ProblemFieldError",
@@ -117,8 +137,6 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "InternalError": (500, "InternalProblem"),
 }
 PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap"}
-SSE_PATH = "/api/v1/rooms/{room_id}/events"
-SNAPSHOT_PATH = "/api/v1/rooms/{room_id}/snapshot"
 
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
@@ -426,6 +444,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         )
     info = openapi_doc.get("info")
     path_prefix = "/api/v1/"
+    major = "1"
     if not isinstance(info, dict):
         _error(errors, "openapi.yaml: missing info object")
     else:
@@ -469,12 +488,13 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 continue
             operations[str(op_id)] = (path, str(method), operation)
 
-    for op_id, (expected_path, expected_method) in REQUIRED_OPERATIONS.items():
+    for op_id, (expected_suffix, expected_method) in REQUIRED_OPERATIONS.items():
         found = operations.get(op_id)
         if found is None:
             _error(errors, f"openapi.yaml: required operation {op_id} is missing")
             continue
         path, method, _ = found
+        expected_path = expected_operation_path(major, expected_suffix)
         if path != expected_path or method != expected_method:
             _error(
                 errors,
@@ -585,17 +605,12 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 f"openapi.yaml: {label} has no declared RFC 9457 problem variant for HTTP {status}",
             )
             return
-        if not is_problem_schema(schema):
-            _error(
-                errors,
-                f"openapi.yaml: {label} must return application/problem+json with Problem schema",
-            )
-            return
         ref_name = schema_ref_name(schema)
-        if ref_name is not None and ref_name != expected_schema:
+        if ref_name != expected_schema:
             _error(
                 errors,
-                f"openapi.yaml: {label} must use {expected_schema} for HTTP {status} (found {ref_name})",
+                f"openapi.yaml: {label} must use {expected_schema} for HTTP {status} "
+                f"(found {ref_name if ref_name is not None else 'inline/unknown schema'})",
             )
 
     for op_id, (path, method, operation) in operations.items():
@@ -634,10 +649,10 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     sse_operation = operations.get("roomEventsStream")
     if sse_operation is not None:
         _, _, operation = sse_operation
-        if EXPECTED_SSE_INTERFACE not in str(operation.get("description", "")):
+        if sse_interface(major) not in str(operation.get("description", "")):
             _error(
                 errors,
-                f"openapi.yaml: roomEventsStream description must name interface {EXPECTED_SSE_INTERFACE}",
+                f"openapi.yaml: roomEventsStream description must name interface {sse_interface(major)}",
             )
         op_responses = optional_mapping(
             operation, "responses", "openapi.yaml roomEventsStream", errors
@@ -693,23 +708,32 @@ def is_problem_schema(schema: Any, schemas: dict[str, Any] | None = None) -> boo
 # ---------------------------------------------------------------------------
 
 
-def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> None:
+def validate_events_structure(
+    events_doc: dict[str, Any], errors: list[str], major: str = "1"
+) -> None:
     for key in REQUIRED_EVENT_TOP_LEVEL:
         if key not in events_doc:
             _error(errors, f"events.yaml: missing required key {key}")
 
-    if not is_integer(events_doc.get("version")) or events_doc.get("version") != 1:
-        _error(errors, f"events.yaml: version must be 1 (found {events_doc.get('version')!r})")
-    if events_doc.get("interface") != EXPECTED_SSE_INTERFACE:
+    expected_version = int(major) if major.isdigit() else 1
+    expected_interface = sse_interface(major)
+    expected_endpoint = sse_path(major)
+    expected_snapshot = snapshot_path(major)
+    if not is_integer(events_doc.get("version")) or events_doc.get("version") != expected_version:
         _error(
             errors,
-            f"events.yaml: interface must be {EXPECTED_SSE_INTERFACE} "
+            f"events.yaml: version must be {expected_version} (found {events_doc.get('version')!r})",
+        )
+    if events_doc.get("interface") != expected_interface:
+        _error(
+            errors,
+            f"events.yaml: interface must be {expected_interface} "
             f"(found {events_doc.get('interface')!r})",
         )
     if events_doc.get("media_type") != "text/event-stream":
         _error(errors, "events.yaml: media_type must be text/event-stream")
-    if events_doc.get("endpoint") != SSE_PATH:
-        _error(errors, f"events.yaml: endpoint must be {SSE_PATH}")
+    if events_doc.get("endpoint") != expected_endpoint:
+        _error(errors, f"events.yaml: endpoint must be {expected_endpoint}")
 
     auth = optional_mapping(events_doc, "auth", "events.yaml", errors)
     if auth.get("scheme") != "cookieAuth":
@@ -773,8 +797,8 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
             "events.yaml: polling_fallback.trigger must include stream_unavailable and "
             "reconnect_budget_exhausted",
         )
-    if polling.get("endpoint") != SNAPSHOT_PATH:
-        _error(errors, f"events.yaml: polling_fallback.endpoint must be {SNAPSHOT_PATH}")
+    if polling.get("endpoint") != expected_snapshot:
+        _error(errors, f"events.yaml: polling_fallback.endpoint must be {expected_snapshot}")
     if not is_positive_integer(polling.get("interval_seconds")):
         _error(errors, "events.yaml: polling_fallback.interval_seconds must be a positive integer")
     convergence = str(polling.get("convergence_rule", "")).lower()
@@ -841,7 +865,8 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         for field in ("at", "room_id"):
             if field not in data_required:
                 _error(errors, f"events.yaml: heartbeat.data_schema must require {field}")
-        at_prop = ((heartbeat_schema.get("properties") or {}).get("at"))
+        at_prop = heartbeat_schema.get("properties")
+        at_prop = at_prop.get("at") if isinstance(at_prop, dict) else None
         if not isinstance(at_prop, dict) or at_prop.get("format") != "date-time":
             _error(errors, "events.yaml: heartbeat.data_schema.at must be format date-time")
 
@@ -1048,13 +1073,21 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
     for key in ("format", "pattern"):
         if key in schema:
             out[key] = schema[key]
-    for key in ("minimum", "maximum", "minItems", "maxItems", "additionalProperties"):
+    for key in (
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "additionalProperties",
+    ):
         if key in schema:
-            out[key] = _canon(schema[key])
+            out[key] = schema[key]
     if "const" in schema:
-        out["const"] = _canon(schema["const"])
+        out["const"] = schema["const"]
     if "enum" in schema and isinstance(schema["enum"], list):
-        out["enum"] = sorted(_canon(value) for value in schema["enum"])
+        out["enum"] = sorted(schema["enum"], key=_canon)
     if "required" in schema:
         required = schema["required"]
         if isinstance(required, list):
@@ -1086,37 +1119,125 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
     return out
 
 
-def build_baseline_snapshot(
-    openapi_doc: dict[str, Any], events_doc: dict[str, Any]
-) -> dict[str, Any]:
-    info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
-    version = str(info.get("version", ""))
-    major = version.split(".", 1)[0] if "." in version else "1"
+def _normalize_content(content: Any) -> dict[str, Any]:
+    if not isinstance(content, dict):
+        return {}
+    return {
+        str(media_type): normalize_schema(media.get("schema")) if isinstance(media, dict) else {}
+        for media_type, media in content.items()
+    }
+
+
+def _normalize_response_shape(response: Any) -> dict[str, Any]:
+    if not isinstance(response, dict):
+        return {"invalid": True}
+    reference = response.get("$ref")
+    if isinstance(reference, str):
+        return {"ref": reference.rsplit("/", 1)[-1]}
+    headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
+    return {
+        "content": _normalize_content(response.get("content")),
+        "headers": sorted(str(name) for name in headers.keys()),
+    }
+
+
+def _collect_operations(openapi_doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[str]]]:
     paths = openapi_doc.get("paths") if isinstance(openapi_doc.get("paths"), dict) else {}
     operations: dict[str, Any] = {}
     path_methods: dict[str, list[str]] = {}
     for path, methods in paths.items():
         if not isinstance(path, str) or not isinstance(methods, dict):
             continue
-        method_names = sorted(str(m) for m in methods.keys())
-        path_methods[path] = method_names
+        path_methods[path] = sorted(str(m) for m in methods.keys())
         for method, operation in methods.items():
             if not isinstance(operation, dict):
                 continue
             op_id = operation.get("operationId")
             if not isinstance(op_id, str):
                 continue
+            parameters: list[dict[str, Any]] = []
+            raw_params = operation.get("parameters")
+            if isinstance(raw_params, list):
+                for parameter in raw_params:
+                    if not isinstance(parameter, dict):
+                        continue
+                    if isinstance(parameter.get("$ref"), str):
+                        parameters.append({"ref": str(parameter["$ref"]).rsplit("/", 1)[-1]})
+                    else:
+                        parameters.append(
+                            {
+                                "name": parameter.get("name"),
+                                "in": parameter.get("in"),
+                                "required": bool(parameter.get("required", False)),
+                                "schema": normalize_schema(parameter.get("schema")),
+                            }
+                        )
+            request_body = operation.get("requestBody")
+            request_body_shape: Any = None
+            if isinstance(request_body, dict):
+                if isinstance(request_body.get("$ref"), str):
+                    request_body_shape = {"ref": str(request_body["$ref"]).rsplit("/", 1)[-1]}
+                else:
+                    request_body_shape = {
+                        "required": bool(request_body.get("required", False)),
+                        "content": _normalize_content(request_body.get("content")),
+                    }
+            responses: dict[str, Any] = {}
+            raw_responses = operation.get("responses")
+            if isinstance(raw_responses, dict):
+                responses = {
+                    str(status): _normalize_response_shape(response)
+                    for status, response in raw_responses.items()
+                }
             operations[op_id] = {
                 "path": path,
                 "method": str(method),
                 "security": operation.get("security"),
+                "parameters": parameters,
+                "request_body": request_body_shape,
+                "responses": responses,
             }
+    return operations, path_methods
+
+
+def build_baseline_snapshot(
+    openapi_doc: dict[str, Any], events_doc: dict[str, Any]
+) -> dict[str, Any]:
+    info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
+    version = str(info.get("version", ""))
+    major = version.split(".", 1)[0] if "." in version else "1"
+    operations, path_methods = _collect_operations(openapi_doc)
     components = openapi_doc.get("components") if isinstance(openapi_doc.get("components"), dict) else {}
     schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
     security_schemes = (
         components.get("securitySchemes") if isinstance(components.get("securitySchemes"), dict) else {}
     )
     cookie = security_schemes.get("cookieAuth") if isinstance(security_schemes.get("cookieAuth"), dict) else {}
+    raw_responses = components.get("responses") if isinstance(components.get("responses"), dict) else {}
+    response_components = {
+        str(name): {
+            "content": _normalize_content(response.get("content")),
+            "headers": sorted(
+                str(header)
+                for header in (
+                    response.get("headers") if isinstance(response.get("headers"), dict) else {}
+                ).keys()
+            ),
+        }
+        for name, response in raw_responses.items()
+        if isinstance(response, dict)
+    }
+    raw_parameters = components.get("parameters") if isinstance(components.get("parameters"), dict) else {}
+    parameter_components = {
+        str(name): {
+            "name": parameter.get("name"),
+            "in": parameter.get("in"),
+            "required": bool(parameter.get("required", False)),
+            "schema": normalize_schema(parameter.get("schema")),
+        }
+        for name, parameter in raw_parameters.items()
+        if isinstance(parameter, dict)
+    }
     events_list = events_doc.get("events") if isinstance(events_doc.get("events"), list) else []
     event_names = [
         str(entry.get("name"))
@@ -1176,6 +1297,8 @@ def build_baseline_snapshot(
             "in": cookie.get("in"),
             "name": cookie.get("name"),
         },
+        "response_components": response_components,
+        "parameter_components": parameter_components,
         "schemas": {str(name): normalize_schema(schema) for name, schema in schemas.items()},
         "events": events_snapshot,
     }
@@ -1212,13 +1335,15 @@ def _compat_shape(
         "maximum",
         "minItems",
         "maxItems",
+        "minLength",
+        "maxLength",
         "additionalProperties",
         "const",
         "enum",
     ]
     for key in scalar_keys:
         if key in base:
-            if current.get(key) != base.get(key):
+            if key not in current or _canon(current[key]) != _canon(base[key]):
                 _error(
                     errors,
                     f"{label}: breaking {key} change {base[key]!r} -> {current.get(key)!r}",
@@ -1259,6 +1384,12 @@ def _compat_shape(
             if not isinstance(current_branches, list):
                 _error(errors, f"{label}: breaking removed {keyword} constraints")
                 continue
+            if keyword == "allOf" and len(current_branches) != len(base_branches):
+                _error(
+                    errors,
+                    f"{label}: breaking allOf branch count change "
+                    f"{len(base_branches)} -> {len(current_branches)}",
+                )
             for index, branch in enumerate(base_branches):
                 if not any(_compatible_branch(branch, candidate) for candidate in current_branches):
                     _error(
@@ -1334,32 +1465,184 @@ def validate_baseline_compatibility(
         summary["baseline"] = f"new-major-v{current_major}"
         return
 
-    # Operations and paths must retain their baseline identity and security.
-    paths = openapi_doc.get("paths") if isinstance(openapi_doc.get("paths"), dict) else {}
-    current_operations: dict[str, Any] = {}
-    current_path_methods: dict[str, set[str]] = {}
-    for path, methods in paths.items():
-        if isinstance(path, str) and isinstance(methods, dict):
-            current_path_methods[path] = {str(m) for m in methods.keys()}
-            for method, operation in methods.items():
-                if isinstance(operation, dict) and isinstance(operation.get("operationId"), str):
-                    current_operations[operation["operationId"]] = {
-                        "path": path,
-                        "method": str(method),
-                        "security": operation.get("security"),
-                    }
+    # Operations, parameters, request bodies and responses must retain their
+    # baseline wire contract and security requirements.
+    current_operations, collected_path_methods = _collect_operations(openapi_doc)
+    current_path_methods = {path: set(methods) for path, methods in collected_path_methods.items()}
+    current_snapshot = build_baseline_snapshot(openapi_doc, events_doc)
+
+    def _compat_parameters(
+        base_params: Any, current_params: Any, label: str
+    ) -> None:
+        base_list = base_params if isinstance(base_params, list) else []
+        current_list = current_params if isinstance(current_params, list) else []
+
+        def key_of(parameter: dict[str, Any]) -> tuple[str, ...]:
+            if "ref" in parameter:
+                return ("ref", str(parameter["ref"]))
+            return ("name", str(parameter.get("name")), str(parameter.get("in")))
+
+        current_by_key = {
+            key_of(parameter): parameter
+            for parameter in current_list
+            if isinstance(parameter, dict)
+        }
+        base_keys: set[tuple[str, ...]] = set()
+        for base_param in base_list:
+            if not isinstance(base_param, dict):
+                continue
+            key = key_of(base_param)
+            base_keys.add(key)
+            current_param = current_by_key.get(key)
+            if current_param is None:
+                _error(errors, f"{label}: breaking removed parameter {key}")
+                continue
+            if "ref" in base_param:
+                if current_param.get("ref") != base_param.get("ref"):
+                    _error(errors, f"{label}: breaking parameter reference change for {key}")
+            else:
+                if bool(current_param.get("required", False)) != bool(
+                    base_param.get("required", False)
+                ):
+                    _error(errors, f"{label}: breaking parameter required flag change for {key}")
+                _compat_shape(
+                    base_param.get("schema") or {},
+                    current_param.get("schema") or {},
+                    f"{label} parameter {key} schema",
+                    errors,
+                    0,
+                )
+        for key, current_param in current_by_key.items():
+            if key in base_keys:
+                continue
+            if "ref" not in current_param and bool(current_param.get("required", False)):
+                _error(errors, f"{label}: breaking added required parameter {key}")
+
+    def _compat_content(
+        base_content: Any, current_content: Any, label: str
+    ) -> None:
+        base_map = base_content if isinstance(base_content, dict) else {}
+        current_map = current_content if isinstance(current_content, dict) else {}
+        for media_type in sorted(base_map):
+            if media_type not in current_map:
+                _error(errors, f"{label}: breaking removed content type {media_type}")
+                continue
+            _compat_shape(
+                base_map[media_type],
+                current_map[media_type],
+                f"{label} ({media_type}) schema",
+                errors,
+                0,
+            )
+
+    def _compat_request_body(base_body: Any, current_body: Any, label: str) -> None:
+        if base_body is None:
+            if current_body is not None:
+                _error(errors, f"{label}: breaking added request body")
+            return
+        if current_body is None:
+            _error(errors, f"{label}: breaking removed request body")
+            return
+        if "ref" in base_body:
+            if current_body.get("ref") != base_body.get("ref"):
+                _error(errors, f"{label}: breaking request body reference change")
+            return
+        if "ref" in current_body:
+            _error(errors, f"{label}: breaking request body representation change")
+            return
+        if bool(current_body.get("required", False)) != bool(base_body.get("required", False)):
+            _error(errors, f"{label}: breaking request body required flag change")
+        _compat_content(base_body.get("content"), current_body.get("content"), label)
+
+    def _compat_response_shape(base_response: Any, current_response: Any, label: str) -> None:
+        if not isinstance(base_response, dict) or not isinstance(current_response, dict):
+            _error(errors, f"{label}: breaking response shape change")
+            return
+        if "ref" in base_response:
+            if current_response.get("ref") != base_response.get("ref"):
+                _error(errors, f"{label}: breaking response component reference change")
+            return
+        if "ref" in current_response:
+            _error(errors, f"{label}: breaking response representation change")
+            return
+        base_headers = set(base_response.get("headers") or [])
+        current_headers = set(current_response.get("headers") or [])
+        removed_headers = sorted(base_headers - current_headers)
+        if removed_headers:
+            _error(errors, f"{label}: breaking removed headers {removed_headers}")
+        _compat_content(base_response.get("content"), current_response.get("content"), label)
 
     base_operations = baseline.get("operations") if isinstance(baseline.get("operations"), dict) else {}
     for op_name in sorted(base_operations):
         base_op = base_operations[op_name]
         current_op = current_operations.get(op_name)
+        label = f"v1 baseline operation {op_name}"
         if not isinstance(current_op, dict):
-            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} was removed")
+            _error(errors, f"{label}: operation was removed")
             continue
         if current_op.get("path") != base_op.get("path") or current_op.get("method") != base_op.get("method"):
-            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} changed path or method")
+            _error(errors, f"{label}: changed path or method")
         if current_op.get("security") != base_op.get("security"):
-            _error(errors, f"contracts/{BASELINE_FILE}: operation {op_name} changed security requirements")
+            _error(errors, f"{label}: changed security requirements")
+        _compat_parameters(base_op.get("parameters"), current_op.get("parameters"), label)
+        _compat_request_body(base_op.get("request_body"), current_op.get("request_body"), label)
+        base_responses = base_op.get("responses") if isinstance(base_op.get("responses"), dict) else {}
+        current_responses = (
+            current_op.get("responses") if isinstance(current_op.get("responses"), dict) else {}
+        )
+        for status, base_response in base_responses.items():
+            if status not in current_responses:
+                _error(errors, f"{label}: breaking removed response status {status}")
+                continue
+            _compat_response_shape(
+                base_response, current_responses[status], f"{label} response {status}"
+            )
+
+    base_responses = baseline.get("response_components")
+    base_responses = base_responses if isinstance(base_responses, dict) else {}
+    current_responses = current_snapshot.get("response_components") or {}
+    for response_name in sorted(base_responses):
+        label = f"v1 baseline component response {response_name}"
+        if response_name not in current_responses:
+            _error(errors, f"{label}: was removed")
+            continue
+        base_shape = base_responses[response_name]
+        current_shape = current_responses[response_name]
+        if not isinstance(base_shape, dict) or not isinstance(current_shape, dict):
+            _error(errors, f"{label}: breaking response shape change")
+            continue
+        removed_headers = sorted(
+            set(base_shape.get("headers") or []) - set(current_shape.get("headers") or [])
+        )
+        if removed_headers:
+            _error(errors, f"{label}: breaking removed headers {removed_headers}")
+        _compat_content(
+            base_shape.get("content"), current_shape.get("content"), label
+        )
+
+    base_params = baseline.get("parameter_components")
+    base_params = base_params if isinstance(base_params, dict) else {}
+    current_params = current_snapshot.get("parameter_components") or {}
+    for parameter_name in sorted(base_params):
+        label = f"v1 baseline component parameter {parameter_name}"
+        if parameter_name not in current_params:
+            _error(errors, f"{label}: was removed")
+            continue
+        base_param = base_params[parameter_name]
+        current_param = current_params[parameter_name]
+        if not isinstance(base_param, dict) or not isinstance(current_param, dict):
+            _error(errors, f"{label}: breaking parameter shape change")
+            continue
+        for key in ("name", "in", "required"):
+            if current_param.get(key) != base_param.get(key):
+                _error(errors, f"{label}: breaking {key} change")
+        _compat_shape(
+            base_param.get("schema") or {},
+            current_param.get("schema") or {},
+            f"{label} schema",
+            errors,
+            0,
+        )
 
     base_paths = baseline.get("paths") if isinstance(baseline.get("paths"), dict) else {}
     for path, methods in base_paths.items():
@@ -1395,7 +1678,7 @@ def validate_baseline_compatibility(
     # SSE normatives must remain identical; payloads may only add optional fields.
     if events_doc.get("interface") != baseline_events.get("interface"):
         _error(errors, f"contracts/{BASELINE_FILE}: SSE interface identifier changed")
-    current_events_snapshot = build_baseline_snapshot(openapi_doc, events_doc)["events"]
+    current_events_snapshot = current_snapshot["events"]
     for key in (
         "interface",
         "media_type",
@@ -1465,9 +1748,10 @@ def validate_examples(
     if not examples_dir.is_dir():
         return
     registry = _build_registry(openapi_doc)
-    schemas = ((openapi_doc.get("components") or {}).get("schemas") or {})
-    if not isinstance(schemas, dict):
-        schemas = {}
+    components = openapi_doc.get("components")
+    components = components if isinstance(components, dict) else {}
+    schemas = components.get("schemas")
+    schemas = schemas if isinstance(schemas, dict) else {}
     for example_path in sorted(examples_dir.glob("*.json")):
         stem = example_path.stem
         schema_name = EXAMPLE_SCHEMA_MAP.get(stem)
@@ -1685,8 +1969,14 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
     contract_root = root / "contracts"
 
     openapi_doc = load_yaml_file(contract_root / "openapi.yaml", errors)
+    openapi_major = "1"
     if isinstance(openapi_doc, dict):
-        summary["openapi_version"] = (openapi_doc.get("info") or {}).get("version")
+        info = openapi_doc.get("info")
+        info = info if isinstance(info, dict) else {}
+        summary["openapi_version"] = info.get("version")
+        version = str(info.get("version", ""))
+        if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version):
+            openapi_major = version.split(".", 1)[0]
         validate_openapi_structure(openapi_doc, errors)
         validate_examples(contract_root, openapi_doc, errors, summary)
     elif openapi_doc is not None:
@@ -1694,7 +1984,7 @@ def validate_contracts(root: Path) -> tuple[list[str], dict[str, Any]]:
 
     events_doc = load_yaml_file(contract_root / "events.yaml", errors)
     if isinstance(events_doc, dict):
-        validate_events_structure(events_doc, errors)
+        validate_events_structure(events_doc, errors, openapi_major)
         summary["events"] = [
             entry.get("name") for entry in (events_doc.get("events") or []) if isinstance(entry, dict)
         ]

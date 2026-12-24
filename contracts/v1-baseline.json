@@ -41,9 +41,9 @@
             },
             "kind": {
               "enum": [
-                "\"mutation\"",
-                "\"submission\"",
-                "\"system\""
+                "mutation",
+                "submission",
+                "system"
               ],
               "type": "string"
             },
@@ -65,7 +65,7 @@
           "type": "string"
         },
         "entity_revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "event_id": {
@@ -89,7 +89,7 @@
           "type": "string"
         },
         "room_seq": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         }
       },
@@ -184,28 +184,28 @@
           },
           "artifact_kind": {
             "enum": [
-              "\"book\"",
-              "\"briefing\"",
-              "\"ledger\"",
-              "\"mandate\"",
-              "\"verdict\"",
-              "\"watchlist\""
+              "book",
+              "briefing",
+              "ledger",
+              "mandate",
+              "verdict",
+              "watchlist"
             ],
             "type": "string"
           },
           "revision": {
-            "minimum": "1",
+            "minimum": 1,
             "type": "integer"
           },
           "status": {
             "enum": [
-              "\"current\"",
-              "\"superseded\""
+              "current",
+              "superseded"
             ],
             "type": "string"
           },
           "version": {
-            "minimum": "1",
+            "minimum": 1,
             "type": [
               "integer",
               "null"
@@ -232,8 +232,8 @@
               },
               "kind": {
                 "enum": [
-                  "\"bot\"",
-                  "\"human\""
+                  "bot",
+                  "human"
                 ],
                 "type": "string"
               },
@@ -255,22 +255,22 @@
           },
           "contribution_kind": {
             "enum": [
-              "\"dispatch\"",
-              "\"message\"",
-              "\"synthesis\""
+              "dispatch",
+              "message",
+              "synthesis"
             ],
             "type": "string"
           },
           "order": {
-            "minimum": "1",
+            "minimum": 1,
             "type": "integer"
           },
           "stance": {
             "enum": [
-              "\"challenges\"",
-              "\"neutral\"",
-              "\"supports\"",
-              "null"
+              "challenges",
+              "neutral",
+              "supports",
+              null
             ],
             "type": [
               "null",
@@ -279,9 +279,9 @@
           },
           "status": {
             "enum": [
-              "\"filed\"",
-              "\"filing\"",
-              "\"superseded\""
+              "filed",
+              "filing",
+              "superseded"
             ],
             "type": "string"
           },
@@ -310,10 +310,10 @@
           },
           "status": {
             "enum": [
-              "\"active\"",
-              "\"complete\"",
-              "\"pending\"",
-              "\"skipped\""
+              "active",
+              "complete",
+              "pending",
+              "skipped"
             ],
             "type": "string"
           },
@@ -365,15 +365,15 @@
       "properties": {
         "reason": {
           "enum": [
-            "\"authorization_changed\"",
-            "\"queue_overflow\"",
-            "\"replay_expired\"",
-            "\"sequence_gap\""
+            "authorization_changed",
+            "queue_overflow",
+            "replay_expired",
+            "sequence_gap"
           ],
           "type": "string"
         },
         "required": {
-          "const": "true",
+          "const": true,
           "type": "boolean"
         },
         "snapshot_url": {
@@ -400,12 +400,49 @@
   "operations": {
     "healthGet": {
       "method": "get",
+      "parameters": [],
       "path": "/api/v1/health",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Health"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "500": {
+          "ref": "InternalError"
+        }
+      },
       "security": []
     },
     "preferencesGet": {
       "method": "get",
+      "parameters": [],
       "path": "/api/v1/preferences",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Preferences"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -414,7 +451,50 @@
     },
     "preferencesUpdate": {
       "method": "put",
+      "parameters": [],
       "path": "/api/v1/preferences",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "PreferencesUpdate"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Preferences"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "409": {
+          "content": {
+            "application/problem+json": {
+              "ref": "ConflictProblem"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -423,7 +503,44 @@
     },
     "roomEventsStream": {
       "method": "get",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        },
+        {
+          "in": "header",
+          "name": "Last-Event-ID",
+          "required": false,
+          "schema": {
+            "pattern": "^[0-9]+$",
+            "type": "string"
+          }
+        }
+      ],
       "path": "/api/v1/rooms/{room_id}/events",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "text/event-stream": {
+              "type": "string"
+            }
+          },
+          "headers": [
+            "Cache-Control",
+            "Content-Type"
+          ]
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -432,7 +549,34 @@
     },
     "roomSnapshotGet": {
       "method": "get",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        }
+      ],
       "path": "/api/v1/rooms/{room_id}/snapshot",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "RoomSnapshot"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -441,7 +585,57 @@
     },
     "roomSubmissionCreate": {
       "method": "post",
+      "parameters": [
+        {
+          "ref": "RoomId"
+        }
+      ],
       "path": "/api/v1/rooms/{room_id}/submissions",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "SubmissionRequest"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "SubmissionResult"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        },
+        "404": {
+          "ref": "NotFound"
+        },
+        "409": {
+          "content": {
+            "application/problem+json": {
+              "ref": "ConflictProblem"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "500": {
+          "ref": "InternalError"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -450,7 +644,27 @@
     },
     "roomsList": {
       "method": "get",
+      "parameters": [],
       "path": "/api/v1/rooms",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "RoomList"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
@@ -459,17 +673,85 @@
     },
     "sessionBootstrap": {
       "method": "post",
+      "parameters": [],
       "path": "/api/v1/session/bootstrap",
+      "request_body": {
+        "content": {
+          "application/json": {
+            "ref": "BootstrapRequest"
+          }
+        },
+        "required": true
+      },
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Session"
+            }
+          },
+          "headers": [
+            "Cache-Control",
+            "Set-Cookie"
+          ]
+        },
+        "400": {
+          "ref": "ValidationProblem"
+        },
+        "401": {
+          "content": {
+            "application/problem+json": {
+              "ref": "UnauthorizedProblem"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "403": {
+          "ref": "Forbidden"
+        }
+      },
       "security": []
     },
     "sessionCurrent": {
       "method": "get",
+      "parameters": [],
       "path": "/api/v1/session",
+      "request_body": null,
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "ref": "Session"
+            }
+          },
+          "headers": [
+            "Cache-Control"
+          ]
+        },
+        "401": {
+          "ref": "Unauthorized"
+        },
+        "403": {
+          "ref": "Forbidden"
+        }
+      },
       "security": [
         {
           "cookieAuth": []
         }
       ]
+    }
+  },
+  "parameter_components": {
+    "RoomId": {
+      "in": "path",
+      "name": "room_id",
+      "required": true,
+      "schema": {
+        "ref": "Identifier"
+      }
     }
   },
   "paths": {
@@ -498,6 +780,58 @@
     "/api/v1/session/bootstrap": [
       "post"
     ]
+  },
+  "response_components": {
+    "Forbidden": {
+      "content": {
+        "application/problem+json": {
+          "ref": "ForbiddenProblem"
+        }
+      },
+      "headers": [
+        "Cache-Control"
+      ]
+    },
+    "InternalError": {
+      "content": {
+        "application/problem+json": {
+          "ref": "InternalProblem"
+        }
+      },
+      "headers": [
+        "Cache-Control"
+      ]
+    },
+    "NotFound": {
+      "content": {
+        "application/problem+json": {
+          "ref": "NotFoundProblem"
+        }
+      },
+      "headers": [
+        "Cache-Control"
+      ]
+    },
+    "Unauthorized": {
+      "content": {
+        "application/problem+json": {
+          "ref": "UnauthorizedProblem"
+        }
+      },
+      "headers": [
+        "Cache-Control"
+      ]
+    },
+    "ValidationProblem": {
+      "content": {
+        "application/problem+json": {
+          "ref": "ValidationProblem"
+        }
+      },
+      "headers": [
+        "Cache-Control"
+      ]
+    }
   },
   "schemas": {
     "Artifact": {
@@ -545,7 +879,7 @@
           "ref": "Timestamp"
         },
         "kind": {
-          "const": "\"book\"",
+          "const": "book",
           "type": "string"
         },
         "positions": {
@@ -555,7 +889,7 @@
           "type": "array"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -563,8 +897,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         },
@@ -601,7 +935,7 @@
           "type": "string"
         },
         "position_count": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -615,6 +949,7 @@
     "BootstrapRequest": {
       "properties": {
         "secret": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -644,14 +979,14 @@
           "type": "array"
         },
         "kind": {
-          "const": "\"briefing\"",
+          "const": "briefing",
           "type": "string"
         },
         "lede": {
           "type": "string"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -659,8 +994,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         },
@@ -674,7 +1009,7 @@
           "type": "string"
         },
         "version": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         }
       },
@@ -702,12 +1037,12 @@
           "properties": {
             "code": {
               "enum": [
-                "\"conflicting_idempotency_key\"",
-                "\"stale_revision\""
+                "conflicting_idempotency_key",
+                "stale_revision"
               ]
             },
             "status": {
-              "const": "409"
+              "const": 409
             }
           },
           "type": "object"
@@ -736,9 +1071,9 @@
         },
         "kind": {
           "enum": [
-            "\"dispatch\"",
-            "\"message\"",
-            "\"synthesis\""
+            "dispatch",
+            "message",
+            "synthesis"
           ],
           "type": "string"
         },
@@ -749,11 +1084,11 @@
           "type": "array"
         },
         "order": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -761,10 +1096,10 @@
         },
         "stance": {
           "enum": [
-            "\"challenges\"",
-            "\"neutral\"",
-            "\"supports\"",
-            "null"
+            "challenges",
+            "neutral",
+            "supports",
+            null
           ],
           "type": [
             "null",
@@ -773,9 +1108,9 @@
         },
         "status": {
           "enum": [
-            "\"filed\"",
-            "\"filing\"",
-            "\"superseded\""
+            "filed",
+            "filing",
+            "superseded"
           ],
           "type": "string"
         },
@@ -812,9 +1147,9 @@
         },
         "stance": {
           "enum": [
-            "\"challenges\"",
-            "\"neutral\"",
-            "\"supports\""
+            "challenges",
+            "neutral",
+            "supports"
           ],
           "type": "string"
         },
@@ -850,8 +1185,8 @@
         },
         "label": {
           "enum": [
-            "\"challenge\"",
-            "\"objection\""
+            "challenge",
+            "objection"
           ],
           "type": "string"
         },
@@ -894,11 +1229,11 @@
         },
         "source_kind": {
           "enum": [
-            "\"calculation\"",
-            "\"document\"",
-            "\"filing\"",
-            "\"market_data\"",
-            "\"portfolio\""
+            "calculation",
+            "document",
+            "filing",
+            "market_data",
+            "portfolio"
           ],
           "type": "string"
         },
@@ -945,8 +1280,8 @@
         },
         "status": {
           "enum": [
-            "\"filed\"",
-            "\"unsupported\""
+            "filed",
+            "unsupported"
           ],
           "type": "string"
         },
@@ -992,10 +1327,10 @@
         },
         "status": {
           "enum": [
-            "\"active\"",
-            "\"complete\"",
-            "\"pending\"",
-            "\"skipped\""
+            "active",
+            "complete",
+            "pending",
+            "skipped"
           ],
           "type": "string"
         },
@@ -1021,13 +1356,13 @@
           "properties": {
             "code": {
               "enum": [
-                "\"forbidden\"",
-                "\"forbidden_host\"",
-                "\"forbidden_origin\""
+                "forbidden",
+                "forbidden_host",
+                "forbidden_origin"
               ]
             },
             "status": {
-              "const": "403"
+              "const": 403
             }
           },
           "type": "object"
@@ -1047,8 +1382,8 @@
         },
         "mode": {
           "enum": [
-            "\"live\"",
-            "\"synthetic\""
+            "live",
+            "synthetic"
           ],
           "type": "string"
         },
@@ -1059,24 +1394,24 @@
           "type": "array"
         },
         "schema_version": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "startup_stage": {
           "enum": [
-            "\"degraded\"",
-            "\"failed\"",
-            "\"initializing\"",
-            "\"migrating\"",
-            "\"ready\""
+            "degraded",
+            "failed",
+            "initializing",
+            "migrating",
+            "ready"
           ],
           "type": "string"
         },
         "status": {
           "enum": [
-            "\"degraded\"",
-            "\"ok\"",
-            "\"unconfigured\""
+            "degraded",
+            "ok",
+            "unconfigured"
           ],
           "type": "string"
         },
@@ -1110,11 +1445,11 @@
           "properties": {
             "code": {
               "enum": [
-                "\"internal_error\""
+                "internal_error"
               ]
             },
             "status": {
-              "const": "500"
+              "const": 500
             }
           },
           "type": "object"
@@ -1136,11 +1471,11 @@
           "type": "array"
         },
         "kind": {
-          "const": "\"ledger\"",
+          "const": "ledger",
           "type": "string"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -1148,8 +1483,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         }
@@ -1212,14 +1547,14 @@
           "ref": "Timestamp"
         },
         "kind": {
-          "const": "\"mandate\"",
+          "const": "mandate",
           "type": "string"
         },
         "mandate_text": {
           "type": "string"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "risk_band": {
@@ -1230,8 +1565,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         },
@@ -1266,9 +1601,9 @@
         },
         "cap_status": {
           "enum": [
-            "\"above_cap\"",
-            "\"not_evaluated\"",
-            "\"within_cap\""
+            "above_cap",
+            "not_evaluated",
+            "within_cap"
           ],
           "type": "string"
         },
@@ -1324,12 +1659,12 @@
           "properties": {
             "code": {
               "enum": [
-                "\"not_found\"",
-                "\"room_not_found\""
+                "not_found",
+                "room_not_found"
               ]
             },
             "status": {
-              "const": "404"
+              "const": 404
             }
           },
           "type": "object"
@@ -1349,8 +1684,8 @@
         },
         "kind": {
           "enum": [
-            "\"bot\"",
-            "\"human\""
+            "bot",
+            "human"
           ],
           "type": "string"
         },
@@ -1359,9 +1694,9 @@
         },
         "role": {
           "enum": [
-            "\"bot\"",
-            "\"member\"",
-            "\"owner\""
+            "bot",
+            "member",
+            "owner"
           ],
           "type": "string"
         },
@@ -1373,9 +1708,9 @@
         },
         "status": {
           "enum": [
-            "\"active\"",
-            "\"invited\"",
-            "\"removed\""
+            "active",
+            "invited",
+            "removed"
           ],
           "type": "string"
         }
@@ -1439,9 +1774,9 @@
         },
         "last_selected_status": {
           "enum": [
-            "\"available\"",
-            "\"none\"",
-            "\"unavailable\""
+            "available",
+            "none",
+            "unavailable"
           ],
           "type": "string"
         },
@@ -1449,7 +1784,7 @@
           "ref": "Identifier"
         },
         "revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "unavailable_notice": {
@@ -1475,7 +1810,7 @@
     "PreferencesUpdate": {
       "properties": {
         "expected_revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "last_selected_room_id": {
@@ -1500,8 +1835,8 @@
         },
         "kind": {
           "enum": [
-            "\"bot\"",
-            "\"human\""
+            "bot",
+            "human"
           ],
           "type": "string"
         },
@@ -1516,9 +1851,9 @@
         },
         "role": {
           "enum": [
-            "\"bot\"",
-            "\"member\"",
-            "\"owner\""
+            "bot",
+            "member",
+            "owner"
           ],
           "type": "string"
         }
@@ -1541,8 +1876,8 @@
         },
         "kind": {
           "enum": [
-            "\"bot\"",
-            "\"human\""
+            "bot",
+            "human"
           ],
           "type": "string"
         },
@@ -1576,8 +1911,8 @@
           "type": "string"
         },
         "status": {
-          "maximum": "599",
-          "minimum": "400",
+          "maximum": 599,
+          "minimum": 400,
           "type": "integer"
         },
         "title": {
@@ -1628,13 +1963,13 @@
         },
         "profile": {
           "enum": [
-            "\"general\"",
-            "\"night_wire\""
+            "general",
+            "night_wire"
           ],
           "type": "string"
         },
         "revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "room_id": {
@@ -1699,8 +2034,8 @@
         },
         "mode": {
           "enum": [
-            "\"live\"",
-            "\"synthetic\""
+            "live",
+            "synthetic"
           ],
           "type": "string"
         },
@@ -1711,7 +2046,7 @@
           "type": "array"
         },
         "revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "room": {
@@ -1742,32 +2077,32 @@
     "RoomSummary": {
       "properties": {
         "contribution_count": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "last_selected": {
           "type": "boolean"
         },
         "participant_count": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "profile": {
           "enum": [
-            "\"general\"",
-            "\"night_wire\""
+            "general",
+            "night_wire"
           ],
           "type": "string"
         },
         "revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "role": {
           "enum": [
-            "\"bot\"",
-            "\"member\"",
-            "\"owner\""
+            "bot",
+            "member",
+            "owner"
           ],
           "type": "string"
         },
@@ -1804,8 +2139,8 @@
         },
         "mode": {
           "enum": [
-            "\"live\"",
-            "\"synthetic\""
+            "live",
+            "synthetic"
           ],
           "type": "string"
         },
@@ -1829,39 +2164,39 @@
     "SnapshotCounts": {
       "properties": {
         "bot_participants": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "contributions": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "dispatches": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "dissent_items": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "evidence_items": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "human_participants": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "messages": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "participants": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "syntheses": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -1881,14 +2216,18 @@
     "SubmissionRequest": {
       "properties": {
         "expected_revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "idempotency_key": {
+          "maxLength": 128,
+          "minLength": 8,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$",
           "type": "string"
         },
         "prompt": {
+          "maxLength": 4000,
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -1925,7 +2264,7 @@
           ]
         },
         "revision": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         },
         "room_id": {
@@ -1939,8 +2278,8 @@
         },
         "status": {
           "enum": [
-            "\"filed\"",
-            "\"unsupported\""
+            "filed",
+            "unsupported"
           ],
           "type": "string"
         },
@@ -1976,12 +2315,12 @@
           "properties": {
             "code": {
               "enum": [
-                "\"invalid_bootstrap_secret\"",
-                "\"unauthorized\""
+                "invalid_bootstrap_secret",
+                "unauthorized"
               ]
             },
             "status": {
-              "const": "401"
+              "const": 401
             }
           },
           "type": "object"
@@ -1996,17 +2335,17 @@
         {
           "properties": {
             "code": {
-              "const": "\"validation_error\""
+              "const": "validation_error"
             },
             "errors": {
               "items": {
                 "ref": "ProblemFieldError"
               },
-              "minItems": "1",
+              "minItems": 1,
               "type": "array"
             },
             "status": {
-              "const": "400"
+              "const": 400
             }
           },
           "required": [
@@ -2034,11 +2373,11 @@
           "type": "array"
         },
         "kind": {
-          "const": "\"verdict\"",
+          "const": "verdict",
           "type": "string"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -2046,8 +2385,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         },
@@ -2087,11 +2426,11 @@
           "type": "array"
         },
         "kind": {
-          "const": "\"watchlist\"",
+          "const": "watchlist",
           "type": "string"
         },
         "revision": {
-          "minimum": "1",
+          "minimum": 1,
           "type": "integer"
         },
         "room_id": {
@@ -2099,8 +2438,8 @@
         },
         "status": {
           "enum": [
-            "\"current\"",
-            "\"superseded\""
+            "current",
+            "superseded"
           ],
           "type": "string"
         }
@@ -2164,7 +2503,7 @@
           "ref": "Timestamp"
         },
         "event_seq": {
-          "minimum": "0",
+          "minimum": 0,
           "type": "integer"
         }
       },
