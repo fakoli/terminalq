@@ -3,6 +3,7 @@
 use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use axum::Extension;
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
@@ -10,10 +11,14 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::dispatch::{DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatcher};
+use terminalq_store::events::EventStore;
+use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
@@ -44,7 +49,7 @@ const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 #[derive(Debug)]
 pub enum ServerError {
     Bind { port: u16, message: String },
-    StoreUnavailable,
+    Store { message: String },
     Serve { message: String },
 }
 
@@ -54,13 +59,131 @@ impl std::fmt::Display for ServerError {
             ServerError::Bind { port, message } => {
                 write!(f, "cannot bind 127.0.0.1:{port}: {message}")
             }
-            ServerError::StoreUnavailable => f.write_str("durable store initialization failed"),
+            ServerError::Store { message } => {
+                write!(f, "cannot initialize local store: {message}")
+            }
             ServerError::Serve { message } => write!(f, "local server failed: {message}"),
         }
     }
 }
 
 impl std::error::Error for ServerError {}
+
+/// Store-validated services that retain exclusive ownership without starting
+/// background dispatch. Production startup must bind its listener before
+/// consuming this value.
+#[derive(Debug)]
+pub struct PreparedServerServices {
+    sse: crate::sse::SseService,
+    pool: sqlx::SqlitePool,
+    mutations: AtomicMutationStore,
+    preferences: terminalq_store::preferences::PreferenceStore,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+}
+
+impl PreparedServerServices {
+    /// Read handle used by startup integration tests and pre-bind wiring.
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    /// Non-publishing mutation handle. Commits remain in the durable outbox
+    /// until dispatch is started after a successful listener bind.
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+
+    /// Starts the sole durable dispatcher after the listener is bound.
+    pub fn start_dispatcher(self) -> ServerServices {
+        let dispatcher = Arc::new(EventDispatcher::start(
+            self.pool.clone(),
+            Arc::new(self.sse.clone()),
+            DEFAULT_DISPATCH_RETRY_INTERVAL,
+        ));
+        let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
+        ServerServices {
+            sse: self.sse,
+            mutations,
+            preferences: self.preferences,
+            dispatcher,
+            ownership: self.ownership,
+        }
+    }
+}
+
+/// Fully initialized production services retained for the server lifetime.
+#[derive(Debug, Clone)]
+pub struct ServerServices {
+    sse: crate::sse::SseService,
+    mutations: AtomicMutationStore,
+    preferences: terminalq_store::preferences::PreferenceStore,
+    dispatcher: Arc<EventDispatcher>,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+}
+
+impl ServerServices {
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+}
+
+/// Acquires exclusive store ownership, then opens and validates services
+/// without starting the dispatcher. The caller binds first and only then calls
+/// `PreparedServerServices::start_dispatcher`.
+pub async fn initialize_services(
+    config: &AppConfig,
+) -> Result<PreparedServerServices, ServerError> {
+    let ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let pool = terminalq_store::startup::open_local(
+        &config.store_path(),
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
+    let mutations = AtomicMutationStore::new(pool.clone());
+    mutations
+        .initialize()
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let preferences = terminalq_store::preferences::PreferenceStore::new(pool.clone());
+    preferences
+        .initialize()
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let owner =
+        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let now: DateTime<Utc> = SystemTime::now().into();
+    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    preferences
+        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
+    Ok(PreparedServerServices {
+        sse,
+        pool,
+        mutations,
+        preferences,
+        ownership: Arc::new(ownership),
+    })
+}
 
 async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
     let mode = config.mode;
@@ -91,7 +214,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_preferences(config, live, auth, None)
+    router_with_optional_services(config, live, auth, None, None)
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -101,14 +224,46 @@ pub fn router_with_auth_and_preferences(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Router {
-    router_with_optional_preferences(config, live, auth, Some(preferences))
+    router_with_optional_services(config, live, auth, Some(preferences), None)
 }
 
-fn router_with_optional_preferences(
+/// Builds the local router with authenticated room-scoped SSE delivery.
+pub fn router_with_auth_and_sse(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Router {
+    router_with_optional_services(config, live, auth, None, Some(sse))
+}
+
+/// Builds the production router and retains the publishing mutation store used
+/// by future mutation handlers alongside the shared SSE hub.
+pub fn router_with_auth_and_services(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+) -> Router {
+    let ServerServices {
+        sse,
+        mutations,
+        preferences,
+        dispatcher,
+        ownership,
+    } = services;
+    router_with_optional_services(config, live, auth, Some(preferences), Some(sse))
+        .layer(Extension(mutations))
+        .layer(Extension(dispatcher))
+        .layer(Extension(ownership))
+}
+
+fn router_with_optional_services(
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    sse: Option<crate::sse::SseService>,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
@@ -184,17 +339,20 @@ fn router_with_optional_preferences(
     };
 
     let protected_routes = match preferences {
-        Some(preferences) => crate::routes::router_with_preferences(auth, preferences),
-        None => crate::routes::router(auth),
+        Some(preferences) => crate::routes::router_with_preferences(auth.clone(), preferences),
+        None => crate::routes::router(auth.clone()),
     };
 
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
-        .merge(protected_routes)
-        .layer(middleware::from_fn(crate::routes::enforce_local_request))
+        .merge(protected_routes);
+    if let Some(sse) = sse {
+        app = app.merge(crate::sse::router(auth, sse));
+    }
+    app.layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
@@ -230,23 +388,40 @@ pub async fn serve_on_with_auth(
     live: LiveDependencies,
     auth: AuthState,
 ) -> Result<(), ServerError> {
-    let preferences = terminalq_store::preferences::PreferenceStore::open(config.store_path())
-        .await
-        .map_err(|_| ServerError::StoreUnavailable)?;
-    let owner =
-        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|_| ServerError::StoreUnavailable)?;
-    let now: DateTime<Utc> = SystemTime::now().into();
-    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    preferences
-        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
-        .await
-        .map_err(|_| ServerError::StoreUnavailable)?;
+    let prepared = initialize_services(&config).await?;
+    let services = prepared.start_dispatcher();
+    serve_on_with_auth_and_services(listener, config, live, auth, services).await
+}
+
+/// Serves with services that were fully initialized before startup readiness.
+pub async fn serve_on_with_auth_and_services(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+) -> Result<(), ServerError> {
     axum::serve(
         listener,
-        router_with_auth_and_preferences(config, live, auth, preferences),
+        router_with_auth_and_services(config, live, auth, services),
     )
     .await
     .map_err(|error| ServerError::Serve {
         message: error.to_string(),
     })
+}
+
+/// Serves authenticated REST routes and room-scoped SSE delivery.
+pub async fn serve_on_with_auth_and_sse(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router_with_auth_and_sse(config, live, auth, sse))
+        .await
+        .map_err(|error| ServerError::Serve {
+            message: error.to_string(),
+        })
 }

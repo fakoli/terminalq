@@ -1,5 +1,8 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
+use crate::dispatch::EventDispatchHandle;
+pub use crate::events::DurableEvent;
+use crate::events::{EventStore, EventStoreError, ReplayReset};
 use crate::idempotency::{
     NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
 };
@@ -171,25 +174,44 @@ impl NewEvent {
         resource_id: &ResourceId,
         entity_revision: Option<Revision>,
     ) -> Result<(), MutationError> {
-        let (payload_id, payload_revision) = match &self.binding {
-            EventBinding::Entity(payload_id) => (payload_id, None),
-            EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
-        };
-        if payload_id != resource_id {
+        validate_event_binding(&self.binding, resource_id, entity_revision)
+    }
+}
+
+fn validate_event_binding(
+    binding: &EventBinding,
+    resource_id: &ResourceId,
+    entity_revision: Option<Revision>,
+) -> Result<(), MutationError> {
+    let (payload_id, payload_revision) = match binding {
+        EventBinding::Entity(payload_id) => (payload_id, None),
+        EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
+    };
+    if payload_id != resource_id {
+        return Err(MutationError::InvalidMutation(
+            "event payload entity id must match the mutated resource",
+        ));
+    }
+    if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision) {
+        if payload_revision != entity_revision {
             return Err(MutationError::InvalidMutation(
-                "event payload entity id must match the mutated resource",
+                "event payload revision must match the committed entity revision",
             ));
         }
-        if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision)
-        {
-            if payload_revision != entity_revision {
-                return Err(MutationError::InvalidMutation(
-                    "event payload revision must match the committed entity revision",
-                ));
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
+
+pub(crate) fn validate_persisted_event_payload(
+    event_type: &str,
+    payload_json: &str,
+    entity_id: &ResourceId,
+    entity_revision: Revision,
+) -> Result<(), &'static str> {
+    let binding = parse_event_payload(event_type, payload_json)
+        .map_err(|_| "durable event payload does not match its declared contract")?;
+    validate_event_binding(&binding, entity_id, Some(entity_revision))
+        .map_err(|_| "durable event payload does not match its persisted entity binding")
 }
 
 fn parse_event_payload(
@@ -442,43 +464,6 @@ impl ResourceState {
     }
 }
 
-/// A committed event available to replay consumers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DurableEvent {
-    event_id: EventId,
-    room_sequence: i64,
-    entity_revision: Revision,
-    event_type: String,
-    occurred_at: String,
-    payload_json: String,
-}
-
-impl DurableEvent {
-    pub fn event_id(&self) -> &str {
-        self.event_id.as_str()
-    }
-
-    pub const fn room_sequence(&self) -> i64 {
-        self.room_sequence
-    }
-
-    pub const fn entity_revision(&self) -> Revision {
-        self.entity_revision
-    }
-
-    pub fn event_type(&self) -> &str {
-        &self.event_type
-    }
-
-    pub fn occurred_at(&self) -> &str {
-        &self.occurred_at
-    }
-
-    pub fn payload_json(&self) -> &str {
-        &self.payload_json
-    }
-}
-
 /// Controlled durable-mutation failures.
 #[derive(Debug)]
 pub enum MutationError {
@@ -538,16 +523,43 @@ impl From<sqlx::Error> for MutationError {
     }
 }
 
+/// Whether the live publication sink accepted an outbox event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchPublishResult {
+    Accepted,
+    Retry,
+}
+
+/// Non-blocking sink called by the single durable event dispatcher.
+pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
+    fn publish_committed(&self, event: DurableEvent) -> DispatchPublishResult;
+
+    /// Terminates active room streams when retained outbox history no longer
+    /// contains the next sequence required by the durable dispatch cursor.
+    fn reset_room(&self, room_id: &RoomId, reason: ReplayReset) -> DispatchPublishResult;
+}
+
 /// Cloneable store handle. `BEGIN IMMEDIATE` acquires SQLite's single-writer
 /// lock before any read used for conflict decisions, including across handles.
 #[derive(Debug, Clone)]
 pub struct AtomicMutationStore {
     pool: SqlitePool,
+    dispatcher: Option<EventDispatchHandle>,
 }
 
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            dispatcher: None,
+        }
+    }
+
+    pub fn with_dispatcher(pool: SqlitePool, dispatcher: EventDispatchHandle) -> Self {
+        Self {
+            pool,
+            dispatcher: Some(dispatcher),
+        }
     }
 
     /// Confirms the versioned migration installed the durable mutation tables.
@@ -558,6 +570,7 @@ impl AtomicMutationStore {
              WHERE type = 'table' \
                AND name IN ( \
                    'room_mutation_heads', \
+                   'event_dispatch_cursors', \
                    'resource_states', \
                    'durable_events', \
                    'idempotency_records' \
@@ -565,7 +578,7 @@ impl AtomicMutationStore {
         )
         .fetch_one(&self.pool)
         .await?;
-        if table_count == 4 {
+        if table_count == 5 {
             Ok(())
         } else {
             Err(MutationError::CorruptData(
@@ -609,7 +622,13 @@ impl AtomicMutationStore {
         validate_create(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let outcome = finish_transaction(transaction, result).await?;
+        if !outcome.replayed() {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok(outcome)
     }
 
     /// Reconciles an ordered create batch under one SQLite writer transaction.
@@ -629,7 +648,13 @@ impl AtomicMutationStore {
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resources_in_transaction(&mut transaction, &mutations).await;
-        finish_transaction(transaction, result).await
+        let outcomes = finish_transaction(transaction, result).await?;
+        if outcomes.iter().any(|outcome| !outcome.replayed()) {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok(outcomes)
     }
 
     pub async fn update_resource(
@@ -639,7 +664,11 @@ impl AtomicMutationStore {
         validate_update(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = update_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let receipt = finish_transaction(transaction, result).await?;
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wake();
+        }
+        Ok(receipt)
     }
 
     pub async fn resource_state(
@@ -670,48 +699,31 @@ impl AtomicMutationStore {
         revision.map_or(Ok(Revision::zero()), persisted_revision)
     }
 
+    /// Returns a read handle over the same committed event log.
+    pub fn event_store(&self) -> EventStore {
+        EventStore::new(self.pool.clone())
+    }
+
     pub async fn committed_events(
         &self,
         room_id: &RoomId,
         after_sequence: i64,
     ) -> Result<Vec<DurableEvent>, MutationError> {
-        if after_sequence < 0 {
-            return Err(MutationError::InvalidMutation(
-                "event replay sequence must not be negative",
-            ));
-        }
-        let rows: Vec<(String, i64, i64, String, String, String)> = sqlx::query_as(
-            "SELECT event_id, room_sequence, entity_revision, event_type, occurred_at, payload_json \
-             FROM durable_events \
-             WHERE room_id = ? AND room_sequence > ? \
-             ORDER BY room_sequence ASC",
-        )
-        .bind(room_id.as_str())
-        .bind(after_sequence)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(
-                |(
-                    event_id,
-                    room_sequence,
-                    entity_revision,
-                    event_type,
-                    occurred_at,
-                    payload_json,
-                )| {
-                    Ok(DurableEvent {
-                        event_id: EventId::parse(event_id)
-                            .map_err(|_| MutationError::CorruptData("invalid event id"))?,
-                        room_sequence,
-                        entity_revision: persisted_revision(entity_revision)?,
-                        event_type,
-                        occurred_at,
-                        payload_json,
-                    })
-                },
-            )
-            .collect()
+        self.event_store()
+            .committed_after(room_id, after_sequence)
+            .await
+            .map_err(|error| match error {
+                EventStoreError::Storage(error) => MutationError::Storage(error),
+                EventStoreError::InvalidCursor | EventStoreError::ReplayEventTooLarge => {
+                    MutationError::InvalidMutation("event replay sequence must not be negative")
+                }
+                EventStoreError::CorruptData(message) => MutationError::CorruptData(message),
+                EventStoreError::RoomNotFound | EventStoreError::Unauthorized => {
+                    MutationError::CorruptData(
+                        "unexpected authorization result in internal event read",
+                    )
+                }
+            })
     }
 }
 
@@ -808,7 +820,7 @@ fn validate_utc_timestamp(value: &str, message: &'static str) -> Result<(), Muta
     }
 }
 
-fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
+pub(crate) fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'
