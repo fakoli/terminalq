@@ -3,7 +3,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
-    RestoreOutcome, create_verified_backup, restore_verified_backup, verify_backup,
+    BackupOutcome, RestoreOutcome, create_verified_backup, restore_verified_backup, verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -197,6 +197,7 @@ async fn verified_pre_upgrade_backup_restores_committed_recovery_snapshot() {
         .await
         .expect("create verified online backup");
     assert_eq!(backup.schema_version, 1);
+    assert_eq!(backup.outcome, BackupOutcome::VerifiedDurable);
     assert_eq!(backup.sha256.len(), 64);
     assert!(backup.bytes > 0);
     assert_eq!(verify_backup(&backup_path).await.unwrap(), backup);
@@ -524,6 +525,125 @@ async fn bare_relative_backup_paths_are_supported() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[tokio::test]
+async fn preexisting_backup_destination_sidecars_block_publication() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let source = seed_v1(&source_path).await;
+    source.close().await;
+
+    for (index, suffix) in ["-wal", "-shm", "-journal"].iter().enumerate() {
+        let backup_path = directory.path().join(format!("backup-{index}.sqlite3"));
+        let sidecar_path = PathBuf::from(format!("{}{suffix}", backup_path.display()));
+        std::fs::write(&sidecar_path, b"preexisting sidecar").unwrap();
+
+        let error = create_verified_backup(&source_path, &backup_path)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("sidecar"), "unexpected error: {error}");
+        assert!(!backup_path.exists());
+        assert_eq!(
+            std::fs::read(&sidecar_path).unwrap(),
+            b"preexisting sidecar"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_reads_a_non_wal_source_without_requiring_write_access_or_changing_journal_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("delete-journal-source.sqlite3");
+    let backup_path = directory.path().join("delete-journal.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&source)
+        .await
+        .expect("switch source to rollback journal mode");
+    assert_eq!(mode.to_ascii_lowercase(), "delete");
+    source.close().await;
+
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let backup = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("back up read-only rollback-journal source");
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(backup.schema_version, 1);
+    let source_read_only = connect_read_only(&source_path).await;
+    let mode_after: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&source_read_only)
+        .await
+        .expect("read source journal mode after backup");
+    assert_eq!(mode_after.to_ascii_lowercase(), "delete");
+    assert_eq!(
+        recovery_snapshot(&source_read_only).await,
+        recovery_snapshot(&connect_read_only(&backup_path).await).await
+    );
+}
+
+#[tokio::test]
+async fn failed_restore_preserves_non_wal_destination_journal_state() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create restore source");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let delete_mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&destination)
+        .await
+        .expect("switch destination to rollback journal mode");
+    assert_eq!(delete_mode.to_ascii_lowercase(), "delete");
+    destination.close().await;
+
+    let rollback_options = SqliteConnectOptions::new()
+        .filename(&destination_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Truncate);
+    let rollback_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(rollback_options)
+        .await
+        .unwrap();
+    let before = recovery_snapshot(&rollback_pool).await;
+    let mode_before: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&rollback_pool)
+        .await
+        .unwrap();
+    assert_eq!(mode_before.to_ascii_lowercase(), "truncate");
+    let mut reader = rollback_pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
+    sqlx::query("SELECT state_json FROM resource_states")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+
+    assert!(
+        restore_verified_backup(&backup_path, &destination_path)
+            .await
+            .is_err()
+    );
+    let mode_after: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    assert_eq!(mode_after.to_ascii_lowercase(), "truncate");
+    sqlx::query("ROLLBACK").execute(&mut *reader).await.unwrap();
+    drop(reader);
+    assert_eq!(recovery_snapshot(&rollback_pool).await, before);
 }
 
 #[tokio::test]

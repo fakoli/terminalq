@@ -13,6 +13,14 @@ use terminalq_store::migrations::{MigrationError, inspect};
 
 const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// Whether a published backup was durably verified or committed with a
+/// post-publication warning that callers must surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupOutcome {
+    VerifiedDurable,
+    CommittedWithWarning(String),
+}
+
 /// Verifiable facts about a backup artifact. No application data is included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupReceipt {
@@ -20,6 +28,7 @@ pub struct BackupReceipt {
     pub sha256: String,
     pub bytes: u64,
     pub schema_version: u32,
+    pub outcome: BackupOutcome,
 }
 
 /// Whether the switched store was durably re-verified after its atomic replacement.
@@ -130,6 +139,10 @@ impl PrivateWorkspace {
     fn file(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
+
+    fn cleanup(&self) -> Result<(), io::Error> {
+        fs::remove_dir_all(&self.path)
+    }
 }
 
 impl Drop for PrivateWorkspace {
@@ -146,13 +159,16 @@ pub async fn create_verified_backup(
 ) -> Result<BackupReceipt, BackupError> {
     require_regular_file(source, "source store")?;
     require_new_destination(destination)?;
+    reject_sqlite_sidecars(destination, "backup destination")?;
     let workspace = PrivateWorkspace::create(destination, "backup")?;
     let snapshot = workspace.file("snapshot.sqlite3");
     let snapshot_text = snapshot
         .to_str()
         .ok_or_else(|| BackupError::UnsafePath("backup path must be valid UTF-8".to_owned()))?;
 
-    let pool = open_pool(source, false).await?;
+    // VACUUM INTO only writes the new snapshot. Keep the source connection
+    // read-only so backup cannot alter its journal mode or any source bytes.
+    let pool = open_read_only_pool(source).await?;
     let source_schema = inspect(&pool).await?;
     if source_schema.version == 0 {
         pool.close().await;
@@ -174,13 +190,38 @@ pub async fn create_verified_backup(
             "backup schema version differs from its source".to_owned(),
         ));
     }
-    publish_no_replace(&snapshot, destination)?;
-    sync_parent(destination)?;
+
+    // Recheck immediately before the no-replace publication. In particular,
+    // never report success for a destination that already has SQLite sidecars.
+    reject_sqlite_sidecars(destination, "backup destination")?;
+    let mut warnings = Vec::new();
+    if let Some(warning) = publish_no_replace(&snapshot, destination)? {
+        warnings.push(warning);
+    }
+
+    // Publication is the commit point. Everything after this records an
+    // explicit outcome rather than returning an error that implies rollback.
+    if let Err(error) = workspace.cleanup() {
+        warnings.push(format!("private backup workspace cleanup failed: {error}"));
+    }
+    if let Err(error) = sync_parent(destination) {
+        warnings.push(format!("parent directory sync failed: {error}"));
+    }
+    match verify_backup(destination).await {
+        Ok(actual) if same_artifact(&actual, &private_receipt) => {}
+        Ok(_) => warnings.push(
+            "published backup digest or schema differs from the verified snapshot".to_owned(),
+        ),
+        Err(error) => warnings.push(format!("published backup re-verification failed: {error}")),
+    }
+
+    let outcome = backup_outcome(warnings);
     Ok(BackupReceipt {
         path: destination.to_path_buf(),
         sha256: private_receipt.sha256,
         bytes: private_receipt.bytes,
         schema_version: private_receipt.schema_version,
+        outcome,
     })
 }
 
@@ -214,6 +255,7 @@ pub async fn verify_backup(path: &Path) -> Result<BackupReceipt, BackupError> {
         sha256,
         bytes,
         schema_version: schema.version,
+        outcome: BackupOutcome::VerifiedDurable,
     })
 }
 
@@ -245,11 +287,16 @@ pub async fn restore_verified_backup(
         ));
     }
 
-    let recovery = if destination.exists() {
-        Some(replace_existing_with_recovery(destination, &replacement, &workspace, &copied).await?)
+    let (recovery, publication_warning) = if destination.exists() {
+        (
+            Some(
+                replace_existing_with_recovery(destination, &replacement, &workspace, &copied)
+                    .await?,
+            ),
+            None,
+        )
     } else {
-        publish_no_replace(&replacement, destination)?;
-        None
+        (None, publish_no_replace(&replacement, destination)?)
     };
 
     let restored = BackupReceipt {
@@ -257,8 +304,13 @@ pub async fn restore_verified_backup(
         sha256: expected.sha256,
         bytes: expected.bytes,
         schema_version: expected.schema_version,
+        outcome: BackupOutcome::VerifiedDurable,
     };
-    let outcome = post_commit_outcome(destination, &restored).await;
+    let mut warnings = publication_warning.into_iter().collect::<Vec<_>>();
+    if let Err(error) = workspace.cleanup() {
+        warnings.push(format!("private restore workspace cleanup failed: {error}"));
+    }
+    let outcome = post_commit_outcome(destination, &restored, warnings).await;
     Ok(RestoreReceipt {
         restored,
         recovery,
@@ -273,29 +325,32 @@ async fn replace_existing_with_recovery(
     expected_replacement: &BackupReceipt,
 ) -> Result<BackupReceipt, BackupError> {
     let locked_identity = file_identity(destination)?;
-    let pool = open_pool(destination, false).await?;
+    let pool = open_maintenance_pool(destination).await?;
     let original_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&pool)
         .await?;
-    let delete_journal: String = match sqlx::query_scalar("PRAGMA journal_mode = DELETE")
-        .fetch_one(&pool)
-        .await
-    {
-        Ok(mode) => mode,
-        Err(error) => {
+    let changed_from_wal = original_journal.eq_ignore_ascii_case("wal");
+    if changed_from_wal {
+        let delete_journal: String = match sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(mode) => mode,
+            Err(error) => {
+                pool.close().await;
+                return Err(BackupError::Sqlite(error));
+            }
+        };
+        if !delete_journal.eq_ignore_ascii_case("delete") {
+            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
             pool.close().await;
-            return Err(BackupError::Sqlite(error));
+            return Err(BackupError::Verification(
+                "could not enter rollback-journal maintenance mode".to_owned(),
+            ));
         }
-    };
-    if !delete_journal.eq_ignore_ascii_case("delete") {
-        restore_journal_mode(&pool, &original_journal).await;
-        pool.close().await;
-        return Err(BackupError::Verification(
-            "could not enter rollback-journal maintenance mode".to_owned(),
-        ));
     }
     if let Err(error) = reject_sqlite_sidecars(destination, "restore destination") {
-        restore_journal_mode(&pool, &original_journal).await;
+        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
         pool.close().await;
         return Err(error);
     }
@@ -303,7 +358,7 @@ async fn replace_existing_with_recovery(
     let transaction = match pool.begin_with("BEGIN EXCLUSIVE").await {
         Ok(transaction) => transaction,
         Err(error) => {
-            restore_journal_mode(&pool, &original_journal).await;
+            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
             pool.close().await;
             return Err(BackupError::Sqlite(error));
         }
@@ -320,7 +375,7 @@ async fn replace_existing_with_recovery(
         Ok(recovery) => recovery,
         Err(error) => {
             let _ = transaction.rollback().await;
-            restore_journal_mode(&pool, &original_journal).await;
+            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
             pool.close().await;
             return Err(error);
         }
@@ -329,7 +384,7 @@ async fn replace_existing_with_recovery(
     if let Err(error) = fs::rename(replacement, destination) {
         let _ = fs::remove_file(&recovery.path);
         let _ = transaction.rollback().await;
-        restore_journal_mode(&pool, &original_journal).await;
+        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
         pool.close().await;
         return Err(BackupError::Io(error));
     }
@@ -368,8 +423,11 @@ async fn prepare_recovery(
     publish_unique_recovery(&recovery_temp, destination, recovery)
 }
 
-async fn post_commit_outcome(destination: &Path, expected: &BackupReceipt) -> RestoreOutcome {
-    let mut warnings = Vec::new();
+async fn post_commit_outcome(
+    destination: &Path,
+    expected: &BackupReceipt,
+    mut warnings: Vec<String>,
+) -> RestoreOutcome {
     if let Err(error) = sync_parent(destination) {
         warnings.push(format!("parent directory sync failed: {error}"));
     }
@@ -387,10 +445,12 @@ async fn post_commit_outcome(destination: &Path, expected: &BackupReceipt) -> Re
     }
 }
 
-async fn open_pool(path: &Path, create: bool) -> Result<SqlitePool, BackupError> {
+async fn open_maintenance_pool(path: &Path) -> Result<SqlitePool, BackupError> {
+    // Deliberately omit journal_mode: SQLx then preserves the existing mode.
+    // Restore changes WAL to DELETE only in the explicit maintenance transition.
     let options = SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(create)
+        .create_if_missing(false)
         .foreign_keys(true)
         .busy_timeout(Duration::from_millis(100));
     Ok(SqlitePoolOptions::new()
@@ -412,8 +472,8 @@ async fn open_read_only_pool(path: &Path) -> Result<SqlitePool, BackupError> {
         .await?)
 }
 
-async fn restore_journal_mode(pool: &SqlitePool, original: &str) {
-    if original.eq_ignore_ascii_case("wal") {
+async fn restore_wal_mode_if_changed(pool: &SqlitePool, changed_from_wal: bool) {
+    if changed_from_wal {
         let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(pool).await;
     }
 }
@@ -525,7 +585,18 @@ fn make_private_and_durable(path: &Path) -> Result<(), BackupError> {
     sync_parent(path)
 }
 
-fn publish_no_replace(source: &Path, destination: &Path) -> Result<(), BackupError> {
+fn publish_no_replace(source: &Path, destination: &Path) -> Result<Option<String>, BackupError> {
+    publish_no_replace_with_cleanup(source, destination, |path| fs::remove_file(path))
+}
+
+fn publish_no_replace_with_cleanup<F>(
+    source: &Path,
+    destination: &Path,
+    cleanup: F,
+) -> Result<Option<String>, BackupError>
+where
+    F: FnOnce(&Path) -> io::Result<()>,
+{
     match fs::hard_link(source, destination) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -536,8 +607,9 @@ fn publish_no_replace(source: &Path, destination: &Path) -> Result<(), BackupErr
         }
         Err(error) => return Err(BackupError::Io(error)),
     }
-    fs::remove_file(source)?;
-    Ok(())
+    Ok(cleanup(source)
+        .err()
+        .map(|error| format!("published artifact temporary source cleanup failed: {error}")))
 }
 
 fn publish_unique_recovery(
@@ -568,6 +640,7 @@ fn publish_unique_recovery(
                     sha256: receipt.sha256,
                     bytes: receipt.bytes,
                     schema_version: receipt.schema_version,
+                    outcome: BackupOutcome::VerifiedDurable,
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -577,6 +650,14 @@ fn publish_unique_recovery(
     Err(BackupError::UnsafePath(
         "cannot publish a unique pre-restore recovery artifact".to_owned(),
     ))
+}
+
+fn backup_outcome(warnings: Vec<String>) -> BackupOutcome {
+    if warnings.is_empty() {
+        BackupOutcome::VerifiedDurable
+    } else {
+        BackupOutcome::CommittedWithWarning(warnings.join("; "))
+    }
 }
 
 fn same_artifact(left: &BackupReceipt, right: &BackupReceipt) -> bool {
@@ -639,5 +720,45 @@ fn file_identity(path: &Path) -> Result<FileIdentity, BackupError> {
         Ok(FileIdentity {
             canonical: fs::canonicalize(path)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn publish_reports_cleanup_failure_after_the_destination_is_committed() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-backup-publication-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("private-snapshot.sqlite3");
+        let destination = root.join("published.sqlite3");
+        fs::write(&source, b"verified snapshot").unwrap();
+
+        let warning = publish_no_replace_with_cleanup(&source, &destination, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected temporary cleanup failure",
+            ))
+        })
+        .expect("publication is committed before cleanup");
+
+        assert_eq!(fs::read(&destination).unwrap(), b"verified snapshot");
+        assert!(source.exists());
+        let warning = warning.expect("report post-commit cleanup warning");
+        assert!(warning.contains("injected temporary cleanup failure"));
+        assert!(matches!(
+            backup_outcome(vec![warning]),
+            BackupOutcome::CommittedWithWarning(message)
+                if message.contains("injected temporary cleanup failure")
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 }
