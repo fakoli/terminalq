@@ -9,12 +9,13 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer};
+use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
 use terminalq_store::tx::MutationError;
 
 pub use terminalq_runtime::night_wire::{SubmissionResult, SubmissionStatus};
 pub use terminalq_runtime::submission::{
-    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionMode,
+    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SyntheticSubmissionStore,
     UNSUPPORTED_SCOPE_EXPLANATION,
 };
 
@@ -88,13 +89,26 @@ fn valid_idempotency_key(value: &str) -> bool {
         })
 }
 
+fn safe_submission_instance(room_id: &str) -> String {
+    const FALLBACK: &str = "/api/v1/rooms/_/submissions";
+    if RoomId::parse(room_id).is_err() {
+        return FALLBACK.to_string();
+    }
+    let candidate = format!("/api/v1/rooms/{room_id}/submissions");
+    if candidate.len() <= 240 {
+        candidate
+    } else {
+        FALLBACK.to_string()
+    }
+}
+
 #[derive(Clone)]
 struct SubmissionRouteState {
     auth: AuthState,
-    service: NightWireSubmissionService,
+    service: Option<NightWireSubmissionService>,
 }
 
-pub fn router(auth: AuthState, service: NightWireSubmissionService) -> Router {
+pub(crate) fn router(auth: AuthState, service: Option<NightWireSubmissionService>) -> Router {
     Router::new()
         .route("/api/v1/rooms/{room_id}/submissions", post(submit))
         .with_state(SubmissionRouteState { auth, service })
@@ -107,7 +121,8 @@ async fn submit(
     headers: HeaderMap,
     payload: Result<Json<SubmissionRequest>, JsonRejection>,
 ) -> Response {
-    let instance = uri.path();
+    let instance = safe_submission_instance(&room_id);
+    let instance = instance.as_str();
     let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
         return routes::unauthorized(instance);
     };
@@ -150,6 +165,9 @@ async fn submit(
         return request_validation_problem(instance, error);
     }
 
+    let Some(service) = state.service.as_ref() else {
+        return submission_problem(instance, SubmissionError::SyntheticModeRequired);
+    };
     let command = SubmissionCommand {
         room_id,
         actor_principal_id: session.principal.principal_id.to_string(),
@@ -157,7 +175,7 @@ async fn submit(
         idempotency_key: request.idempotency_key,
         expected_revision: request.expected_revision,
     };
-    match state.service.submit(command).await {
+    match service.submit(command).await {
         Ok(result) => routes::json_response(StatusCode::OK, result),
         Err(error) => submission_problem(instance, error),
     }

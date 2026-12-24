@@ -291,11 +291,11 @@ impl AppConfig {
         });
         let containment = match (
             std::fs::canonicalize(&self.home),
-            std::fs::canonicalize(&active_root),
+            std::fs::canonicalize(active_root),
             std::fs::canonicalize(&self.config_path),
         ) {
             (Ok(home), Ok(root), Ok(config)) => {
-                let root_real = std::fs::symlink_metadata(&active_root)
+                let root_real = std::fs::symlink_metadata(active_root)
                     .map(|m| !m.file_type().is_symlink() && m.is_dir())
                     .unwrap_or(false);
                 let both_configs_contained = config_specs.iter().all(|(root_path, config_path)| {

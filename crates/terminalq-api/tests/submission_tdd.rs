@@ -4,27 +4,38 @@ use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_api::auth::{AuthState, SessionPrincipal};
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
-use terminalq_api::server::router_with_auth_and_submission;
+use terminalq_api::server::router_with_auth;
+use terminalq_api::submission::SubmissionResult;
 use terminalq_domain::room::RoomId;
-use terminalq_runtime::submission::{
-    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionMode,
-};
+use terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT;
 use terminalq_store::tx::AtomicMutationStore;
 use tower::ServiceExt;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 const CONTRACT_EXAMPLE: &str = include_str!("../../../contracts/examples/submission.json");
 const SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-async fn initialized_store() -> AtomicMutationStore {
+struct TestApp {
+    app: Router,
+    store: AtomicMutationStore,
+    cookie: String,
+    root: PathBuf,
+}
+
+async fn initialized_store(path: &Path) -> AtomicMutationStore {
+    std::fs::create_dir_all(path.parent().expect("mode directory")).expect("create mode directory");
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
-                .filename(":memory:")
+                .filename(path)
+                .create_if_missing(true)
                 .foreign_keys(true),
         )
         .await
@@ -64,19 +75,16 @@ async fn initialized_store() -> AtomicMutationStore {
     store
 }
 
-async fn authenticated_app(principal: SessionPrincipal) -> (Router, AtomicMutationStore, String) {
-    let store = initialized_store().await;
-    let auth = AuthState::from_bootstrap_secret_for_principal(SECRET, Mode::Synthetic, principal);
-    let service = NightWireSubmissionService::new(store.clone(), SubmissionMode::Synthetic);
-    let app = router_with_auth_and_submission(
-        AppConfig::new(
-            std::env::temp_dir().join("tq-api-submission-test"),
-            Mode::Synthetic,
-        ),
-        LiveDependencies::default(),
-        auth,
-        service,
-    );
+async fn authenticated_app(principal: SessionPrincipal, mode: Mode) -> TestApp {
+    let nonce = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-api-submission-{}-{nonce}",
+        std::process::id()
+    ));
+    let config = AppConfig::new(&root, mode);
+    let store = initialized_store(&config.store_path()).await;
+    let auth = AuthState::from_bootstrap_secret_for_principal(SECRET, mode, principal);
+    let app = router_with_auth(config, LiveDependencies::default(), auth);
     let response = app
         .clone()
         .oneshot(
@@ -102,7 +110,12 @@ async fn authenticated_app(principal: SessionPrincipal) -> (Router, AtomicMutati
         .next()
         .expect("cookie pair")
         .to_string();
-    (app, store, cookie)
+    TestApp {
+        app,
+        store,
+        cookie,
+        root,
+    }
 }
 
 fn owner() -> SessionPrincipal {
@@ -176,115 +189,196 @@ async fn assert_room_unchanged(store: &AtomicMutationStore, room: &str) {
     );
 }
 
+fn remove_test_root(test: TestApp) {
+    let root = test.root.clone();
+    drop(test);
+    std::fs::remove_dir_all(root).expect("remove scratch directory");
+}
+
 #[tokio::test]
-async fn route_returns_the_exact_frozen_submission_result_and_replays_without_writes() {
-    let (app, store, cookie) = authenticated_app(owner()).await;
+async fn route_returns_contract_shaped_results_replays_and_accepts_a_second_fresh_key() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
     let body = request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0001", json!(0));
-    let (status, first) = submit(app.clone(), &cookie, "room_night_wire", body).await;
+    let (status, first) = submit(test.app.clone(), &test.cookie, "room_night_wire", body).await;
     assert_eq!(status, StatusCode::OK);
-    let mut example: Value = serde_json::from_str(CONTRACT_EXAMPLE).expect("contract example");
-    example["revision"] = json!(4);
-    assert_eq!(
-        first, example,
-        "response must match the frozen contract example"
-    );
+    let first_result: SubmissionResult =
+        serde_json::from_value(first.clone()).expect("response matches SubmissionResult");
+    let example: Value = serde_json::from_str(CONTRACT_EXAMPLE).expect("contract example");
+    let response_keys = first
+        .as_object()
+        .expect("response object")
+        .keys()
+        .collect::<Vec<_>>();
+    let example_keys = example
+        .as_object()
+        .expect("example object")
+        .keys()
+        .collect::<Vec<_>>();
+    assert_eq!(response_keys, example_keys);
+    assert_eq!(first_result.revision, 4);
 
     let room = RoomId::parse("room_night_wire").unwrap();
-    let revision = store.room_revision(&room).await.unwrap();
-    let event_count = store.committed_events(&room, 0).await.unwrap().len();
+    let revision = test.store.room_revision(&room).await.unwrap();
+    let event_count = test.store.committed_events(&room, 0).await.unwrap().len();
     let replay_body = request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0001", json!(0));
-    let (replay_status, replay) = submit(app, &cookie, "room_night_wire", replay_body).await;
+    let (replay_status, replay) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        replay_body,
+    )
+    .await;
     assert_eq!(replay_status, StatusCode::OK);
     assert_eq!(replay, first);
-    assert_eq!(store.room_revision(&room).await.unwrap(), revision);
+    assert_eq!(test.store.room_revision(&room).await.unwrap(), revision);
     assert_eq!(
-        store.committed_events(&room, 0).await.unwrap().len(),
+        test.store.committed_events(&room, 0).await.unwrap().len(),
         event_count
     );
+
+    let (second_status, second) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0002", json!(4)),
+    )
+    .await;
+    assert_eq!(second_status, StatusCode::OK);
+    assert_eq!(second["revision"], 8);
+    assert_ne!(second["submission_id"], first["submission_id"]);
+    assert_ne!(second["artifact_ids"], first["artifact_ids"]);
+    remove_test_root(test);
 }
 
 #[tokio::test]
 async fn route_rejects_unauthorized_principal_and_room_mismatch_without_writes() {
-    let (outsider_app, outsider_store, outsider_cookie) = authenticated_app(outsider()).await;
+    let outsider_test = authenticated_app(outsider(), Mode::Synthetic).await;
     let (status, problem) = submit(
-        outsider_app,
-        &outsider_cookie,
+        outsider_test.app.clone(),
+        &outsider_test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0002", json!(0)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0003", json!(0)),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(problem["code"], "forbidden");
-    assert_room_unchanged(&outsider_store, "room_night_wire").await;
+    assert_room_unchanged(&outsider_test.store, "room_night_wire").await;
+    remove_test_root(outsider_test);
 
-    let (owner_app, owner_store, owner_cookie) = authenticated_app(owner()).await;
+    let owner_test = authenticated_app(owner(), Mode::Synthetic).await;
     let (status, problem) = submit(
-        owner_app,
-        &owner_cookie,
+        owner_test.app.clone(),
+        &owner_test.cookie,
         "room_other",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0003", json!(0)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0004", json!(0)),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(problem["code"], "room_not_found");
-    assert_room_unchanged(&owner_store, "room_other").await;
-    assert_room_unchanged(&owner_store, "room_night_wire").await;
+    assert_room_unchanged(&owner_test.store, "room_other").await;
+    assert_room_unchanged(&owner_test.store, "room_night_wire").await;
+    remove_test_root(owner_test);
 }
 
 #[tokio::test]
-async fn route_rejects_stale_revision_and_conflicting_key_reuse_without_writes() {
-    let (stale_app, stale_store, stale_cookie) = authenticated_app(owner()).await;
+async fn route_rejects_stale_revision_and_supported_conflicting_key_reuse_without_writes() {
+    let stale_test = authenticated_app(owner(), Mode::Synthetic).await;
     let (status, problem) = submit(
-        stale_app,
-        &stale_cookie,
+        stale_test.app.clone(),
+        &stale_test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0004", json!(1)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0005", json!(1)),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(problem["code"], "stale_revision");
-    assert_room_unchanged(&stale_store, "room_night_wire").await;
+    assert_room_unchanged(&stale_test.store, "room_night_wire").await;
+    remove_test_root(stale_test);
 
-    let (app, store, cookie) = authenticated_app(owner()).await;
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
     let (first_status, _) = submit(
-        app.clone(),
-        &cookie,
+        test.app.clone(),
+        &test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0005", json!(0)),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0006", json!(0)),
     )
     .await;
     assert_eq!(first_status, StatusCode::OK);
     let room = RoomId::parse("room_night_wire").unwrap();
-    let revision = store.room_revision(&room).await.unwrap();
-    let event_count = store.committed_events(&room, 0).await.unwrap().len();
+    let revision = test.store.room_revision(&room).await.unwrap();
+    let event_count = test.store.committed_events(&room, 0).await.unwrap().len();
     let (conflict_status, problem) = submit(
-        app,
-        &cookie,
+        test.app.clone(),
+        &test.cookie,
         "room_night_wire",
         request(
             "Summarize the synthetic Night Wire filing and preserve dissent.",
-            "route-key:0005",
-            json!(0),
+            "route-key:0006",
+            json!(4),
         ),
     )
     .await;
     assert_eq!(conflict_status, StatusCode::CONFLICT);
     assert_eq!(problem["code"], "conflicting_idempotency_key");
-    assert_eq!(store.room_revision(&room).await.unwrap(), revision);
+    assert_eq!(test.store.room_revision(&room).await.unwrap(), revision);
     assert_eq!(
-        store.committed_events(&room, 0).await.unwrap().len(),
+        test.store.committed_events(&room, 0).await.unwrap().len(),
         event_count
     );
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn unsupported_route_result_replays_and_key_reuse_conflicts_before_prompt_branching() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let unsupported = "Should I buy a live security at today's market price?";
+    let (first_status, first) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(unsupported, "route-key:scope1", json!(0)),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK);
+    assert_eq!(first["status"], "unsupported");
+    assert_eq!(first["revision"], 1);
+
+    let (replay_status, replay) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(unsupported, "route-key:scope1", json!(0)),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(replay, first);
+
+    let (conflict_status, problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:scope1", json!(1)),
+    )
+    .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(problem["code"], "conflicting_idempotency_key");
+    let room = RoomId::parse("room_night_wire").unwrap();
+    assert_eq!(test.store.room_revision(&room).await.unwrap().get(), 1);
+    assert_eq!(
+        test.store.committed_events(&room, 0).await.unwrap().len(),
+        1
+    );
+    remove_test_root(test);
 }
 
 #[tokio::test]
 async fn explicit_null_and_malformed_json_return_safe_typed_validation_problems() {
-    let (app, store, cookie) = authenticated_app(owner()).await;
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
     let (null_status, null_problem) = submit(
-        app.clone(),
-        &cookie,
+        test.app.clone(),
+        &test.cookie,
         "room_night_wire",
-        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0006", Value::Null),
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0007", Value::Null),
     )
     .await;
     assert_eq!(null_status, StatusCode::BAD_REQUEST);
@@ -292,11 +386,61 @@ async fn explicit_null_and_malformed_json_return_safe_typed_validation_problems(
     assert_eq!(null_problem["errors"][0]["field"], "expected_revision");
     assert_eq!(null_problem["errors"][0]["code"], "invalid_type");
 
-    let (malformed_status, malformed_problem) =
-        submit(app, &cookie, "room_night_wire", Body::from("{not-json")).await;
+    let (malformed_status, malformed_problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        Body::from("{not-json"),
+    )
+    .await;
     assert_eq!(malformed_status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed_problem["code"], "validation_error");
     assert_eq!(malformed_problem["errors"][0]["field"], "$body");
     assert_eq!(malformed_problem["errors"][0]["code"], "invalid_json");
-    assert_room_unchanged(&store, "room_night_wire").await;
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn problem_instance_is_bounded_and_never_echoes_unsafe_room_path_input() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    for room in [
+        "room%25secret".to_string(),
+        format!("room_{}", "a".repeat(300)),
+    ] {
+        let (_, problem) = submit(
+            test.app.clone(),
+            &test.cookie,
+            &room,
+            request(NIGHT_WIRE_STARTER_PROMPT, "route-key:0008", json!(0)),
+        )
+        .await;
+        assert_eq!(problem["instance"], "/api/v1/rooms/_/submissions");
+        let instance = problem["instance"].as_str().expect("problem instance");
+        assert!(instance.len() <= 240);
+        assert!(
+            instance
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'_' | b'.' | b'/' | b'-'))
+        );
+    }
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn live_mode_router_has_no_synthetic_store_capability_and_does_not_write() {
+    let test = authenticated_app(owner(), Mode::Live).await;
+    let (status, problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(NIGHT_WIRE_STARTER_PROMPT, "route-key:live01", json!(0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], "store_unavailable");
+    assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
 }

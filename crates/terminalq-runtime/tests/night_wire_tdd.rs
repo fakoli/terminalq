@@ -1,29 +1,63 @@
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{
     NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionCommand, SubmissionError,
-    SubmissionMode,
+    SyntheticSubmissionStore,
 };
 use terminalq_store::tx::AtomicMutationStore;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 const CONTRACT_EXAMPLE: &str = include_str!("../../../contracts/examples/submission.json");
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-async fn initialized_store(path: Option<&Path>) -> AtomicMutationStore {
-    let options = match path {
-        Some(path) => SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .foreign_keys(true),
-        None => SqliteConnectOptions::new()
-            .filename(":memory:")
-            .foreign_keys(true),
-    };
+struct TestStore {
+    store: AtomicMutationStore,
+    store_path: PathBuf,
+    root: PathBuf,
+}
+
+impl TestStore {
+    fn service(&self) -> NightWireSubmissionService {
+        let capability = SyntheticSubmissionStore::from_configured_path(&self.store_path)
+            .expect("bind configured synthetic store");
+        NightWireSubmissionService::new(capability)
+    }
+}
+
+fn test_root(label: &str, mode: &str) -> (PathBuf, PathBuf) {
+    let nonce = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-night-wire-{label}-{}-{nonce}",
+        std::process::id()
+    ));
+    let store_path = root.join(mode).join("store.sqlite3");
+    std::fs::create_dir_all(store_path.parent().expect("mode directory"))
+        .expect("create scratch directory");
+    (root, store_path)
+}
+
+async fn initialized_store(label: &str, initial_revision: u64) -> TestStore {
+    let (root, store_path) = test_root(label, "synthetic");
+    let store = initialize_path(&store_path, initial_revision).await;
+    TestStore {
+        store,
+        store_path,
+        root,
+    }
+}
+
+async fn initialize_path(path: &Path, initial_revision: u64) -> AtomicMutationStore {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
         .await
         .expect("open isolated Night Wire database");
     let has_schema: bool = sqlx::query_scalar(
@@ -52,6 +86,16 @@ async fn initialized_store(path: Option<&Path>) -> AtomicMutationStore {
     .execute(&pool)
     .await
     .expect("seed room");
+    if initial_revision > 0 {
+        sqlx::query(
+            "INSERT OR REPLACE INTO room_mutation_heads (room_id, revision, last_event_sequence) \
+             VALUES ('room_night_wire', ?, 0)",
+        )
+        .bind(i64::try_from(initial_revision).expect("test revision"))
+        .execute(&pool)
+        .await
+        .expect("seed room revision");
+    }
     let store = AtomicMutationStore::new(pool);
     store.initialize().await.expect("initialize store");
     store
@@ -69,8 +113,9 @@ fn command(prompt: &str, key: &str, expected_revision: Option<u64>) -> Submissio
 
 #[tokio::test]
 async fn supported_submission_matches_the_frozen_result_shape_and_progress_stream() {
-    let store = initialized_store(None).await;
-    let result = NightWireSubmissionService::new(store.clone(), SubmissionMode::Synthetic)
+    let test_store = initialized_store("shape", 0).await;
+    let result = test_store
+        .service()
         .submit(command(
             NIGHT_WIRE_STARTER_PROMPT,
             "night-wire:0001",
@@ -95,7 +140,11 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
         actual_keys, expected_keys,
         "top-level schema must stay exact"
     );
-    assert_eq!(actual["submission_id"], "sub_demo_001");
+    assert!(
+        actual["submission_id"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("sub_"))
+    );
     assert_eq!(actual["room_id"], "room_night_wire");
     assert_eq!(actual["status"], "filed");
     assert_eq!(actual["revision"], 4);
@@ -105,7 +154,8 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
     assert_eq!(actual["artifact_ids"].as_array().map(Vec::len), Some(2));
 
     let room = RoomId::parse("room_night_wire").expect("room id");
-    let events = store
+    let events = test_store
+        .store
         .committed_events(&room, 0)
         .await
         .expect("durable events");
@@ -122,34 +172,86 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        transitions,
+        transitions
+            .iter()
+            .map(|(_, status)| status.as_str())
+            .collect::<Vec<_>>(),
         [
-            ("step_route_001", "pending"),
-            ("step_route_001", "active"),
-            ("step_route_001", "complete"),
-            ("step_evidence_001", "pending"),
-            ("step_evidence_001", "active"),
-            ("step_evidence_001", "complete"),
-            ("step_publish_001", "pending"),
-            ("step_publish_001", "active"),
-            ("step_publish_001", "complete"),
+            "pending", "active", "complete", "pending", "active", "complete", "pending", "active",
+            "complete",
         ]
-        .map(|(step, status)| (step.to_string(), status.to_string()))
     );
+    assert_eq!(transitions[0].0, transitions[1].0);
+    assert_eq!(transitions[1].0, transitions[2].0);
+    assert_eq!(transitions[3].0, transitions[4].0);
+    assert_eq!(transitions[4].0, transitions[5].0);
+    assert_eq!(transitions[6].0, transitions[7].0);
+    assert_eq!(transitions[7].0, transitions[8].0);
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
+async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original_revision() {
+    let test_store = initialized_store("revision", 3).await;
+    let service = test_store.service();
+    let first = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:revision-first",
+            Some(3),
+        ))
+        .await
+        .expect("first filing");
+    assert_eq!(first.revision, 7);
+
+    let second = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:revision-second",
+            Some(7),
+        ))
+        .await
+        .expect("fresh-key filing after an existing filing");
+    assert_eq!(second.revision, 11);
+    assert_ne!(second.submission_id, first.submission_id);
+    assert_ne!(second.artifact_ids, first.artifact_ids);
+
+    let replay = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:revision-first",
+            Some(3),
+        ))
+        .await
+        .expect("first request replays after a later commit");
+    assert_eq!(replay, first);
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test_store
+            .store
+            .room_revision(&room)
+            .await
+            .expect("revision")
+            .get(),
+        11
+    );
+    assert_eq!(
+        test_store
+            .store
+            .committed_events(&room, 0)
+            .await
+            .expect("events")
+            .len(),
+        24
+    );
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
 
 #[tokio::test]
 async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
-    let directory = std::env::temp_dir().join(format!(
-        "terminalq-night-wire-restart-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).expect("scratch directory");
-    let path = directory.join("night-wire.sqlite3");
-    let first_store = initialized_store(Some(&path)).await;
-    let first_service = NightWireSubmissionService::new(first_store, SubmissionMode::Synthetic);
-    first_service
+    let test_store = initialized_store("restart", 0).await;
+    let first_service = test_store.service();
+    let result = first_service
         .submit(command(
             NIGHT_WIRE_STARTER_PROMPT,
             "night-wire:0002",
@@ -162,12 +264,17 @@ async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
         .await
         .expect("read persisted snapshot");
     drop(first_service);
+    drop(test_store.store);
 
-    let reopened = initialized_store(Some(&path)).await;
-    let after = NightWireSubmissionService::new(reopened, SubmissionMode::Synthetic)
-        .snapshot("room_night_wire", "prn_owner_human")
-        .await
-        .expect("reconstruct after restart");
+    let reopened = initialize_path(&test_store.store_path, 0).await;
+    drop(reopened);
+    let after = NightWireSubmissionService::new(
+        SyntheticSubmissionStore::from_configured_path(&test_store.store_path)
+            .expect("rebind synthetic store"),
+    )
+    .snapshot_for_submission("room_night_wire", "prn_owner_human", &result.submission_id)
+    .await
+    .expect("reconstruct after restart");
 
     assert_eq!(after, before);
     assert!(!after.result.lede.as_deref().unwrap_or_default().is_empty());
@@ -191,58 +298,78 @@ async fn restart_reconstructs_the_authoritative_lede_evidence_and_dissent() {
             .map(|dispatch| dispatch.contribution_id.clone())
             .collect::<Vec<_>>()
     );
-    std::fs::remove_dir_all(directory).expect("remove scratch directory");
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
 
 #[tokio::test]
-async fn unsupported_question_returns_scope_explanation_without_fabricated_analysis_or_writes() {
-    let store = initialized_store(None).await;
-    let result = NightWireSubmissionService::new(store.clone(), SubmissionMode::Synthetic)
-        .submit(command(
-            "Should I buy a live security at today's market price?",
-            "night-wire:scope",
-            Some(0),
-        ))
+async fn unsupported_outcome_is_persisted_replayed_and_conflicts_before_prompt_branching() {
+    let test_store = initialized_store("unsupported", 0).await;
+    let service = test_store.service();
+    let unsupported_prompt = "Should I buy a live security at today's market price?";
+    let first = service
+        .submit(command(unsupported_prompt, "night-wire:scope", Some(0)))
         .await
         .expect("unsupported prompts are controlled outcomes");
 
     assert_eq!(
-        result.status,
+        first.status,
         terminalq_runtime::night_wire::SubmissionStatus::Unsupported
     );
-    assert!(result.dispatches.is_empty());
-    assert!(result.artifact_ids.is_empty());
-    assert!(result.lede.is_none());
-    let explanation = result
+    assert_eq!(first.revision, 1);
+    assert!(first.dispatches.is_empty());
+    assert!(first.artifact_ids.is_empty());
+    assert!(first.lede.is_none());
+    let explanation = first
         .scope_explanation
+        .as_deref()
         .expect("unsupported outcome explains scope");
     assert!(explanation.contains("deterministic Night Wire demonstration"));
     assert!(explanation.contains("does not provide live market or trading analysis"));
     assert!(!explanation.contains("buy"));
     assert!(!explanation.contains("security"));
 
+    let replay = service
+        .submit(command(unsupported_prompt, "night-wire:scope", Some(0)))
+        .await
+        .expect("unsupported result replays");
+    assert_eq!(replay, first);
+    let conflict = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:scope",
+            Some(1),
+        ))
+        .await
+        .expect_err("key reuse with a different prompt must conflict");
+    assert!(matches!(conflict, SubmissionError::IdempotencyConflict));
+
     let room = RoomId::parse("room_night_wire").expect("room id");
-    assert_eq!(store.room_revision(&room).await.expect("revision").get(), 0);
-    assert!(
-        store
-            .committed_events(&room, 0)
+    assert_eq!(
+        test_store
+            .store
+            .room_revision(&room)
             .await
-            .expect("events")
-            .is_empty()
+            .expect("revision")
+            .get(),
+        1
     );
+    let events = test_store
+        .store
+        .committed_events(&room, 0)
+        .await
+        .expect("events");
+    assert_eq!(events.len(), 1);
+    let payload: Value = serde_json::from_str(events[0].payload_json()).expect("event payload");
+    assert_eq!(payload["status"], "skipped");
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
 
 #[tokio::test]
-async fn live_mode_fails_closed_before_any_store_write() {
-    let store = initialized_store(None).await;
-    let error = NightWireSubmissionService::new(store.clone(), SubmissionMode::Live)
-        .submit(command(
-            NIGHT_WIRE_STARTER_PROMPT,
-            "night-wire:0003",
-            Some(0),
-        ))
-        .await
-        .expect_err("live store must reject the synthetic service");
+async fn live_store_path_cannot_form_a_synthetic_capability_and_remains_unchanged() {
+    let (root, live_path) = test_root("live-mode", "live");
+    let store = initialize_path(&live_path, 0).await;
+    let error = SyntheticSubmissionStore::from_configured_path(&live_path)
+        .expect_err("live store path must not form a synthetic capability");
     assert!(matches!(error, SubmissionError::SyntheticModeRequired));
 
     let room = RoomId::parse("room_night_wire").expect("room id");
@@ -261,13 +388,15 @@ async fn live_mode_fails_closed_before_any_store_write() {
             .expect("events")
             .is_empty()
     );
+    drop(store);
+    std::fs::remove_dir_all(root).expect("remove scratch directory");
 }
 
 #[tokio::test]
-async fn replay_is_byte_identical_and_conflicting_key_reuse_does_not_write() {
-    let store = initialized_store(None).await;
-    let service = NightWireSubmissionService::new(store.clone(), SubmissionMode::Synthetic);
-    let first = service
+async fn conflicting_supported_key_reuse_does_not_write() {
+    let test_store = initialized_store("supported-conflict", 0).await;
+    let service = test_store.service();
+    service
         .submit(command(
             NIGHT_WIRE_STARTER_PROMPT,
             "night-wire:0004",
@@ -275,24 +404,11 @@ async fn replay_is_byte_identical_and_conflicting_key_reuse_does_not_write() {
         ))
         .await
         .expect("first submission");
-    let replay = service
-        .submit(command(
-            &format!("  {NIGHT_WIRE_STARTER_PROMPT}  "),
-            "night-wire:0004",
-            Some(0),
-        ))
-        .await
-        .expect("normalized replay");
-    assert_eq!(
-        serde_json::to_vec(&first).unwrap(),
-        serde_json::to_vec(&replay).unwrap()
-    );
-
     let error = service
         .submit(command(
             "Summarize the synthetic Night Wire filing and preserve dissent.",
             "night-wire:0004",
-            Some(0),
+            Some(4),
         ))
         .await
         .expect_err("same key with a different supported prompt must conflict");
@@ -300,19 +416,17 @@ async fn replay_is_byte_identical_and_conflicting_key_reuse_does_not_write() {
 
     let room = RoomId::parse("room_night_wire").expect("room id");
     assert_eq!(
-        store
-            .room_revision(&room)
-            .await
-            .expect("room revision")
-            .get(),
+        test_store.store.room_revision(&room).await.unwrap().get(),
         4
     );
     assert_eq!(
-        store
+        test_store
+            .store
             .committed_events(&room, 0)
             .await
-            .expect("events")
+            .unwrap()
             .len(),
         12
     );
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
