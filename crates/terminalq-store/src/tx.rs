@@ -127,7 +127,7 @@ struct ContributionAuthor {
     principal_id: String,
     kind: PrincipalKind,
     display_name: String,
-    handle: Option<String>,
+    handle: String,
 }
 
 #[derive(Deserialize)]
@@ -259,11 +259,10 @@ fn parse_event_payload(
                 label: _,
                 status: _,
             } = payload;
-            ResourceId::parse(step_id).map_err(|_| {
-                MutationError::InvalidMutation(
-                    "submission.filing step_id must be a contract identifier",
-                )
-            })?;
+            validate_contract_identifier(
+                &step_id,
+                "submission.filing step_id must match the contract identifier pattern",
+            )?;
             Ok(EventBinding::Entity(parse_event_resource_id(
                 submission_id,
             )?))
@@ -306,11 +305,10 @@ fn parse_event_payload(
                 display_name: _,
                 handle: _,
             } = author;
-            PrincipalId::parse(principal_id).map_err(|_| {
-                MutationError::InvalidMutation(
-                    "contribution.created author principal_id must be a contract identifier",
-                )
-            })?;
+            validate_contract_identifier(
+                &principal_id,
+                "contribution.created author principal_id must match the contract identifier pattern",
+            )?;
             Ok(EventBinding::Entity(parse_event_resource_id(
                 contribution_id,
             )?))
@@ -357,9 +355,40 @@ fn parse_event_payload(
 }
 
 fn parse_event_resource_id(value: String) -> Result<ResourceId, MutationError> {
+    validate_contract_identifier(
+        &value,
+        "event entity id must match the contract identifier pattern",
+    )?;
     ResourceId::parse(value).map_err(|_| {
         MutationError::InvalidMutation("event entity id must be a contract identifier")
     })
+}
+
+fn validate_contract_identifier(value: &str, message: &'static str) -> Result<(), MutationError> {
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return Err(MutationError::InvalidMutation(message));
+    };
+    let valid_prefix = prefix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit());
+    let valid_suffix = suffix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && suffix.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '_' | '-')
+        });
+    if valid_prefix && valid_suffix {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
 }
 
 /// Idempotent room-scoped resource creation.
@@ -718,12 +747,44 @@ fn validate_json_object(value: &str, message: &'static str) -> Result<(), Mutati
 }
 
 fn validate_utc_timestamp(value: &str, message: &'static str) -> Result<(), MutationError> {
+    if !has_canonical_utc_timestamp_shape(value) {
+        return Err(MutationError::InvalidMutation(message));
+    }
     let parsed =
         DateTime::parse_from_rfc3339(value).map_err(|_| MutationError::InvalidMutation(message))?;
-    if value.ends_with('Z') && parsed.offset().local_minus_utc() == 0 {
+    if parsed.offset().local_minus_utc() == 0 {
         Ok(())
     } else {
         Err(MutationError::InvalidMutation(message))
+    }
+}
+
+fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[bytes.len() - 1] != b'Z'
+    {
+        return false;
+    }
+    let required_digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
+    if !required_digits
+        .iter()
+        .all(|&index| bytes[index].is_ascii_digit())
+    {
+        return false;
+    }
+    match bytes.len() {
+        20 => bytes[19] == b'Z',
+        _ => {
+            bytes.len() >= 22
+                && bytes[19] == b'.'
+                && bytes[20..bytes.len() - 1].iter().all(u8::is_ascii_digit)
+        }
     }
 }
 

@@ -189,6 +189,7 @@ fn durable_event_payloads_match_the_declared_contract() {
                 "principal_id": "prn_owner",
                 "kind": "human",
                 "display_name": "Desk Owner",
+                "handle": "@owner",
             },
             "contribution_kind": "message",
             "title": "Opening note",
@@ -215,6 +216,126 @@ fn durable_event_payloads_match_the_declared_contract() {
         "2026-01-01T00:00:01Z",
     );
     assert!(artifact.is_ok());
+}
+
+#[test]
+fn contribution_author_handle_is_required_and_non_null() {
+    let payload = serde_json::json!({
+        "contribution_id": "contribution_valid",
+        "order": 1,
+        "author": {
+            "principal_id": "prn_owner",
+            "kind": "human",
+            "display_name": "Desk Owner",
+            "handle": "@owner",
+        },
+        "contribution_kind": "message",
+        "title": "Opening note",
+        "summary": "A contract-valid contribution.",
+        "status": "filed",
+    });
+    let mut missing = payload.clone();
+    missing["author"]
+        .as_object_mut()
+        .expect("author object")
+        .remove("handle");
+    let mut null = payload;
+    null["author"]["handle"] = serde_json::Value::Null;
+
+    for (event_id, payload) in [
+        ("evt_invalid.missing_handle", missing),
+        ("evt_invalid.null_handle", null),
+    ] {
+        let result = NewEvent::new(
+            EventId::parse(event_id).unwrap(),
+            "contribution.created",
+            payload.to_string(),
+            "2026-01-01T00:00:01Z",
+        );
+        assert!(matches!(result, Err(MutationError::InvalidMutation(_))));
+    }
+}
+
+#[test]
+fn durable_event_identifiers_use_the_exact_contract_grammar() {
+    let invalid_payloads = [
+        (
+            "evt_invalid.submission_id",
+            "submission.filing",
+            serde_json::json!({
+                "submission_id": "sub_",
+                "step_id": "step_filing",
+                "label": "File submission",
+                "status": "complete",
+            }),
+        ),
+        (
+            "evt_invalid.step_id",
+            "submission.filing",
+            serde_json::json!({
+                "submission_id": "submission_valid",
+                "step_id": "step",
+                "label": "File submission",
+                "status": "complete",
+            }),
+        ),
+        (
+            "evt_invalid.contribution_id",
+            "contribution.created",
+            serde_json::json!({
+                "contribution_id": "a.b_1",
+                "order": 1,
+                "author": {
+                    "principal_id": "prn_owner",
+                    "kind": "human",
+                    "display_name": "Desk Owner",
+                    "handle": "@owner",
+                },
+                "contribution_kind": "message",
+                "title": "Opening note",
+                "summary": "A contribution.",
+                "status": "filed",
+            }),
+        ),
+        (
+            "evt_invalid.principal_id",
+            "contribution.created",
+            serde_json::json!({
+                "contribution_id": "contribution_valid",
+                "order": 1,
+                "author": {
+                    "principal_id": "owner",
+                    "kind": "human",
+                    "display_name": "Desk Owner",
+                    "handle": "@owner",
+                },
+                "contribution_kind": "message",
+                "title": "Opening note",
+                "summary": "A contribution.",
+                "status": "filed",
+            }),
+        ),
+        (
+            "evt_invalid.artifact_id",
+            "artifact.published",
+            serde_json::json!({
+                "artifact_id": "artifact",
+                "artifact_kind": "briefing",
+                "revision": 1,
+                "status": "current",
+            }),
+        ),
+    ];
+
+    for (event_id, event_type, payload) in invalid_payloads {
+        let result = NewEvent::new(
+            EventId::parse(event_id).unwrap(),
+            event_type,
+            payload.to_string(),
+            "2026-01-01T00:00:01Z",
+        );
+        assert!(matches!(result, Err(MutationError::InvalidMutation(_))));
+    }
 }
 
 #[tokio::test]
@@ -285,6 +406,27 @@ async fn invalid_json_objects_and_non_utc_timestamps_are_rejected_before_writes(
         ),
         Err(MutationError::InvalidMutation(_))
     ));
+    let canonical_payload = serde_json::json!({
+        "submission_id": "submission_invalid_separator",
+        "step_id": "step_filing",
+        "label": "File submission",
+        "status": "complete",
+    })
+    .to_string();
+    for (event_id, timestamp) in [
+        ("evt_invalid.space_separator", "2026-01-01 00:00:01Z"),
+        ("evt_invalid.lower_t", "2026-01-01t00:00:01Z"),
+    ] {
+        assert!(matches!(
+            NewEvent::new(
+                EventId::parse(event_id).unwrap(),
+                "submission.filing",
+                canonical_payload.clone(),
+                timestamp,
+            ),
+            Err(MutationError::InvalidMutation(_))
+        ));
+    }
 
     let mut invalid_json = create_request(
         "submission_invalid_json",
