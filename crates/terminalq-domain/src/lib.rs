@@ -86,6 +86,41 @@ mod tests {
         out.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    fn manifest_section_lines(manifest: &str, section_header: &str) -> Vec<String> {
+        let mut current = String::new();
+        let mut lines = Vec::new();
+        for raw in manifest.lines() {
+            let mut quote: Option<char> = None;
+            let mut kept = String::new();
+            for ch in raw.chars() {
+                match quote {
+                    Some(active) if ch == active => {
+                        quote = None;
+                        kept.push(ch);
+                    }
+                    Some(_) => kept.push(ch),
+                    None if ch == '"' || ch == '\'' => {
+                        quote = Some(ch);
+                        kept.push(ch);
+                    }
+                    None if ch == '#' => break,
+                    None => kept.push(ch),
+                }
+            }
+            let trimmed = kept.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                current = trimmed.to_string();
+            } else if current == section_header {
+                let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                lines.push(collapsed);
+            }
+        }
+        lines
+    }
+
     fn cargo_tree_packages() -> Vec<String> {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let output = Command::new("cargo")
@@ -146,8 +181,22 @@ mod tests {
             "workspace root must declare its dependency resolver"
         );
         assert!(
-            cleaned_workspace.contains("unsafe_code = \"forbid\""),
-            "workspace must forbid unsafe code for every package target"
+            manifest_section_lines(WORKSPACE_MANIFEST, "[workspace.lints.rust]")
+                .iter()
+                .any(|line| line == "unsafe_code = \"forbid\""),
+            "workspace [workspace.lints.rust] must bind unsafe_code = \"forbid\""
+        );
+        assert!(
+            manifest_section_lines(DOMAIN_MANIFEST, "[lints]")
+                .iter()
+                .any(|line| line == "workspace = true"),
+            "domain crate must inherit workspace lints via [lints] workspace = true"
+        );
+        assert!(
+            manifest_section_lines(DOMAIN_MANIFEST, "[package]")
+                .iter()
+                .any(|line| line == "build = false"),
+            "domain crate must disable build-script auto-discovery with build = false"
         );
         let members_index = {
             let needle = "members = [";
@@ -155,8 +204,11 @@ mod tests {
             let mut found = None;
             while let Some(offset) = cleaned_workspace[search_from..].find(needle) {
                 let index = search_from + offset;
-                let prefix = cleaned_workspace[..index].trim_end();
-                if !prefix.ends_with('.') {
+                let boundary = cleaned_workspace[..index]
+                    .chars()
+                    .last()
+                    .is_none_or(|ch| ch.is_whitespace());
+                if boundary {
                     found = Some(index);
                     break;
                 }
