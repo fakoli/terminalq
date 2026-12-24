@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "c914e0301736025c18e0409297cf7e055862f1117a9cff31e00bdb79e46e4360",
+  "digest": "ac7c7cca29d214a61425aefb60a7c65489200f28c0f776425dffb66d0438540d",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -944,6 +944,7 @@
       "post"
     ]
   },
+  "request_body_components": {},
   "response_components": {
     "Forbidden": {
       "content": {

@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "c914e0301736025c18e0409297cf7e055862f1117a9cff31e00bdb79e46e4360"
+BASELINE_DIGEST = "ac7c7cca29d214a61425aefb60a7c65489200f28c0f776425dffb66d0438540d"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -348,14 +348,14 @@ _UniqueKeySafeLoader.add_constructor(
 def _cookie_path_is_exact(description: str, major: str) -> bool:
     expected = f"/api/v{major}"
     if not re.search(
-        re.escape(f"Path={expected}") + r"(?=[\s,;.)]|$)", description, flags=re.IGNORECASE
+        r"(?i:Path)=" + re.escape(expected) + r"(?=[\s,;.)]|$)", description
     ):
         return False
     mention_paths = {
-        value.lower()
-        for value in re.findall(r"Path=([^\s,;.)`]+)", description, flags=re.IGNORECASE)
+        value
+        for value in re.findall(r"(?i:Path)\s*=\s*([^\s,;.)`]+)", description)
     }
-    return mention_paths == {expected.lower()}
+    return mention_paths == {expected}
 
 
 def _cookie_description_is_safe(description: str, major: str) -> bool:
@@ -988,16 +988,27 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     preview_components = openapi_doc.get("components") if isinstance(openapi_doc.get("components"), dict) else {}
     preview_schemas = preview_components.get("schemas") if isinstance(preview_components.get("schemas"), dict) else {}
     for op_id, (path, method, operation) in operations.items():
-        # Scan inline request/response schemas for credential-like fields.
+        # Scan inline and referenced request/response schemas for credential-like fields.
         request_body = operation.get("requestBody")
-        if isinstance(request_body, dict) and "$ref" not in request_body:
-            _scan_credential_fields(
-                request_body,
-                f"openapi.yaml: {method.upper()} {path} inline request body",
-                errors,
-                preview_schemas,
-                EXEMPT_SECRET_REQUEST_SCHEMAS,
-            )
+        if isinstance(request_body, dict):
+            effective_request_body: Any = request_body
+            if isinstance(request_body.get("$ref"), str):
+                raw_request_bodies = (
+                    components.get("requestBodies")
+                    if isinstance(components.get("requestBodies"), dict)
+                    else {}
+                )
+                effective_request_body = raw_request_bodies.get(
+                    request_body["$ref"].rsplit("/", 1)[-1]
+                )
+            if isinstance(effective_request_body, dict):
+                _scan_credential_fields(
+                    effective_request_body,
+                    f"openapi.yaml: {method.upper()} {path} request body",
+                    errors,
+                    preview_schemas,
+                    EXEMPT_SECRET_REQUEST_SCHEMAS,
+                )
         op_responses = operation.get("responses")
         if isinstance(op_responses, dict):
             for status, response in op_responses.items():
@@ -1118,6 +1129,40 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             errors,
             allow_open_allof=schema_name in PROBLEM_SCHEMA_SPECS,
         )
+    for request_body_name, request_body_component in (
+        components.get("requestBodies")
+        if isinstance(components.get("requestBodies"), dict)
+        else {}
+    ).items():
+        if isinstance(request_body_component, dict):
+            _scan_credential_fields(
+                request_body_component,
+                f"openapi.yaml: requestBodies component {request_body_name!r}",
+                errors,
+                preview_schemas,
+                EXEMPT_SECRET_REQUEST_SCHEMAS,
+            )
+    for response_component_name, response_component in (
+        components.get("responses") if isinstance(components.get("responses"), dict) else {}
+    ).items():
+        if isinstance(response_component, dict):
+            _scan_credential_fields(
+                response_component,
+                f"openapi.yaml: responses component {response_component_name!r}",
+                errors,
+                preview_schemas,
+            )
+    for header_component_name, header_component in (
+        components.get("headers") if isinstance(components.get("headers"), dict) else {}
+    ).items():
+        if (
+            isinstance(header_component_name, str)
+            and _is_credential_name(header_component_name)
+        ):
+            _error(
+                errors,
+                f"openapi.yaml: header component {header_component_name!r} looks like a credential header",
+            )
     principal_schema = schemas.get("Principal")
     if isinstance(principal_schema, dict):
         if principal_schema.get("additionalProperties") is not False:
@@ -2254,6 +2299,21 @@ def build_baseline_snapshot(
         for name, parameter in raw_parameters.items()
         if isinstance(parameter, dict)
     }
+    raw_request_bodies = (
+        components.get("requestBodies") if isinstance(components.get("requestBodies"), dict) else {}
+    )
+    request_body_components = {
+        str(name): (
+            {"ref": str(body["$ref"]).rsplit("/", 1)[-1]}
+            if isinstance(body.get("$ref"), str)
+            else {
+                "required": bool(body.get("required", False)),
+                "content": _normalize_content(body.get("content")),
+            }
+        )
+        for name, body in raw_request_bodies.items()
+        if isinstance(body, dict)
+    }
     events_list = events_doc.get("events") if isinstance(events_doc.get("events"), list) else []
     event_names = [
         str(entry.get("name"))
@@ -2322,6 +2382,7 @@ def build_baseline_snapshot(
             "name": cookie.get("name"),
         },
         "response_components": response_components,
+        "request_body_components": request_body_components,
         "header_components": header_components,
         "parameter_components": parameter_components,
         "schemas": {str(name): normalize_schema(schema) for name, schema in schemas.items()},
@@ -2437,7 +2498,14 @@ def _compat_shape(
             if _canon(current["items"]) != _canon(base["items"]):
                 _error(errors, f"{label}: breaking items schema change")
         else:
-            _compat_shape(base["items"], current["items"], f"{label}.items", errors, depth + 1)
+            _compat_shape(
+                base["items"],
+                current["items"],
+                f"{label}.items",
+                errors,
+                depth + 1,
+                allow_additions=allow_additions,
+            )
     elif "items" in current:
         _error(errors, f"{label}: breaking added array items constraint")
 
@@ -2721,7 +2789,6 @@ def validate_baseline_compatibility(
         if bool(current_body.get("required", False)) != bool(base_body.get("required", False)):
             _error(errors, f"{label}: breaking request body required flag change")
         _compat_content(base_body.get("content"), current_body.get("content"), label)
-
     def _compat_header(base_header: Any, current_header: Any, label: str) -> None:
         if not isinstance(base_header, dict) or not isinstance(current_header, dict):
             _error(errors, f"{label}: breaking header shape change")
@@ -2828,6 +2895,20 @@ def validate_baseline_compatibility(
         _compat_headers(base_shape.get("headers"), current_shape.get("headers"), label)
         _compat_content(
             base_shape.get("content"), current_shape.get("content"), label
+        )
+
+    base_request_bodies = baseline.get("request_body_components")
+    base_request_bodies = (
+        base_request_bodies if isinstance(base_request_bodies, dict) else {}
+    )
+    current_request_bodies = current_snapshot.get("request_body_components") or {}
+    for body_name in sorted(base_request_bodies):
+        label = f"v1 baseline component request body {body_name}"
+        if body_name not in current_request_bodies:
+            _error(errors, f"{label}: was removed")
+            continue
+        _compat_request_body(
+            base_request_bodies[body_name], current_request_bodies[body_name], label
         )
 
     base_headers = baseline.get("header_components")
