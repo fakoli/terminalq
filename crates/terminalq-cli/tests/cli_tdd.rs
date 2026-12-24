@@ -432,6 +432,26 @@ fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
     let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(!second_setup.status.success());
     assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
+    std::fs::remove_file(&cache).expect("remove cache symlink");
+    std::fs::create_dir_all(&cache).expect("restore cache dir");
+    let live_config = home.join("live").join("config.toml");
+    let outside_config = outside.join("outside-live-config.toml");
+    std::fs::write(&outside_config, "mode = \"live\"\n").expect("outside live config");
+    std::fs::remove_file(&live_config).expect("remove live config");
+    symlink(&outside_config, &live_config).expect("symlink inactive live config");
+    let inactive_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose inactive config symlink");
+    assert!(inactive_diagnose.status.success());
+    let inactive_text = String::from_utf8_lossy(&inactive_diagnose.stdout);
+    assert!(inactive_text.contains("startup_stage: unconfigured"));
+    assert!(!inactive_text.contains("remediation: none"));
+    let third_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!third_setup.status.success());
+    assert!(String::from_utf8_lossy(&third_setup.stderr).contains("real file"));
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&outside);
 }

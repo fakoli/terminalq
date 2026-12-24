@@ -174,23 +174,30 @@ impl AppConfig {
             })
             .unwrap_or(false);
         let active_root = self.active_root();
-        let config_metadata = std::fs::symlink_metadata(&self.config_path).ok();
-        let config_safe = config_metadata
-            .as_ref()
-            .map(|m| {
-                !m.file_type().is_symlink() && m.is_file() && {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        m.nlink() == 1
+        let config_specs = [
+            (
+                &self.synthetic_root,
+                self.synthetic_root.join("config.toml"),
+            ),
+            (&self.live_root, self.live_root.join("config.toml")),
+        ];
+        let config_safe = config_specs.iter().all(|(_, path)| {
+            std::fs::symlink_metadata(path)
+                .map(|m| {
+                    !m.file_type().is_symlink() && m.is_file() && {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            m.nlink() == 1
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            true
+                        }
                     }
-                    #[cfg(not(unix))]
-                    {
-                        true
-                    }
-                }
-            })
-            .unwrap_or(false);
+                })
+                .unwrap_or(false)
+        });
         let containment = match (
             std::fs::canonicalize(&self.home),
             std::fs::canonicalize(&active_root),
@@ -200,7 +207,22 @@ impl AppConfig {
                 let root_real = std::fs::symlink_metadata(&active_root)
                     .map(|m| !m.file_type().is_symlink() && m.is_dir())
                     .unwrap_or(false);
+                let both_configs_contained = config_specs.iter().all(|(root_path, config_path)| {
+                    match (
+                        std::fs::canonicalize(root_path),
+                        std::fs::canonicalize(config_path),
+                    ) {
+                        (Ok(root_canon), Ok(config_canon)) => {
+                            root_canon.starts_with(&home)
+                                && config_canon.starts_with(&home)
+                                && config_canon.parent() == Some(root_canon.as_path())
+                                && config_canon.file_name() == config_path.file_name()
+                        }
+                        _ => false,
+                    }
+                });
                 root_real
+                    && both_configs_contained
                     && root.starts_with(&home)
                     && config.starts_with(&home)
                     && config.parent() == Some(root.as_path())

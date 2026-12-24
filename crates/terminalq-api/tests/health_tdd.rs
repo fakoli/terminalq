@@ -19,6 +19,12 @@ fn seed_managed_layout(config: &AppConfig) {
             std::fs::create_dir_all(root.join(leaf)).expect("managed leaf");
         }
     }
+    std::fs::write(
+        config.synthetic_root.join("config.toml"),
+        "mode = \"synthetic\"\n",
+    )
+    .expect("synthetic config");
+    std::fs::write(config.live_root.join("config.toml"), "mode = \"live\"\n").expect("live config");
     std::fs::write(config.home.join("environment.json"), "{}\n").expect("environment marker");
 }
 
