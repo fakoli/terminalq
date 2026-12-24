@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod idempotency;
+pub mod migrations;
 pub mod preferences;
 pub mod tx;
 

@@ -3,6 +3,7 @@
 use crate::idempotency::{
     NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
 };
+use crate::migrations::MigrationError;
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
@@ -483,6 +484,7 @@ impl DurableEvent {
 #[derive(Debug)]
 pub enum MutationError {
     Storage(sqlx::Error),
+    Migration(MigrationError),
     InvalidMutation(&'static str),
     IdempotencyConflict,
     StaleRevision {
@@ -501,6 +503,7 @@ impl fmt::Display for MutationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(error) => write!(formatter, "durable mutation storage error: {error}"),
+            Self::Migration(error) => write!(formatter, "durable store migration error: {error}"),
             Self::InvalidMutation(message) => formatter.write_str(message),
             Self::IdempotencyConflict => {
                 formatter.write_str("idempotency key was already used for a different request")
@@ -527,6 +530,7 @@ impl std::error::Error for MutationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(error) => Some(error),
+            Self::Migration(error) => Some(error),
             _ => None,
         }
     }
@@ -535,6 +539,12 @@ impl std::error::Error for MutationError {
 impl From<sqlx::Error> for MutationError {
     fn from(error: sqlx::Error) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<MigrationError> for MutationError {
+    fn from(error: MigrationError) -> Self {
+        Self::Migration(error)
     }
 }
 
@@ -550,9 +560,10 @@ impl AtomicMutationStore {
         Self { pool }
     }
 
-    /// Confirms the versioned migration installed the durable mutation tables.
-    /// The migration remains the single source of schema truth.
+    /// Applies compatible schema upgrades and confirms the durable tables exist.
+    /// The migration registry remains the single source of schema truth.
     pub async fn initialize(&self) -> Result<(), MutationError> {
+        crate::migrations::migrate(&self.pool).await?;
         let table_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema \
              WHERE type = 'table' \

@@ -1,0 +1,243 @@
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use terminalq_store::migrations::{MigrationError, inspect, migrate};
+use terminalq_store::tx::AtomicMutationStore;
+
+const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "terminalq-migrations-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temporary directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn connect(path: &Path, create: bool, read_only: bool) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(create)
+        .read_only(read_only)
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect test database")
+}
+
+async fn create_v1_database(path: &Path) -> sqlx::SqlitePool {
+    let pool = connect(path, true, false).await;
+    sqlx::raw_sql(INITIAL_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply version one schema");
+    seed_committed_state(&pool).await;
+    pool
+}
+
+async fn seed_committed_state(pool: &sqlx::SqlitePool) {
+    sqlx::raw_sql(
+        "INSERT INTO principals (id, kind, display_name, created_at) VALUES
+             ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z'),
+             ('bot_editor', 'bot', 'Editor', '2026-01-01T00:00:00Z');
+         INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_wire', 'prn_owner', 'Night Wire', '2026-01-01T00:00:00Z');
+         INSERT INTO room_members (room_id, principal_id, role)
+             VALUES ('room_wire', 'bot_editor', 'member');
+         INSERT INTO resources (id, owner_principal_id, room_id, created_at)
+             VALUES ('res_brief', NULL, 'room_wire', '2026-01-01T00:00:00Z');
+         INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence)
+             VALUES ('room_wire', 7, 11);
+         INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at)
+             VALUES ('res_brief', 'room_wire', 4, '{\"status\":\"committed\"}', '2026-01-01T00:00:04Z');
+         INSERT INTO durable_events (
+             event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
+             cause_kind, actor_principal_id, occurred_at, payload_json
+         ) VALUES (
+             'evt_committed', 'room_wire', 11, 'brief.committed', 'res_brief', 4,
+             'mutation', 'bot_editor', '2026-01-01T00:00:04Z', '{\"revision\":4}'
+         );
+         INSERT INTO idempotency_records (
+             principal_id, room_id, operation, idempotency_key, request_fingerprint,
+             resource_id, room_revision, entity_revision, first_event_sequence,
+             last_event_sequence, created_at
+         ) VALUES (
+             'bot_editor', 'room_wire', 'brief.commit', 'request-0001', zeroblob(32),
+             'res_brief', 7, 4, 11, 11, '2026-01-01T00:00:04Z'
+         );",
+    )
+    .execute(pool)
+    .await
+    .expect("seed committed state and history");
+}
+
+async fn committed_snapshot(pool: &sqlx::SqlitePool) -> (String, String, i64, i64, String, i64) {
+    sqlx::query_as(
+        "SELECT rooms.owner_principal_id, room_members.role,
+                room_mutation_heads.revision, resource_states.revision,
+                resource_states.state_json, durable_events.room_sequence
+         FROM rooms
+         JOIN room_members ON room_members.room_id = rooms.id
+             AND room_members.principal_id = 'bot_editor'
+         JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id
+         JOIN resource_states ON resource_states.room_id = rooms.id
+         JOIN durable_events ON durable_events.room_id = rooms.id
+         WHERE rooms.id = 'room_wire'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read committed snapshot")
+}
+
+#[tokio::test]
+async fn store_initialization_runs_pending_compatible_migrations() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let pool = create_v1_database(&path).await;
+    let before = committed_snapshot(&pool).await;
+
+    AtomicMutationStore::new(pool.clone())
+        .initialize()
+        .await
+        .expect("initialize store through migration runner");
+
+    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(committed_snapshot(&pool).await, before);
+}
+
+#[tokio::test]
+async fn upgrades_supported_v1_without_losing_state_ownership_revisions_or_events() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let pool = create_v1_database(&path).await;
+    let before = committed_snapshot(&pool).await;
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let report = migrate(&pool).await.expect("upgrade supported database");
+
+    assert_eq!(report.from_version, 1);
+    assert_eq!(report.to_version, 2);
+    assert_eq!(report.applied_versions, vec![2]);
+    assert_eq!(committed_snapshot(&pool).await, before);
+    assert_eq!(
+        inspect(&pool)
+            .await
+            .expect("inspect upgraded schema")
+            .version,
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn fresh_database_applies_all_versions_and_repeated_migration_is_a_noop() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let pool = connect(&path, true, false).await;
+
+    let first = migrate(&pool).await.expect("initialize fresh database");
+    assert_eq!(first.from_version, 0);
+    assert_eq!(first.to_version, 2);
+    assert_eq!(first.applied_versions, vec![1, 2]);
+
+    let second = migrate(&pool).await.expect("repeat migration");
+    assert_eq!(second.from_version, 2);
+    assert!(second.applied_versions.is_empty());
+}
+
+#[tokio::test]
+async fn rejects_unknown_or_future_schemas_without_destructive_initialization() {
+    let directory = TestDirectory::new();
+    let unknown_path = directory.path().join("unknown.sqlite3");
+    let unknown = connect(&unknown_path, true, false).await;
+    sqlx::raw_sql(
+        "CREATE TABLE sentinel (value TEXT NOT NULL); INSERT INTO sentinel VALUES ('keep-me');",
+    )
+    .execute(&unknown)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        migrate(&unknown).await,
+        Err(MigrationError::IncompatibleSchema { .. })
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT value FROM sentinel")
+            .fetch_one(&unknown)
+            .await
+            .unwrap(),
+        "keep-me"
+    );
+
+    let future_path = directory.path().join("future.sqlite3");
+    let future = create_v1_database(&future_path).await;
+    sqlx::query("PRAGMA user_version = 99")
+        .execute(&future)
+        .await
+        .unwrap();
+    let before = committed_snapshot(&future).await;
+    assert!(matches!(
+        migrate(&future).await,
+        Err(MigrationError::IncompatibleSchema { .. })
+    ));
+    assert_eq!(committed_snapshot(&future).await, before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&future)
+            .await
+            .unwrap(),
+        99
+    );
+}
+
+#[tokio::test]
+async fn failed_upgrade_leaves_the_prior_store_recoverable() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let writable = create_v1_database(&path).await;
+    let before = committed_snapshot(&writable).await;
+    writable.close().await;
+
+    let read_only = connect(&path, false, true).await;
+    assert!(migrate(&read_only).await.is_err());
+    assert_eq!(committed_snapshot(&read_only).await, before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&read_only)
+            .await
+            .unwrap(),
+        0
+    );
+}
