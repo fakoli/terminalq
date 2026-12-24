@@ -23,38 +23,49 @@ pub enum ReplayCursor {
     AheadOfStore,
 }
 
-/// Hard limits applied before replay rows are materialized.
+/// Per-page bounds applied before replay event rows are materialized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayLimits {
     pub event_cap: usize,
     pub byte_cap: usize,
 }
 
-/// An ordered replay that is consistent with one committed room watermark.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplayBatch {
-    events: Vec<DurableEvent>,
+/// A transactionally consistent replay watermark. Events are fetched in
+/// bounded pages so one subscriber never materializes the retained history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayWindow {
     latest_sequence: i64,
 }
 
-impl ReplayBatch {
-    pub fn events(&self) -> &[DurableEvent] {
-        &self.events
+impl ReplayWindow {
+    pub const fn latest_sequence(self) -> i64 {
+        self.latest_sequence
     }
+}
 
+/// One bounded, ordered page inside an already-open replay window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayPage {
+    events: Vec<DurableEvent>,
+}
+
+impl ReplayPage {
     pub fn into_events(self) -> Vec<DurableEvent> {
         self.events
     }
+}
 
-    pub const fn latest_sequence(&self) -> i64 {
-        self.latest_sequence
-    }
+/// Result of fetching the next bounded replay page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayPageDecision {
+    Events(ReplayPage),
+    Reset { reason: ReplayReset },
 }
 
 /// Result of opening the durable replay window for a room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayDecision {
-    Events(ReplayBatch),
+    Events(ReplayWindow),
     Reset {
         reason: ReplayReset,
         latest_sequence: i64,
@@ -151,6 +162,7 @@ pub enum EventStoreError {
     InvalidCursor,
     RoomNotFound,
     Unauthorized,
+    ReplayEventTooLarge,
     CorruptData(&'static str),
 }
 
@@ -162,6 +174,9 @@ impl fmt::Display for EventStoreError {
             Self::RoomNotFound => formatter.write_str("room does not exist"),
             Self::Unauthorized => {
                 formatter.write_str("principal is not authorized for room events")
+            }
+            Self::ReplayEventTooLarge => {
+                formatter.write_str("durable event exceeds the configured replay page byte bound")
             }
             Self::CorruptData(message) => {
                 write!(formatter, "corrupt durable event data: {message}")
@@ -320,26 +335,125 @@ impl EventStore {
             }
         }
 
-        let (replay_event_count, replay_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM( \
-                 length(CAST(event_id AS BLOB)) + length(CAST(room_id AS BLOB)) + \
-                 length(CAST(event_type AS BLOB)) + length(CAST(entity_id AS BLOB)) + \
-                 length(CAST(cause_kind AS BLOB)) + \
-                 length(CAST(COALESCE(actor_principal_id, '') AS BLOB)) + \
-                 length(CAST(occurred_at AS BLOB)) + length(CAST(payload_json AS BLOB)) + 128 \
-             ), 0) \
-             FROM durable_events WHERE room_id = ? AND room_sequence > ?",
+        transaction.commit().await?;
+        Ok(ReplayDecision::Events(ReplayWindow { latest_sequence }))
+    }
+
+    /// Fetches the next bounded page for a previously opened replay window.
+    /// Metadata is selected before payload rows, so both event count and encoded
+    /// bytes are bounded before durable payloads enter process memory.
+    pub async fn replay_page(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+        after_sequence: i64,
+        through_sequence: i64,
+        limits: ReplayLimits,
+    ) -> Result<ReplayPageDecision, EventStoreError> {
+        let event_cap =
+            i64::try_from(limits.event_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        let byte_cap =
+            i64::try_from(limits.byte_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        if event_cap < 1 || byte_cap < 1 || after_sequence < 0 || through_sequence < after_sequence
+        {
+            return Err(EventStoreError::InvalidCursor);
+        }
+        if after_sequence == through_sequence {
+            return Ok(ReplayPageDecision::Events(ReplayPage {
+                events: Vec::new(),
+            }));
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let room_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+                .bind(room_id.as_str())
+                .fetch_one(&mut *transaction)
+                .await?;
+        if !room_exists {
+            return Err(EventStoreError::RoomNotFound);
+        }
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
+             )",
         )
         .bind(room_id.as_str())
-        .bind(cursor)
+        .bind(principal_id.as_str())
         .fetch_one(&mut *transaction)
         .await?;
-        if replay_event_count > event_cap || replay_bytes > byte_cap {
-            return Ok(ReplayDecision::Reset {
+        if !authorized {
+            return Err(EventStoreError::Unauthorized);
+        }
+
+        let expected_first = after_sequence
+            .checked_add(1)
+            .ok_or(EventStoreError::InvalidCursor)?;
+        let earliest_sequence: Option<i64> =
+            sqlx::query_scalar("SELECT MIN(room_sequence) FROM durable_events WHERE room_id = ?")
+                .bind(room_id.as_str())
+                .fetch_one(&mut *transaction)
+                .await?;
+        let Some(earliest_sequence) = earliest_sequence else {
+            return Ok(ReplayPageDecision::Reset {
                 reason: ReplayReset::ReplayExpired,
-                latest_sequence,
+            });
+        };
+        if earliest_sequence > expected_first {
+            return Ok(ReplayPageDecision::Reset {
+                reason: ReplayReset::ReplayExpired,
             });
         }
+
+        let metadata: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT room_sequence, \
+                    length(CAST(event_id AS BLOB)) + length(CAST(room_id AS BLOB)) + \
+                    length(CAST(event_type AS BLOB)) + length(CAST(entity_id AS BLOB)) + \
+                    length(CAST(cause_kind AS BLOB)) + \
+                    length(CAST(COALESCE(actor_principal_id, '') AS BLOB)) + \
+                    length(CAST(occurred_at AS BLOB)) + length(CAST(payload_json AS BLOB)) + 128 \
+             FROM durable_events \
+             WHERE room_id = ? AND room_sequence > ? AND room_sequence <= ? \
+             ORDER BY room_sequence ASC \
+             LIMIT ?",
+        )
+        .bind(room_id.as_str())
+        .bind(after_sequence)
+        .bind(through_sequence)
+        .bind(event_cap)
+        .fetch_all(&mut *transaction)
+        .await?;
+        if metadata.is_empty() {
+            return Ok(ReplayPageDecision::Reset {
+                reason: ReplayReset::SequenceGap,
+            });
+        }
+
+        let mut expected_sequence = expected_first;
+        let mut selected_bytes = 0_i64;
+        let mut page_end = None;
+        for (sequence, encoded_bytes) in metadata {
+            if sequence != expected_sequence || encoded_bytes < 0 {
+                return Ok(ReplayPageDecision::Reset {
+                    reason: ReplayReset::SequenceGap,
+                });
+            }
+            if page_end.is_none() && encoded_bytes > byte_cap {
+                return Err(EventStoreError::ReplayEventTooLarge);
+            }
+            let Some(next_bytes) = selected_bytes.checked_add(encoded_bytes) else {
+                return Err(EventStoreError::CorruptData("event byte count overflow"));
+            };
+            if next_bytes > byte_cap {
+                break;
+            }
+            selected_bytes = next_bytes;
+            page_end = Some(sequence);
+            expected_sequence = expected_sequence
+                .checked_add(1)
+                .ok_or(EventStoreError::CorruptData("event sequence overflow"))?;
+        }
+        let page_end = page_end.ok_or(EventStoreError::ReplayEventTooLarge)?;
 
         let rows: Vec<(
             String,
@@ -356,50 +470,81 @@ impl EventStore {
             "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
              FROM durable_events \
-             WHERE room_id = ? AND room_sequence > ? \
-             ORDER BY room_sequence ASC \
-             LIMIT ?",
+             WHERE room_id = ? AND room_sequence > ? AND room_sequence <= ? \
+             ORDER BY room_sequence ASC",
         )
         .bind(room_id.as_str())
-        .bind(cursor)
-        .bind(event_cap)
+        .bind(after_sequence)
+        .bind(page_end)
         .fetch_all(&mut *transaction)
         .await?;
         transaction.commit().await?;
 
+        let expected_count = usize::try_from(page_end - after_sequence)
+            .map_err(|_| EventStoreError::CorruptData("invalid replay page size"))?;
+        if rows.len() != expected_count {
+            return Ok(ReplayPageDecision::Reset {
+                reason: ReplayReset::SequenceGap,
+            });
+        }
         let mut events = Vec::with_capacity(rows.len());
-        let mut expected_sequence = cursor
-            .checked_add(1)
-            .ok_or(EventStoreError::InvalidCursor)?;
+        let mut expected_sequence = expected_first;
         for row in rows {
             let event = decode_event(row)?;
-            if event.room_sequence != expected_sequence {
-                return Ok(ReplayDecision::Reset {
+            if event.room_id != *room_id || event.room_sequence != expected_sequence {
+                return Ok(ReplayPageDecision::Reset {
                     reason: ReplayReset::SequenceGap,
-                    latest_sequence,
                 });
-            }
-            if event.room_id != *room_id {
-                return Err(EventStoreError::CorruptData(
-                    "event escaped its requested room scope",
-                ));
             }
             expected_sequence = expected_sequence
                 .checked_add(1)
                 .ok_or(EventStoreError::CorruptData("event sequence overflow"))?;
             events.push(event);
         }
-        if expected_sequence - 1 != latest_sequence {
-            return Ok(ReplayDecision::Reset {
-                reason: ReplayReset::SequenceGap,
-                latest_sequence,
-            });
-        }
+        Ok(ReplayPageDecision::Events(ReplayPage { events }))
+    }
 
-        Ok(ReplayDecision::Events(ReplayBatch {
-            events,
-            latest_sequence,
-        }))
+    /// Reads one exact committed sequence range for post-commit publication.
+    pub async fn committed_range(
+        &self,
+        room_id: &RoomId,
+        first_sequence: i64,
+        last_sequence: i64,
+    ) -> Result<Vec<DurableEvent>, EventStoreError> {
+        if first_sequence < 1 || last_sequence < first_sequence {
+            return Err(EventStoreError::InvalidCursor);
+        }
+        let rows: Vec<(
+            String,
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+        )> = sqlx::query_as(
+            "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
+                    entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
+             FROM durable_events \
+             WHERE room_id = ? AND room_sequence >= ? AND room_sequence <= ? \
+             ORDER BY room_sequence ASC",
+        )
+        .bind(room_id.as_str())
+        .bind(first_sequence)
+        .bind(last_sequence)
+        .fetch_all(&self.pool)
+        .await?;
+        let expected_count = usize::try_from(last_sequence - first_sequence + 1)
+            .map_err(|_| EventStoreError::InvalidCursor)?;
+        if rows.len() != expected_count {
+            return Err(EventStoreError::CorruptData(
+                "committed mutation event range is incomplete",
+            ));
+        }
+        rows.into_iter().map(decode_event).collect()
     }
 
     /// Reads committed room events without an authorization decision.

@@ -3,14 +3,18 @@
 use crate::auth::AuthState;
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use axum::Extension;
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::events::EventStore;
+use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
@@ -41,6 +45,7 @@ const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 #[derive(Debug)]
 pub enum ServerError {
     Bind { port: u16, message: String },
+    Store { message: String },
     Serve { message: String },
 }
 
@@ -49,6 +54,9 @@ impl std::fmt::Display for ServerError {
         match self {
             ServerError::Bind { port, message } => {
                 write!(f, "cannot bind 127.0.0.1:{port}: {message}")
+            }
+            ServerError::Store { message } => {
+                write!(f, "cannot initialize local store: {message}")
             }
             ServerError::Serve { message } => write!(f, "local server failed: {message}"),
         }
@@ -97,6 +105,18 @@ pub fn router_with_auth_and_sse(
     sse: crate::sse::SseService,
 ) -> Router {
     router_with_optional_sse(config, live, auth, Some(sse))
+}
+
+/// Builds the production router and retains the publishing mutation store used
+/// by future mutation handlers alongside the shared SSE hub.
+pub fn router_with_auth_and_services(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+    mutations: AtomicMutationStore,
+) -> Router {
+    router_with_optional_sse(config, live, auth, Some(sse)).layer(Extension(mutations))
 }
 
 fn router_with_optional_sse(
@@ -223,11 +243,30 @@ pub async fn serve_on_with_auth(
     live: LiveDependencies,
     auth: AuthState,
 ) -> Result<(), ServerError> {
-    axum::serve(listener, router_with_auth(config, live, auth))
+    let pool = terminalq_store::startup::open_local(
+        &config.store_path(),
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
+    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
+    let mutations = AtomicMutationStore::with_publisher(pool, Arc::new(sse.clone()));
+    mutations
+        .initialize()
         .await
-        .map_err(|error| ServerError::Serve {
+        .map_err(|error| ServerError::Store {
             message: error.to_string(),
-        })
+        })?;
+    axum::serve(
+        listener,
+        router_with_auth_and_services(config, live, auth, sse, mutations),
+    )
+    .await
+    .map_err(|error| ServerError::Serve {
+        message: error.to_string(),
+    })
 }
 
 /// Serves authenticated REST routes and room-scoped SSE delivery.

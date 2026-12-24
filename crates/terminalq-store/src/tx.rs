@@ -11,6 +11,7 @@ use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
@@ -503,16 +504,32 @@ impl From<sqlx::Error> for MutationError {
     }
 }
 
+/// Non-blocking sink notified only after durable mutation commit succeeds.
+pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
+    fn publish_committed(&self, event: DurableEvent);
+}
+
 /// Cloneable store handle. `BEGIN IMMEDIATE` acquires SQLite's single-writer
 /// lock before any read used for conflict decisions, including across handles.
 #[derive(Debug, Clone)]
 pub struct AtomicMutationStore {
     pool: SqlitePool,
+    publisher: Option<Arc<dyn CommittedEventPublisher>>,
 }
 
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            publisher: None,
+        }
+    }
+
+    pub fn with_publisher(pool: SqlitePool, publisher: Arc<dyn CommittedEventPublisher>) -> Self {
+        Self {
+            pool,
+            publisher: Some(publisher),
+        }
     }
 
     /// Confirms the versioned migration installed the durable mutation tables.
@@ -574,7 +591,12 @@ impl AtomicMutationStore {
         validate_create(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let outcome = finish_transaction(transaction, result).await?;
+        if !outcome.replayed() {
+            self.publish_receipt(&mutation.room_id, outcome.receipt())
+                .await;
+        }
+        Ok(outcome)
     }
 
     /// Reconciles an ordered create batch under one SQLite writer transaction.
@@ -604,7 +626,28 @@ impl AtomicMutationStore {
         validate_update(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = update_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let receipt = finish_transaction(transaction, result).await?;
+        self.publish_receipt(&mutation.room_id, &receipt).await;
+        Ok(receipt)
+    }
+
+    async fn publish_receipt(&self, room_id: &RoomId, receipt: &MutationReceipt) {
+        let Some(publisher) = &self.publisher else {
+            return;
+        };
+        let events = self
+            .event_store()
+            .committed_range(
+                room_id,
+                receipt.first_event_sequence(),
+                receipt.last_event_sequence(),
+            )
+            .await;
+        if let Ok(events) = events {
+            for event in events {
+                publisher.publish_committed(event);
+            }
+        }
     }
 
     pub async fn resource_state(
@@ -650,7 +693,7 @@ impl AtomicMutationStore {
             .await
             .map_err(|error| match error {
                 EventStoreError::Storage(error) => MutationError::Storage(error),
-                EventStoreError::InvalidCursor => {
+                EventStoreError::InvalidCursor | EventStoreError::ReplayEventTooLarge => {
                     MutationError::InvalidMutation("event replay sequence must not be negative")
                 }
                 EventStoreError::CorruptData(message) => MutationError::CorruptData(message),

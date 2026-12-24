@@ -305,6 +305,26 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(!session.contains(bootstrap_secret));
     assert!(!session.contains(session_cookie));
 
+    let room_events = http_request(
+        address,
+        &format!(
+            "GET /api/v1/rooms/room_night_wire/events HTTP/1.1\r\nHost: {address}\r\nCookie: {session_cookie}\r\nLast-Event-ID: 9223372036854775808\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(room_events.starts_with("HTTP/1.1 200"), "{room_events}");
+    assert!(
+        room_events
+            .to_ascii_lowercase()
+            .contains("content-type: text/event-stream")
+    );
+    assert!(room_events.contains("event: reset\n"), "{room_events}");
+    assert!(
+        room_events.contains("\"reason\":\"sequence_gap\""),
+        "{room_events}"
+    );
+    assert!(!room_events.contains(bootstrap_secret));
+    assert!(!room_events.contains(session_cookie));
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while handoff_path.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));

@@ -11,17 +11,18 @@ use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::stream;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 use terminalq_store::events::{
     DurableEvent, EventStore, EventStoreError, ReplayCursor, ReplayDecision, ReplayLimits,
-    ReplayReset,
+    ReplayPageDecision, ReplayReset,
 };
+use terminalq_store::tx::CommittedEventPublisher;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -190,6 +191,8 @@ struct SseRouteState {
     service: SseService,
 }
 
+const ROOM_EVENTS_PROBLEM_INSTANCE: &str = "/api/v1/rooms/events";
+
 /// Builds the authenticated public room-event endpoint.
 pub fn router(auth: AuthState, service: SseService) -> Router {
     Router::new()
@@ -205,27 +208,35 @@ async fn room_events(
 ) -> Response {
     if uri.query().is_some() {
         return crate::routes::validation(
-            uri.path(),
+            ROOM_EVENTS_PROBLEM_INSTANCE,
             "$query",
             "not_allowed",
             "Query parameters are not allowed for this operation.",
         );
     }
     let Some(credential) = crate::routes::session_cookie(&headers) else {
-        return crate::routes::unauthorized(uri.path());
+        return crate::routes::unauthorized(ROOM_EVENTS_PROBLEM_INSTANCE);
     };
     let Some(session) = state.auth.authenticate(credential) else {
-        return crate::routes::unauthorized(uri.path());
+        return crate::routes::unauthorized(ROOM_EVENTS_PROBLEM_INSTANCE);
     };
     let principal_id = match PrincipalId::parse(session.principal.principal_id) {
         Ok(principal_id) => principal_id,
-        Err(_) => return crate::routes::internal_problem(uri.path()),
+        Err(_) => return crate::routes::internal_problem(ROOM_EVENTS_PROBLEM_INSTANCE),
     };
+    if !valid_contract_identifier(&room_id) {
+        return crate::routes::validation(
+            ROOM_EVENTS_PROBLEM_INSTANCE,
+            "room_id",
+            "invalid_format",
+            "Room identifier format is invalid.",
+        );
+    }
     let room_id = match RoomId::parse(room_id) {
         Ok(room_id) => room_id,
         Err(_) => {
             return crate::routes::validation(
-                uri.path(),
+                ROOM_EVENTS_PROBLEM_INSTANCE,
                 "room_id",
                 "invalid_format",
                 "Room identifier format is invalid.",
@@ -239,7 +250,7 @@ async fn room_events(
             Ok(value) if cursors.next().is_none() => Some(value),
             _ => {
                 return crate::routes::validation(
-                    uri.path(),
+                    ROOM_EVENTS_PROBLEM_INSTANCE,
                     "Last-Event-ID",
                     "invalid_format",
                     "Last-Event-ID must be one decimal value.",
@@ -256,36 +267,38 @@ async fn room_events(
         Ok(stream) => stream,
         Err(SubscribeError::InvalidLastEventId) => {
             return crate::routes::validation(
-                uri.path(),
+                ROOM_EVENTS_PROBLEM_INSTANCE,
                 "Last-Event-ID",
                 "invalid_format",
                 "Last-Event-ID must be one decimal value.",
             );
         }
         Err(SubscribeError::Store(EventStoreError::Unauthorized)) => {
-            return crate::routes::forbidden("forbidden_room", uri.path());
+            return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
         }
         Err(SubscribeError::Store(EventStoreError::RoomNotFound)) => {
             return crate::routes::problem(
                 StatusCode::NOT_FOUND,
                 "https://terminalq.local/problems/not-found",
                 "Not found",
-                "The requested room was not found.",
+                "The requested resource is not available.",
                 "room_not_found",
-                uri.path(),
+                ROOM_EVENTS_PROBLEM_INSTANCE,
             );
         }
         Err(SubscribeError::SubscriberLimit | SubscribeError::DeliveryUnavailable) => {
             return crate::routes::problem(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "https://terminalq.local/problems/service-unavailable",
+                "https://terminalq.local/problems/unavailable",
                 "Service unavailable",
-                "Event delivery is temporarily unavailable.",
-                "event_delivery_unavailable",
-                uri.path(),
+                "The store is temporarily unavailable.",
+                "store_unavailable",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
             );
         }
-        Err(SubscribeError::Store(_)) => return crate::routes::internal_problem(uri.path()),
+        Err(SubscribeError::Store(_)) => {
+            return crate::routes::internal_problem(ROOM_EVENTS_PROBLEM_INSTANCE);
+        }
     };
 
     let frames = stream::unfold(stream, |mut stream| async move {
@@ -339,13 +352,15 @@ struct Subscriber {
     key: SubscriptionKey,
     sender: mpsc::Sender<DurableEvent>,
     reset_signal: Arc<AtomicU8>,
+    overflow_generation: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Default)]
 struct HubInner {
     next_id: u64,
+    next_overflow_generation: u64,
     subscribers: HashMap<u64, Subscriber>,
-    pending_overflow: HashSet<SubscriptionKey>,
+    pending_overflow: HashMap<SubscriptionKey, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +374,7 @@ struct Registration {
     key: SubscriptionKey,
     receiver: mpsc::Receiver<DurableEvent>,
     reset_signal: Arc<AtomicU8>,
+    overflow_generation: Arc<AtomicU64>,
 }
 
 /// Removes a registration if a subscription future is cancelled mid-replay.
@@ -406,6 +422,7 @@ impl EventHub {
         let key = SubscriptionKey::new(room_id, principal_id);
         let (sender, receiver) = mpsc::channel(SUBSCRIBER_QUEUE_BOUND);
         let reset_signal = Arc::new(AtomicU8::new(0));
+        let overflow_generation = Arc::new(AtomicU64::new(0));
         let mut inner = self
             .inner
             .lock()
@@ -413,7 +430,8 @@ impl EventHub {
         if inner.subscribers.len() >= self.subscriber_cap {
             return Err(SubscribeError::SubscriberLimit);
         }
-        if inner.pending_overflow.contains(&key) {
+        if let Some(generation) = inner.pending_overflow.get(&key).copied() {
+            overflow_generation.store(generation, Ordering::Release);
             reset_signal.store(ResetReason::QueueOverflow.signal_code(), Ordering::Release);
         }
         let id = inner.next_id;
@@ -424,6 +442,7 @@ impl EventHub {
                 key: key.clone(),
                 sender,
                 reset_signal: Arc::clone(&reset_signal),
+                overflow_generation: Arc::clone(&overflow_generation),
             },
         );
         Ok(Registration {
@@ -431,6 +450,7 @@ impl EventHub {
             key,
             receiver,
             reset_signal,
+            overflow_generation,
         })
     }
 
@@ -440,8 +460,10 @@ impl EventHub {
         }
     }
 
-    fn clear_pending_overflow(&self, key: &SubscriptionKey) {
-        if let Ok(mut inner) = self.inner.lock() {
+    fn acknowledge_pending_overflow(&self, key: &SubscriptionKey, generation: u64) {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.pending_overflow.get(key).copied() == Some(generation)
+        {
             inner.pending_overflow.remove(key);
         }
     }
@@ -472,7 +494,8 @@ impl EventHub {
         };
         let room_id = event.room_id().as_str();
         let mut delivered = false;
-        let mut overflowed_keys = Vec::new();
+        let mut overflowed = Vec::new();
+        let mut next_generation = inner.next_overflow_generation;
         inner.subscribers.retain(|_, subscriber| {
             if subscriber.key.room_id != room_id {
                 return true;
@@ -483,18 +506,28 @@ impl EventHub {
                     true
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    next_generation = next_generation.wrapping_add(1);
+                    if next_generation == 0 {
+                        next_generation = 1;
+                    }
+                    subscriber
+                        .overflow_generation
+                        .store(next_generation, Ordering::Release);
                     subscriber
                         .reset_signal
                         .store(ResetReason::QueueOverflow.signal_code(), Ordering::Release);
-                    overflowed_keys.push(subscriber.key.clone());
+                    overflowed.push((subscriber.key.clone(), next_generation));
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
-        let overflowed = !overflowed_keys.is_empty();
-        inner.pending_overflow.extend(overflowed_keys);
-        if overflowed {
+        inner.next_overflow_generation = next_generation;
+        let had_overflow = !overflowed.is_empty();
+        for (key, generation) in overflowed {
+            inner.pending_overflow.insert(key, generation);
+        }
+        if had_overflow {
             PublishDisposition::QueueOverflow
         } else if delivered {
             PublishDisposition::Delivered
@@ -609,43 +642,44 @@ impl SseService {
             Ok(decision) => decision,
             Err(error) => return Err(error.into()),
         };
-        let (frames, close_after_initial) = match decision {
-            ReplayDecision::Events(batch) => {
-                let frames = batch
-                    .into_events()
-                    .into_iter()
-                    .map(|event| {
-                        Ok(SseFrame {
-                            id: Some(event.room_sequence()),
-                            event: event.event_type().to_owned(),
-                            data: event.envelope()?,
-                        })
-                    })
-                    .collect::<Result<VecDeque<_>, EventStoreError>>();
-                match frames {
-                    Ok(frames) => (frames, false),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            ReplayDecision::Reset { reason, .. } => (
-                VecDeque::from([SseFrame::reset(room_id, reason.into())]),
-                true,
-            ),
-        };
-        let registration = registration.disarm();
         let last_sequence = match after_sequence {
             Some(ReplayCursor::Sequence(sequence)) => sequence,
             Some(ReplayCursor::AheadOfStore) | None => 0,
         };
+        let (initial, close_after_initial, replay_through) = match decision {
+            ReplayDecision::Events(window) => {
+                let latest = window.latest_sequence();
+                (
+                    VecDeque::new(),
+                    false,
+                    (latest > last_sequence).then_some(latest),
+                )
+            }
+            ReplayDecision::Reset { reason, .. } => (
+                VecDeque::from([SseFrame::reset(room_id, reason.into())]),
+                true,
+                None,
+            ),
+        };
+        let registration = registration.disarm();
         Ok(RoomEventStream {
+            principal_id: principal_id.clone(),
             room_id: room_id.clone(),
-            initial: frames,
+            store: self.store.clone(),
+            replay_limits: ReplayLimits {
+                event_cap: self.limits.replay_event_cap,
+                byte_cap: self.limits.replay_byte_cap,
+            },
+            replay_through,
+            replay_events: VecDeque::new(),
+            initial,
             close_after_initial,
             closed: false,
-            overflow_ack_pending: false,
+            overflow_ack_pending: None,
             last_sequence,
             receiver: registration.receiver,
             reset_signal: registration.reset_signal,
+            overflow_generation: registration.overflow_generation,
             subscription_id: registration.id,
             subscription_key: registration.key,
             hub: self.hub.clone(),
@@ -656,16 +690,28 @@ impl SseService {
     }
 }
 
+impl CommittedEventPublisher for SseService {
+    fn publish_committed(&self, event: DurableEvent) {
+        let _ = SseService::publish_committed(self, event);
+    }
+}
+
 /// One authenticated room stream. Reset frames terminate incremental delivery.
 pub struct RoomEventStream {
+    principal_id: PrincipalId,
     room_id: RoomId,
+    store: EventStore,
+    replay_limits: ReplayLimits,
+    replay_through: Option<i64>,
+    replay_events: VecDeque<DurableEvent>,
     initial: VecDeque<SseFrame>,
     close_after_initial: bool,
     closed: bool,
-    overflow_ack_pending: bool,
+    overflow_ack_pending: Option<u64>,
     last_sequence: i64,
     receiver: mpsc::Receiver<DurableEvent>,
     reset_signal: Arc<AtomicU8>,
+    overflow_generation: Arc<AtomicU64>,
     subscription_id: u64,
     subscription_key: SubscriptionKey,
     hub: EventHub,
@@ -688,9 +734,9 @@ impl fmt::Debug for RoomEventStream {
 impl RoomEventStream {
     /// Waits for and returns the next complete SSE frame.
     pub async fn next_frame(&mut self) -> Option<SseFrame> {
-        if self.overflow_ack_pending {
-            self.hub.clear_pending_overflow(&self.subscription_key);
-            self.overflow_ack_pending = false;
+        if let Some(generation) = self.overflow_ack_pending.take() {
+            self.hub
+                .acknowledge_pending_overflow(&self.subscription_key, generation);
             self.close();
             return None;
         }
@@ -698,23 +744,61 @@ impl RoomEventStream {
             if self.closed {
                 return None;
             }
-            if let Some(reason) = self.take_signaled_reset() {
-                return Some(self.close_with_reset(reason));
+            if let Some((reason, generation)) = self.take_signaled_reset() {
+                return Some(self.close_with_reset(reason, generation));
             }
             if Instant::now() >= self.next_heartbeat {
                 return Some(self.heartbeat_frame());
             }
             if let Some(frame) = self.initial.pop_front() {
-                if let Some(sequence) = frame.id() {
-                    if sequence != self.last_sequence + 1 {
-                        return Some(self.close_with_reset(ResetReason::SequenceGap));
-                    }
-                    self.last_sequence = sequence;
-                }
                 if self.close_after_initial && self.initial.is_empty() {
                     self.close();
                 }
                 return Some(frame);
+            }
+            if let Some(event) = self.replay_events.pop_front() {
+                match self.event_frame(event) {
+                    Ok(Some(frame)) => return Some(frame),
+                    Ok(None) => continue,
+                    Err(reason) => return Some(self.close_with_reset(reason, None)),
+                }
+            }
+            if let Some(through_sequence) = self.replay_through {
+                if self.last_sequence >= through_sequence {
+                    self.replay_through = None;
+                    continue;
+                }
+                match self
+                    .store
+                    .replay_page(
+                        &self.principal_id,
+                        &self.room_id,
+                        self.last_sequence,
+                        through_sequence,
+                        self.replay_limits,
+                    )
+                    .await
+                {
+                    Ok(ReplayPageDecision::Events(page)) => {
+                        self.replay_events = page.into_events().into();
+                        if self.replay_events.is_empty() {
+                            return Some(self.close_with_reset(ResetReason::SequenceGap, None));
+                        }
+                        continue;
+                    }
+                    Ok(ReplayPageDecision::Reset { reason }) => {
+                        return Some(self.close_with_reset(reason.into(), None));
+                    }
+                    Err(EventStoreError::Unauthorized) => {
+                        return Some(
+                            self.close_with_reset(ResetReason::AuthorizationChanged, None),
+                        );
+                    }
+                    Err(_) => {
+                        self.close();
+                        return None;
+                    }
+                }
             }
 
             tokio::select! {
@@ -723,36 +807,41 @@ impl RoomEventStream {
                     return Some(self.heartbeat_frame());
                 }
                 maybe_event = self.receiver.recv() => {
-                    if let Some(reason) = self.take_signaled_reset() {
-                        return Some(self.close_with_reset(reason));
+                    if let Some((reason, generation)) = self.take_signaled_reset() {
+                        return Some(self.close_with_reset(reason, generation));
                     }
                     let Some(event) = maybe_event else {
                         self.close();
                         return None;
                     };
-                    if event.room_id() != &self.room_id {
-                        return Some(self.close_with_reset(ResetReason::SequenceGap));
+                    match self.event_frame(event) {
+                        Ok(Some(frame)) => return Some(frame),
+                        Ok(None) => continue,
+                        Err(reason) => return Some(self.close_with_reset(reason, None)),
                     }
-                    let sequence = event.room_sequence();
-                    if sequence <= self.last_sequence {
-                        continue;
-                    }
-                    if sequence != self.last_sequence + 1 {
-                        return Some(self.close_with_reset(ResetReason::SequenceGap));
-                    }
-                    let data = match event.envelope() {
-                        Ok(data) => data,
-                        Err(_) => return Some(self.close_with_reset(ResetReason::SequenceGap)),
-                    };
-                    self.last_sequence = sequence;
-                    return Some(SseFrame {
-                        id: Some(sequence),
-                        event: event.event_type().to_owned(),
-                        data,
-                    });
                 }
             }
         }
+    }
+
+    fn event_frame(&mut self, event: DurableEvent) -> Result<Option<SseFrame>, ResetReason> {
+        if event.room_id() != &self.room_id {
+            return Err(ResetReason::SequenceGap);
+        }
+        let sequence = event.room_sequence();
+        if sequence <= self.last_sequence {
+            return Ok(None);
+        }
+        if sequence != self.last_sequence + 1 {
+            return Err(ResetReason::SequenceGap);
+        }
+        let data = event.envelope().map_err(|_| ResetReason::SequenceGap)?;
+        self.last_sequence = sequence;
+        Ok(Some(SseFrame {
+            id: Some(sequence),
+            event: event.event_type().to_owned(),
+            data,
+        }))
     }
 
     fn heartbeat_frame(&mut self) -> SseFrame {
@@ -771,18 +860,27 @@ impl RoomEventStream {
         }
     }
 
-    fn take_signaled_reset(&self) -> Option<ResetReason> {
+    fn take_signaled_reset(&self) -> Option<(ResetReason, Option<u64>)> {
         let code = self.reset_signal.swap(0, Ordering::AcqRel);
-        ResetReason::from_signal_code(code)
+        let reason = ResetReason::from_signal_code(code)?;
+        let generation = (reason == ResetReason::QueueOverflow)
+            .then(|| self.overflow_generation.load(Ordering::Acquire));
+        Some((reason, generation.filter(|generation| *generation != 0)))
     }
 
-    fn close_with_reset(&mut self, reason: ResetReason) -> SseFrame {
+    fn close_with_reset(
+        &mut self,
+        reason: ResetReason,
+        overflow_generation: Option<u64>,
+    ) -> SseFrame {
         self.close();
-        if reason == ResetReason::QueueOverflow {
-            // Clearing the durable marker here would lose the reset if the
-            // transport disconnects before polling past this frame.
+        if reason == ResetReason::QueueOverflow
+            && let Some(generation) = overflow_generation
+        {
+            // A later poll means the transport accepted this frame. The token
+            // prevents an older stream from acknowledging a newer overflow.
             self.closed = false;
-            self.overflow_ack_pending = true;
+            self.overflow_ack_pending = Some(generation);
         }
         SseFrame::reset(&self.room_id, reason)
     }
@@ -792,6 +890,7 @@ impl RoomEventStream {
             self.closed = true;
             self.hub.unregister(self.subscription_id);
             self.initial.clear();
+            self.replay_events.clear();
             self.receiver.close();
             while self.receiver.try_recv().is_ok() {}
         }
@@ -802,6 +901,28 @@ impl Drop for RoomEventStream {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn valid_contract_identifier(value: &str) -> bool {
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+        && suffix
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 fn parse_last_event_id(value: &str) -> Result<ReplayCursor, SubscribeError> {

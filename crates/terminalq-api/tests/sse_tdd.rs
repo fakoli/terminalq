@@ -100,8 +100,9 @@ fn room(value: &str) -> RoomId {
     RoomId::parse(value).expect("valid room id")
 }
 
-async fn commit_events(
-    context: &TestContext,
+async fn commit_events_with(
+    pool: &sqlx::SqlitePool,
+    mutations: &AtomicMutationStore,
     room_id: &str,
     resource_id: &str,
     first_event_number: usize,
@@ -113,8 +114,7 @@ async fn commit_events(
         "prn_owner_human"
     };
     let room_id = room(room_id);
-    let expected_revision = context
-        .mutations
+    let expected_revision = mutations
         .room_revision(&room_id)
         .await
         .expect("room revision");
@@ -139,8 +139,7 @@ async fn commit_events(
             .expect("valid durable event")
         })
         .collect();
-    context
-        .mutations
+    mutations
         .create_resource(CreateResourceMutation {
             actor_principal_id: principal(actor_principal_id),
             operation: "room_submission_create".to_owned(),
@@ -156,6 +155,29 @@ async fn commit_events(
         })
         .await
         .expect("commit resource and events");
+
+    let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM durable_events")
+        .fetch_one(pool)
+        .await
+        .expect("committed event rows are readable");
+}
+
+async fn commit_events(
+    context: &TestContext,
+    room_id: &str,
+    resource_id: &str,
+    first_event_number: usize,
+    count: usize,
+) {
+    commit_events_with(
+        &context.pool,
+        &context.mutations,
+        room_id,
+        resource_id,
+        first_event_number,
+        count,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -573,40 +595,140 @@ async fn generated_overflow_reset_survives_disconnect_before_delivery_ack() {
 }
 
 #[tokio::test]
-async fn replay_event_and_byte_caps_reset_without_materializing_unbounded_history() {
+async fn older_overflow_ack_cannot_clear_a_newer_subscriber_generation() {
     let context = context().await;
-    commit_events(&context, "room_night_wire", "submission_replay_cap", 1, 3).await;
+    let mut older = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("older slow subscription");
+    let mut newer = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("newer subscription");
 
-    for limits in [
+    commit_events(&context, "room_night_wire", "submission_aba_old", 1, 65).await;
+    let first_batch = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("first overflow batch");
+    for event in first_batch {
+        context.service.publish_committed(event);
+        let delivered = newer.next_frame().await.expect("newer subscriber drains");
+        assert_eq!(delivered.event(), "submission.filing");
+    }
+    let old_reset = older.next_frame().await.expect("older overflow reset");
+    assert_eq!(old_reset.data()["reason"], "queue_overflow");
+
+    commit_events(&context, "room_night_wire", "submission_aba_new", 66, 65).await;
+    let second_batch = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 65)
+        .await
+        .expect("second overflow batch");
+    assert!(second_batch.into_iter().any(|event| {
+        context.service.publish_committed(event) == PublishDisposition::QueueOverflow
+    }));
+    drop(newer);
+
+    assert!(
+        older.next_frame().await.is_none(),
+        "older transport acknowledges only its reset generation"
+    );
+    let mut reconnected = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("65"),
+        )
+        .await
+        .expect("reconnect after newer overflow");
+    let reset = reconnected
+        .next_frame()
+        .await
+        .expect("newer overflow remains pending");
+    assert_eq!(reset.data()["reason"], "queue_overflow");
+}
+
+#[tokio::test]
+async fn committed_mutation_publishes_without_a_manual_hub_call() {
+    let context = context().await;
+    let publishing_mutations = AtomicMutationStore::with_publisher(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+    );
+    publishing_mutations
+        .initialize()
+        .await
+        .expect("initialize publishing store");
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("subscription");
+
+    commit_events_with(
+        &context.pool,
+        &publishing_mutations,
+        "room_night_wire",
+        "submission_auto_publish",
+        1,
+        1,
+    )
+    .await;
+
+    let event = tokio::time::timeout(Duration::from_millis(100), stream.next_frame())
+        .await
+        .expect("committed event is published promptly")
+        .expect("committed event frame");
+    assert_eq!(event.id(), Some(1));
+    assert_eq!(event.event(), "submission.filing");
+}
+
+#[tokio::test]
+async fn large_retained_replay_is_incremental_and_never_mislabeled_expired() {
+    let context = context().await;
+    commit_events(&context, "room_night_wire", "submission_replay_cap", 1, 7).await;
+
+    let service = SseService::with_limits(
+        EventStore::new(context.pool.clone()),
+        Duration::from_millis(50),
+        Arc::new(FixedClock),
         SseLimits {
             replay_event_cap: 2,
-            replay_byte_cap: 1_000_000,
+            replay_byte_cap: 1_000,
             subscriber_cap: 8,
         },
-        SseLimits {
-            replay_event_cap: 8,
-            replay_byte_cap: 1,
-            subscriber_cap: 8,
-        },
-    ] {
-        let service = SseService::with_limits(
-            EventStore::new(context.pool.clone()),
-            Duration::from_millis(5),
-            Arc::new(FixedClock),
-            limits,
-        );
-        let mut stream = service
-            .subscribe(
-                &principal("prn_owner_human"),
-                &room("room_night_wire"),
-                Some("0"),
-            )
-            .await
-            .expect("over-cap replay returns a reset stream");
-        let reset = stream.next_frame().await.expect("bounded replay reset");
-        assert_eq!(reset.event(), "reset");
-        assert_eq!(reset.data()["reason"], "replay_expired");
+    );
+    let mut stream = service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("retained replay opens");
+
+    for expected in 1..=7 {
+        let frame = stream.next_frame().await.expect("retained event frame");
+        assert_eq!(frame.id(), Some(expected));
+        assert_eq!(frame.event(), "submission.filing");
     }
+    let heartbeat = stream.next_frame().await.expect("stream stays live");
+    assert_eq!(heartbeat.event(), "heartbeat");
 }
 
 #[tokio::test]
@@ -683,11 +805,21 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
     let app_home = std::env::temp_dir().join(format!("terminalq-sse-http-{}", std::process::id()));
     let secret = "a".repeat(64);
     let auth = AuthState::from_bootstrap_secret(&secret, Mode::Synthetic);
+    let http_service = SseService::with_limits(
+        EventStore::new(context.pool.clone()),
+        Duration::from_millis(50),
+        Arc::new(FixedClock),
+        SseLimits {
+            replay_event_cap: 2,
+            replay_byte_cap: 1_000,
+            subscriber_cap: 2,
+        },
+    );
     let app = router_with_auth_and_sse(
         AppConfig::new(&app_home, Mode::Synthetic),
         LiveDependencies::default(),
         auth,
-        context.service.clone(),
+        http_service.clone(),
     );
 
     let unauthorized = app
@@ -742,6 +874,139 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         .await
         .expect("forbidden room response");
     assert_eq!(forbidden_room.status(), StatusCode::FORBIDDEN);
+    let forbidden_problem: serde_json::Value = serde_json::from_slice(
+        &forbidden_room
+            .into_body()
+            .collect()
+            .await
+            .expect("forbidden body")
+            .to_bytes(),
+    )
+    .expect("forbidden problem JSON");
+    assert_eq!(forbidden_problem["code"], "forbidden");
+    assert_eq!(
+        forbidden_problem["detail"],
+        "Request host, origin or authorization is not permitted."
+    );
+    assert_eq!(forbidden_problem["instance"], "/api/v1/rooms/events");
+    assert!(forbidden_problem.get("errors").is_none());
+
+    for invalid_path in [
+        "/api/v1/rooms/room/events",
+        "/api/v1/rooms/room_/events",
+        "/api/v1/rooms/room_bad%22private-marker/events",
+    ] {
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(invalid_path)
+                    .header(HOST, "127.0.0.1:7313")
+                    .header(COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("invalid room request"),
+            )
+            .await
+            .expect("invalid room response");
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let body = invalid
+            .into_body()
+            .collect()
+            .await
+            .expect("validation body")
+            .to_bytes();
+        let problem: serde_json::Value =
+            serde_json::from_slice(&body).expect("validation problem JSON");
+        assert_eq!(problem["code"], "validation_error");
+        assert_eq!(problem["instance"], "/api/v1/rooms/events");
+        assert!(!String::from_utf8_lossy(&body).contains("private-marker"));
+    }
+
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_missing/events")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("missing room request"),
+        )
+        .await
+        .expect("missing room response");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing_problem: serde_json::Value = serde_json::from_slice(
+        &missing
+            .into_body()
+            .collect()
+            .await
+            .expect("missing body")
+            .to_bytes(),
+    )
+    .expect("not-found problem JSON");
+    assert_eq!(missing_problem["code"], "room_not_found");
+    assert_eq!(
+        missing_problem["detail"],
+        "The requested resource is not available."
+    );
+    assert!(missing_problem.get("errors").is_none());
+
+    let held_one = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/events")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .header("last-event-id", "1")
+                .body(Body::empty())
+                .expect("held stream request"),
+        )
+        .await
+        .expect("first held stream");
+    let held_two = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/events")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .header("last-event-id", "1")
+                .body(Body::empty())
+                .expect("held stream request"),
+        )
+        .await
+        .expect("second held stream");
+    let unavailable = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/events")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .header("last-event-id", "1")
+                .body(Body::empty())
+                .expect("over-cap request"),
+        )
+        .await
+        .expect("over-cap response");
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unavailable_problem: serde_json::Value = serde_json::from_slice(
+        &unavailable
+            .into_body()
+            .collect()
+            .await
+            .expect("unavailable body")
+            .to_bytes(),
+    )
+    .expect("unavailable problem JSON");
+    assert_eq!(unavailable_problem["code"], "store_unavailable");
+    assert_eq!(
+        unavailable_problem["detail"],
+        "The store is temporarily unavailable."
+    );
+    assert!(unavailable_problem.get("errors").is_none());
+    drop((held_one, held_two));
 
     let mut response = app
         .clone()
@@ -804,7 +1069,7 @@ async fn public_http_sse_handler_authenticates_scopes_and_streams_frames() {
         .await
         .expect("overflow events");
     for event in events {
-        context.service.publish_committed(event);
+        http_service.publish_committed(event);
     }
     let reset = slow_response
         .body_mut()
