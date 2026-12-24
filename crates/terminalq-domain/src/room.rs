@@ -84,8 +84,25 @@ pub enum ResourceScope {
 /// A durable resource carrying a stable identity and explicit scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
-    pub id: ResourceId,
-    pub scope: ResourceScope,
+    id: ResourceId,
+    scope: ResourceScope,
+}
+
+impl Resource {
+    /// Creates a resource with a stable identity and explicit scope.
+    pub fn new(id: ResourceId, scope: ResourceScope) -> Self {
+        Self { id, scope }
+    }
+
+    /// Returns the stable resource identifier.
+    pub fn id(&self) -> &ResourceId {
+        &self.id
+    }
+
+    /// Returns the immutable resource scope.
+    pub fn scope(&self) -> &ResourceScope {
+        &self.scope
+    }
 }
 
 use crate::identity::{Principal, PrincipalKind};

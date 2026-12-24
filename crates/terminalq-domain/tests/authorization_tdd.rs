@@ -22,21 +22,21 @@ fn room(owner: &str, members: &[&str]) -> Room {
 }
 
 fn private_resource(owner: &str) -> Resource {
-    Resource {
-        id: ResourceId::parse("res_briefing_01").expect("resource id"),
-        scope: ResourceScope::Private {
+    Resource::new(
+        ResourceId::parse("res_briefing_01").expect("resource id"),
+        ResourceScope::Private {
             owner: PrincipalId::parse(owner).expect("owner id"),
         },
-    }
+    )
 }
 
 fn room_resource() -> Resource {
-    Resource {
-        id: ResourceId::parse("res_contribution_01").expect("resource id"),
-        scope: ResourceScope::Room {
+    Resource::new(
+        ResourceId::parse("res_contribution_01").expect("resource id"),
+        ResourceScope::Room {
             room_id: RoomId::parse("room_night_wire").expect("room id"),
         },
-    }
+    )
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn owner_can_read_and_snapshot_private_resource_and_bot_mutation_is_limited() {
     }
     let snapshot = read_snapshot(&owner, &resource, None).expect("owner snapshot");
     assert_eq!(snapshot.principal().as_str(), "prn_owner");
-    assert_eq!(snapshot.resource().id.as_str(), "res_briefing_01");
+    assert_eq!(snapshot.resource().id().as_str(), "res_briefing_01");
     assert!(matches!(
         authorize_resource_in_room(&bot, &resource, None, AccessAction::Mutate),
         Err(AuthorizationError::PrivateResourceDenied { .. })
@@ -158,6 +158,15 @@ fn room_membership_authorizes_room_scope_and_refuses_non_members() {
         ));
     }
     assert!(read_snapshot(&outsider, &resource, Some(&night_wire)).is_err());
+    let denied = read_snapshot(&outsider, &resource, Some(&night_wire))
+        .expect_err("outsider snapshot denied");
+    assert!(!denied.to_string().contains("room_night_wire"));
+    assert_eq!(
+        denied,
+        AuthorizationError::RoomScopeDenied {
+            principal: outsider.id().clone(),
+        }
+    );
     let bot_snapshot = read_snapshot(&bot, &resource, Some(&night_wire)).expect("member snapshot");
     assert_eq!(bot_snapshot.principal().as_str(), "prn_bot_wire");
     assert!(matches!(

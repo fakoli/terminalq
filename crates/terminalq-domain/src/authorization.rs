@@ -16,16 +16,9 @@ pub enum AccessAction {
 /// Result of an authorization decision; never carries resource data on refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorizationError {
-    PrivateResourceDenied {
-        principal: PrincipalId,
-    },
-    BotMutationDenied {
-        principal: PrincipalId,
-    },
-    RoomScopeDenied {
-        principal: PrincipalId,
-        room_id: crate::room::RoomId,
-    },
+    PrivateResourceDenied { principal: PrincipalId },
+    BotMutationDenied { principal: PrincipalId },
+    RoomScopeDenied { principal: PrincipalId },
 }
 
 impl fmt::Display for AuthorizationError {
@@ -43,10 +36,10 @@ impl fmt::Display for AuthorizationError {
                     "bot principal {principal} cannot mutate a private resource"
                 )
             }
-            AuthorizationError::RoomScopeDenied { principal, room_id } => {
+            AuthorizationError::RoomScopeDenied { principal } => {
                 write!(
                     f,
-                    "principal {principal} is not authorized for room {room_id}"
+                    "principal {principal} is not authorized for this room scope"
                 )
             }
         }
@@ -66,7 +59,6 @@ pub fn authorize_room(
     } else {
         Err(AuthorizationError::RoomScopeDenied {
             principal: principal.id().clone(),
-            room_id: room.id().clone(),
         })
     }
 }
@@ -79,7 +71,7 @@ pub fn authorize_resource_in_room(
     room: Option<&Room>,
     action: AccessAction,
 ) -> Result<(), AuthorizationError> {
-    match &resource.scope {
+    match resource.scope() {
         ResourceScope::Private { owner } => {
             if owner != principal.id() {
                 return Err(AuthorizationError::PrivateResourceDenied {
@@ -97,13 +89,11 @@ pub fn authorize_resource_in_room(
             let Some(room) = room else {
                 return Err(AuthorizationError::RoomScopeDenied {
                     principal: principal.id().clone(),
-                    room_id: room_id.clone(),
                 });
             };
             if room.id() != room_id || !room.has_member(principal.id()) {
                 return Err(AuthorizationError::RoomScopeDenied {
                     principal: principal.id().clone(),
-                    room_id: room_id.clone(),
                 });
             }
             Ok(())
