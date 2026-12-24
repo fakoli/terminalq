@@ -1,0 +1,107 @@
+//! Health and readiness reporting shared by health, diagnostics and chrome.
+
+use crate::config::{AppConfig, Mode};
+use serde::Serialize;
+use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_store::STORE_SCHEMA_VERSION;
+
+/// Application version reported consistently across surfaces.
+pub const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Health status vocabulary shared with diagnostics and the browser chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ready,
+    Unconfigured,
+}
+
+/// Explicit live dependency description supplied by the runtime configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveDependencies {
+    pub opt_in: bool,
+    pub endpoint: Option<String>,
+}
+
+/// Safe readiness report; never includes credentials or private content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthReport {
+    pub status: HealthStatus,
+    pub mode: Mode,
+    pub application_version: &'static str,
+    pub schema_version: u32,
+    pub domain_model_version: u32,
+    pub store_configured: bool,
+    pub synthetic_isolated: bool,
+    pub remediation: Option<String>,
+}
+
+impl HealthReport {
+    /// Builds a report for the selected mode without reading private content.
+    pub fn for_config(config: &AppConfig, live: &LiveDependencies) -> Self {
+        match config.mode {
+            Mode::Synthetic => Self {
+                status: HealthStatus::Ready,
+                mode: config.mode,
+                application_version: APPLICATION_VERSION,
+                schema_version: STORE_SCHEMA_VERSION,
+                domain_model_version: DOMAIN_MODEL_VERSION,
+                store_configured: config.active_root().is_dir(),
+                synthetic_isolated: config.modes_are_isolated(),
+                remediation: if config.active_root().is_dir() {
+                    None
+                } else {
+                    Some("Run `tq setup` to prepare the synthetic environment.".to_owned())
+                },
+            },
+            Mode::Live => {
+                let configured =
+                    config.active_root().is_dir() && live.opt_in && live.endpoint.is_some();
+                Self {
+                    status: if configured {
+                        HealthStatus::Ready
+                    } else {
+                        HealthStatus::Unconfigured
+                    },
+                    mode: config.mode,
+                    application_version: APPLICATION_VERSION,
+                    schema_version: STORE_SCHEMA_VERSION,
+                    domain_model_version: DOMAIN_MODEL_VERSION,
+                    store_configured: configured,
+                    synthetic_isolated: config.modes_are_isolated(),
+                    remediation: if configured {
+                        None
+                    } else {
+                        Some(
+                            "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
+                                .to_owned(),
+                        )
+                    },
+                }
+            }
+        }
+    }
+
+    /// Label visible in browser chrome; identical to health and diagnostics.
+    pub fn chrome_mode_label(&self) -> &'static str {
+        self.mode.as_str()
+    }
+}
+
+/// Human-readable diagnostics lines sharing health truth.
+pub fn diagnostic_lines(config: &AppConfig, live: &LiveDependencies) -> Vec<String> {
+    let report = HealthReport::for_config(config, live);
+    vec![
+        format!("mode: {}", report.chrome_mode_label()),
+        format!("status: {:?}", report.status).to_lowercase(),
+        format!("application_version: {}", report.application_version),
+        format!("schema_version: {}", report.schema_version),
+        format!("domain_model_version: {}", report.domain_model_version),
+        format!("store_configured: {}", report.store_configured),
+        format!("synthetic_isolated: {}", report.synthetic_isolated),
+        format!(
+            "remediation: {}",
+            report.remediation.as_deref().unwrap_or("none")
+        ),
+    ]
+}

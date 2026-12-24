@@ -1,0 +1,144 @@
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies, diagnostic_lines};
+use terminalq_api::server::{bind, router};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn scratch_home(label: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!("tq-api-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).expect("scratch home");
+    path
+}
+
+#[test]
+fn synthetic_is_default_and_modes_have_disjoint_configuration() {
+    assert_eq!(Mode::parse("synthetic").unwrap(), Mode::Synthetic);
+    assert_eq!(Mode::parse("live").unwrap(), Mode::Live);
+    assert!(Mode::parse("unknown").is_err());
+    let home = scratch_home("modes");
+    let synthetic = AppConfig::new(&home, Mode::Synthetic);
+    let live = AppConfig::new(&home, Mode::Live);
+    assert_eq!(synthetic.mode, Mode::Synthetic);
+    assert_eq!(live.mode, Mode::Live);
+    assert_ne!(synthetic.synthetic_root, live.live_root);
+    assert_ne!(synthetic.live_root, live.synthetic_root);
+    assert_ne!(synthetic.active_root(), live.active_root());
+    assert_ne!(synthetic.store_path(), live.store_path());
+    assert_ne!(synthetic.cache_dir(), live.cache_dir());
+    assert_ne!(synthetic.config_path, live.config_path);
+    assert!(synthetic.modes_are_isolated());
+    assert!(live.modes_are_isolated());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
+    let home = scratch_home("health");
+    let synthetic = AppConfig::new(&home, Mode::Synthetic);
+    std::fs::create_dir_all(&synthetic.synthetic_root).expect("synthetic root");
+    let synthetic_report = HealthReport::for_config(&synthetic, &LiveDependencies::default());
+    assert_eq!(synthetic_report.status, HealthStatus::Ready);
+    assert_eq!(synthetic_report.mode, Mode::Synthetic);
+    assert_eq!(synthetic_report.chrome_mode_label(), "synthetic");
+    assert_eq!(synthetic_report.schema_version, 1);
+    assert!(synthetic_report.synthetic_isolated);
+    assert!(synthetic_report.remediation.is_none());
+
+    let live = AppConfig::new(&home, Mode::Live);
+    std::fs::create_dir_all(&live.live_root).expect("live root");
+    let live_report = HealthReport::for_config(&live, &LiveDependencies::default());
+    assert_eq!(live_report.status, HealthStatus::Unconfigured);
+    assert_eq!(live_report.mode, Mode::Live);
+    assert_eq!(live_report.chrome_mode_label(), "live");
+    assert_eq!(
+        diagnostic_lines(&live, &LiveDependencies::default())
+            .iter()
+            .find(|line| line.starts_with("mode:"))
+            .map(String::as_str),
+        Some("mode: live")
+    );
+    let remediation = live_report.remediation.expect("live remediation");
+    assert!(remediation.contains("Live mode is unconfigured"));
+    assert!(!remediation.contains("synthetic store"));
+
+    let ready_live = HealthReport::for_config(
+        &live,
+        &LiveDependencies {
+            opt_in: true,
+            endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),
+        },
+    );
+    assert_eq!(ready_live.status, HealthStatus::Ready);
+    assert_eq!(ready_live.chrome_mode_label(), "live");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() {
+    let home = scratch_home("server");
+    let config = AppConfig::new(&home, Mode::Synthetic);
+    std::fs::create_dir_all(config.active_root()).expect("active root");
+    let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
+    let app = router(config);
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve router");
+    });
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    let request =
+        format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "status line: {text}");
+    assert!(text.contains("\"status\":\"ready\""));
+    assert!(text.contains("\"mode\":\"synthetic\""));
+    assert!(text.contains("\"schema_version\":1"));
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write index request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read index response");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"));
+    assert!(text.contains("data-mode=\"synthetic\""));
+    assert!(text.contains("Mode: synthetic"));
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    stream
+        .write_all(
+            b"GET /api/v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write diagnostics request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read diagnostics response");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("\"mode\":\"synthetic\""));
+    assert!(text.contains("\"status\":\"ready\""));
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&home);
+}

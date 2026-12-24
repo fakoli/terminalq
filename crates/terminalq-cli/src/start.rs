@@ -1,0 +1,34 @@
+//! `tq start`: bind 127.0.0.1, report readiness and serve the browser app.
+
+use crate::setup;
+use std::io::{self, Write};
+use terminalq_api::config::AppConfig;
+use terminalq_api::server::{ServerError, bind, serve_on};
+
+/// Starts the local application, printing one readiness line before serving.
+pub fn run_blocking(config: &AppConfig, port: u16) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start async runtime: {error}"))?;
+    runtime.block_on(async {
+        setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        let (listener, local) = bind(port)
+            .await
+            .map_err(|error: ServerError| error.to_string())?;
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "TerminalQ ready: http://{local} mode={}",
+            config.mode.as_str()
+        )
+        .map_err(|error| format!("cannot write readiness: {error}"))?;
+        stdout
+            .flush()
+            .map_err(|error| format!("cannot flush readiness: {error}"))?;
+        serve_on(listener, config.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    })
+}

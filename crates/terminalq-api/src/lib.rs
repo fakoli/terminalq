@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
+pub mod health;
+pub mod server;
+
 use axum::Router;
 use terminalq_domain::{CRATE_NAME as DOMAIN_CRATE_NAME, DOMAIN_MODEL_VERSION};
 use terminalq_runtime::{CRATE_NAME as RUNTIME_CRATE_NAME, DEFAULT_MODE};
