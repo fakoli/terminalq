@@ -1,3 +1,4 @@
+use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,22 +92,95 @@ async fn seed_committed_state(pool: &sqlx::SqlitePool) {
     .expect("seed committed state and history");
 }
 
-async fn committed_snapshot(pool: &sqlx::SqlitePool) -> (String, String, i64, i64, String, i64) {
-    sqlx::query_as(
-        "SELECT rooms.owner_principal_id, room_members.role,
-                room_mutation_heads.revision, resource_states.revision,
-                resource_states.state_json, durable_events.room_sequence
+#[derive(Debug, PartialEq, Eq)]
+struct CommittedSnapshot {
+    owner_principal_id: String,
+    owner_role: String,
+    editor_role: String,
+    member_count: i64,
+    room_revision: i64,
+    resource_revision: i64,
+    state_json: String,
+    event_sequence: i64,
+    idempotency_principal_id: String,
+    idempotency_operation: String,
+    idempotency_key: String,
+    request_fingerprint: Vec<u8>,
+    idempotency_room_revision: i64,
+    idempotency_entity_revision: i64,
+    first_event_sequence: i64,
+    last_event_sequence: i64,
+}
+
+async fn committed_snapshot(pool: &sqlx::SqlitePool) -> CommittedSnapshot {
+    let row = sqlx::query(
+        "SELECT rooms.owner_principal_id,
+                owner_membership.role AS owner_role,
+                editor_membership.role AS editor_role,
+                (SELECT COUNT(*) FROM room_members WHERE room_id = rooms.id) AS member_count,
+                room_mutation_heads.revision AS room_revision,
+                resource_states.revision AS resource_revision,
+                resource_states.state_json,
+                durable_events.room_sequence AS event_sequence,
+                idempotency_records.principal_id AS idempotency_principal_id,
+                idempotency_records.operation AS idempotency_operation,
+                idempotency_records.idempotency_key,
+                idempotency_records.request_fingerprint,
+                idempotency_records.room_revision AS idempotency_room_revision,
+                idempotency_records.entity_revision AS idempotency_entity_revision,
+                idempotency_records.first_event_sequence,
+                idempotency_records.last_event_sequence
          FROM rooms
-         JOIN room_members ON room_members.room_id = rooms.id
-             AND room_members.principal_id = 'bot_editor'
+         JOIN room_members AS owner_membership
+           ON owner_membership.room_id = rooms.id
+          AND owner_membership.principal_id = rooms.owner_principal_id
+         JOIN room_members AS editor_membership
+           ON editor_membership.room_id = rooms.id
+          AND editor_membership.principal_id = 'bot_editor'
          JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id
          JOIN resource_states ON resource_states.room_id = rooms.id
          JOIN durable_events ON durable_events.room_id = rooms.id
+         JOIN idempotency_records
+           ON idempotency_records.room_id = rooms.id
+          AND idempotency_records.resource_id = resource_states.resource_id
          WHERE rooms.id = 'room_wire'",
     )
     .fetch_one(pool)
     .await
-    .expect("read committed snapshot")
+    .expect("read committed snapshot");
+    CommittedSnapshot {
+        owner_principal_id: row.get("owner_principal_id"),
+        owner_role: row.get("owner_role"),
+        editor_role: row.get("editor_role"),
+        member_count: row.get("member_count"),
+        room_revision: row.get("room_revision"),
+        resource_revision: row.get("resource_revision"),
+        state_json: row.get("state_json"),
+        event_sequence: row.get("event_sequence"),
+        idempotency_principal_id: row.get("idempotency_principal_id"),
+        idempotency_operation: row.get("idempotency_operation"),
+        idempotency_key: row.get("idempotency_key"),
+        request_fingerprint: row.get("request_fingerprint"),
+        idempotency_room_revision: row.get("idempotency_room_revision"),
+        idempotency_entity_revision: row.get("idempotency_entity_revision"),
+        first_event_sequence: row.get("first_event_sequence"),
+        last_event_sequence: row.get("last_event_sequence"),
+    }
+}
+
+fn assert_ownership_membership_and_idempotency(snapshot: &CommittedSnapshot) {
+    assert_eq!(snapshot.owner_principal_id, "prn_owner");
+    assert_eq!(snapshot.owner_role, "owner");
+    assert_eq!(snapshot.editor_role, "member");
+    assert_eq!(snapshot.member_count, 2);
+    assert_eq!(snapshot.idempotency_principal_id, "bot_editor");
+    assert_eq!(snapshot.idempotency_operation, "brief.commit");
+    assert_eq!(snapshot.idempotency_key, "request-0001");
+    assert_eq!(snapshot.request_fingerprint, vec![0; 32]);
+    assert_eq!(snapshot.idempotency_room_revision, 7);
+    assert_eq!(snapshot.idempotency_entity_revision, 4);
+    assert_eq!(snapshot.first_event_sequence, 11);
+    assert_eq!(snapshot.last_event_sequence, 11);
 }
 
 #[tokio::test]
@@ -115,6 +189,7 @@ async fn store_initialization_runs_pending_compatible_migrations() {
     let path = directory.path().join("store.sqlite3");
     let pool = create_v1_database(&path).await;
     let before = committed_snapshot(&pool).await;
+    assert_ownership_membership_and_idempotency(&before);
 
     AtomicMutationStore::new(pool.clone())
         .initialize()
@@ -131,6 +206,7 @@ async fn upgrades_supported_v1_without_losing_state_ownership_revisions_or_event
     let path = directory.path().join("store.sqlite3");
     let pool = create_v1_database(&path).await;
     let before = committed_snapshot(&pool).await;
+    assert_ownership_membership_and_idempotency(&before);
 
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA user_version")
@@ -208,6 +284,7 @@ async fn rejects_unknown_or_future_schemas_without_destructive_initialization() 
         .await
         .unwrap();
     let before = committed_snapshot(&future).await;
+    assert_ownership_membership_and_idempotency(&before);
     assert!(matches!(
         migrate(&future).await,
         Err(MigrationError::IncompatibleSchema { .. })
@@ -228,6 +305,7 @@ async fn failed_upgrade_leaves_the_prior_store_recoverable() {
     let path = directory.path().join("store.sqlite3");
     let writable = create_v1_database(&path).await;
     let before = committed_snapshot(&writable).await;
+    assert_ownership_membership_and_idempotency(&before);
     writable.close().await;
 
     let read_only = connect(&path, false, true).await;

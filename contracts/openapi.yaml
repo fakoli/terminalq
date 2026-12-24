@@ -805,7 +805,7 @@ components:
           type: integer
           minimum: 0
           description: Store schema version currently applied.
-          example: 1
+          example: 2
         startup_stage:
           type: string
           enum: [initializing, migrating, ready, degraded, failed]

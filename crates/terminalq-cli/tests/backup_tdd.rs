@@ -1,7 +1,10 @@
+use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use terminalq_cli::backup::{create_verified_backup, restore_verified_backup, verify_backup};
+use terminalq_cli::backup::{
+    RestoreOutcome, create_verified_backup, restore_verified_backup, verify_backup,
+};
 use terminalq_store::migrations::{inspect, migrate};
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
@@ -45,6 +48,19 @@ async fn connect(path: &Path, create: bool) -> sqlx::SqlitePool {
         .expect("connect database")
 }
 
+async fn connect_read_only(path: &Path) -> sqlx::SqlitePool {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .foreign_keys(true);
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect read-only database")
+}
+
 async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
     let pool = connect(path, true).await;
     sqlx::raw_sql(INITIAL_MIGRATION)
@@ -84,26 +100,97 @@ async fn seed_v1(path: &Path) -> sqlx::SqlitePool {
     pool
 }
 
-async fn state_and_history(pool: &sqlx::SqlitePool) -> (String, i64, i64, String) {
-    sqlx::query_as(
-        "SELECT resource_states.state_json, resource_states.revision,
-                durable_events.room_sequence, durable_events.payload_json
-         FROM resource_states
+#[derive(Debug, PartialEq, Eq)]
+struct RecoverySnapshot {
+    owner_principal_id: String,
+    owner_role: String,
+    member_count: i64,
+    state_json: String,
+    resource_revision: i64,
+    event_sequence: i64,
+    event_payload_json: String,
+    idempotency_principal_id: String,
+    idempotency_operation: String,
+    idempotency_key: String,
+    request_fingerprint: Vec<u8>,
+    idempotency_room_revision: i64,
+    idempotency_entity_revision: i64,
+    first_event_sequence: i64,
+    last_event_sequence: i64,
+}
+
+async fn recovery_snapshot(pool: &sqlx::SqlitePool) -> RecoverySnapshot {
+    let row = sqlx::query(
+        "SELECT rooms.owner_principal_id,
+                owner_membership.role AS owner_role,
+                (SELECT COUNT(*) FROM room_members WHERE room_id = rooms.id) AS member_count,
+                resource_states.state_json,
+                resource_states.revision AS resource_revision,
+                durable_events.room_sequence AS event_sequence,
+                durable_events.payload_json AS event_payload_json,
+                idempotency_records.principal_id AS idempotency_principal_id,
+                idempotency_records.operation AS idempotency_operation,
+                idempotency_records.idempotency_key,
+                idempotency_records.request_fingerprint,
+                idempotency_records.room_revision AS idempotency_room_revision,
+                idempotency_records.entity_revision AS idempotency_entity_revision,
+                idempotency_records.first_event_sequence,
+                idempotency_records.last_event_sequence
+         FROM rooms
+         JOIN room_members AS owner_membership
+           ON owner_membership.room_id = rooms.id
+          AND owner_membership.principal_id = rooms.owner_principal_id
+         JOIN resource_states ON resource_states.room_id = rooms.id
          JOIN durable_events ON durable_events.entity_id = resource_states.resource_id
+         JOIN idempotency_records
+           ON idempotency_records.room_id = rooms.id
+          AND idempotency_records.resource_id = resource_states.resource_id
          WHERE resource_states.resource_id = 'res_brief'",
     )
     .fetch_one(pool)
     .await
-    .expect("read state and history")
+    .expect("read recovery snapshot");
+    RecoverySnapshot {
+        owner_principal_id: row.get("owner_principal_id"),
+        owner_role: row.get("owner_role"),
+        member_count: row.get("member_count"),
+        state_json: row.get("state_json"),
+        resource_revision: row.get("resource_revision"),
+        event_sequence: row.get("event_sequence"),
+        event_payload_json: row.get("event_payload_json"),
+        idempotency_principal_id: row.get("idempotency_principal_id"),
+        idempotency_operation: row.get("idempotency_operation"),
+        idempotency_key: row.get("idempotency_key"),
+        request_fingerprint: row.get("request_fingerprint"),
+        idempotency_room_revision: row.get("idempotency_room_revision"),
+        idempotency_entity_revision: row.get("idempotency_entity_revision"),
+        first_event_sequence: row.get("first_event_sequence"),
+        last_event_sequence: row.get("last_event_sequence"),
+    }
+}
+
+fn assert_ownership_membership_and_idempotency(snapshot: &RecoverySnapshot) {
+    assert_eq!(snapshot.owner_principal_id, "prn_owner");
+    assert_eq!(snapshot.owner_role, "owner");
+    assert_eq!(snapshot.member_count, 1);
+    assert_eq!(snapshot.idempotency_principal_id, "prn_owner");
+    assert_eq!(snapshot.idempotency_operation, "brief.update");
+    assert_eq!(snapshot.idempotency_key, "request-0001");
+    assert_eq!(snapshot.request_fingerprint, vec![0; 32]);
+    assert_eq!(snapshot.idempotency_room_revision, 3);
+    assert_eq!(snapshot.idempotency_entity_revision, 3);
+    assert_eq!(snapshot.first_event_sequence, 5);
+    assert_eq!(snapshot.last_event_sequence, 5);
 }
 
 #[tokio::test]
-async fn verified_pre_upgrade_backup_restores_committed_state_and_history() {
+async fn verified_pre_upgrade_backup_restores_committed_recovery_snapshot() {
     let directory = TestDirectory::new();
     let store_path = directory.path().join("store.sqlite3");
     let backup_path = directory.path().join("store-v1.backup.sqlite3");
     let original = seed_v1(&store_path).await;
-    let expected = state_and_history(&original).await;
+    let expected = recovery_snapshot(&original).await;
+    assert_ownership_membership_and_idempotency(&expected);
 
     // Keep a connection open so backup must include committed WAL state rather than copying one file.
     let backup = create_verified_backup(&store_path, &backup_path)
@@ -113,6 +200,9 @@ async fn verified_pre_upgrade_backup_restores_committed_state_and_history() {
     assert_eq!(backup.sha256.len(), 64);
     assert!(backup.bytes > 0);
     assert_eq!(verify_backup(&backup_path).await.unwrap(), backup);
+    let artifact = connect_read_only(&backup_path).await;
+    assert_eq!(recovery_snapshot(&artifact).await, expected);
+    artifact.close().await;
     original.close().await;
 
     let upgraded = connect(&store_path, false).await;
@@ -135,16 +225,23 @@ async fn verified_pre_upgrade_backup_restores_committed_state_and_history() {
     .execute(&upgraded)
     .await
     .unwrap();
+    let replaced = recovery_snapshot(&upgraded).await;
     upgraded.close().await;
 
     let restored = restore_verified_backup(&backup_path, &store_path)
         .await
         .expect("restore verified pre-upgrade backup");
-    assert_eq!(restored.sha256, backup.sha256);
-    assert_eq!(restored.schema_version, 1);
+    assert_eq!(restored.restored.sha256, backup.sha256);
+    assert_eq!(restored.restored.schema_version, 1);
+    assert_eq!(restored.outcome, RestoreOutcome::VerifiedDurable);
+    let recovery = restored.recovery.expect("retain pre-restore recovery");
+    assert_eq!(recovery.schema_version, 2);
+    let recovery_store = connect_read_only(&recovery.path).await;
+    assert_eq!(recovery_snapshot(&recovery_store).await, replaced);
+    recovery_store.close().await;
 
     let recovered = connect(&store_path, false).await;
-    assert_eq!(state_and_history(&recovered).await, expected);
+    assert_eq!(recovery_snapshot(&recovered).await, expected);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM durable_events")
             .fetch_one(&recovered)
@@ -154,7 +251,7 @@ async fn verified_pre_upgrade_backup_restores_committed_state_and_history() {
     );
     migrate(&recovered).await.expect("upgrade restored backup");
     assert_eq!(inspect(&recovered).await.unwrap().version, 2);
-    assert_eq!(state_and_history(&recovered).await, expected);
+    assert_eq!(recovery_snapshot(&recovered).await, expected);
 }
 
 #[tokio::test]
@@ -163,7 +260,8 @@ async fn corrupt_or_unverified_backup_never_replaces_the_existing_store() {
     let store_path = directory.path().join("store.sqlite3");
     let corrupt_path = directory.path().join("corrupt.backup.sqlite3");
     let current = seed_v1(&store_path).await;
-    let expected = state_and_history(&current).await;
+    let expected = recovery_snapshot(&current).await;
+    assert_ownership_membership_and_idempotency(&expected);
     current.close().await;
     std::fs::write(&corrupt_path, b"not a sqlite backup").expect("write corrupt backup");
 
@@ -174,13 +272,257 @@ async fn corrupt_or_unverified_backup_never_replaces_the_existing_store() {
     );
 
     let unchanged = connect(&store_path, false).await;
-    assert_eq!(state_and_history(&unchanged).await, expected);
+    assert_eq!(recovery_snapshot(&unchanged).await, expected);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&unchanged)
             .await
             .unwrap(),
         0
+    );
+}
+
+#[tokio::test]
+async fn backup_with_committed_wal_sidecar_is_rejected_without_replacing_destination() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("official.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create official backup artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"destination\"}'")
+        .execute(&destination)
+        .await
+        .unwrap();
+    let destination_before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    let artifact = connect(&backup_path, false).await;
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&artifact)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES ('bot_wal', 'bot', 'Committed in WAL', '2026-01-01T00:00:05Z')",
+    )
+    .execute(&artifact)
+    .await
+    .expect("commit row to backup WAL");
+    assert!(PathBuf::from(format!("{}-wal", backup_path.display())).is_file());
+
+    assert!(verify_backup(&backup_path).await.is_err());
+    assert!(
+        restore_verified_backup(&backup_path, &destination_path)
+            .await
+            .is_err()
+    );
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, destination_before);
+    unchanged.close().await;
+    artifact.close().await;
+}
+
+#[tokio::test]
+async fn empty_and_uninitialized_files_are_never_verified_or_restored() {
+    let directory = TestDirectory::new();
+    let empty_path = directory.path().join("empty.sqlite3");
+    let uninitialized_path = directory.path().join("uninitialized.sqlite3");
+    std::fs::write(&empty_path, []).unwrap();
+    let uninitialized = connect(&uninitialized_path, true).await;
+    uninitialized.close().await;
+
+    for (index, artifact) in [empty_path, uninitialized_path].iter().enumerate() {
+        assert!(verify_backup(artifact).await.is_err());
+        let destination_path = directory
+            .path()
+            .join(format!("destination-{index}.sqlite3"));
+        let destination = seed_v1(&destination_path).await;
+        let before = recovery_snapshot(&destination).await;
+        destination.close().await;
+        assert!(
+            restore_verified_backup(artifact, &destination_path)
+                .await
+                .is_err()
+        );
+        let unchanged = connect(&destination_path, false).await;
+        assert_eq!(recovery_snapshot(&unchanged).await, before);
+        unchanged.close().await;
+    }
+}
+
+#[tokio::test]
+async fn every_sqlite_sidecar_is_rejected_for_artifacts_and_restore_destinations() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("sidecar.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create official backup artifact");
+    source.close().await;
+    let destination = seed_v1(&destination_path).await;
+    let before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let artifact_sidecar = PathBuf::from(format!("{}{suffix}", backup_path.display()));
+        std::fs::write(&artifact_sidecar, b"sidecar").unwrap();
+        let error = verify_backup(&backup_path).await.unwrap_err().to_string();
+        assert!(error.contains("sidecar"), "unexpected error: {error}");
+        std::fs::remove_file(&artifact_sidecar).unwrap();
+
+        let destination_sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
+        std::fs::write(&destination_sidecar, b"sidecar").unwrap();
+        let error = restore_verified_backup(&backup_path, &destination_path)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sidecar"), "unexpected error: {error}");
+        std::fs::remove_file(&destination_sidecar).unwrap();
+    }
+
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, before);
+}
+
+#[tokio::test]
+async fn restore_refuses_an_open_rollback_journal_store_without_switching_files() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create restore source");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"open-destination\"}'")
+        .execute(&destination)
+        .await
+        .unwrap();
+    destination.close().await;
+    let rollback_options = SqliteConnectOptions::new()
+        .filename(&destination_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Delete);
+    let rollback_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(rollback_options)
+        .await
+        .unwrap();
+    let before = recovery_snapshot(&rollback_pool).await;
+    let mut open_connection = rollback_pool.acquire().await.unwrap();
+    sqlx::query("BEGIN")
+        .execute(&mut *open_connection)
+        .await
+        .unwrap();
+    sqlx::query("SELECT state_json FROM resource_states")
+        .fetch_one(&mut *open_connection)
+        .await
+        .unwrap();
+
+    assert!(
+        restore_verified_backup(&backup_path, &destination_path)
+            .await
+            .is_err()
+    );
+    sqlx::query("ROLLBACK")
+        .execute(&mut *open_connection)
+        .await
+        .unwrap();
+    drop(open_connection);
+    rollback_pool.close().await;
+    let reopened = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&reopened).await, before);
+}
+
+#[tokio::test]
+async fn concurrent_destination_creation_is_preserved() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("race.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let parent = directory.path().to_path_buf();
+    let concurrent_path = backup_path.clone();
+    let publisher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let workspace_exists = std::fs::read_dir(&parent).unwrap().flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".race.backup.sqlite3.backup-")
+            });
+            if workspace_exists {
+                std::fs::write(&concurrent_path, b"concurrent destination").unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::write(&concurrent_path, b"concurrent destination").unwrap();
+    });
+
+    let result = create_verified_backup(&source_path, &backup_path).await;
+    publisher.join().unwrap();
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read(&backup_path).unwrap(),
+        b"concurrent destination"
+    );
+    source.close().await;
+}
+
+#[tokio::test]
+async fn bare_relative_backup_paths_are_supported() {
+    const CHILD: &str = "TERMINALQ_RELATIVE_BACKUP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let source = seed_v1(Path::new("relative-source.sqlite3")).await;
+        let expected = recovery_snapshot(&source).await;
+        create_verified_backup(
+            Path::new("relative-source.sqlite3"),
+            Path::new("relative.backup.sqlite3"),
+        )
+        .await
+        .expect("create backup with bare relative paths");
+        source.close().await;
+        restore_verified_backup(
+            Path::new("relative.backup.sqlite3"),
+            Path::new("relative-restored.sqlite3"),
+        )
+        .await
+        .expect("restore backup with bare relative paths");
+        let restored = connect(Path::new("relative-restored.sqlite3"), false).await;
+        assert_eq!(recovery_snapshot(&restored).await, expected);
+        return;
+    }
+
+    let directory = TestDirectory::new();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "bare_relative_backup_paths_are_supported",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .current_dir(directory.path())
+        .output()
+        .expect("run relative-path child test");
+    assert!(
+        output.status.success(),
+        "relative-path child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
