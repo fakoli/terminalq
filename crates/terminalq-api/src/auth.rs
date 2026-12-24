@@ -59,7 +59,6 @@ struct SessionRecord {
 
 struct AuthInner {
     bootstrap_digest: Option<[u8; TOKEN_BYTES]>,
-    launch_secret: Option<String>,
     sessions: HashMap<[u8; TOKEN_BYTES], SessionRecord>,
 }
 
@@ -70,6 +69,22 @@ pub struct AuthState {
     mode: Mode,
 }
 
+/// Non-debuggable one-time value handed directly from `tq start` to its browser launcher.
+pub struct BootstrapSecret(Vec<u8>);
+
+impl BootstrapSecret {
+    /// Borrows the value only while constructing the private launcher handoff.
+    pub fn expose_for_launcher(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("generated hexadecimal bootstrap is UTF-8")
+    }
+}
+
+impl Drop for BootstrapSecret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 /// Successful exchange result. The credential is kept separate from the JSON
 /// session representation and is consumed only by the Set-Cookie response.
 pub(crate) struct EstablishedSession {
@@ -78,28 +93,27 @@ pub(crate) struct EstablishedSession {
 }
 
 impl AuthState {
-    /// Creates state with a cryptographically random one-time browser launch value.
-    pub fn generate(mode: Mode) -> Result<Self, AuthError> {
-        let secret = random_token(TOKEN_BYTES)?;
-        Ok(Self {
+    /// Creates state and returns its one-time value to the process launcher only.
+    pub fn generate_for_launcher(mode: Mode) -> Result<(Self, BootstrapSecret), AuthError> {
+        let secret = BootstrapSecret(random_token(TOKEN_BYTES)?.into_bytes());
+        let state = Self {
             inner: Arc::new(Mutex::new(AuthInner {
-                bootstrap_digest: Some(digest(secret.as_bytes())),
-                launch_secret: Some(secret),
+                bootstrap_digest: Some(digest(&secret.0)),
                 sessions: HashMap::new(),
             })),
             mode,
-        })
+        };
+        Ok((state, secret))
     }
 
     /// Creates state from a caller-supplied bootstrap value.
     ///
-    /// This constructor exists for launcher injection and deterministic tests;
-    /// production startup should use [`Self::generate`]. Only a digest is kept.
+    /// This constructor exists for deterministic tests; production startup uses
+    /// [`Self::generate_for_launcher`]. Only a digest is kept.
     pub fn from_bootstrap_secret(secret: &str, mode: Mode) -> Self {
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
                 bootstrap_digest: Some(digest(secret.as_bytes())),
-                launch_secret: None,
                 sessions: HashMap::new(),
             })),
             mode,
@@ -111,16 +125,17 @@ impl AuthState {
         Self {
             inner: Arc::new(Mutex::new(AuthInner {
                 bootstrap_digest: None,
-                launch_secret: None,
                 sessions: HashMap::new(),
             })),
             mode,
         }
     }
 
-    /// Returns the pending value only for the narrow HttpOnly browser launch cookie.
-    pub(crate) fn pending_launch_secret(&self) -> Option<String> {
-        self.inner.lock().ok()?.launch_secret.clone()
+    /// Reports whether the private launcher handoff is still redeemable.
+    pub fn bootstrap_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.bootstrap_digest.is_some())
     }
 
     /// Atomically consumes the bootstrap value and creates one opaque session.
@@ -152,7 +167,6 @@ impl AuthState {
             expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
         };
         inner.bootstrap_digest = None;
-        inner.launch_secret = None;
         inner.sessions.insert(
             digest(credential.as_bytes()),
             SessionRecord {
@@ -225,12 +239,13 @@ mod tests {
 
     #[test]
     fn generated_credentials_are_distinct_and_not_debuggable() {
-        let state = AuthState::generate(Mode::Synthetic).expect("secure entropy");
-        let bootstrap = state
-            .pending_launch_secret()
-            .expect("pending launch transport");
-        let established = state.exchange(&bootstrap).expect("first exchange");
-        assert!(state.pending_launch_secret().is_none());
+        let (state, bootstrap) =
+            AuthState::generate_for_launcher(Mode::Synthetic).expect("secure entropy");
+        assert!(state.bootstrap_pending());
+        let established = state
+            .exchange(bootstrap.expose_for_launcher())
+            .expect("first exchange");
+        assert!(!state.bootstrap_pending());
         assert_eq!(established.credential.len(), TOKEN_BYTES * 2);
         assert!(
             !established

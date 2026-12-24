@@ -20,7 +20,7 @@ impl Drop for TestServer {
     }
 }
 
-async fn start_server(secret: &str) -> TestServer {
+async fn start_server_with_auth(auth: AuthState) -> TestServer {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -28,13 +28,16 @@ async fn start_server(secret: &str) -> TestServer {
     let home = std::env::temp_dir().join(format!("tq-auth-{}-{nonce}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home");
     let config = AppConfig::new(&home, Mode::Synthetic);
-    let auth = AuthState::from_bootstrap_secret(secret, Mode::Synthetic);
     let (listener, addr) = bind(0).await.expect("bind auth test server");
     let app = router_with_auth(config, LiveDependencies::default(), auth);
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve auth router");
     });
     TestServer { addr, home, task }
+}
+
+async fn start_server(secret: &str) -> TestServer {
+    start_server_with_auth(AuthState::from_bootstrap_secret(secret, Mode::Synthetic)).await
 }
 
 async fn request(addr: SocketAddr, raw: String) -> String {
@@ -114,6 +117,48 @@ async fn exchange(server: &TestServer, secret: &str) -> String {
         ),
     )
     .await
+}
+
+#[tokio::test]
+async fn generic_local_client_cannot_obtain_or_exchange_bootstrap() {
+    let (auth, launcher_secret) =
+        AuthState::generate_for_launcher(Mode::Synthetic).expect("secure entropy");
+    let server = start_server_with_auth(auth).await;
+    let authority = server.addr.to_string();
+    let origin = format!("http://{authority}");
+
+    for target in ["/", "/api/v1/health", "/api/v1/diagnostics", "/api/v1/mode"] {
+        let response = request(server.addr, get(target, &authority, None, None)).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(header_values(&response, "set-cookie").is_empty());
+        assert!(!response.contains("tq_bootstrap"));
+        assert!(!response.contains(launcher_secret.expose_for_launcher()));
+    }
+
+    let bodyless_cookie_attempt = request(
+        server.addr,
+        format!(
+            "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {authority}\r\nOrigin: {origin}\r\nCookie: tq_bootstrap={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            launcher_secret.expose_for_launcher()
+        ),
+    )
+    .await;
+    assert_safe_validation_problem(&bodyless_cookie_attempt);
+    assert!(!bodyless_cookie_attempt.contains(launcher_secret.expose_for_launcher()));
+    assert!(header_values(&bodyless_cookie_attempt, "set-cookie").is_empty());
+
+    let guessed = request(
+        server.addr,
+        post(
+            "/api/v1/session/bootstrap",
+            &authority,
+            Some(&origin),
+            &format!(r#"{{"secret":"{}"}}"#, "a".repeat(64)),
+        ),
+    )
+    .await;
+    assert!(guessed.starts_with("HTTP/1.1 401"), "{guessed}");
+    assert!(header_values(&guessed, "set-cookie").is_empty());
 }
 
 #[tokio::test]

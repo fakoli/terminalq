@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 const BOOTSTRAP_PATH: &str = "/api/v1/session/bootstrap";
 const SESSION_PATH: &str = "/api/v1/session";
 const COOKIE_NAME: &str = "tq_session";
-const LAUNCH_COOKIE_NAME: &str = "tq_bootstrap";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
 
 #[derive(Deserialize)]
@@ -74,39 +73,32 @@ async fn bootstrap(
         );
     }
 
-    let submitted = if headers.get(CONTENT_TYPE).is_none() {
-        match named_cookie(&headers, LAUNCH_COOKIE_NAME) {
-            Some(secret) => secret.to_owned(),
-            None => {
-                return validation(
-                    uri.path(),
-                    "$body",
-                    "invalid_json",
-                    "A valid JSON request body is required.",
-                );
-            }
-        }
-    } else {
-        let Ok(Json(payload)) = payload else {
-            return validation(
-                uri.path(),
-                "$body",
-                "invalid_json",
-                "A valid JSON request body is required.",
-            );
-        };
-        if payload.secret.is_empty() || payload.secret.len() > 1024 {
-            return validation(
-                uri.path(),
-                "secret",
-                "invalid_length",
-                "Required value is missing or outside accepted bounds.",
-            );
-        }
-        payload.secret
+    if !is_application_json(&headers) {
+        return validation(
+            uri.path(),
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let Ok(Json(payload)) = payload else {
+        return validation(
+            uri.path(),
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
     };
+    if payload.secret.is_empty() || payload.secret.len() > 1024 {
+        return validation(
+            uri.path(),
+            "secret",
+            "invalid_length",
+            "Required value is missing or outside accepted bounds.",
+        );
+    }
 
-    match auth.exchange(&submitted) {
+    match auth.exchange(&payload.secret) {
         Ok(established) => bootstrap_success(established.session, &established.credential),
         Err(AuthError::InvalidBootstrapSecret) => problem(
             StatusCode::UNAUTHORIZED,
@@ -235,6 +227,19 @@ fn problem_response(status: StatusCode, body: Problem<'_>) -> Response {
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+fn is_application_json(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    values.next().is_none()
+        && value
+            .split_once(';')
+            .map_or(value, |(media_type, _)| media_type)
+            .trim()
+            .eq_ignore_ascii_case("application/json")
 }
 
 fn trusted_request(headers: &HeaderMap, require_origin: bool) -> Result<(), &'static str> {

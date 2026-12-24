@@ -121,10 +121,23 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[cfg(unix)]
 #[test]
 fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = scratch_home("start");
     let home_arg = home.to_string_lossy().to_string();
+    let browser_capture = home.join("browser-handoff-path");
+    let browser_launcher = home.join("fake-browser");
+    std::fs::write(
+        &browser_launcher,
+        "#!/bin/sh\nprintf '%s' \"$1\" > \"$TERMINALQ_BROWSER_CAPTURE\"\n",
+    )
+    .expect("write fake browser launcher");
+    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake browser executable");
+
     let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
             "start",
@@ -138,12 +151,15 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_HOME")
         .env_remove("TERMINALQ_PORT")
+        .env("TERMINALQ_BROWSER", &browser_launcher)
+        .env("TERMINALQ_BROWSER_CAPTURE", &browser_capture)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn tq start");
     let stdout = child_process.stdout.take().expect("stdout pipe");
-    let _child_guard = ChildGuard(child_process);
+    let mut stderr = child_process.stderr.take().expect("stderr pipe");
+    let mut child_guard = ChildGuard(child_process);
     let mut reader = BufReader::new(stdout);
     let mut ready_line = String::new();
     reader.read_line(&mut ready_line).expect("read readiness");
@@ -156,6 +172,28 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
         .expect("ready URL");
     let address = url.strip_prefix("http://").expect("http URL");
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !browser_capture.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let handoff_path = PathBuf::from(
+        std::fs::read_to_string(&browser_capture)
+            .expect("launcher receives private handoff path")
+            .trim(),
+    );
+    assert_eq!(
+        handoff_path.parent(),
+        Some(home.join("synthetic/runtime").as_path())
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&handoff_path)
+            .expect("private handoff metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
     let chrome = http_request(
         address,
         &format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
@@ -163,26 +201,42 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(chrome.starts_with("HTTP/1.1 200"));
     assert!(chrome.contains("TerminalQ"));
     assert!(chrome.contains("data-mode=\"synthetic\""));
-    let launch_cookies = header_values(&chrome, "set-cookie");
-    assert_eq!(
-        launch_cookies.len(),
-        1,
-        "startup exposes one narrow launch cookie"
-    );
-    let bootstrap_secret = launch_cookies[0]
-        .strip_prefix("tq_bootstrap=")
-        .and_then(|value| {
-            value.strip_suffix("; HttpOnly; SameSite=Strict; Path=/api/v1/session/bootstrap")
-        })
-        .expect("credential-safe one-time browser bootstrap cookie");
-    assert_eq!(bootstrap_secret.len(), 64);
-    let chrome_body = chrome.split_once("\r\n\r\n").expect("chrome body").1;
-    assert!(!chrome_body.contains(bootstrap_secret));
-    assert!(!ready_line.contains(bootstrap_secret));
-    assert!(chrome_body.contains("/api/v1/session/bootstrap"));
+    assert!(header_values(&chrome, "set-cookie").is_empty());
+    assert!(!chrome.contains("tq_bootstrap"));
 
+    let handoff = std::fs::read_to_string(&handoff_path).expect("read private browser handoff");
+    let bootstrap_secret = handoff
+        .split_once("let bootstrapSecret=\"")
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(secret, _)| secret)
+        .expect("handoff contains one-time secret");
+    assert_eq!(bootstrap_secret.len(), 64);
+    assert!(
+        bootstrap_secret
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    assert!(handoff.contains(&format!("const applicationOrigin=\"http://{address}\"")));
+    assert!(!ready_line.contains(bootstrap_secret));
+    assert!(!browser_capture.to_string_lossy().contains(bootstrap_secret));
+    assert!(!handoff_path.to_string_lossy().contains(bootstrap_secret));
+
+    let undocumented_cookie_attempt = http_request(
+        address,
+        &format!(
+            "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nCookie: tq_bootstrap={bootstrap_secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        undocumented_cookie_attempt.starts_with("HTTP/1.1 400"),
+        "{undocumented_cookie_attempt}"
+    );
+    assert!(header_values(&undocumented_cookie_attempt, "set-cookie").is_empty());
+
+    let body = format!(r#"{{"secret":"{bootstrap_secret}"}}"#);
     let bootstrap_request = format!(
-        "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nCookie: tq_bootstrap={bootstrap_secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
     let established = http_request(address, &bootstrap_request);
     assert!(established.starts_with("HTTP/1.1 200"), "{established}");
@@ -209,12 +263,11 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(!session.contains(bootstrap_secret));
     assert!(!session.contains(session_cookie));
 
-    let after_bootstrap = http_request(
-        address,
-        &format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
-    );
-    assert!(header_values(&after_bootstrap, "set-cookie").is_empty());
-    assert!(!after_bootstrap.contains(bootstrap_secret));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while handoff_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!handoff_path.exists(), "one-time handoff file is removed");
 
     let mut stream = TcpStream::connect(address).expect("connect health");
     stream
@@ -226,11 +279,20 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(health.contains("\"status\":\"ready\""));
     assert!(health.contains("\"mode\":\"synthetic\""));
     assert!(health.contains("\"schema_version\":1"));
+    assert!(!health.contains(bootstrap_secret));
     assert!(
         health
             .to_ascii_lowercase()
             .contains("cache-control: no-store")
     );
+
+    child_guard.0.kill().expect("stop tq start");
+    child_guard.0.wait().expect("wait for tq start");
+    let mut stderr_text = String::new();
+    stderr
+        .read_to_string(&mut stderr_text)
+        .expect("read tq stderr");
+    assert!(!stderr_text.contains(bootstrap_secret));
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -407,6 +469,7 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
         ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
         .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env("TERMINALQ_BROWSER", "true")
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .stdout(Stdio::piped())
@@ -819,6 +882,7 @@ fn diagnose_honors_terminalq_port_for_running_instance() {
     let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args(["start", "--home", &home_arg, "--mode", "synthetic"])
         .env("TERMINALQ_PORT", &port_text)
+        .env("TERMINALQ_BROWSER", "true")
         .env_remove("TERMINALQ_MODE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -859,6 +923,7 @@ fn diagnose_reports_running_terminalq_as_prepared() {
             "--port",
             "0",
         ])
+        .env("TERMINALQ_BROWSER", "true")
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .stdout(Stdio::piped())
@@ -1126,6 +1191,7 @@ fn unconfigured_live_start_reports_shared_unconfigured_state() {
         .args([
             "start", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
+        .env("TERMINALQ_BROWSER", "true")
         .env_remove("TERMINALQ_MODE")
         .env_remove("TERMINALQ_PORT")
         .env_remove("TERMINALQ_LIVE_OPT_IN")
