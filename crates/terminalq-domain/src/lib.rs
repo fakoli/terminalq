@@ -198,32 +198,24 @@ mod tests {
                 .any(|line| line == "build = false"),
             "domain crate must disable build-script auto-discovery with build = false"
         );
-        let members_index = {
-            let needle = "members = [";
-            let mut search_from = 0usize;
-            let mut found = None;
-            while let Some(offset) = cleaned_workspace[search_from..].find(needle) {
-                let index = search_from + offset;
-                let boundary = cleaned_workspace[..index]
-                    .chars()
-                    .last()
-                    .is_none_or(|ch| ch.is_whitespace());
-                if boundary {
-                    found = Some(index);
-                    break;
-                }
-                search_from = index + needle.len();
+        let workspace_lines = manifest_section_lines(WORKSPACE_MANIFEST, "[workspace]");
+        let members_start = workspace_lines
+            .iter()
+            .position(|line| line.starts_with("members = ["))
+            .expect("workspace root must declare members = [ ... ] in [workspace]");
+        let mut members_body = String::new();
+        let mut closed = false;
+        for line in &workspace_lines[members_start..] {
+            members_body.push_str(line);
+            members_body.push(' ');
+            if line.contains(']') {
+                closed = true;
+                break;
             }
-            found.expect("workspace root must declare workspace.members = [ ... ]")
-        };
-        let members_tail = &cleaned_workspace[members_index..];
-        let close_index = members_tail
-            .find(']')
-            .expect("workspace members array must close");
-        let members_body = &members_tail[..close_index];
+        }
         assert!(
-            members_body.contains("\"crates/*\""),
-            "workspace root must actively include the crates/* glob (not only explicit members)"
+            closed && members_body.contains("\"crates/*\"") && !members_body.contains("metadata"),
+            "workspace [workspace] members must actively include the crates/* glob (not only explicit or metadata members)"
         );
         // Every crate target shares the workspace package metadata.
         for expected in [
