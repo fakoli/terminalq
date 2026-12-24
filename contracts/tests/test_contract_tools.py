@@ -168,6 +168,22 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("examples/health.json", stderr)
         self.assertIn("regular file", stderr)
 
+    def test_rejects_missing_examples_directory(self) -> None:
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("contracts/examples", stderr)
+        self.assertIn("missing required contract artifact", stderr)
+
+    def test_rejects_examples_path_that_is_not_a_directory(self) -> None:
+        (self.root / "contracts" / "examples").write_text("not a directory\n", encoding="utf-8")
+
+        result, _, stderr = self.run_validator()
+
+        self.assertEqual(1, result)
+        self.assertIn("contracts/examples", stderr)
+        self.assertIn("must be a directory", stderr)
+
 
 class RepositoryTraceabilityTests(unittest.TestCase):
     def test_default_candidate_scope_has_resolvable_evidence(self) -> None:
@@ -177,7 +193,7 @@ class RepositoryTraceabilityTests(unittest.TestCase):
             result = check_traceability.main(["--root", str(REPOSITORY_ROOT)])
 
         self.assertEqual(0, result, stderr.getvalue())
-        self.assertIn("requirements=3 criteria=3 rows=3", stdout.getvalue())
+        self.assertIn("requirements=4 criteria=3 rows=4", stdout.getvalue())
 
 
 class TraceabilityGateTests(unittest.TestCase):
@@ -250,7 +266,7 @@ class TraceabilityGateTests(unittest.TestCase):
 """,
             encoding="utf-8",
         )
-        self.write_scope(["T001:1", "T001:2"])
+        self.write_scope(["T001"])
         scenarios = self.root / "scenarios"
         scenarios.mkdir()
         (scenarios / "health.json").write_text('{"scenario_id":"health-ok"}\n', encoding="utf-8")
@@ -270,15 +286,14 @@ class TraceabilityGateTests(unittest.TestCase):
             result = check_traceability.main(["--root", str(self.root)])
         return result, stdout.getvalue(), stderr.getvalue()
 
-    def write_scope(self, criteria: list[str]) -> None:
+    def write_scope(self, tasks: list[str]) -> None:
         scope = {
             "version": 1,
             "candidate": "demo-v1",
             "scope": [
                 {
                     "prd": "demo",
-                    "requirement": "R001",
-                    "acceptance_criteria": criteria,
+                    "tasks": tasks,
                 }
             ],
         }
@@ -340,11 +355,11 @@ class TraceabilityGateTests(unittest.TestCase):
         self.assertIn("traceability valid", stdout)
         self.assertIn("requirements=1", stdout)
 
-    def test_accepts_explicitly_scoped_increment_without_planned_or_draft_work(self) -> None:
-        self.write_scope(["T001:1"])
+    def test_accepts_explicitly_scoped_task_without_planned_or_draft_work(self) -> None:
+        self.write_scope(["T001"])
         self.write_matrix(
             [
-                "| R001 | demo | T001:1 | operation:healthGet | "
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
                 "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
             ]
         )
@@ -352,7 +367,7 @@ class TraceabilityGateTests(unittest.TestCase):
         result, stdout, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
-        self.assertIn("requirements=1 criteria=1", stdout)
+        self.assertIn("requirements=1 criteria=2", stdout)
         self.assertNotIn("planned", stderr)
         self.assertNotIn("draft", stderr)
 
@@ -411,9 +426,8 @@ scope:
 candidate: demo-v1
 scope:
   - prd: demo
-    requirement: R001
-    requirement: R999
-    acceptance_criteria: [T001:1, T001:2]
+    tasks: [T001]
+    tasks: [T999]
 """,
             encoding="utf-8",
         )
@@ -427,7 +441,30 @@ scope:
         result, _, stderr = self.run_checker()
 
         self.assertEqual(1, result)
-        self.assertIn("duplicate mapping key 'requirement'", stderr)
+        self.assertIn("duplicate mapping key 'tasks'", stderr)
+
+    def test_rejects_criterion_level_scope_narrowing(self) -> None:
+        (self.root / "contracts" / "traceability-scope.yaml").write_text(
+            """version: 1
+candidate: demo-v1
+scope:
+  - prd: demo
+    requirement: R001
+    acceptance_criteria: [T001:1]
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("expected exactly these keys: prd, tasks", stderr)
 
     def test_rejects_missing_acceptance_criterion_mapping(self) -> None:
         self.write_matrix(
@@ -442,6 +479,42 @@ scope:
         self.assertEqual(1, result)
         self.assertIn("shipping acceptance criterion demo:T001:2", stderr)
         self.assertIn("missing from contract-matrix.md", stderr)
+
+    def test_acceptance_criteria_stop_at_h2_bullet_section(self) -> None:
+        prd = self.root / "prds" / "demo.md"
+        prd.write_text(
+            prd.read_text(encoding="utf-8")
+            + "\n## Risks\n\n- This bullet is not an acceptance criterion.\n",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_acceptance_criteria_stop_at_h4_bullet_section(self) -> None:
+        prd = self.root / "prds" / "demo.md"
+        prd.write_text(
+            prd.read_text(encoding="utf-8")
+            + "\n#### Implementation notes\n\n- This bullet is not an acceptance criterion.\n",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
 
     def test_rejects_non_owning_task_criterion(self) -> None:
         (self.root / "prds" / "demo.md").write_text(
@@ -479,7 +552,7 @@ scope:
 """,
             encoding="utf-8",
         )
-        self.write_scope(["T002:1"])
+        self.write_scope(["T002"])
         self.write_matrix(
             [
                 "| R001 | demo | T002:1 | operation:healthGet | "
@@ -518,6 +591,138 @@ scope:
         self.assertIn("scenarios/missing.json#case", stderr)
         self.assertIn("tests/missing.py::test_missing", stderr)
 
+    def test_rejects_duplicate_keys_in_referenced_json_fixture_without_fragment(self) -> None:
+        duplicate = self.root / "scenarios" / "duplicate.json"
+        duplicate.write_text(
+            '{"scenario_id":"health-ok","scenario_id":"shadow"}\n', encoding="utf-8"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/duplicate.json | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("duplicate JSON key 'scenario_id'", stderr)
+
+    def test_rejects_duplicate_keys_in_referenced_yaml_fixture(self) -> None:
+        duplicate = self.root / "scenarios" / "duplicate.yaml"
+        duplicate.write_text(
+            "scenario_id: health-ok\nscenario_id: shadow\n", encoding="utf-8"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/duplicate.yaml#shadow | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("duplicate mapping key 'scenario_id'", stderr)
+
+    def test_rejects_symlinked_traceability_matrix(self) -> None:
+        target = self.root / "contracts" / "matrix-target.md"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+        matrix = self.root / "contracts" / "contract-matrix.md"
+        matrix.replace(target)
+        matrix.symlink_to(target)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("contract-matrix.md", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_symlinked_openapi_and_events_contracts(self) -> None:
+        for name in ("openapi.yaml", "events.yaml"):
+            path = self.root / "contracts" / name
+            target = self.root / "contracts" / f"{name}.target"
+            path.replace(target)
+            path.symlink_to(target)
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("openapi.yaml", stderr)
+        self.assertIn("events.yaml", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_symlinked_fixture_and_test_files(self) -> None:
+        fixture = self.root / "scenarios" / "health.json"
+        fixture_target = self.root / "scenarios" / "health-target.json"
+        fixture.replace(fixture_target)
+        fixture.symlink_to(fixture_target)
+        test = self.root / "tests" / "test_health.py"
+        test_target = self.root / "tests" / "test_health_target.py"
+        test.replace(test_target)
+        test.symlink_to(test_target)
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("scenarios/health.json", stderr)
+        self.assertIn("tests/test_health.py::test_health_contract", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_symlinked_fixture_path_component(self) -> None:
+        fixture_dir = self.root / "scenarios"
+        target_dir = self.root / "scenario-targets"
+        fixture_dir.replace(target_dir)
+        fixture_dir.symlink_to(target_dir, target_is_directory=True)
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("scenarios/health.json", stderr)
+        self.assertIn("symbolic link", stderr)
+
+    def test_rejects_parent_traversal_that_hides_symlink_component(self) -> None:
+        target_dir = self.root / "fixture-targets"
+        target_dir.mkdir()
+        fixture_link = self.root / "fixture-link"
+        fixture_link.symlink_to(target_dir, target_is_directory=True)
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "fixture-link/../scenarios/health.json#health-ok | "
+                "tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("fixture-link/../scenarios/health.json", stderr)
+        self.assertIn("parent traversal", stderr)
+
     def test_rejects_markdown_token_as_executable_test(self) -> None:
         (self.root / "README.md").write_text("test_health_contract\n", encoding="utf-8")
         self.write_matrix(
@@ -551,7 +756,7 @@ scope:
     def test_rejects_unresolved_python_class_selector(self) -> None:
         self.write_matrix(
             [
-                "| R001 | demo | T001:1 | operation:healthGet | "
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
                 "scenarios/health.json | "
                 "tests/test_health.py::MissingClass::test_health_contract |"
             ]
@@ -565,6 +770,78 @@ scope:
             "tests/test_health.py::MissingClass::test_health_contract",
             stderr,
         )
+
+    def test_rejects_pytest_skip_decorator(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """import pytest
+
+@pytest.mark.skip(reason="disabled")
+def test_health_contract():
+    assert True
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
+
+    def test_rejects_unittest_skip_decorator_on_test_class(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """import unittest
+
+@unittest.skip("disabled")
+class TestHealth(unittest.TestCase):
+    def test_health_contract(self):
+        self.assertTrue(True)
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "tests/test_health.py::TestHealth::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test tests/test_health.py::TestHealth::test_health_contract",
+            stderr,
+        )
+
+    def test_rejects_module_level_pytest_skip_state(self) -> None:
+        (self.root / "tests" / "test_health.py").write_text(
+            """import pytest
+
+pytestmark = pytest.mark.skip(reason="disabled module")
+
+def test_health_contract():
+    assert True
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | tests/test_health.py::test_health_contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("unresolved executable test tests/test_health.py::test_health_contract", stderr)
 
     def test_rejects_generic_executable_script_as_acceptance_evidence(self) -> None:
         scripts = self.root / "scripts"
@@ -776,6 +1053,52 @@ fn health_contract() {
 
         self.assertEqual(0, result, stderr)
 
+    def test_accepts_typescript_test_after_division_expression(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+const ratio = 10 / 2;
+void ratio;
+test("health contract", () => {});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_accepts_tsx_test_after_self_closing_element(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        source.unlink()
+        (source.parent / "health.test.tsx").write_text(
+            """import { test } from "vitest";
+
+const element = <App />;
+void element;
+test("health contract", () => {});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | apps/web/tests/health.test.tsx::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
     def test_rejects_skipped_and_todo_typescript_tests(self) -> None:
         self.write_typescript_test_target()
         (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
@@ -807,6 +1130,86 @@ test.todo("future contract");
         )
         self.assertIn(
             "unresolved executable test npm --prefix apps/web test -- tests/health.test.ts", stderr
+        )
+
+    def test_rejects_typescript_test_nested_under_skipped_suite(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe.skip("disabled suite", () => {
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "apps/web/tests/health.test.ts::health contract; "
+                "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_typescript_test_nested_under_skip_if_suite(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe.skipIf(true)("disabled suite", () => {
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
+        )
+
+    def test_rejects_shadowed_typescript_test_identifier(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+
+function declareDecoy(test: (name: string, body: () => void) => void) {
+  test("health contract", () => {});
+}
+void declareDecoy;
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json | "
+                "apps/web/tests/health.test.ts::health contract; "
+                "npm --prefix apps/web test -- tests/health.test.ts |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test apps/web/tests/health.test.ts::health contract", stderr
         )
 
     def test_rejects_typescript_test_declaration_inside_string_literal(self) -> None:

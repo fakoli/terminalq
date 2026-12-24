@@ -13,12 +13,12 @@ has this machine-readable shape::
     candidate: terminalq-v1
     scope:
       - prd: terminalq-05-qualification
-        requirement: R004
-        acceptance_criteria: [T518:1, T518:2]
+        tasks: [T518]
 
-Only explicitly scoped requirements and criteria are shipping. Planned, draft,
-and other out-of-scope work remains valid PRD content but is not required in
-this candidate's matrix.
+Only explicitly scoped tasks are shipping. Every acceptance criterion of each
+scoped task is expanded from its owning PRD, and every requirement owned by the
+task's feature becomes mandatory. Planned, draft, and other out-of-scope tasks
+remain valid PRD content but are not required in this candidate's matrix.
 
 The matrix contains one Markdown table with these columns:
 
@@ -116,11 +116,54 @@ PRD_SCOPE_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 CANDIDATE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 TYPESCRIPT_SUFFIXES = {".js", ".jsx", ".ts", ".tsx"}
 
-Scope = dict[tuple[str, str], set[tuple[str, int]]]
+TaskScope = set[tuple[str, str]]
+RequirementKey = tuple[str, str]
+CriterionKey = tuple[str, str, int]
 
 
 def _error(errors: list[str], message: str) -> None:
     errors.append(message)
+
+
+def _contained_regular_file(
+    root: Path,
+    candidate: Path,
+    label: str,
+    errors: list[str] | None = None,
+) -> Path | None:
+    root_path = Path(os.path.abspath(root))
+    candidate_input = Path(candidate)
+    if ".." in candidate_input.parts:
+        if errors is not None:
+            _error(errors, f"{label}: parent traversal path components are forbidden")
+        return None
+    candidate_path = Path(os.path.abspath(candidate_input))
+    try:
+        relative = candidate_path.relative_to(root_path)
+    except ValueError:
+        if errors is not None:
+            _error(errors, f"{label}: path escapes repository root")
+        return None
+    if root_path.is_symlink():
+        if errors is not None:
+            _error(errors, f"{label}: repository root must not be a symbolic link")
+        return None
+    current = root_path
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            if errors is not None:
+                _error(errors, f"{label}: symbolic link path components are forbidden: {current}")
+            return None
+    if not candidate_path.exists():
+        if errors is not None:
+            _error(errors, f"{label}: missing required contract artifact")
+        return None
+    if not candidate_path.is_file():
+        if errors is not None:
+            _error(errors, f"{label}: must resolve to a contained regular file")
+        return None
+    return candidate_path
 
 
 def _normalize_column(value: str) -> str:
@@ -143,11 +186,11 @@ def _is_separator_row(cells: list[str]) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell.replace(" ", "")) for cell in cells)
 
 
-def parse_matrix(path: Path, errors: list[str]) -> list[dict[str, str]]:
-    if not path.is_file():
-        _error(errors, f"missing required traceability matrix: {path}")
+def parse_matrix(root: Path, path: Path, errors: list[str]) -> list[dict[str, str]]:
+    matrix_path = _contained_regular_file(root, path, path.name, errors)
+    if matrix_path is None:
         return []
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = matrix_path.read_text(encoding="utf-8").splitlines()
     expected = list(REQUIRED_COLUMNS)
     for index, line in enumerate(lines):
         cells = _split_table_row(line)
@@ -182,7 +225,7 @@ def parse_matrix(path: Path, errors: list[str]) -> list[dict[str, str]]:
 
 
 def parse_prds(
-    root: Path, scope: Scope, errors: list[str]
+    root: Path, scope: TaskScope, errors: list[str]
 ) -> tuple[
     dict[str, set[str]],
     dict[str, dict[str, list[str]]],
@@ -201,8 +244,8 @@ def parse_prds(
     scoped_prds = sorted({prd for prd, _ in scope})
     for prd in scoped_prds:
         path = prd_dir / f"{prd}.md"
-        if path.is_symlink() or not path.is_file():
-            _error(errors, f"candidate scope references missing PRD: prds/{prd}.md")
+        source = _contained_regular_file(root, path, f"candidate scope PRD prds/{prd}.md", errors)
+        if source is None:
             continue
         prd_requirements: set[str] = set()
         declared_features: set[str] = set()
@@ -212,7 +255,7 @@ def parse_prds(
         current_feature: str | None = None
         current_task: str | None = None
         reading_criteria = False
-        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), start=1):
             requirement_match = REQUIREMENT_PATTERN.match(line)
             if requirement_match:
                 requirement = requirement_match.group(1)
@@ -252,25 +295,27 @@ def parse_prds(
                 else:
                     reading_criteria = True
                 continue
-            if reading_criteria and (line.startswith("### ") or (normalized.startswith("**") and normalized.endswith(":**"))):
+            if reading_criteria and (
+                re.match(r"^\s*#{1,6}\s+", line)
+                or (normalized.startswith("**") and normalized.endswith(":**"))
+            ):
                 reading_criteria = False
             if reading_criteria and current_task is not None:
                 criterion_match = CRITERION_PATTERN.match(line)
                 if criterion_match:
                     task_criteria[current_task].append(criterion_match.group(1))
 
-        scoped_requirements = {requirement for (scope_prd, requirement) in scope if scope_prd == prd}
-        scoped_tasks = {
-            task
-            for (scope_prd, _), criterion_refs in scope.items()
-            if scope_prd == prd
-            for task, _ in criterion_refs
+        scoped_tasks = {task for scope_prd, task in scope if scope_prd == prd}
+        scoped_features = {
+            feature
+            for task in scoped_tasks
+            if (feature := prd_task_features.get(task)) is not None
         }
         prd_requirement_features: dict[str, str] = {}
         for feature, owned_requirements in feature_requirements.items():
             for requirement in sorted(owned_requirements):
                 if requirement not in prd_requirements:
-                    if requirement in scoped_requirements:
+                    if feature in scoped_features:
                         _error(
                             errors,
                             f"prds/{path.name}: feature {feature} references unknown requirement {requirement}",
@@ -278,7 +323,7 @@ def parse_prds(
                     continue
                 previous_owner = prd_requirement_features.get(requirement)
                 if previous_owner is not None and previous_owner != feature:
-                    if requirement in scoped_requirements:
+                    if previous_owner in scoped_features or feature in scoped_features:
                         _error(
                             errors,
                             f"prds/{path.name}: requirement {requirement} is owned by both "
@@ -286,9 +331,6 @@ def parse_prds(
                         )
                     continue
                 prd_requirement_features[requirement] = feature
-        for requirement in sorted(scoped_requirements):
-            if requirement in prd_requirements and requirement not in prd_requirement_features:
-                _error(errors, f"prds/{path.name}: requirement {requirement} has no owning feature")
         for task in sorted(scoped_tasks & set(task_criteria)):
             feature = prd_task_features.get(task)
             if feature is None:
@@ -303,12 +345,12 @@ def parse_prds(
     return requirements, criteria, requirement_features, task_features
 
 
-def _load_yaml(path: Path, label: str, errors: list[str]) -> dict[str, Any]:
-    if not path.is_file():
-        _error(errors, f"missing required contract artifact: {path}")
+def _load_yaml(root: Path, path: Path, label: str, errors: list[str]) -> dict[str, Any]:
+    source = _contained_regular_file(root, path, label, errors)
+    if source is None:
         return {}
     try:
-        value = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
+        value = yaml.load(source.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader)
     except yaml.YAMLError as exc:
         message = " ".join(str(exc).split())[:300]
         _error(errors, f"{label}: invalid YAML: {message}")
@@ -319,22 +361,14 @@ def _load_yaml(path: Path, label: str, errors: list[str]) -> dict[str, Any]:
     return value
 
 
-def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str, Scope]:
-    """Load the explicit release-candidate scope without inferring planned work."""
-    try:
-        path.resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
-        _error(errors, f"candidate scope escapes repository root: {path}")
-        return "", {}
-    if path.is_symlink():
-        _error(errors, f"candidate scope must not be a symbolic link: {path}")
-        return "", {}
+def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str, TaskScope]:
+    """Load the explicit release-candidate task scope without inferring planned work."""
     before_load_errors = len(errors)
-    document = _load_yaml(path, path.name, errors)
+    document = _load_yaml(root, path, path.name, errors)
     if not document:
         if len(errors) == before_load_errors:
             _error(errors, f"{path.name}: must declare version, candidate, and scope")
-        return "", {}
+        return "", set()
     expected_keys = {"version", "candidate", "scope"}
     if set(document) != expected_keys:
         _error(
@@ -350,10 +384,10 @@ def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str
     entries = document.get("scope")
     if not isinstance(entries, list) or not entries:
         _error(errors, f"{path.name}: scope must be a non-empty list")
-        return candidate, {}
+        return candidate, set()
 
-    scope: Scope = {}
-    entry_keys = {"prd", "requirement", "acceptance_criteria"}
+    scope: TaskScope = set()
+    entry_keys = {"prd", "tasks"}
     for index, entry in enumerate(entries, start=1):
         label = f"{path.name}:scope[{index}]"
         if not isinstance(entry, dict):
@@ -362,44 +396,28 @@ def load_candidate_scope(path: Path, root: Path, errors: list[str]) -> tuple[str
         if set(entry) != entry_keys:
             _error(errors, f"{label}: expected exactly these keys: {', '.join(sorted(entry_keys))}")
         prd = entry.get("prd")
-        requirement = entry.get("requirement")
-        raw_criteria = entry.get("acceptance_criteria")
+        raw_tasks = entry.get("tasks")
         if not isinstance(prd, str) or PRD_SCOPE_PATTERN.fullmatch(prd) is None:
             _error(errors, f"{label}: prd must be a PRD filename stem")
             continue
-        if not isinstance(requirement, str) or re.fullmatch(r"R[0-9]+", requirement) is None:
-            _error(errors, f"{label}: requirement must use the R001 form")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            _error(errors, f"{label}: tasks must be a non-empty list")
             continue
-        if not isinstance(raw_criteria, list) or not raw_criteria:
-            _error(errors, f"{label}: acceptance_criteria must be a non-empty list")
-            continue
-        key = (prd, requirement)
-        if key in scope:
-            _error(errors, f"{label}: duplicate scoped requirement {prd}:{requirement}")
-            continue
-        criterion_refs: set[tuple[str, int]] = set()
-        for raw_reference in raw_criteria:
-            if not isinstance(raw_reference, str):
-                _error(errors, f"{label}: acceptance criterion references must be strings")
+        for raw_task in raw_tasks:
+            if not isinstance(raw_task, str) or re.fullmatch(r"T[0-9]+", raw_task) is None:
+                _error(errors, f"{label}: task IDs must use the T001 form")
                 continue
-            match = ACCEPTANCE_REFERENCE_PATTERN.fullmatch(raw_reference)
-            if match is None:
-                _error(errors, f"{label}: invalid acceptance criterion reference {raw_reference!r}")
+            task_key = (prd, raw_task)
+            if task_key in scope:
+                _error(errors, f"{label}: duplicate scoped task {prd}:{raw_task}")
                 continue
-            task, raw_index = match.groups()
-            criterion = (task, int(raw_index))
-            if criterion in criterion_refs:
-                _error(errors, f"{label}: duplicate acceptance criterion {raw_reference}")
-                continue
-            criterion_refs.add(criterion)
-        if criterion_refs:
-            scope[key] = criterion_refs
+            scope.add(task_key)
     return candidate, scope
 
 
 def load_contract_references(root: Path, errors: list[str]) -> tuple[set[str], set[str]]:
-    openapi = _load_yaml(root / "contracts" / "openapi.yaml", "openapi.yaml", errors)
-    events_doc = _load_yaml(root / "contracts" / "events.yaml", "events.yaml", errors)
+    openapi = _load_yaml(root, root / "contracts" / "openapi.yaml", "openapi.yaml", errors)
+    events_doc = _load_yaml(root, root / "contracts" / "events.yaml", "events.yaml", errors)
     operations: set[str] = set()
     paths = openapi.get("paths")
     if isinstance(paths, dict):
@@ -429,14 +447,7 @@ def _split_references(value: str) -> list[str]:
 def _inside_root(root: Path, reference: str, label: str, errors: list[str]) -> Path | None:
     path_text = reference.split("#", 1)[0].split("::", 1)[0]
     path_text = path_text[2:] if path_text.startswith("./") else path_text
-    candidate = root / path_text
-    try:
-        resolved = candidate.resolve()
-        resolved.relative_to(root.resolve())
-    except (OSError, ValueError):
-        _error(errors, f"{label}: reference escapes repository root: {reference}")
-        return None
-    return resolved
+    return _contained_regular_file(root, root / path_text, label, errors)
 
 
 def _heading_anchors(text: str) -> set[str]:
@@ -455,17 +466,30 @@ def _heading_anchors(text: str) -> set[str]:
     return anchors
 
 
-def _fixture_ids(path: Path, errors: list[str], reference: str) -> set[str]:
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, child in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        value[key] = child
+    return value
+
+
+def _fixture_ids(path: Path, errors: list[str], reference: str) -> tuple[set[str], bool]:
     if path.suffix.lower() not in {".json", ".yaml", ".yml"}:
-        return set()
+        return set(), True
     try:
         if path.suffix.lower() == ".json":
-            document = json.loads(path.read_text(encoding="utf-8"))
+            document = json.loads(
+                path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object
+            )
         else:
-            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            document = yaml.load(
+                path.read_text(encoding="utf-8"), Loader=UniqueKeySafeLoader
+            )
     except (ValueError, yaml.YAMLError) as exc:
-        _error(errors, f"fixture {reference}: cannot resolve fragment because the fixture is invalid: {exc}")
-        return set()
+        _error(errors, f"fixture {reference}: cannot resolve because the fixture is invalid: {exc}")
+        return set(), False
     identifiers: set[str] = set()
 
     def walk(value: Any) -> None:
@@ -479,15 +503,18 @@ def _fixture_ids(path: Path, errors: list[str], reference: str) -> set[str]:
                 walk(child)
 
     walk(document)
-    return identifiers
+    return identifiers, True
 
 
 def _validate_fixture(root: Path, reference: str, errors: list[str], row_label: str) -> None:
-    path = _inside_root(root, reference, f"{row_label} fixture", errors)
+    path = _inside_root(root, reference, f"{row_label} fixture {reference}", errors)
     if path is None:
         return
     if not path.is_file():
         _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
+        return
+    fixture_ids, fixture_valid = _fixture_ids(path, errors, reference)
+    if not fixture_valid:
         return
     if "#" not in reference:
         return
@@ -498,9 +525,96 @@ def _validate_fixture(root: Path, reference: str, errors: list[str], row_label: 
     if path.suffix.lower() == ".md":
         resolved = fragment in _heading_anchors(path.read_text(encoding="utf-8"))
     else:
-        resolved = fragment in _fixture_ids(path, errors, reference)
+        resolved = fragment in fixture_ids
     if not resolved:
         _error(errors, f"{row_label}: unresolved fixture scenario {reference}")
+
+
+def _qualified_ast_name(node: ast.AST) -> tuple[str, ...]:
+    if isinstance(node, ast.Call):
+        return _qualified_ast_name(node.func)
+    if isinstance(node, ast.Name):
+        return (node.id,)
+    if isinstance(node, ast.Attribute):
+        parent = _qualified_ast_name(node.value)
+        return (*parent, node.attr) if parent else ()
+    return ()
+
+
+def _python_skip_bindings(module: ast.Module) -> tuple[set[str], set[str], set[str]]:
+    pytest_modules = {"pytest"}
+    unittest_modules = {"unittest"}
+    unittest_skip_names = {"skip", "skipIf", "skipUnless"}
+    for node in module.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "pytest":
+                    pytest_modules.add(alias.asname or alias.name)
+                elif alias.name == "unittest":
+                    unittest_modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if alias.name in {"skip", "skipIf", "skipUnless"}:
+                    unittest_skip_names.add(alias.asname or alias.name)
+    return pytest_modules, unittest_modules, unittest_skip_names
+
+
+def _python_skip_expression(
+    node: ast.AST,
+    pytest_modules: set[str],
+    unittest_modules: set[str],
+    unittest_skip_names: set[str],
+) -> bool:
+    name = _qualified_ast_name(node)
+    if len(name) == 3 and name[0] in pytest_modules and name[1] == "mark":
+        return name[2].lower() in {"skip", "skipif"}
+    if len(name) == 2 and name[0] in unittest_modules:
+        return name[1] in {"skip", "skipIf", "skipUnless"}
+    return len(name) == 1 and name[0] in unittest_skip_names
+
+
+def _python_module_is_skipped(
+    module: ast.Module,
+    pytest_modules: set[str],
+    unittest_modules: set[str],
+    unittest_skip_names: set[str],
+) -> bool:
+    for node in module.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            if any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets):
+                if value is not None and any(
+                    _python_skip_expression(child, pytest_modules, unittest_modules, unittest_skip_names)
+                    for child in ast.walk(value)
+                ):
+                    return True
+            if any(
+                isinstance(target, ast.Name) and target.id == "__unittest_skip__"
+                for target in targets
+            ) and isinstance(value, ast.Constant) and value.value is True:
+                return True
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            name = _qualified_ast_name(node.value)
+            if len(name) == 2 and name[0] in pytest_modules and name[1] == "skip":
+                return True
+        if isinstance(node, ast.Raise) and node.exc is not None:
+            name = _qualified_ast_name(node.exc)
+            if len(name) == 2 and name[0] in unittest_modules and name[1] == "SkipTest":
+                return True
+    return False
+
+
+def _python_node_is_skipped(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+    pytest_modules: set[str],
+    unittest_modules: set[str],
+    unittest_skip_names: set[str],
+) -> bool:
+    return any(
+        _python_skip_expression(decorator, pytest_modules, unittest_modules, unittest_skip_names)
+        for decorator in node.decorator_list
+    )
 
 
 def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
@@ -510,11 +624,20 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
         module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeError):
         return False
+    pytest_modules, unittest_modules, unittest_skip_names = _python_skip_bindings(module)
+    if _python_module_is_skipped(
+        module, pytest_modules, unittest_modules, unittest_skip_names
+    ):
+        return False
     selectors = [selector.split("[", 1)[0] for selector in selectors]
     if len(selectors) == 1:
         function = selectors[0]
         return function.startswith("test_") and any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function
+            and not _python_node_is_skipped(
+                node, pytest_modules, unittest_modules, unittest_skip_names
+            )
             for node in module.body
         )
     if len(selectors) != 2:
@@ -530,11 +653,59 @@ def _python_test_selector_exists(path: Path, selectors: list[str]) -> bool:
             or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
             for base in node.bases
         )
-        return is_test_class and any(
-            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == method
+        if not is_test_class or _python_node_is_skipped(
+            node, pytest_modules, unittest_modules, unittest_skip_names
+        ):
+            return False
+        return any(
+            isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and child.name == method
+            and not _python_node_is_skipped(
+                child, pytest_modules, unittest_modules, unittest_skip_names
+            )
             for child in node.body
         )
     return False
+
+
+def _typescript_regex_can_start(tokens: list[tuple[str, str]]) -> bool:
+    if not tokens:
+        return True
+    kind, value = tokens[-1]
+    if kind == "identifier":
+        return value in {
+            "await",
+            "case",
+            "delete",
+            "in",
+            "instanceof",
+            "of",
+            "return",
+            "throw",
+            "typeof",
+            "void",
+            "yield",
+        }
+    return kind == "punctuation" and value in {
+        "(",
+        "[",
+        "{",
+        "=",
+        ",",
+        ":",
+        ";",
+        "!",
+        "?",
+        "&",
+        "|",
+        "+",
+        "-",
+        "*",
+        "%",
+        "^",
+        "~",
+        ">",
+    }
 
 
 def _typescript_tokens(text: str) -> list[tuple[str, str]]:
@@ -591,9 +762,17 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]]:
             tokens.append(("identifier", text[index:end]))
             index = end
             continue
-        if character == "/":
+        if character.isdigit():
+            end = index + 1
+            while end < len(text) and (text[end].isdigit() or text[end] in {"_", "."}):
+                end += 1
+            tokens.append(("number", text[index:end]))
+            index = end
+            continue
+        if character == "/" and _typescript_regex_can_start(tokens):
             index += 1
             in_character_class = False
+            closed = False
             while index < len(text):
                 current = text[index]
                 if current == "\\" and index + 1 < len(text):
@@ -607,13 +786,185 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]]:
                     index += 1
                     while index < len(text) and text[index].isalpha():
                         index += 1
+                    closed = True
                     break
                 index += 1
+            if not closed:
+                return tokens
             tokens.append(("regex", ""))
             continue
         tokens.append(("punctuation", character))
         index += 1
     return tokens
+
+
+TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
+
+
+def _matching_typescript_token(
+    tokens: list[tuple[str, str]], open_index: int, opening: str, closing: str
+) -> int | None:
+    depth = 0
+    for index in range(open_index, len(tokens)):
+        if tokens[index] == ("punctuation", opening):
+            depth += 1
+        elif tokens[index] == ("punctuation", closing):
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _typescript_runner_bindings(
+    tokens: list[tuple[str, str]],
+) -> tuple[set[str], set[str]]:
+    test_bindings: set[str] = set()
+    suite_bindings: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        if tokens[index] != ("identifier", "import"):
+            index += 1
+            continue
+        end = index + 1
+        while end < len(tokens) and tokens[end] != ("punctuation", ";"):
+            end += 1
+        from_index = next(
+            (
+                cursor
+                for cursor in range(index + 1, end)
+                if tokens[cursor] == ("identifier", "from")
+            ),
+            None,
+        )
+        if from_index is None or from_index + 1 >= len(tokens):
+            index = end + 1
+            continue
+        module_kind, module_name = tokens[from_index + 1]
+        if module_kind != "string" or module_name not in TYPESCRIPT_TEST_RUNNERS:
+            index = end + 1
+            continue
+        if index + 1 < from_index and tokens[index + 1][0] == "identifier":
+            default_binding = tokens[index + 1][1]
+            if module_name == "node:test":
+                test_bindings.add(default_binding)
+        try:
+            open_brace = tokens.index(("punctuation", "{"), index + 1, from_index)
+            close_brace = tokens.index(("punctuation", "}"), open_brace + 1, from_index)
+        except ValueError:
+            index = end + 1
+            continue
+        cursor = open_brace + 1
+        while cursor < close_brace:
+            if tokens[cursor][0] != "identifier":
+                cursor += 1
+                continue
+            imported = tokens[cursor][1]
+            binding = imported
+            if (
+                cursor + 2 < close_brace
+                and tokens[cursor + 1] == ("identifier", "as")
+                and tokens[cursor + 2][0] == "identifier"
+            ):
+                binding = tokens[cursor + 2][1]
+                cursor += 3
+            else:
+                cursor += 1
+            if imported in {"test", "it"}:
+                test_bindings.add(binding)
+            elif imported == "describe":
+                suite_bindings.add(binding)
+        index = end + 1
+    return test_bindings, suite_bindings
+
+
+def _typescript_shadowed_bindings(
+    tokens: list[tuple[str, str]], bindings: set[str]
+) -> set[str]:
+    shadowed: set[str] = set()
+    declarations = {"class", "const", "function", "let", "var"}
+    for index, token in enumerate(tokens[:-1]):
+        if token[0] != "identifier" or token[1] not in declarations:
+            continue
+        following = tokens[index + 1]
+        if following[0] == "identifier" and following[1] in bindings:
+            shadowed.add(following[1])
+    return shadowed
+
+
+def _typescript_shadowed_function_ranges(
+    tokens: list[tuple[str, str]], bindings: set[str]
+) -> list[tuple[str, int, int]]:
+    """Return function-body ranges where an imported test binding is a parameter."""
+    ranges: list[tuple[str, int, int]] = []
+    for index, token in enumerate(tokens):
+        if token != ("identifier", "function"):
+            continue
+        call_open = next(
+            (
+                cursor
+                for cursor in range(index + 1, len(tokens))
+                if tokens[cursor] == ("punctuation", "(")
+            ),
+            None,
+        )
+        if call_open is None:
+            continue
+        call_close = _matching_typescript_token(tokens, call_open, "(", ")")
+        if call_close is None:
+            continue
+        parameters = {
+            value
+            for kind, value in tokens[call_open + 1 : call_close]
+            if kind == "identifier" and value in bindings
+        }
+        if not parameters:
+            continue
+        body_open = next(
+            (
+                cursor
+                for cursor in range(call_close + 1, len(tokens))
+                if tokens[cursor] in {
+                    ("punctuation", "{"),
+                    ("punctuation", ";"),
+                }
+            ),
+            None,
+        )
+        if body_open is None or tokens[body_open] != ("punctuation", "{"):
+            continue
+        body_close = _matching_typescript_token(tokens, body_open, "{", "}")
+        if body_close is None:
+            continue
+        ranges.extend((binding, body_open, body_close) for binding in parameters)
+    return ranges
+
+
+def _typescript_disabled_suite_ranges(
+    tokens: list[tuple[str, str]], suite_bindings: set[str]
+) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    for index in range(len(tokens) - 3):
+        if tokens[index][0] != "identifier" or tokens[index][1] not in suite_bindings:
+            continue
+        if tokens[index + 1] != ("punctuation", ".") or tokens[index + 2][0] != "identifier":
+            continue
+        modifier = tokens[index + 2][1]
+        if modifier not in {"skip", "skipIf"}:
+            continue
+        call_open = index + 3
+        if call_open >= len(tokens) or tokens[call_open] != ("punctuation", "("):
+            continue
+        if modifier == "skipIf":
+            condition_close = _matching_typescript_token(tokens, call_open, "(", ")")
+            if condition_close is None or condition_close + 1 >= len(tokens):
+                continue
+            call_open = condition_close + 1
+            if tokens[call_open] != ("punctuation", "("):
+                continue
+        call_close = _matching_typescript_token(tokens, call_open, "(", ")")
+        if call_close is not None:
+            ranges.append((call_open, call_close))
+    return ranges
 
 
 def _typescript_test_names(path: Path) -> set[str]:
@@ -623,11 +974,21 @@ def _typescript_test_names(path: Path) -> set[str]:
         tokens = _typescript_tokens(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return set()
+    test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
+    shadowed_ranges = _typescript_shadowed_function_ranges(tokens, test_bindings)
+    test_bindings -= _typescript_shadowed_bindings(tokens, test_bindings)
+    disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     names: set[str] = set()
     index = 0
     while index < len(tokens):
         kind, value = tokens[index]
-        if kind != "identifier" or value not in {"test", "it"}:
+        if kind != "identifier" or value not in test_bindings:
+            index += 1
+            continue
+        if any(start < index < end for start, end in disabled_ranges):
+            index += 1
+            continue
+        if any(binding == value and start < index < end for binding, start, end in shadowed_ranges):
             index += 1
             continue
         if index > 0 and tokens[index - 1] == ("punctuation", "."):
@@ -635,11 +996,7 @@ def _typescript_test_names(path: Path) -> set[str]:
             continue
         cursor = index + 1
         if cursor < len(tokens) and tokens[cursor] == ("punctuation", "."):
-            if cursor + 1 >= len(tokens) or tokens[cursor + 1][0] != "identifier":
-                index += 1
-                continue
-            modifier = tokens[cursor + 1][1]
-            if modifier in {"skip", "todo"} or modifier != "only":
+            if cursor + 1 >= len(tokens) or tokens[cursor + 1] != ("identifier", "only"):
                 index += 1
                 continue
             cursor += 2
@@ -658,25 +1015,13 @@ def _typescript_test_selector_exists(path: Path, selector: str) -> bool:
 def _safe_file(root: Path, base: Path, reference: str) -> Path | None:
     if not reference or Path(reference).is_absolute():
         return None
-    candidate = base / reference
-    try:
-        resolved = candidate.resolve()
-        resolved.relative_to(root.resolve())
-        relative = candidate.relative_to(root)
-    except (OSError, ValueError):
-        return None
-    current = root
-    for part in relative.parts:
-        current /= part
-        if current.is_symlink():
-            return None
-    return resolved if resolved.is_file() else None
+    return _contained_regular_file(root, base / reference, reference)
 
 
 def _cargo_workspace_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
     """Return regular, in-repository package manifests declared by the workspace."""
-    root_manifest = root / "Cargo.toml"
-    if root_manifest.is_symlink() or not root_manifest.is_file():
+    root_manifest = _contained_regular_file(root, root / "Cargo.toml", "Cargo.toml")
+    if root_manifest is None:
         return []
     try:
         root_document = tomllib.loads(root_manifest.read_text(encoding="utf-8"))
@@ -695,15 +1040,15 @@ def _cargo_workspace_manifests(root: Path) -> list[tuple[Path, dict[str, Any]]]:
 
     packages: list[tuple[Path, dict[str, Any]]] = []
     for manifest in dict.fromkeys(manifests):
-        if manifest.is_symlink() or not manifest.is_file():
+        safe_manifest = _contained_regular_file(root, manifest, str(manifest))
+        if safe_manifest is None:
             continue
         try:
-            manifest.resolve().relative_to(root.resolve())
-            document = tomllib.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeError, tomllib.TOMLDecodeError):
+            document = tomllib.loads(safe_manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError):
             continue
         if isinstance(document.get("package"), dict):
-            packages.append((manifest, document))
+            packages.append((safe_manifest, document))
     return packages
 
 
@@ -950,7 +1295,7 @@ def _validate_test(root: Path, reference: str, errors: list[str], row_label: str
     elif reference.startswith("npm "):
         resolved = _npm_command_resolves(root, reference)
     elif "::" in reference:
-        path = _inside_root(root, reference, f"{row_label} test", errors)
+        path = _inside_root(root, reference, f"{row_label} test {reference}", errors)
         if path is None:
             return
         if not path.is_file():
@@ -978,7 +1323,7 @@ def _validate_invariant(root: Path, reference: str, errors: list[str], row_label
     if "#" not in value or not value.split("#", 1)[1]:
         _error(errors, f"{row_label}: documented invariant must include a heading anchor: {reference}")
         return
-    path = _inside_root(root, value, f"{row_label} invariant", errors)
+    path = _inside_root(root, value, f"{row_label} invariant {reference}", errors)
     if path is None:
         return
     if not path.is_file():
@@ -990,42 +1335,65 @@ def _validate_invariant(root: Path, reference: str, errors: list[str], row_label
 
 
 def _validate_candidate_scope(
-    scope: Scope,
-    requirements: dict[str, set[str]],
+    scope: TaskScope,
     criteria: dict[str, dict[str, list[str]]],
     requirement_features: dict[str, dict[str, str]],
     task_features: dict[str, dict[str, str]],
     errors: list[str],
 ) -> None:
-    for (prd, requirement), criterion_refs in sorted(scope.items()):
-        qualified_requirement = f"{prd}:{requirement}"
-        if prd not in requirements or requirement not in requirements[prd]:
-            _error(errors, f"candidate scope references unknown requirement {qualified_requirement}")
+    for prd, task in sorted(scope):
+        qualified_task = f"{prd}:{task}"
+        available = criteria.get(prd, {}).get(task)
+        if available is None:
+            _error(errors, f"candidate scope references unknown task {qualified_task}")
             continue
-        requirement_feature = requirement_features.get(prd, {}).get(requirement)
-        for task, criterion_index in sorted(criterion_refs):
-            reference = f"{task}:{criterion_index}"
-            available = criteria.get(prd, {}).get(task, [])
-            if criterion_index > len(available):
-                _error(errors, f"candidate scope references unknown acceptance criterion {prd}:{reference}")
-                continue
-            task_feature = task_features.get(prd, {}).get(task)
-            if requirement_feature is not None and task_feature != requirement_feature:
-                if task_feature is None:
-                    _error(errors, f"candidate scope acceptance criterion {prd}:{reference} has no owning feature")
-                else:
-                    _error(
-                        errors,
-                        f"candidate scope: {qualified_requirement} is owned by {requirement_feature}, but "
-                        f"{prd}:{task} belongs to {task_feature}",
-                    )
+        feature = task_features.get(prd, {}).get(task)
+        if feature is None:
+            _error(errors, f"candidate scope task {qualified_task} has no owning feature")
+            continue
+        if not available:
+            _error(errors, f"candidate scope task {qualified_task} has no acceptance criteria")
+        owned_requirements = {
+            requirement
+            for requirement, owner in requirement_features.get(prd, {}).items()
+            if owner == feature
+        }
+        if not owned_requirements:
+            _error(
+                errors,
+                f"candidate scope task {qualified_task} belongs to {feature}, which owns no requirements",
+            )
+
+
+def _candidate_obligations(
+    scope: TaskScope,
+    criteria: dict[str, dict[str, list[str]]],
+    requirement_features: dict[str, dict[str, str]],
+    task_features: dict[str, dict[str, str]],
+) -> tuple[set[RequirementKey], set[CriterionKey]]:
+    shipping_requirements: set[RequirementKey] = set()
+    shipping_criteria: set[CriterionKey] = set()
+    for prd, task in scope:
+        feature = task_features.get(prd, {}).get(task)
+        if feature is None:
+            continue
+        shipping_requirements.update(
+            (prd, requirement)
+            for requirement, owner in requirement_features.get(prd, {}).items()
+            if owner == feature
+        )
+        shipping_criteria.update(
+            (prd, task, index)
+            for index in range(1, len(criteria.get(prd, {}).get(task, [])) + 1)
+        )
+    return shipping_requirements, shipping_criteria
 
 
 def check_traceability(
     root: Path, matrix: Path | None = None, scope_path: Path | None = None
 ) -> tuple[list[str], dict[str, int]]:
     """Return all traceability discrepancies and a compact validation summary."""
-    root = root.resolve()
+    root = Path(os.path.abspath(root))
     errors: list[str] = []
     matrix_path = matrix or root / "contracts" / "contract-matrix.md"
     if not matrix_path.is_absolute():
@@ -1034,12 +1402,15 @@ def check_traceability(
     if not candidate_scope_path.is_absolute():
         candidate_scope_path = root / candidate_scope_path
     _, scope = load_candidate_scope(candidate_scope_path, root, errors)
-    rows = parse_matrix(matrix_path, errors)
+    rows = parse_matrix(root, matrix_path, errors)
     requirements, criteria, requirement_features, task_features = parse_prds(root, scope, errors)
-    _validate_candidate_scope(scope, requirements, criteria, requirement_features, task_features, errors)
+    _validate_candidate_scope(scope, criteria, requirement_features, task_features, errors)
+    shipping_requirements, shipping_criteria = _candidate_obligations(
+        scope, criteria, requirement_features, task_features
+    )
     operations, events = load_contract_references(root, errors)
-    covered: set[tuple[str, str]] = set()
-    covered_criteria: set[tuple[str, str, str, int]] = set()
+    covered: set[RequirementKey] = set()
+    covered_criteria: set[CriterionKey] = set()
 
     for row in rows:
         line = row["_line"]
@@ -1052,7 +1423,7 @@ def check_traceability(
             _error(errors, f"{row_label}: unresolved PRD {row['prd']!r} for {qualified_requirement}")
         elif requirement not in requirements[prd_value]:
             _error(errors, f"{row_label}: unresolved requirement {qualified_requirement}")
-        elif scope_key not in scope:
+        elif scope_key not in shipping_requirements:
             _error(errors, f"{row_label}: out-of-scope requirement {qualified_requirement}")
         else:
             covered.add(scope_key)
@@ -1071,13 +1442,14 @@ def check_traceability(
             if criterion_index > len(available):
                 _error(errors, f"{row_label}: unresolved acceptance criterion {prd_value}:{reference}")
                 continue
-            if (task, criterion_index) not in scope.get(scope_key, set()):
+            criterion_key = (prd_value, task, criterion_index)
+            if criterion_key not in shipping_criteria:
                 _error(errors, f"{row_label}: out-of-scope acceptance criterion {prd_value}:{reference}")
                 continue
             requirement_feature = requirement_features.get(prd_value, {}).get(requirement)
             task_feature = task_features.get(prd_value, {}).get(task)
             if requirement_feature is not None and task_feature == requirement_feature:
-                covered_criteria.add((prd_value, requirement, task, criterion_index))
+                covered_criteria.add(criterion_key)
             elif requirement_feature is not None and task_feature is not None:
                 _error(
                     errors,
@@ -1115,20 +1487,20 @@ def check_traceability(
         for reference in test_refs:
             _validate_test(root, reference, errors, row_label)
 
-    for (prd, requirement), criterion_refs in sorted(scope.items()):
+    for prd, requirement in sorted(shipping_requirements):
         if (prd, requirement) not in covered:
             _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")
-        for task, criterion_index in sorted(criterion_refs):
-            if (prd, requirement, task, criterion_index) not in covered_criteria:
-                _error(
-                    errors,
-                    f"shipping acceptance criterion {prd}:{task}:{criterion_index} "
-                    "is missing from contract-matrix.md",
-                )
+    for prd, task, criterion_index in sorted(shipping_criteria):
+        if (prd, task, criterion_index) not in covered_criteria:
+            _error(
+                errors,
+                f"shipping acceptance criterion {prd}:{task}:{criterion_index} "
+                "is missing from contract-matrix.md",
+            )
 
     summary = {
-        "requirements": len(scope),
-        "criteria": sum(len(values) for values in scope.values()),
+        "requirements": len(shipping_requirements),
+        "criteria": len(shipping_criteria),
         "rows": len(rows),
         "operations": len(operations),
         "events": len(events),

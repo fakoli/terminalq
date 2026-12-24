@@ -3130,7 +3130,11 @@ def validate_examples(
     if examples_dir.is_symlink():
         _error(errors, "examples: symbolic links are forbidden for contract examples")
         return
+    if not examples_dir.exists():
+        _error(errors, "contracts/examples: missing required contract artifact")
+        return
     if not examples_dir.is_dir():
+        _error(errors, "contracts/examples: must be a directory")
         return
     for example_path in _example_entries_without_symlink_traversal(examples_dir):
         relative = example_path.relative_to(contract_root).as_posix()
