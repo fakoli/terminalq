@@ -16,18 +16,52 @@ pub struct SetupReport {
     pub existing_state_preserved: bool,
 }
 
+fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state directory must be a real directory, not a symlink or file",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn reject_unsafe_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state file must be a real file, not a symlink or directory",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 fn create_private_dir(path: &Path) -> io::Result<()> {
+    reject_unsafe_dir(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
-        builder.create(path)
+        builder.create(path)?;
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(path)
+        fs::create_dir_all(path)?;
     }
+    reject_unsafe_dir(path)
 }
 
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
@@ -49,6 +83,7 @@ fn tighten_file_permissions(path: &Path) -> io::Result<()> {
 }
 
 fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
+    reject_unsafe_file(path)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -64,6 +99,7 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error),
     };
+    reject_unsafe_file(path)?;
     tighten_file_permissions(path)?;
     Ok(created)
 }
@@ -93,6 +129,17 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
         APPLICATION_VERSION, STORE_SCHEMA_VERSION
     );
     create_if_absent(&config.home.join("environment.json"), &marker)?;
+    let synthetic_canonical = fs::canonicalize(&config.synthetic_root)?;
+    let live_canonical = fs::canonicalize(&config.live_root)?;
+    if synthetic_canonical == live_canonical
+        || synthetic_canonical.starts_with(&live_canonical)
+        || live_canonical.starts_with(&synthetic_canonical)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "synthetic and live state roots must be physically isolated directories",
+        ));
+    }
     let selected_created = match config.mode {
         Mode::Synthetic => synthetic_created,
         Mode::Live => live_created,

@@ -119,6 +119,20 @@ impl AppConfig {
             && self.synthetic_root.parent() == Some(self.home.as_path())
             && self.live_root.parent() == Some(self.home.as_path())
     }
+
+    /// True when both existing mode roots resolve to distinct, non-nested real
+    /// directories after canonicalization.
+    pub fn modes_are_physically_isolated(&self) -> bool {
+        match (
+            std::fs::canonicalize(&self.synthetic_root),
+            std::fs::canonicalize(&self.live_root),
+        ) {
+            (Ok(synthetic), Ok(live)) => {
+                synthetic != live && !synthetic.starts_with(&live) && !live.starts_with(&synthetic)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Resolves the default home from `TERMINALQ_HOME` or `HOME`.

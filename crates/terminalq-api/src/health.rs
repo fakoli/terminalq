@@ -49,7 +49,8 @@ pub struct HealthReport {
 impl HealthReport {
     /// Builds a report for the selected mode without reading private content.
     pub fn for_config(config: &AppConfig, live: &LiveDependencies) -> Self {
-        let configured = config.active_root().is_dir() && config.config_path.is_file();
+        let isolated = config.modes_are_isolated() && config.modes_are_physically_isolated();
+        let configured = isolated && config.active_root().is_dir() && config.config_path.is_file();
         match config.mode {
             Mode::Synthetic => Self {
                 status: if configured {
@@ -62,9 +63,14 @@ impl HealthReport {
                 schema_version: STORE_SCHEMA_VERSION,
                 domain_model_version: DOMAIN_MODEL_VERSION,
                 store_configured: configured,
-                synthetic_isolated: config.modes_are_isolated(),
+                synthetic_isolated: isolated,
                 remediation: if configured {
                     None
+                } else if !isolated {
+                    Some(
+                        "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
+                            .to_owned(),
+                    )
                 } else {
                     Some("Run `tq setup` to prepare the synthetic environment.".to_owned())
                 },
@@ -74,7 +80,8 @@ impl HealthReport {
                     .endpoint
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty());
-                let configured = config.active_root().is_dir()
+                let configured = isolated
+                    && config.active_root().is_dir()
                     && config.config_path.is_file()
                     && live.opt_in
                     && endpoint_present;
@@ -89,9 +96,14 @@ impl HealthReport {
                     schema_version: STORE_SCHEMA_VERSION,
                     domain_model_version: DOMAIN_MODEL_VERSION,
                     store_configured: configured,
-                    synthetic_isolated: config.modes_are_isolated(),
+                    synthetic_isolated: isolated,
                     remediation: if configured {
                         None
+                    } else if !isolated {
+                        Some(
+                            "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
+                                .to_owned(),
+                        )
                     } else {
                         Some(
                             "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
