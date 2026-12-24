@@ -144,6 +144,28 @@ def _error(errors: list[str], message: str) -> None:
     errors.append(message)
 
 
+def is_integer(value: Any) -> bool:
+    """YAML booleans are instances of int in Python; reject them as integers."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_positive_integer(value: Any) -> bool:
+    return is_integer(value) and value > 0
+
+
+def is_problem_schema(schema: Any) -> bool:
+    """True when a response schema is RFC 9457 Problem (by reference or inline)."""
+    if not isinstance(schema, dict):
+        return False
+    reference = schema.get("$ref")
+    if isinstance(reference, str):
+        return reference.rsplit("/", 1)[-1] == "Problem"
+    required = schema.get("required")
+    if not isinstance(required, list):
+        return False
+    return REQUIRED_PROBLEM_FIELDS.issubset({str(field) for field in required})
+
+
 def optional_mapping(
     parent: dict[str, Any], key: str, label: str, errors: list[str]
 ) -> dict[str, Any]:
@@ -189,7 +211,10 @@ def _build_registry(openapi_doc: dict[str, Any]) -> Registry:
 
 def _jsonschema_errors(validator: Any, instance: Any) -> list[str]:
     messages: list[str] = []
-    for err in sorted(validator.iter_errors(instance), key=lambda e: list(e.absolute_path)):
+    for err in sorted(
+        validator.iter_errors(instance),
+        key=lambda e: tuple(str(part) for part in e.absolute_path),
+    ):
         location = "/".join(str(part) for part in err.absolute_path) or "<root>"
         messages.append(f"{location}: {err.message}")
     return messages
@@ -303,18 +328,30 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         if cookie.get("name") != "tq_session":
             _error(errors, "openapi.yaml: cookieAuth cookie name must be tq_session")
 
+    def _check_problem_content(location: str, content: Any) -> None:
+        if not isinstance(content, dict) or "application/problem+json" not in content:
+            _error(
+                errors,
+                f"openapi.yaml: {location} must return application/problem+json",
+            )
+            return
+        media = content.get("application/problem+json")
+        schema = media.get("schema") if isinstance(media, dict) else None
+        if not is_problem_schema(schema):
+            _error(
+                errors,
+                f"openapi.yaml: {location} application/problem+json must use the Problem schema",
+            )
+
     responses = optional_mapping(components, "responses", "openapi.yaml components", errors)
     for response_name in REQUIRED_PROBLEM_RESPONSES:
         response = responses.get(response_name)
         if not isinstance(response, dict):
             _error(errors, f"openapi.yaml: missing components.responses.{response_name}")
             continue
-        content = response.get("content") or {}
-        if not isinstance(content, dict) or "application/problem+json" not in content:
-            _error(
-                errors,
-                f"openapi.yaml: response {response_name} must use application/problem+json",
-            )
+        _check_problem_content(
+            f"response {response_name}", response.get("content")
+        )
 
     def _check_failure_response(
         location: str, status: str, response: Any
@@ -340,19 +377,13 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: {location} failure status {status} references missing response {ref}",
                 )
                 return
-            component_content = component.get("content")
-            if not isinstance(component_content, dict) or "application/problem+json" not in component_content:
-                _error(
-                    errors,
-                    f"openapi.yaml: {location} failure status {status} via {ref} must return application/problem+json",
-                )
-            return
-        content = response.get("content")
-        if not isinstance(content, dict) or "application/problem+json" not in content:
-            _error(
-                errors,
-                f"openapi.yaml: {location} failure status {status} must return application/problem+json",
+            _check_problem_content(
+                f"{location} failure status {status} via {ref}", component.get("content")
             )
+            return
+        _check_problem_content(
+            f"{location} failure status {status}", response.get("content")
+        )
 
     # Every failure response across paths must be RFC 9457 problem details.
     for op_id, (path, method, operation) in operations.items():
@@ -394,7 +425,7 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
         if key not in events_doc:
             _error(errors, f"events.yaml: missing required key {key}")
 
-    if events_doc.get("version") != 1:
+    if not is_integer(events_doc.get("version")) or events_doc.get("version") != 1:
         _error(errors, f"events.yaml: version must be 1 (found {events_doc.get('version')!r})")
     if events_doc.get("media_type") != "text/event-stream":
         _error(errors, "events.yaml: media_type must be text/event-stream")
@@ -425,7 +456,7 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
     if heartbeat.get("event") != "heartbeat":
         _error(errors, "events.yaml: heartbeat.event must be heartbeat")
     interval = heartbeat.get("interval_seconds")
-    if not isinstance(interval, int) or interval <= 0:
+    if not is_positive_integer(interval):
         _error(errors, "events.yaml: heartbeat.interval_seconds must be a positive integer")
     if heartbeat.get("durable") is not False:
         _error(errors, "events.yaml: heartbeat must be non-durable")
@@ -468,7 +499,7 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
 
     queues = optional_mapping(events_doc, "bounded_queues", "events.yaml", errors)
     bound = queues.get("subscriber_queue_bound")
-    if not isinstance(bound, int) or bound <= 0:
+    if not is_positive_integer(bound):
         _error(errors, "events.yaml: bounded_queues.subscriber_queue_bound must be positive")
     if queues.get("writer_blocking") != "forbidden":
         _error(errors, "events.yaml: bounded_queues.writer_blocking must be forbidden")
@@ -476,7 +507,7 @@ def validate_events_structure(events_doc: dict[str, Any], errors: list[str]) -> 
     retention = optional_mapping(events_doc, "retention", "events.yaml", errors)
     for field in ("min_hours", "min_events"):
         value = retention.get(field)
-        if not isinstance(value, int) or value <= 0:
+        if not is_positive_integer(value):
             _error(errors, f"events.yaml: retention.{field} must be a positive integer")
 
     envelope = events_doc.get("event_envelope_schema")
@@ -546,6 +577,9 @@ def validate_examples(
     if not examples_dir.is_dir():
         return
     registry = _build_registry(openapi_doc)
+    schemas = ((openapi_doc.get("components") or {}).get("schemas") or {})
+    if not isinstance(schemas, dict):
+        schemas = {}
     for example_path in sorted(examples_dir.glob("*.json")):
         stem = example_path.stem
         schema_name = EXAMPLE_SCHEMA_MAP.get(stem)
@@ -556,13 +590,27 @@ def validate_examples(
                 f"(allowed stems: {', '.join(sorted(EXAMPLE_SCHEMA_MAP))})",
             )
             continue
+        if schema_name not in schemas:
+            _error(
+                errors,
+                f"examples/{example_path.name}: mapped schema {schema_name} is missing from openapi.yaml",
+            )
+            continue
         try:
             payload = json.loads(example_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             _error(errors, f"examples/{example_path.name}: invalid JSON: {exc}")
             continue
-        validator = _schema_validator(schema_name, registry)
-        problems = _jsonschema_errors(validator, payload)
+        try:
+            validator = _schema_validator(schema_name, registry)
+            problems = _jsonschema_errors(validator, payload)
+        except Exception as exc:  # unresolved refs or malformed schema objects
+            _error(
+                errors,
+                f"examples/{example_path.name}: could not validate against {schema_name}: "
+                f"{' '.join(str(exc).split())[:300]}",
+            )
+            continue
         if problems:
             for problem in problems:
                 _error(
