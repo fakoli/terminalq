@@ -94,6 +94,20 @@ fn tighten_file_permissions(path: &Path) -> io::Result<()> {
 
 fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
     reject_unsafe_file(path)?;
+    if path.exists() {
+        tighten_file_permissions(path)?;
+        return Ok(false);
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let temp_name = format!(".{file_name}.tmp-{}-{nonce}", std::process::id());
+    let temp_path = path.with_file_name(temp_name);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -101,14 +115,21 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let created = match options.open(path) {
-        Ok(mut file) => {
-            file.write_all(contents.as_bytes())?;
-            true
-        }
+    let mut temp_file = options.open(&temp_path)?;
+    if let Err(error) = temp_file.write_all(contents.as_bytes()) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    drop(temp_file);
+    let created = match fs::hard_link(&temp_path, path) {
+        Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(error) => return Err(error),
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
     };
+    let _ = fs::remove_file(&temp_path);
     reject_unsafe_file(path)?;
     tighten_file_permissions(path)?;
     Ok(created)
