@@ -181,6 +181,24 @@ function rootIdentifier(expression: ts.Expression): string | null {
   return ts.isIdentifier(current) ? current.text : null;
 }
 
+function directReturnExpressions(body: ts.Block): readonly ts.Expression[] {
+  const expressions: ts.Expression[] = [];
+
+  function visit(node: ts.Node): void {
+    if (node !== body && ts.isFunctionLike(node)) {
+      return;
+    }
+    if (ts.isReturnStatement(node) && node.expression) {
+      expressions.push(node.expression);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(body);
+  return expressions;
+}
+
 function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
   const aliases = new Set(["window", "globalThis", "self", "navigator", "document"]);
   const factories = new Set<string>();
@@ -254,6 +272,30 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
       }
     }
 
+    function recordArray(prefix: string, array: ts.ArrayLiteralExpression): void {
+      for (const [index, element] of array.elements.entries()) {
+        if (ts.isOmittedExpression(element)) {
+          continue;
+        }
+        if (ts.isSpreadElement(element)) {
+          if (nodeReferencesBrowserAlias(element.expression, aliases)) {
+            addAlias(prefix);
+          }
+          continue;
+        }
+        const elementPath = `${prefix}.${index}`;
+        const value = unwrapExpression(element);
+        if (producesBrowserGlobal(value)) {
+          addAlias(elementPath);
+        }
+        if (ts.isObjectLiteralExpression(value)) {
+          recordObject(elementPath, value);
+        } else if (ts.isArrayLiteralExpression(value)) {
+          recordArray(elementPath, value);
+        }
+      }
+    }
+
     function recordObject(prefix: string, object: ts.ObjectLiteralExpression): void {
       for (const property of object.properties) {
         if (ts.isPropertyAssignment(property)) {
@@ -271,6 +313,29 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
           }
           if (ts.isObjectLiteralExpression(initializer)) {
             recordObject(propertyPath, initializer);
+          } else if (ts.isArrayLiteralExpression(initializer)) {
+            recordArray(propertyPath, initializer);
+          }
+        } else if (ts.isGetAccessorDeclaration(property) && property.body) {
+          const key = propertyName(property.name);
+          const returned = directReturnExpressions(property.body);
+          if (!key) {
+            if (returned.some((expression) => producesBrowserGlobal(expression))) {
+              addAlias(prefix);
+            }
+            continue;
+          }
+          const propertyPath = `${prefix}.${key}`;
+          for (const expression of returned) {
+            const value = unwrapExpression(expression);
+            if (producesBrowserGlobal(value)) {
+              addAlias(propertyPath);
+            }
+            if (ts.isObjectLiteralExpression(value)) {
+              recordObject(propertyPath, value);
+            } else if (ts.isArrayLiteralExpression(value)) {
+              recordArray(propertyPath, value);
+            }
           }
         } else if (ts.isShorthandPropertyAssignment(property)) {
           if (aliases.has(property.name.text)) {
@@ -285,35 +350,69 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
       }
     }
 
+    function recordBinding(
+      name: ts.BindingName,
+      sourcePath: string | null,
+      sourceIsBrowser: boolean,
+    ): void {
+      if (ts.isIdentifier(name)) {
+        if (sourceIsBrowser) {
+          addAlias(name.text);
+        }
+        return;
+      }
+      if (ts.isArrayBindingPattern(name)) {
+        for (const [index, element] of name.elements.entries()) {
+          if (ts.isOmittedExpression(element)) {
+            continue;
+          }
+          const childPath = sourcePath ? `${sourcePath}.${index}` : null;
+          const childIsBrowser =
+            element.dotDotDotToken !== undefined
+              ? sourceIsBrowser
+              : childPath !== null && aliases.has(childPath);
+          recordBinding(element.name, childPath, childIsBrowser);
+        }
+        return;
+      }
+      for (const element of name.elements) {
+        const computed = element.propertyName && ts.isComputedPropertyName(element.propertyName);
+        if (element.dotDotDotToken || computed) {
+          recordBinding(element.name, null, sourceIsBrowser);
+          continue;
+        }
+        const key = propertyName(element.propertyName) ?? propertyName(element.name);
+        if (!key) {
+          recordBinding(element.name, null, sourceIsBrowser);
+          continue;
+        }
+        const childPath = sourcePath ? `${sourcePath}.${key}` : null;
+        const childIsBrowser =
+          (childPath !== null && aliases.has(childPath)) ||
+          (sourceIsBrowser && key === "defaultView");
+        recordBinding(element.name, childPath, childIsBrowser);
+      }
+    }
+
     function record(name: ts.BindingName, initializer: ts.Expression | undefined): void {
       if (!initializer) {
         return;
       }
       const unwrappedInitializer = unwrapExpression(initializer);
       const initializerPath = loaderAccessPath(unwrappedInitializer);
+      const initializerIsBrowser = producesBrowserGlobal(unwrappedInitializer);
       if (ts.isIdentifier(name)) {
-        if (producesBrowserGlobal(unwrappedInitializer)) {
+        if (initializerIsBrowser) {
           addAlias(name.text);
         }
         if (ts.isObjectLiteralExpression(unwrappedInitializer)) {
           recordObject(name.text, unwrappedInitializer);
+        } else if (ts.isArrayLiteralExpression(unwrappedInitializer)) {
+          recordArray(name.text, unwrappedInitializer);
         }
         return;
       }
-      if (ts.isObjectBindingPattern(name) && initializerPath) {
-        for (const element of name.elements) {
-          if (!ts.isIdentifier(element.name)) {
-            continue;
-          }
-          const key = propertyName(element.propertyName) ?? element.name.text;
-          if (
-            aliases.has(`${initializerPath}.${key}`) ||
-            (key === "defaultView" && expressionReferencesBrowserAlias(unwrappedInitializer, aliases))
-          ) {
-            addAlias(element.name.text);
-          }
-        }
-      }
+      recordBinding(name, initializerPath, initializerIsBrowser);
     }
 
     function visit(node: ts.Node): void {
@@ -366,6 +465,37 @@ function expressionReferencesBrowserAlias(
   aliases: ReadonlySet<string>,
 ): boolean {
   const unwrapped = unwrapExpression(expression);
+  if (ts.isElementAccessExpression(unwrapped)) {
+    const collection = unwrapExpression(unwrapped.expression);
+    if (ts.isArrayLiteralExpression(collection)) {
+      const index = unwrapExpression(unwrapped.argumentExpression);
+      if (ts.isNumericLiteral(index)) {
+        const selected = collection.elements[Number(index.text)];
+        return Boolean(
+          selected &&
+            !ts.isOmittedExpression(selected) &&
+            !ts.isSpreadElement(selected) &&
+            expressionReferencesBrowserAlias(selected, aliases),
+        );
+      }
+      return collection.elements.some(
+        (element) =>
+          !ts.isOmittedExpression(element) &&
+          (ts.isSpreadElement(element)
+            ? nodeReferencesBrowserAlias(element.expression, aliases)
+            : expressionReferencesBrowserAlias(element, aliases)),
+      );
+    }
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    return unwrapped.elements.some(
+      (element) =>
+        !ts.isOmittedExpression(element) &&
+        (ts.isSpreadElement(element)
+          ? nodeReferencesBrowserAlias(element.expression, aliases)
+          : expressionReferencesBrowserAlias(element, aliases)),
+    );
+  }
   if (ts.isCallExpression(unwrapped)) {
     const calleePath = loaderAccessPath(unwrapped.expression);
     if (calleePath && aliases.has(`${calleePath}()`)) {
@@ -919,9 +1049,13 @@ function loaderAccessPath(expression: ts.Expression): string | null {
   }
   if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped)) {
     const parent = loaderAccessPath(unwrapped.expression);
+    const argument = ts.isElementAccessExpression(unwrapped)
+      ? unwrapExpression(unwrapped.argumentExpression)
+      : null;
     const name = ts.isPropertyAccessExpression(unwrapped)
       ? unwrapped.name.text
-      : literalText(unwrapped.argumentExpression);
+      : literalText(unwrapped.argumentExpression) ??
+        (argument && ts.isNumericLiteral(argument) ? argument.text : null);
     return parent && name ? `${parent}.${name}` : null;
   }
   return null;
@@ -1030,6 +1164,21 @@ function runtimeLoaderAliases(file: SourceFile): ReadonlyMap<string, RuntimeLoad
         const propertyKind = runtimeLoaderKind(initializer, aliases);
         if (propertyKind) {
           recordAlias(propertyPath, propertyKind);
+        }
+      } else if (ts.isGetAccessorDeclaration(property) && property.body) {
+        const propertyKey = propertyName(property.name);
+        const returnedKinds = directReturnExpressions(property.body)
+          .map((expression) => runtimeLoaderKind(expression, aliases))
+          .filter((kind): kind is RuntimeLoaderKind => kind !== null);
+        if (!propertyKey) {
+          if (returnedKinds.length > 0) {
+            recordAlias(prefix, "unmodeled");
+          }
+          continue;
+        }
+        const propertyPath = `${prefix}.${propertyKey}`;
+        for (const kind of returnedKinds) {
+          recordAlias(propertyPath, kind);
         }
       } else if (ts.isSpreadAssignment(property)) {
         const spreadKind = runtimeLoaderKind(property.expression, aliases);
@@ -2320,7 +2469,39 @@ function productionComponentsWithReExports(
       }
     }
   }
-  return components;
+
+  const importedJsxNames = new Set<string>();
+  function collectImportedJsxNames(node: ts.Node): void {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      if (ts.isIdentifier(node.tagName) && isComponentName(node.tagName.text)) {
+        importedJsxNames.add(node.tagName.text);
+      }
+    }
+    ts.forEachChild(node, collectImportedJsxNames);
+  }
+  collectImportedJsxNames(parse(file));
+
+  for (const localName of importedJsxNames) {
+    const imported = importedComponentBinding(file, localName, filesByPath);
+    if (!imported) {
+      continue;
+    }
+    for (const resolved of resolveExportedComponents(
+      imported.file,
+      imported.exportName,
+      filesByPath,
+    )) {
+      components.push({ ...resolved, name: localName });
+    }
+  }
+
+  const unique = new Map<string, ProductionComponent>();
+  for (const component of components) {
+    const owner = component.ownerFile?.path ?? file.path;
+    const key = `${owner}:${component.name}:${component.declaration.pos}:${component.declaration.end}`;
+    unique.set(key, component);
+  }
+  return [...unique.values()];
 }
 
 function contextualPropsType(type: ts.TypeNode | undefined): ts.TypeNode | undefined {
@@ -3415,6 +3596,18 @@ describe("browser transport boundaries", () => {
         source: "interface Props { keyName: string } export function ObjectBrowserAliasRoom({ keyName }: Props) { const box = { browser: window }; const invoke = box.browser[keyName]; invoke('/rooms'); return <main />; }",
       },
       {
+        path: "src/components/GetterBrowserAliasRoom.tsx",
+        source: "interface Props { title: string } export function GetterBrowserAliasRoom({ title }: Props) { const box = { get browser() { return window; } }; box.browser.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
+        path: "src/components/ArrayBrowserAliasRoom.tsx",
+        source: "interface Props { title: string } export function ArrayBrowserAliasRoom({ title }: Props) { [window][0].fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
+        path: "src/components/FactoryRestBrowserAliasRoom.tsx",
+        source: "interface Props { title: string } function browser() { return window; } export function FactoryRestBrowserAliasRoom({ title }: Props) { const { ...view } = browser(); view.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
         path: "src/components/ReflectRoom.tsx",
         source: "export function Room() { const invoke = Reflect.get(window, 'fetch'); invoke('/rooms'); return <main />; }",
       },
@@ -3703,6 +3896,14 @@ describe("browser transport boundaries", () => {
       path: "src/components/ImportedRoomAlias.ts",
       source: "import { room } from '../features/importedLowercaseRoom'; export { room as ImportedRoomAlias };",
     };
+    const importedJsxAliasSource = {
+      path: "src/features/importedJsxRoom.tsx",
+      source: "export function room(props: any) { const fixture = { room_id: 'room_hidden', title: 'Hidden' }; return <article>{props.title}{fixture.title}</article>; }",
+    };
+    const importedJsxAliasConsumer = {
+      path: "src/views/ImportedJsxAliasView.tsx",
+      source: "import { room as Room } from '../features/importedJsxRoom'; interface Props { selected: boolean } export function ImportedJsxAliasView({ selected }: Props) { return selected ? <Room title='Hidden' /> : null; }",
+    };
     const graph = fileGraph([
       ...files,
       typedComponent,
@@ -3741,6 +3942,8 @@ describe("browser transport boundaries", () => {
       identifierImplementationComponent,
       importedLowercaseComponent,
       locallyReExportedComponent,
+      importedJsxAliasSource,
+      importedJsxAliasConsumer,
     ]);
 
     expect(componentPropsViolation(typedComponent, graph)).toBeNull();
@@ -3770,6 +3973,7 @@ describe("browser transport boundaries", () => {
     expect(componentPropsViolation(aliasedCrossFileComponent, graph)).toContain("embeds fixture data");
     expect(componentPropsViolation(identifierImplementationComponent, graph)).toContain("explicit any");
     expect(componentPropsViolation(locallyReExportedComponent, graph)).toContain("explicit any");
+    expect(componentPropsViolation(importedJsxAliasConsumer, graph)).toContain("explicit any");
   });
 
   it("rejects direct and wrapped API ownership outside hooks", () => {
@@ -4193,6 +4397,10 @@ describe("browser transport boundaries", () => {
       path: "e2e/nested-destructured-msw.spec.cjs",
       source: "const loaders = { nested: { server: require } }; const { nested: { server: load } } = loaders; load('msw/node');",
     };
+    const getterRequireAlias = {
+      path: "e2e/getter-msw.spec.cjs",
+      source: "const loaders = { get server() { return require; } }; loaders.server('msw/node');",
+    };
     const viteWorkerEntry = {
       path: "src/main.tsx",
       source: "new Worker(new URL('./mocks/browser.ts', import.meta.url), { type: 'module' });",
@@ -4226,6 +4434,7 @@ describe("browser transport boundaries", () => {
       objectRequireAlias,
       nestedObjectRequireAlias,
       nestedDestructuredRequireAlias,
+      getterRequireAlias,
       viteWorkerEntry,
       viteSharedWorkerEntry,
       unresolvedImportMetaUrl,
@@ -4241,6 +4450,7 @@ describe("browser transport boundaries", () => {
     expect(environmentImportViolation(objectRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(nestedObjectRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(nestedDestructuredRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(environmentImportViolation(getterRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(viteWorkerEntry, graph, clientMethods)).toContain("src/mocks");
     expect(environmentImportViolation(viteSharedWorkerEntry, graph, clientMethods)).toContain("src/dev");
     expect(environmentImportViolation(unresolvedImportMetaUrl, graph, clientMethods)).toContain(

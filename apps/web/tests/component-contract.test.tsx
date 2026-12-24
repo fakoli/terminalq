@@ -146,6 +146,17 @@ describe("typed component contracts", () => {
     await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
+  it("rejects unsafe integer counters from successful room responses", async () => {
+    server.use(
+      http.get("http://terminalq.test/api/v1/rooms", () =>
+        HttpResponse.json({ rooms: [{ ...roomFixture, revision: Number.MAX_SAFE_INTEGER + 1 }] }),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
   it("preserves AbortError cancellation while parsing a successful response", async () => {
     const abortError = new DOMException("The operation was aborted", "AbortError");
     const client = createApiClient({
