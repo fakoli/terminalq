@@ -3,7 +3,9 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_
 use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
@@ -38,6 +40,35 @@ impl TestDatabase {
         let store = PreferenceStore::open(root.join("store.sqlite3"))
             .await
             .expect("open migrated preference store");
+        Self {
+            root,
+            store,
+            cleanup_on_drop: true,
+        }
+    }
+
+    async fn new_single_connection(label: &str) -> Self {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-preferences-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create serialized preference test root");
+        let options = SqliteConnectOptions::new()
+            .filename(root.join("store.sqlite3"))
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("open one-connection preference pool");
+        let store = PreferenceStore::new(pool);
+        store
+            .initialize()
+            .await
+            .expect("migrate one-connection preference store");
         Self {
             root,
             store,
@@ -438,6 +469,87 @@ async fn contract_invalid_room_identifiers_are_validation_errors_at_both_http_bo
 }
 
 #[tokio::test]
+async fn malformed_percent_encoded_snapshot_path_authenticates_before_contract_problem() {
+    let database = TestDatabase::new("malformed-path").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    let app = app(
+        &database.root,
+        "malformed-path-bootstrap",
+        database.store.clone(),
+    );
+
+    let unauthorized = send(&app, Method::GET, "/api/v1/rooms/%FF/snapshot", None, None).await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauthorized.headers()[CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let unauthorized = body_json(unauthorized).await;
+    assert_eq!(unauthorized["code"], "unauthorized");
+    assert_eq!(unauthorized["instance"], "/unknown");
+
+    let cookie = establish_session(&app, "malformed-path-bootstrap").await;
+    let malformed = send(
+        &app,
+        Method::GET,
+        "/api/v1/rooms/%FF/snapshot",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed.headers()[CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let malformed = body_json(malformed).await;
+    assert_eq!(malformed["code"], "validation_error");
+    assert_eq!(malformed["errors"][0]["field"], "room_id");
+    assert_eq!(malformed["errors"][0]["code"], "invalid_identifier");
+    assert_eq!(malformed["instance"], "/unknown");
+
+    drop(app);
+    database.store.close().await;
+}
+
+#[tokio::test]
+async fn preferences_update_requires_exact_application_json_content_type() {
+    let database = TestDatabase::new("content-type").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    let app = app(
+        &database.root,
+        "content-type-bootstrap",
+        database.store.clone(),
+    );
+    let cookie = establish_session(&app, "content-type-bootstrap").await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/preferences")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(COOKIE, cookie)
+                .header(CONTENT_TYPE, "application/problem+json")
+                .body(Body::from(
+                    json!({"last_selected_room_id": null}).to_string(),
+                ))
+                .expect("preference content-type request"),
+        )
+        .await
+        .expect("preference content-type response");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = body_json(response).await;
+    assert_eq!(response["code"], "validation_error");
+    assert_eq!(response["errors"][0]["field"], "$body");
+    assert_eq!(response["errors"][0]["code"], "invalid_json");
+
+    database.store.close().await;
+}
+
+#[tokio::test]
 async fn authorized_snapshot_rejects_payload_bound_to_a_different_room() {
     let database = TestDatabase::new("snapshot-binding").await;
     seed_returning_reader(&database).await;
@@ -707,6 +819,70 @@ async fn unauthorized_and_nonexistent_room_updates_fail_closed_and_preserve_pref
     assert_eq!(stale["code"], "stale_revision");
 
     drop(app);
+    database.store.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_cas_updates_each_return_the_row_committed_by_that_writer() {
+    let database = TestDatabase::new_single_connection("concurrent-responses").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    database
+        .seed_room("room_first", OWNER_ID, "First Room")
+        .await;
+    database
+        .seed_room("room_second", OWNER_ID, "Second Room")
+        .await;
+
+    let held_connection = database
+        .store
+        .pool()
+        .acquire()
+        .await
+        .expect("hold the only SQLite connection");
+    let first_store = database.store.clone();
+    let first = tokio::spawn(async move {
+        first_store
+            .update(
+                &PrincipalId::parse(OWNER_ID).expect("owner id"),
+                Some(&RoomId::parse("room_first").expect("first room id")),
+                Some(0),
+                "2026-01-15T14:30:00Z",
+            )
+            .await
+            .expect("first CAS update")
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let second_store = database.store.clone();
+    let second = tokio::spawn(async move {
+        second_store
+            .update(
+                &PrincipalId::parse(OWNER_ID).expect("owner id"),
+                Some(&RoomId::parse("room_second").expect("second room id")),
+                Some(1),
+                "2026-01-15T14:31:00Z",
+            )
+            .await
+            .expect("second CAS update")
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(held_connection);
+
+    let first = first.await.expect("first writer task");
+    let second = second.await.expect("second writer task");
+    assert_eq!(first.revision(), 1);
+    assert_eq!(
+        first.last_selected_room_id().map(RoomId::as_str),
+        Some("room_first")
+    );
+    assert_eq!(first.updated_at(), "2026-01-15T14:30:00Z");
+    assert_eq!(second.revision(), 2);
+    assert_eq!(
+        second.last_selected_room_id().map(RoomId::as_str),
+        Some("room_second")
+    );
+    assert_eq!(second.updated_at(), "2026-01-15T14:31:00Z");
+
     database.store.close().await;
 }
 

@@ -1,7 +1,7 @@
 //! Session bootstrap routes and loopback request trust guards.
 
 use crate::auth::{AuthError, AuthState, Session};
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
@@ -225,6 +225,14 @@ async fn update_preferences(
     let Some(principal) = authenticated_principal(&state.auth, &headers) else {
         return unauthorized(PREFERENCES_PATH);
     };
+    if !is_application_json(&headers) {
+        return validation(
+            PREFERENCES_PATH,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
     let Ok(Json(payload)) = payload else {
         return validation(
             PREFERENCES_PATH,
@@ -287,11 +295,22 @@ async fn update_preferences(
 
 async fn room_snapshot(
     State(state): State<RouteState>,
-    Path(room_id): Path<String>,
     headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
 ) -> Response {
     let Some(principal) = authenticated_principal(&state.auth, &headers) else {
         return unauthorized(UNKNOWN_PATH);
+    };
+    let room_id = match path {
+        Ok(Path(room_id)) => room_id,
+        Err(_) => {
+            return validation(
+                UNKNOWN_PATH,
+                "room_id",
+                "invalid_identifier",
+                "Room identifier is invalid.",
+            );
+        }
     };
     let room_id = match parse_contract_room_id(room_id) {
         Ok(room_id) => room_id,

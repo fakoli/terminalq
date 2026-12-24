@@ -4,7 +4,7 @@ use chrono::DateTime;
 use serde_json::Value;
 use sqlx::migrate::MigrateError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{SqlitePool, Transaction};
+use sqlx::{SqliteConnection, SqlitePool, Transaction};
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -242,55 +242,8 @@ impl PreferenceStore {
 
     /// Reads one principal's preference and recomputes room authorization.
     pub async fn read(&self, principal: &PrincipalId) -> Result<Preference, PreferenceError> {
-        ensure_principal(&self.pool, principal).await?;
-        let row: Option<(Option<String>, i64, String, i64)> = sqlx::query_as(
-            "SELECT p.last_selected_room_id, p.revision, p.updated_at, \
-                    CASE WHEN p.last_selected_room_id IS NOT NULL AND EXISTS ( \
-                        SELECT 1 FROM rooms r \
-                        JOIN room_members m ON m.room_id = r.id \
-                        WHERE r.id = p.last_selected_room_id AND m.principal_id = p.principal_id \
-                    ) THEN 1 ELSE 0 END \
-             FROM user_preferences p WHERE p.principal_id = ?",
-        )
-        .bind(principal.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some((room_id, revision, updated_at, authorized)) = row else {
-            return Ok(Preference {
-                principal_id: principal.clone(),
-                last_selected_room_id: None,
-                last_selected_status: LastSelectedStatus::None,
-                unavailable_notice: None,
-                revision: 0,
-                updated_at: NEVER_UPDATED.to_owned(),
-            });
-        };
-        if revision < 1 {
-            return Err(PreferenceError::CorruptData("invalid preference revision"));
-        }
-        validate_utc_timestamp(&updated_at).map_err(|_| {
-            PreferenceError::CorruptData("preference updated_at is not canonical UTC")
-        })?;
-        let room_id = room_id
-            .map(|value| {
-                RoomId::parse(value)
-                    .map_err(|_| PreferenceError::CorruptData("invalid saved room identifier"))
-            })
-            .transpose()?;
-        let (status, notice) = match (&room_id, authorized) {
-            (None, _) => (LastSelectedStatus::None, None),
-            (Some(_), 1) => (LastSelectedStatus::Available, None),
-            (Some(_), _) => (LastSelectedStatus::Unavailable, Some(UNAVAILABLE_NOTICE)),
-        };
-        Ok(Preference {
-            principal_id: principal.clone(),
-            last_selected_room_id: room_id,
-            last_selected_status: status,
-            unavailable_notice: notice,
-            revision,
-            updated_at,
-        })
+        let mut connection = self.pool.acquire().await?;
+        read_preference(&mut connection, principal).await
     }
 
     /// Stores or clears a last-selected room after checking current membership.
@@ -339,8 +292,9 @@ impl PreferenceStore {
         .bind(updated_at)
         .execute(&mut *transaction)
         .await?;
+        let preference = read_preference(&mut transaction, principal).await?;
         transaction.commit().await?;
-        self.read(principal).await
+        Ok(preference)
     }
 
     /// Returns a persisted room snapshot only when current membership authorizes it.
@@ -378,6 +332,60 @@ impl PreferenceStore {
             })
             .transpose()
     }
+}
+
+async fn read_preference(
+    connection: &mut SqliteConnection,
+    principal: &PrincipalId,
+) -> Result<Preference, PreferenceError> {
+    ensure_principal(&mut *connection, principal).await?;
+    let row: Option<(Option<String>, i64, String, i64)> = sqlx::query_as(
+        "SELECT p.last_selected_room_id, p.revision, p.updated_at, \
+                CASE WHEN p.last_selected_room_id IS NOT NULL AND EXISTS ( \
+                    SELECT 1 FROM rooms r \
+                    JOIN room_members m ON m.room_id = r.id \
+                    WHERE r.id = p.last_selected_room_id AND m.principal_id = p.principal_id \
+                ) THEN 1 ELSE 0 END \
+         FROM user_preferences p WHERE p.principal_id = ?",
+    )
+    .bind(principal.as_str())
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    let Some((room_id, revision, updated_at, authorized)) = row else {
+        return Ok(Preference {
+            principal_id: principal.clone(),
+            last_selected_room_id: None,
+            last_selected_status: LastSelectedStatus::None,
+            unavailable_notice: None,
+            revision: 0,
+            updated_at: NEVER_UPDATED.to_owned(),
+        });
+    };
+    if revision < 1 {
+        return Err(PreferenceError::CorruptData("invalid preference revision"));
+    }
+    validate_utc_timestamp(&updated_at)
+        .map_err(|_| PreferenceError::CorruptData("preference updated_at is not canonical UTC"))?;
+    let room_id = room_id
+        .map(|value| {
+            RoomId::parse(value)
+                .map_err(|_| PreferenceError::CorruptData("invalid saved room identifier"))
+        })
+        .transpose()?;
+    let (status, notice) = match (&room_id, authorized) {
+        (None, _) => (LastSelectedStatus::None, None),
+        (Some(_), 1) => (LastSelectedStatus::Available, None),
+        (Some(_), _) => (LastSelectedStatus::Unavailable, Some(UNAVAILABLE_NOTICE)),
+    };
+    Ok(Preference {
+        principal_id: principal.clone(),
+        last_selected_room_id: room_id,
+        last_selected_status: status,
+        unavailable_notice: notice,
+        revision,
+        updated_at,
+    })
 }
 
 fn snapshot_is_bound_to_room(snapshot: &Value, room_id: &RoomId) -> bool {
