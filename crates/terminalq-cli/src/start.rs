@@ -2,9 +2,10 @@
 
 use crate::setup;
 use std::io::{self, Write};
+use terminalq_api::auth::AuthState;
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
-use terminalq_api::server::{ServerError, bind, serve_on};
+use terminalq_api::server::{ServerError, bind, serve_on_with_auth};
 
 /// Starts the local application, printing one readiness line before serving.
 pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> Result<(), String> {
@@ -14,6 +15,8 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        let (auth, _bootstrap_secret) = AuthState::generate(config.mode)
+            .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)
             .await
             .map_err(|error: ServerError| error.to_string())?;
@@ -43,7 +46,7 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
                 .flush()
                 .map_err(|error| format!("cannot flush readiness: {error}"))?;
         }
-        serve_on(listener, config.clone(), live.clone())
+        serve_on_with_auth(listener, config.clone(), live.clone(), auth)
             .await
             .map_err(|error| error.to_string())?;
         Ok::<(), String>(())

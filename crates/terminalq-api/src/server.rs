@@ -1,9 +1,11 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
+use crate::auth::AuthState;
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::middleware;
 use axum::response::Html;
 use axum::routing::get;
 use std::net::SocketAddr;
@@ -52,8 +54,17 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     }
 }
 
-/// Builds the local router serving chrome and public readiness endpoints.
+/// Builds the local router with a fresh fail-closed authentication state.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
+    let mode = config.mode;
+    let auth = AuthState::generate(mode)
+        .map(|(state, _)| state)
+        .unwrap_or_else(|_| AuthState::disabled(mode));
+    router_with_auth(config, live, auth)
+}
+
+/// Builds the local router with launcher-provided one-time authentication.
+pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -130,6 +141,8 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
+        .merge(crate::routes::router(auth))
+        .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
@@ -154,7 +167,21 @@ pub async fn serve_on(
     config: AppConfig,
     live: LiveDependencies,
 ) -> Result<(), ServerError> {
-    axum::serve(listener, router(config, live))
+    let mode = config.mode;
+    let auth = AuthState::generate(mode)
+        .map(|(state, _)| state)
+        .unwrap_or_else(|_| AuthState::disabled(mode));
+    serve_on_with_auth(listener, config, live, auth).await
+}
+
+/// Serves with the one-time authentication state created by the launcher.
+pub async fn serve_on_with_auth(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router_with_auth(config, live, auth))
         .await
         .map_err(|error| ServerError::Serve {
             message: error.to_string(),

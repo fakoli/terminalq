@@ -138,6 +138,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "num-traits",
+ "serde",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1437,8 +1447,11 @@ name = "terminalq-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
+ "getrandom",
  "serde",
  "serde_json",
+ "sha2",
  "terminalq-domain",
  "terminalq-runtime",
  "terminalq-store",
