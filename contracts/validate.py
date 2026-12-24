@@ -68,7 +68,7 @@ EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
 # SHA-256 digest of the reviewed frozen baseline payload (updated only through
 # reviewed compatibility-policy changes, never silently from a candidate tree).
-BASELINE_DIGEST = "a4926c03d56911a015b32309043c221b00c53f06a22e6d3e67f285571cbdea8b"
+BASELINE_DIGEST = "0cd99b2136b26c5735e242fafc0ccde9570067b3cde0dcaff9220b002ccb6fb5"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -209,6 +209,8 @@ FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "authorizationtoken",
     "idtoken",
     "jwt",
+    "bearer",
+    "authorizationheader",
 }
 EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
 OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
@@ -364,8 +366,9 @@ def _cookie_path_is_exact(description: str, major: str) -> bool:
 def _cookie_description_is_safe(description: str, major: str) -> bool:
     lowered = description.lower()
     rfc6265_forbidden_attribute = re.search(
-        r"(?i)(?<![a-z0-9])(max-age|domain|expires|secure)\s*=", description
+        r"(?i)(?<![a-z0-9])(max-age|domain|expires)\s*=", description
     )
+    rfc6265_secure_flag = re.search(r"(?i)(?<![a-z0-9])secure(?![a-z0-9])", description)
     forbidden_phrases = (
         "not httponly",
         "not samesite",
@@ -395,6 +398,7 @@ def _cookie_description_is_safe(description: str, major: str) -> bool:
         "HttpOnly, SameSite=Strict" in description
         and _cookie_path_is_exact(description, major)
         and rfc6265_forbidden_attribute is None
+        and rfc6265_secure_flag is None
         and not any(phrase in lowered for phrase in forbidden_phrases)
     )
 
@@ -542,6 +546,8 @@ def _is_credential_name(name: Any) -> bool:
         "authorizationtoken",
         "idtoken",
         "jwt",
+        "bearer",
+        "authorizationheader",
         "authtoken",
         "credential",
         "secret",
@@ -2156,7 +2162,10 @@ def _normalize_header(header: Any) -> dict[str, Any]:
         return {"invalid": True}
     reference = header.get("$ref")
     if isinstance(reference, str):
-        return {"ref": reference.rsplit("/", 1)[-1]}
+        return {
+            "ref": reference.rsplit("/", 1)[-1],
+            "description": header.get("description"),
+        }
     return {
         "schema": normalize_schema(header.get("schema")),
         "required": bool(header.get("required", False)),
@@ -2822,6 +2831,8 @@ def validate_baseline_compatibility(
         if "ref" in base_header:
             if current_header.get("ref") != base_header.get("ref"):
                 _error(errors, f"{label}: breaking header component reference change")
+            if current_header.get("description") != base_header.get("description"):
+                _error(errors, f"{label}: breaking header description change")
             return
         if "ref" in current_header:
             _error(errors, f"{label}: breaking header representation change")
