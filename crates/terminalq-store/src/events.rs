@@ -631,6 +631,10 @@ fn decode_event(
     if entity_revision < 1 {
         return Err(EventStoreError::CorruptData("invalid entity revision"));
     }
+    let entity_id = ResourceId::parse(entity_id)
+        .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?;
+    let entity_revision = Revision::from_i64(entity_revision)
+        .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
     if !matches!(
         event_type.as_str(),
         "submission.filing" | "contribution.created" | "artifact.published"
@@ -641,13 +645,13 @@ fn decode_event(
         return Err(EventStoreError::CorruptData("invalid event cause kind"));
     }
     validate_utc_timestamp(&occurred_at)?;
-    let payload: Value = serde_json::from_str(&payload_json)
-        .map_err(|_| EventStoreError::CorruptData("invalid durable event payload"))?;
-    if !payload.is_object() {
-        return Err(EventStoreError::CorruptData(
-            "durable event payload is not an object",
-        ));
-    }
+    crate::tx::validate_persisted_event_payload(
+        &event_type,
+        &payload_json,
+        &entity_id,
+        entity_revision,
+    )
+    .map_err(EventStoreError::CorruptData)?;
     Ok(DurableEvent {
         event_id: EventId::parse(event_id)
             .map_err(|_| EventStoreError::CorruptData("invalid event id"))?,
@@ -655,10 +659,8 @@ fn decode_event(
             .map_err(|_| EventStoreError::CorruptData("invalid room id"))?,
         room_sequence,
         event_type,
-        entity_id: ResourceId::parse(entity_id)
-            .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?,
-        entity_revision: Revision::from_i64(entity_revision)
-            .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?,
+        entity_id,
+        entity_revision,
         cause_kind,
         actor_principal_id: actor_principal_id
             .map(PrincipalId::parse)
@@ -692,7 +694,7 @@ fn valid_contract_identifier(value: &str) -> bool {
 }
 
 fn validate_utc_timestamp(value: &str) -> Result<(), EventStoreError> {
-    if !value.ends_with('Z') {
+    if !crate::tx::has_canonical_utc_timestamp_shape(value) {
         return Err(EventStoreError::CorruptData(
             "event timestamp is not canonical UTC",
         ));

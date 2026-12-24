@@ -546,6 +546,166 @@ async fn snapshot_watermark_acknowledges_pending_overflow_and_registers_live() {
 }
 
 #[tokio::test]
+async fn overflow_snapshot_watermark_clears_floor_and_replays_later_events() {
+    let context = context().await;
+    let slow = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("slow subscription");
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_recovery_floor",
+        1,
+        65,
+    )
+    .await;
+    let events = EventStore::new(context.pool.clone())
+        .committed_after(&room("room_night_wire"), 0)
+        .await
+        .expect("committed overflow events");
+    assert!(events.iter().cloned().any(|event| {
+        context.service.publish_committed(event) == PublishDisposition::QueueOverflow
+    }));
+    drop(slow);
+
+    // The snapshot was read at watermark 65. A later commit must not make that
+    // confirmed recovery stale: reconnect should replay only the new event.
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_after_recovery",
+        66,
+        1,
+    )
+    .await;
+    let mut recovered = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("65"),
+        )
+        .await
+        .expect("snapshot watermark covers the overflow floor");
+    let event = recovered
+        .next_frame()
+        .await
+        .expect("event committed after snapshot");
+    assert_eq!(event.id(), Some(66));
+    assert_eq!(event.event(), "submission.filing");
+}
+
+#[tokio::test]
+async fn corrupt_retained_event_reconnect_emits_sequence_gap_reset() {
+    let context = context().await;
+    commit_events(
+        &context,
+        "room_night_wire",
+        "submission_corrupt_replay",
+        1,
+        1,
+    )
+    .await;
+    sqlx::query("PRAGMA ignore_check_constraints = ON")
+        .execute(&context.pool)
+        .await
+        .expect("enable corruption fixture");
+    sqlx::query("UPDATE durable_events SET event_id = 'invalid' WHERE room_sequence = 1")
+        .execute(&context.pool)
+        .await
+        .expect("corrupt retained event identity");
+
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("0"),
+        )
+        .await
+        .expect("authorized reconnect");
+    let reset = stream
+        .next_frame()
+        .await
+        .expect("corrupt replay requires snapshot reset");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], "sequence_gap");
+    assert!(stream.next_frame().await.is_none());
+}
+
+#[tokio::test]
+async fn malformed_retained_event_images_require_sequence_gap_reset() {
+    for corruption in ["payload_schema", "entity_binding", "canonical_timestamp"] {
+        let context = context().await;
+        let resource_id = format!("submission_corrupt_{corruption}");
+        commit_events(&context, "room_night_wire", &resource_id, 1, 1).await;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&context.pool)
+            .await
+            .expect("enable corruption fixture");
+        match corruption {
+            "payload_schema" => {
+                sqlx::query(
+                    "UPDATE durable_events SET payload_json = \
+                     '{\"submission_id\":\"submission_corrupt_payload_schema\"}' \
+                     WHERE room_sequence = 1",
+                )
+                .execute(&context.pool)
+                .await
+                .expect("corrupt retained payload schema");
+            }
+            "entity_binding" => {
+                sqlx::query(
+                    "UPDATE durable_events SET payload_json = \
+                     '{\"submission_id\":\"submission_different\",\"step_id\":\"step_0001\",\"label\":\"Step 1\",\"status\":\"complete\"}' \
+                     WHERE room_sequence = 1",
+                )
+                .execute(&context.pool)
+                .await
+                .expect("corrupt retained entity binding");
+            }
+            "canonical_timestamp" => {
+                sqlx::query(
+                    "UPDATE durable_events SET occurred_at = '2026-01-01t00:00:01Z' \
+                     WHERE room_sequence = 1",
+                )
+                .execute(&context.pool)
+                .await
+                .expect("corrupt retained canonical timestamp");
+            }
+            _ => unreachable!(),
+        }
+
+        let mut stream = context
+            .service
+            .subscribe(
+                &principal("prn_owner_human"),
+                &room("room_night_wire"),
+                Some("0"),
+            )
+            .await
+            .expect("authorized reconnect");
+        let reset = stream
+            .next_frame()
+            .await
+            .expect("corrupt event image requires snapshot reset");
+        assert_eq!(reset.event(), "reset", "corruption {corruption}");
+        assert_eq!(
+            reset.data()["reason"],
+            "sequence_gap",
+            "corruption {corruption}"
+        );
+        assert!(stream.next_frame().await.is_none());
+    }
+}
+
+#[tokio::test]
 async fn malformed_last_event_id_is_rejected_without_opening_a_stream() {
     let context = context().await;
     for cursor in ["", "-1", "+1", "1.0", " 1"] {

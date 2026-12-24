@@ -358,12 +358,18 @@ struct Subscriber {
     overflow_generation: Arc<AtomicU64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingOverflow {
+    generation: u64,
+    recovery_floor: i64,
+}
+
 #[derive(Debug, Default)]
 struct HubInner {
     next_id: u64,
     next_overflow_generation: u64,
     subscribers: HashMap<u64, Subscriber>,
-    pending_overflow: HashMap<SubscriptionKey, VecDeque<u64>>,
+    pending_overflow: HashMap<SubscriptionKey, VecDeque<PendingOverflow>>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,9 +487,17 @@ impl EventHub {
         }
     }
 
-    fn acknowledge_snapshot(&self, key: &SubscriptionKey) {
+    fn acknowledge_snapshot(&self, key: &SubscriptionKey, watermark: i64) {
         if let Ok(mut inner) = self.inner.lock() {
-            inner.pending_overflow.remove(key);
+            let remove_key = if let Some(pending) = inner.pending_overflow.get_mut(key) {
+                pending.retain(|overflow| overflow.recovery_floor > watermark);
+                pending.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                inner.pending_overflow.remove(key);
+            }
         }
     }
 
@@ -537,6 +551,7 @@ impl EventHub {
             return PublishDisposition::DeliveryUnavailable;
         };
         let room_id = event.room_id().as_str();
+        let recovery_floor = event.room_sequence();
         let mut delivered = false;
         let mut overflowed = Vec::new();
         let mut next_generation = inner.next_overflow_generation;
@@ -560,7 +575,13 @@ impl EventHub {
                     subscriber
                         .reset_signal
                         .store(ResetReason::QueueOverflow.signal_code(), Ordering::Release);
-                    overflowed.push((subscriber.key.clone(), next_generation));
+                    overflowed.push((
+                        subscriber.key.clone(),
+                        PendingOverflow {
+                            generation: next_generation,
+                            recovery_floor,
+                        },
+                    ));
                     false
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -568,12 +589,12 @@ impl EventHub {
         });
         inner.next_overflow_generation = next_generation;
         let had_overflow = !overflowed.is_empty();
-        for (key, generation) in overflowed {
+        for (key, overflow) in overflowed {
             inner
                 .pending_overflow
                 .entry(key)
                 .or_default()
-                .push_back(generation);
+                .push_back(overflow);
         }
         if had_overflow {
             PublishDisposition::QueueOverflow
@@ -589,7 +610,7 @@ fn remove_pending_overflow(inner: &mut HubInner, key: &SubscriptionKey, generati
     let remove_key = if let Some(generations) = inner.pending_overflow.get_mut(key) {
         if let Some(position) = generations
             .iter()
-            .position(|pending| *pending == generation)
+            .position(|pending| pending.generation == generation)
         {
             generations.remove(position);
         }
@@ -711,18 +732,15 @@ impl SseService {
                     replay_limits,
                 ));
             }
-            ReplayDecision::Events(window) => {
-                // A reconnect at the current durable watermark confirms the
-                // client recovered through the authoritative snapshot. Stream
-                // polling alone never acknowledges a reset because bytes may
-                // still be lost after the body hands them to the transport.
-                if matches!(
-                    after_sequence,
-                    Some(ReplayCursor::Sequence(sequence))
-                        if sequence == window.latest_sequence()
-                ) {
-                    self.hub
-                        .acknowledge_snapshot(&SubscriptionKey::new(room_id, principal_id));
+            ReplayDecision::Events(_) => {
+                // A reconnect watermark at or above an overflow's recovery floor
+                // confirms that the authoritative snapshot covered every dropped
+                // event. Newer committed events remain eligible for replay.
+                if let Some(ReplayCursor::Sequence(sequence)) = after_sequence {
+                    self.hub.acknowledge_snapshot(
+                        &SubscriptionKey::new(room_id, principal_id),
+                        sequence,
+                    );
                 }
             }
         }
@@ -951,7 +969,7 @@ impl RoomEventStream {
                     Ok(ReplayPageDecision::Reset { reason }) => {
                         return Some(self.close_with_reset(reason.into()));
                     }
-                    Err(EventStoreError::ReplayEventTooLarge) => {
+                    Err(EventStoreError::ReplayEventTooLarge | EventStoreError::CorruptData(_)) => {
                         return Some(self.close_with_reset(ResetReason::SequenceGap));
                     }
                     Err(EventStoreError::Unauthorized) => {

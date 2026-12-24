@@ -174,25 +174,44 @@ impl NewEvent {
         resource_id: &ResourceId,
         entity_revision: Option<Revision>,
     ) -> Result<(), MutationError> {
-        let (payload_id, payload_revision) = match &self.binding {
-            EventBinding::Entity(payload_id) => (payload_id, None),
-            EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
-        };
-        if payload_id != resource_id {
+        validate_event_binding(&self.binding, resource_id, entity_revision)
+    }
+}
+
+fn validate_event_binding(
+    binding: &EventBinding,
+    resource_id: &ResourceId,
+    entity_revision: Option<Revision>,
+) -> Result<(), MutationError> {
+    let (payload_id, payload_revision) = match binding {
+        EventBinding::Entity(payload_id) => (payload_id, None),
+        EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
+    };
+    if payload_id != resource_id {
+        return Err(MutationError::InvalidMutation(
+            "event payload entity id must match the mutated resource",
+        ));
+    }
+    if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision) {
+        if payload_revision != entity_revision {
             return Err(MutationError::InvalidMutation(
-                "event payload entity id must match the mutated resource",
+                "event payload revision must match the committed entity revision",
             ));
         }
-        if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision)
-        {
-            if payload_revision != entity_revision {
-                return Err(MutationError::InvalidMutation(
-                    "event payload revision must match the committed entity revision",
-                ));
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
+
+pub(crate) fn validate_persisted_event_payload(
+    event_type: &str,
+    payload_json: &str,
+    entity_id: &ResourceId,
+    entity_revision: Revision,
+) -> Result<(), &'static str> {
+    let binding = parse_event_payload(event_type, payload_json)
+        .map_err(|_| "durable event payload does not match its declared contract")?;
+    validate_event_binding(&binding, entity_id, Some(entity_revision))
+        .map_err(|_| "durable event payload does not match its persisted entity binding")
 }
 
 fn parse_event_payload(
@@ -801,7 +820,7 @@ fn validate_utc_timestamp(value: &str, message: &'static str) -> Result<(), Muta
     }
 }
 
-fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
+pub(crate) fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'
