@@ -299,7 +299,7 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         "UPDATE OR REPLACE resource id collision is rejected"
     );
     let rename_principal =
-        sqlx::query("UPDATE principals SET id = 'prn_renamed' WHERE id = 'prn_other'")
+        sqlx::query("UPDATE principals SET id = 'prn_renamed' WHERE id = 'prn_human'")
             .execute(&pool)
             .await;
     assert!(rename_principal.is_err(), "principal identity is immutable");
