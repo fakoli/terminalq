@@ -555,6 +555,11 @@ fn missing_and_permission_drifted_state_get_actionable_remediation() {
         .expect("diagnose repaired");
     assert!(ready.status.success());
     assert!(String::from_utf8_lossy(&ready.stdout).contains("startup_stage: prepared"));
+    let lock_path = home.join(".setup.lock");
+    std::fs::remove_file(&lock_path).expect("remove lock file");
+    std::fs::create_dir(&lock_path).expect("simulate residual stale lock directory");
+    let recovered = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(recovered.status.success(), "setup recovers stale lock");
     let _ = std::fs::remove_dir_all(&home);
 }
 

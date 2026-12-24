@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::APPLICATION_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
@@ -75,27 +75,48 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 struct SetupLock {
-    path: PathBuf,
-}
-
-impl Drop for SetupLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.path);
-    }
+    _file: fs::File,
 }
 
 fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
     let path = home.join(".setup.lock");
-    for _ in 0..2000 {
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                tighten_dir_permissions(&path)?;
-                return Ok(SetupLock { path });
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_dir() => {
+            if metadata.is_dir() {
+                fs::remove_dir(&path)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "setup lock must be a real file, not a symlink",
+                ));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "setup lock must be a real file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    tighten_file_permissions(&path)?;
+    for _ in 0..2000 {
+        match file.try_lock() {
+            Ok(()) => return Ok(SetupLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(error) => return Err(error),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
     }
     Err(io::Error::new(
