@@ -3,7 +3,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
-    BackupOutcome, RestoreOutcome, create_verified_backup, restore_verified_backup, verify_backup,
+    BackupOutcome, RestoreOutcome, create_verified_backup, open_coordinated_pool,
+    restore_verified_backup, verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -446,6 +447,69 @@ async fn restore_refuses_an_open_rollback_journal_store_without_switching_files(
     rollback_pool.close().await;
     let reopened = connect(&destination_path, false).await;
     assert_eq!(recovery_snapshot(&reopened).await, before);
+}
+
+#[tokio::test]
+async fn restore_requires_coordinated_store_pools_to_close_before_replacement() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create restore source");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"stale-handle\"}'")
+        .execute(&destination)
+        .await
+        .unwrap();
+    destination.close().await;
+
+    let options = SqliteConnectOptions::new()
+        .filename(&destination_path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal);
+    let stale_pool = open_coordinated_pool(options.clone())
+        .await
+        .expect("open first application-coordinated store pool");
+    let second_pool = open_coordinated_pool(options)
+        .await
+        .expect("open second application-coordinated store pool");
+    let stale_before = recovery_snapshot(stale_pool.pool()).await;
+
+    let error = restore_verified_backup(&backup_path, &destination_path)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("maintenance") || error.contains("open"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(recovery_snapshot(stale_pool.pool()).await, stale_before);
+    stale_pool.close().await.unwrap();
+
+    assert!(
+        restore_verified_backup(&backup_path, &destination_path)
+            .await
+            .is_err(),
+        "every coordinated pool must close before restore"
+    );
+    assert_eq!(recovery_snapshot(second_pool.pool()).await, stale_before);
+    second_pool.close().await.unwrap();
+
+    restore_verified_backup(&backup_path, &destination_path)
+        .await
+        .expect("restore after every coordinated pool is closed");
+    let fresh = connect(&destination_path, false).await;
+    assert_eq!(
+        recovery_snapshot(&fresh).await.state_json,
+        "{\"status\":\"before-upgrade\"}"
+    );
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! Consistent SQLite backup verification and atomic restore support.
 
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -97,6 +97,127 @@ impl From<MigrationError> for BackupError {
     }
 }
 
+#[derive(Debug)]
+struct StoreMaintenanceLock {
+    connection: Option<SqliteConnection>,
+}
+
+impl StoreMaintenanceLock {
+    async fn shared(store: &Path) -> Result<Self, BackupError> {
+        Self::acquire(store, false).await
+    }
+
+    async fn exclusive(store: &Path) -> Result<Self, BackupError> {
+        Self::acquire(store, true).await
+    }
+
+    async fn acquire(store: &Path, exclusive: bool) -> Result<Self, BackupError> {
+        require_real_parent(store)?;
+        let lock_path = maintenance_lock_path(store);
+        match fs::symlink_metadata(&lock_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                return Err(BackupError::UnsafePath(format!(
+                    "maintenance database {} must be a real file",
+                    lock_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(BackupError::Io(error)),
+        }
+
+        let options = SqliteConnectOptions::new()
+            .filename(&lock_path)
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_millis(100));
+        let mut connection = SqliteConnection::connect_with(&options).await?;
+        let begin = if exclusive {
+            sqlx::query("BEGIN EXCLUSIVE")
+                .execute(&mut connection)
+                .await
+        } else {
+            sqlx::query("BEGIN").execute(&mut connection).await
+        };
+        if let Err(error) = begin {
+            let _ = connection.close().await;
+            let message = if exclusive {
+                "store maintenance requires every coordinated pool to be closed"
+            } else {
+                "store is unavailable while exclusive maintenance is in progress"
+            };
+            return Err(if exclusive {
+                BackupError::Verification(message.to_owned())
+            } else {
+                BackupError::Sqlite(error)
+            });
+        }
+        if !exclusive {
+            if let Err(error) = sqlx::query("SELECT COUNT(*) FROM sqlite_schema")
+                .execute(&mut connection)
+                .await
+            {
+                let _ = sqlx::query("ROLLBACK").execute(&mut connection).await;
+                let _ = connection.close().await;
+                return Err(BackupError::Sqlite(error));
+            }
+        }
+        Ok(Self {
+            connection: Some(connection),
+        })
+    }
+
+    async fn release(mut self) -> Result<(), BackupError> {
+        let Some(mut connection) = self.connection.take() else {
+            return Ok(());
+        };
+        sqlx::query("ROLLBACK").execute(&mut connection).await?;
+        connection.close().await?;
+        Ok(())
+    }
+}
+
+/// Application SQLite pool that holds a shared maintenance lease for its full
+/// lifetime. Restore acquires the matching exclusive lease before validation
+/// and replacement, so callers must close every coordinated pool first.
+#[derive(Debug)]
+pub struct CoordinatedStorePool {
+    pool: SqlitePool,
+    maintenance_lock: StoreMaintenanceLock,
+}
+
+impl CoordinatedStorePool {
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn close(self) -> Result<(), BackupError> {
+        self.pool.close().await;
+        self.maintenance_lock.release().await
+    }
+}
+
+/// Opens an application pool under the shared side of the restore maintenance
+/// protocol. Do not detach or retain a raw `SqlitePool` clone beyond this guard.
+pub async fn open_coordinated_pool(
+    options: SqliteConnectOptions,
+) -> Result<CoordinatedStorePool, BackupError> {
+    let maintenance_lock = StoreMaintenanceLock::shared(options.get_filename()).await?;
+    let pool_result = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await;
+    match pool_result {
+        Ok(pool) => Ok(CoordinatedStorePool {
+            pool,
+            maintenance_lock,
+        }),
+        Err(error) => {
+            let _ = maintenance_lock.release().await;
+            Err(BackupError::Sqlite(error))
+        }
+    }
+}
+
 struct PrivateWorkspace {
     path: PathBuf,
 }
@@ -158,6 +279,25 @@ pub async fn create_verified_backup(
     destination: &Path,
 ) -> Result<BackupReceipt, BackupError> {
     require_regular_file(source, "source store")?;
+    let source_access = StoreMaintenanceLock::shared(source).await?;
+    let result = create_verified_backup_locked(source, destination).await;
+    let release = source_access.release().await;
+    match (result, release) {
+        (Ok(mut receipt), Err(error)) => {
+            append_backup_warning(
+                &mut receipt,
+                format!("source maintenance lease release failed: {error}"),
+            );
+            Ok(receipt)
+        }
+        (result, _) => result,
+    }
+}
+
+async fn create_verified_backup_locked(
+    source: &Path,
+    destination: &Path,
+) -> Result<BackupReceipt, BackupError> {
     require_new_destination(destination)?;
     reject_sqlite_sidecars(destination, "backup destination")?;
     let workspace = PrivateWorkspace::create(destination, "backup")?;
@@ -227,6 +367,22 @@ pub async fn create_verified_backup(
 
 /// Validates a standalone backup artifact without changing it.
 pub async fn verify_backup(path: &Path) -> Result<BackupReceipt, BackupError> {
+    let access = StoreMaintenanceLock::shared(path).await?;
+    let result = verify_backup_unlocked(path).await;
+    let release = access.release().await;
+    match (result, release) {
+        (Ok(mut receipt), Err(error)) => {
+            append_backup_warning(
+                &mut receipt,
+                format!("verification maintenance lease release failed: {error}"),
+            );
+            Ok(receipt)
+        }
+        (result, _) => result,
+    }
+}
+
+async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupError> {
     let metadata = require_regular_file(path, "backup")?;
     if metadata.len() == 0 {
         return Err(BackupError::Verification(
@@ -263,6 +419,25 @@ pub async fn verify_backup(path: &Path) -> Result<BackupReceipt, BackupError> {
 /// exclusive SQLite maintenance lock is held, after a durable recovery copy is
 /// retained. No fallible post-switch step is reported as a pre-switch failure.
 pub async fn restore_verified_backup(
+    backup: &Path,
+    destination: &Path,
+) -> Result<RestoreReceipt, BackupError> {
+    let maintenance = StoreMaintenanceLock::exclusive(destination).await?;
+    let result = restore_verified_backup_locked(backup, destination).await;
+    let release = maintenance.release().await;
+    match (result, release) {
+        (Ok(mut receipt), Err(error)) => {
+            append_restore_warning(
+                &mut receipt,
+                format!("exclusive maintenance lease release failed: {error}"),
+            );
+            Ok(receipt)
+        }
+        (result, _) => result,
+    }
+}
+
+async fn restore_verified_backup_locked(
     backup: &Path,
     destination: &Path,
 ) -> Result<RestoreReceipt, BackupError> {
@@ -431,7 +606,7 @@ async fn post_commit_outcome(
     if let Err(error) = sync_parent(destination) {
         warnings.push(format!("parent directory sync failed: {error}"));
     }
-    match verify_backup(destination).await {
+    match verify_backup_unlocked(destination).await {
         Ok(actual) if same_artifact(&actual, expected) => {}
         Ok(_) => {
             warnings.push("restored store digest or schema differs from the backup".to_owned())
@@ -652,6 +827,26 @@ fn publish_unique_recovery(
     ))
 }
 
+fn append_backup_warning(receipt: &mut BackupReceipt, warning: String) {
+    receipt.outcome = match std::mem::replace(&mut receipt.outcome, BackupOutcome::VerifiedDurable)
+    {
+        BackupOutcome::VerifiedDurable => BackupOutcome::CommittedWithWarning(warning),
+        BackupOutcome::CommittedWithWarning(existing) => {
+            BackupOutcome::CommittedWithWarning(format!("{existing}; {warning}"))
+        }
+    };
+}
+
+fn append_restore_warning(receipt: &mut RestoreReceipt, warning: String) {
+    receipt.outcome = match std::mem::replace(&mut receipt.outcome, RestoreOutcome::VerifiedDurable)
+    {
+        RestoreOutcome::VerifiedDurable => RestoreOutcome::CommittedWithWarning(warning),
+        RestoreOutcome::CommittedWithWarning(existing) => {
+            RestoreOutcome::CommittedWithWarning(format!("{existing}; {warning}"))
+        }
+    };
+}
+
 fn backup_outcome(warnings: Vec<String>) -> BackupOutcome {
     if warnings.is_empty() {
         BackupOutcome::VerifiedDurable
@@ -682,6 +877,15 @@ fn hash_file(path: &Path) -> Result<(String, u64), BackupError> {
             .ok_or_else(|| BackupError::Verification("backup size overflow".to_owned()))?;
     }
     Ok((format!("{:x}", hasher.finalize()), bytes))
+}
+
+fn maintenance_lock_path(path: &Path) -> PathBuf {
+    let parent = effective_parent(path);
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("store.sqlite3");
+    parent.join(format!(".{name}.terminalq-maintenance.lock"))
 }
 
 fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
