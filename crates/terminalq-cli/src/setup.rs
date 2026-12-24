@@ -41,6 +41,16 @@ fn reject_unsafe_file(path: &Path) -> io::Result<()> {
                     "state file must be a real file, not a symlink or directory",
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "state file must not be hard-linked to another path",
+                    ));
+                }
+            }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),

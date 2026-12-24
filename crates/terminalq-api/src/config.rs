@@ -121,17 +121,72 @@ impl AppConfig {
     }
 
     /// True when both existing mode roots resolve to distinct, non-nested real
-    /// directories after canonicalization.
+    /// directories beneath the canonical home directory.
     pub fn modes_are_physically_isolated(&self) -> bool {
         match (
+            std::fs::canonicalize(&self.home),
             std::fs::canonicalize(&self.synthetic_root),
             std::fs::canonicalize(&self.live_root),
         ) {
-            (Ok(synthetic), Ok(live)) => {
-                synthetic != live && !synthetic.starts_with(&live) && !live.starts_with(&synthetic)
+            (Ok(home), Ok(synthetic), Ok(live)) => {
+                synthetic.starts_with(&home)
+                    && live.starts_with(&home)
+                    && synthetic != live
+                    && !synthetic.starts_with(&live)
+                    && !live.starts_with(&synthetic)
             }
             _ => false,
         }
+    }
+
+    /// True when state paths are real, non-symlinked, singly-linked entries
+    /// under the canonical home directory, matching `tq setup` validation.
+    pub fn state_paths_are_safe(&self) -> bool {
+        let home_safe = self.home.is_dir()
+            && std::fs::symlink_metadata(&self.home)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false);
+        let roots_safe = [&self.synthetic_root, &self.live_root].iter().all(|root| {
+            std::fs::symlink_metadata(root)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        });
+        let active_root = self.active_root();
+        let config_metadata = std::fs::symlink_metadata(&self.config_path).ok();
+        let config_safe = config_metadata
+            .as_ref()
+            .map(|m| {
+                !m.file_type().is_symlink() && m.is_file() && {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        m.nlink() == 1
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+            })
+            .unwrap_or(false);
+        let containment = match (
+            std::fs::canonicalize(&self.home),
+            std::fs::canonicalize(&active_root),
+            std::fs::canonicalize(&self.config_path),
+        ) {
+            (Ok(home), Ok(root), Ok(config)) => {
+                let root_real = std::fs::symlink_metadata(&active_root)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false);
+                root_real
+                    && root.starts_with(&home)
+                    && config.starts_with(&home)
+                    && config.parent() == Some(root.as_path())
+                    && config.file_name() == self.config_path.file_name()
+            }
+            _ => false,
+        };
+        home_safe && roots_safe && config_safe && containment
     }
 }
 

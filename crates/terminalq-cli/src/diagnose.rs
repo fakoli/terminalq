@@ -33,18 +33,38 @@ pub struct DiagnoseReport {
 /// Computes the diagnose report from filesystem metadata and mode settings.
 pub fn diagnose(config: &AppConfig, live: &LiveDependencies) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
-    let prepared =
-        config.home.is_dir() && config.active_root().is_dir() && config.config_path.is_file();
-    let stage = if prepared && report.status == HealthStatus::Ready {
+    let safe = config.state_paths_are_safe();
+    let prepared = safe && report.status == HealthStatus::Ready;
+    let stage = if prepared {
         StartupStage::Prepared
     } else {
         StartupStage::Unconfigured
     };
     let remediation = match stage {
         StartupStage::Prepared => None,
-        StartupStage::Unconfigured if !prepared => Some(
-            "Run `tq setup` to prepare the selected mode environment.".to_owned(),
-        ),
+        StartupStage::Unconfigured if !safe => {
+            let isolation = report
+                .remediation
+                .clone()
+                .filter(|message| message.contains("physically isolated"));
+            let roots_real = [&config.synthetic_root, &config.live_root].iter().all(|root| {
+                std::fs::symlink_metadata(root)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false)
+            });
+            isolation.or_else(|| {
+                if roots_real {
+                    Some(
+                        "Run `tq setup` to replace symlinked or unsafe state paths with real private directories and files."
+                            .to_owned(),
+                    )
+                } else {
+                    report.remediation.clone().or_else(|| {
+                        Some("Run `tq setup` to prepare the selected mode environment.".to_owned())
+                    })
+                }
+            })
+        }
         StartupStage::Unconfigured => report.remediation.clone().or_else(|| {
             if config.mode == Mode::Live {
                 Some(

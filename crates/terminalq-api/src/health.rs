@@ -49,8 +49,17 @@ pub struct HealthReport {
 impl HealthReport {
     /// Builds a report for the selected mode without reading private content.
     pub fn for_config(config: &AppConfig, live: &LiveDependencies) -> Self {
-        let isolated = config.modes_are_isolated() && config.modes_are_physically_isolated();
-        let configured = isolated && config.active_root().is_dir() && config.config_path.is_file();
+        let roots_real = [&config.synthetic_root, &config.live_root]
+            .iter()
+            .all(|root| {
+                std::fs::symlink_metadata(root)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false)
+            });
+        let isolated =
+            config.modes_are_isolated() && roots_real && config.modes_are_physically_isolated();
+        let safe = config.state_paths_are_safe();
+        let configured = isolated && safe;
         match config.mode {
             Mode::Synthetic => Self {
                 status: if configured {
@@ -66,7 +75,7 @@ impl HealthReport {
                 synthetic_isolated: isolated,
                 remediation: if configured {
                     None
-                } else if !isolated {
+                } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
                     Some(
                         "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
                             .to_owned(),
@@ -80,11 +89,7 @@ impl HealthReport {
                     .endpoint
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty());
-                let configured = isolated
-                    && config.active_root().is_dir()
-                    && config.config_path.is_file()
-                    && live.opt_in
-                    && endpoint_present;
+                let configured = isolated && safe && live.opt_in && endpoint_present;
                 Self {
                     status: if configured {
                         HealthStatus::Ready
@@ -99,7 +104,10 @@ impl HealthReport {
                     synthetic_isolated: isolated,
                     remediation: if configured {
                         None
-                    } else if !isolated {
+                    } else if !isolated
+                        && config.synthetic_root.is_dir()
+                        && config.live_root.is_dir()
+                    {
                         Some(
                             "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
                                 .to_owned(),

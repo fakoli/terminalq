@@ -338,15 +338,43 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     assert!(String::from_utf8_lossy(&setup.stderr).contains("real directory"));
     std::fs::remove_file(&live_root).expect("remove live symlink");
 
+    let outside_root = scratch_home("outside-live");
+    std::fs::write(outside_root.join("config.toml"), "mode = \"live\"\n").expect("outside config");
+    symlink(&outside_root, &live_root).expect("symlink live to distinct outside root");
+    let distinct_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose distinct symlinked root");
+    assert!(distinct_diagnose.status.success());
+    let distinct_text = String::from_utf8_lossy(&distinct_diagnose.stdout);
+    assert!(distinct_text.contains("startup_stage: unconfigured"));
+    assert!(!distinct_text.contains("remediation: none"));
+    std::fs::remove_file(&live_root).expect("remove distinct live symlink");
+    let _ = std::fs::remove_dir_all(&outside_root);
+
     let target_home = scratch_home("symlink-target");
     let target_file = target_home.join("outside-config.toml");
     std::fs::write(&target_file, "outside\n").expect("outside config");
+    std::fs::create_dir_all(&live_root).expect("real live dir");
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644))
         .expect("set outside mode");
     let config_link = synthetic_root.join("config.toml");
     std::fs::remove_file(&config_link).expect("remove config");
     symlink(&target_file, &config_link).expect("symlink config");
+    let config_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose symlinked config");
+    assert!(config_diagnose.status.success());
+    let config_text = String::from_utf8_lossy(&config_diagnose.stdout);
+    assert!(config_text.contains("startup_stage: unconfigured"));
+    assert!(config_text.contains("symlinked or unsafe state paths"));
     let setup_link = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
     assert!(!setup_link.status.success());
     assert!(String::from_utf8_lossy(&setup_link.stderr).contains("real file"));
@@ -361,6 +389,19 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
     assert_eq!(
         std::fs::read_to_string(&target_file).expect("outside content"),
         "outside\n"
+    );
+    std::fs::remove_file(&config_link).expect("remove config symlink");
+    std::fs::hard_link(&target_file, &config_link).expect("hard link config");
+    let hard_link_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!hard_link_setup.status.success());
+    assert!(String::from_utf8_lossy(&hard_link_setup.stderr).contains("hard-linked"));
+    assert_eq!(
+        std::fs::metadata(&target_file)
+            .expect("outside metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
     );
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&target_home);
