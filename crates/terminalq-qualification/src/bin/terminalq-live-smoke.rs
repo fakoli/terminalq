@@ -1,8 +1,9 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 use terminalq_qualification::live::{
     Capability, CostAuthorization, DataScope, LOCAL_ANVIL_DESTINATION, LiveAuthorization,
-    LiveDestination, ReleaseSmokeRunner,
+    LiveDestination, ReleaseCapabilityInventory, ReleaseSmokeRunner,
 };
 
 const USAGE: &str = "Usage: terminalq-live-smoke \
@@ -11,7 +12,7 @@ const USAGE: &str = "Usage: terminalq-live-smoke \
   --destination 127.0.0.1:PORT \
   --data-scope local-test-book \
   --cost no-paid-spend \
-  --release-capability CAPABILITY [--release-capability CAPABILITY ...]";
+  --release-manifest PATH";
 
 #[derive(Default)]
 struct Arguments {
@@ -20,7 +21,7 @@ struct Arguments {
     destination: Option<String>,
     data_scope: Option<String>,
     cost: Option<String>,
-    release_capabilities: Vec<String>,
+    release_manifest: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -45,7 +46,6 @@ fn run(raw: &[String]) -> Result<(), String> {
     let arguments = parse_arguments(raw)?;
     let opt_in = arguments
         .opt_in
-        .as_deref()
         .ok_or_else(|| "missing --opt-in".to_owned())?;
     let capability = arguments
         .capability
@@ -63,13 +63,10 @@ fn run(raw: &[String]) -> Result<(), String> {
         Some(_) => return Err("cost must be exactly no-paid-spend".to_owned()),
         None => return Err("missing --cost".to_owned()),
     };
-    if arguments.release_capabilities.is_empty() {
-        return Err("at least one --release-capability is required".to_owned());
-    }
-    for value in std::iter::once(capability.as_str())
-        .chain(std::iter::once(data_scope.as_str()))
-        .chain(arguments.release_capabilities.iter().map(String::as_str))
-    {
+    let release_manifest = arguments
+        .release_manifest
+        .ok_or_else(|| "missing --release-manifest".to_owned())?;
+    for value in [capability.as_str(), data_scope.as_str()] {
         if !is_safe_identifier(value) {
             return Err("capability and scope identifiers must use lowercase ASCII letters, digits, and hyphens".to_owned());
         }
@@ -80,14 +77,11 @@ fn run(raw: &[String]) -> Result<(), String> {
         .authorize_destination(LiveDestination::new(LOCAL_ANVIL_DESTINATION, destination))
         .authorize_data_scope(DataScope::new(data_scope))
         .authorize_cost(cost);
-    let release_capabilities: Vec<Capability> = arguments
-        .release_capabilities
-        .into_iter()
-        .map(Capability::new)
-        .collect();
-    let mut runner = ReleaseSmokeRunner::from_opt_in_value(Some(opt_in));
+    let release_inventory = ReleaseCapabilityInventory::load(Path::new(&release_manifest))
+        .map_err(|error| error.to_string())?;
+    let mut runner = ReleaseSmokeRunner::from_opt_in_value(Some(&opt_in));
     let evidence = runner
-        .run(&authorization, &release_capabilities)
+        .run(&authorization, &release_inventory)
         .map_err(|error| error.to_string())?;
 
     let unverified = if evidence.unverified_capabilities.is_empty() {
@@ -101,6 +95,11 @@ fn run(raw: &[String]) -> Result<(), String> {
             .join(",")
     };
     println!("status=verified");
+    println!("release_id={}", evidence.release_id);
+    println!(
+        "capability_manifest_sha256={}",
+        evidence.capability_manifest_sha256
+    );
     println!("capability={}", evidence.capability.as_str());
     println!("destination={}", evidence.destination.address());
     println!("data_scope={}", evidence.data_scope.as_str());
@@ -126,8 +125,11 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
             "--destination" if parsed.destination.is_none() => parsed.destination = Some(value),
             "--data-scope" if parsed.data_scope.is_none() => parsed.data_scope = Some(value),
             "--cost" if parsed.cost.is_none() => parsed.cost = Some(value),
-            "--release-capability" => parsed.release_capabilities.push(value),
-            "--opt-in" | "--capability" | "--destination" | "--data-scope" | "--cost" => {
+            "--release-manifest" if parsed.release_manifest.is_none() => {
+                parsed.release_manifest = Some(value);
+            }
+            "--opt-in" | "--capability" | "--destination" | "--data-scope" | "--cost"
+            | "--release-manifest" => {
                 return Err("single-value option was repeated".to_owned());
             }
             _ => return Err("unknown option".to_owned()),

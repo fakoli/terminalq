@@ -50,8 +50,24 @@ destinations, tools, publishing, trading, or money movement.
 
 The `terminalq-live-smoke` binary is the runnable release entry point. It uses
 `ReleaseSmokeRunner` and the production `LocalAnvilHttpAdapter`; no recording or
-test adapter participates. Every authorization dimension is a required command
-argument rather than an ambient default:
+test adapter participates. Every authorization dimension and the path to a
+release-owned capability manifest are required command arguments rather than
+ambient defaults. For example, create a manifest for the candidate:
+
+```json
+{
+  "schema_version": 1,
+  "release_id": "rc-2026-12-24.1",
+  "inventory_complete": true,
+  "live_capabilities": [
+    "local-anvil-adapter",
+    "hosted-model",
+    "personal-market-data"
+  ]
+}
+```
+
+Then run:
 
 ```bash
 cargo run --locked -p terminalq-qualification --bin terminalq-live-smoke -- \
@@ -60,9 +76,18 @@ cargo run --locked -p terminalq-qualification --bin terminalq-live-smoke -- \
   --destination 127.0.0.1:9411 \
   --data-scope local-test-book \
   --cost no-paid-spend \
-  --release-capability local-anvil-adapter \
-  --release-capability hosted-model
+  --release-manifest ./release-live-capabilities.json
 ```
+
+The manifest is bounded, closed-schema input and must identify its release,
+assert that its inventory is complete, contain unique safe identifiers, and
+include every entry in the source-controlled
+`REQUIRED_RELEASE_LIVE_CAPABILITIES` configuration. A missing manifest,
+`inventory_complete: false`, or omission of even one configured capability
+fails before any socket opens. The exact manifest bytes are SHA-256-bound into
+the evidence. This prevents an invocation from suppressing an unexercised
+configured capability to emit `unverified=none`; introducing a live capability
+requires updating the source-controlled configuration and release manifest.
 
 The destination must be the explicitly authorized loopback socket for the local
 Anvil test-book service. The adapter sends one bounded, credential-free `POST`
@@ -84,17 +109,19 @@ read `TERMINALQ_LIVE_*`, provider-key, or credential variables; the complete
 authorization must be present on the invocation.
 
 A successful result marks only `local-anvil-adapter` as verified. Every other
-declared live capability is deduplicated and emitted in
-`unverified_capabilities`. Unavailable, skipped, or unexercised capabilities
-must remain unverified; a synthetic test, unrelated passing check, limitation
-note, or retry cannot promote them to verified.
+manifest capability is emitted in `unverified_capabilities`, including the
+configured hosted-model and personal-market-data capabilities. Unavailable,
+skipped, or unexercised capabilities must remain unverified; a synthetic test,
+unrelated passing check, limitation note, or retry cannot promote them to
+verified.
 
 ## Evidence and claims
 
-The gate result records the authorized capability, destination, data scope,
-cost boundary, verified capabilities, unverified capabilities, and observed
-paid spend. T516 will bind this result into the immutable release evidence
-manifest. T517 will decide promotion from the complete required evidence set.
+The gate result records the release identifier, capability-manifest digest,
+authorized capability, destination, data scope, cost boundary, verified
+capabilities, unverified capabilities, and observed paid spend. T516 will bind
+this result into the immutable release evidence manifest. T517 will decide
+promotion from the complete required evidence set.
 
 The integration test launches a controlled loopback test-book server and runs the
 production binary and adapter end to end. This proves the release path without a
@@ -112,6 +139,8 @@ cargo test --locked -p terminalq-qualification --test live_gate_tdd
 The tests prove that default and malformed opt-ins make zero adapter calls,
 each missing authorization dimension fails closed, nonlocal or paid requests
 are refused before adapter access, adapter diagnostics cannot expose a secret
-marker, the production runner completes the controlled loopback test-book
-protocol with zero paid spend, and every other declared capability remains
-marked unverified.
+marker, incomplete or capability-omitting manifests fail before connection,
+pre-connect child failures cancel the controlled server without hanging, the
+production runner completes the controlled loopback test-book protocol with
+zero paid spend, and every configured unexercised capability remains marked
+unverified.

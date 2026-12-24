@@ -1,13 +1,18 @@
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use terminalq_qualification::live::{
-    AdapterErrorCategory, AuthorizationField, Capability, CostAuthorization, DataScope,
-    LOCAL_ANVIL_CAPABILITY, LOCAL_ANVIL_DESTINATION, LOCAL_ANVIL_SMOKE_PATH, LOCAL_SMOKE_OPT_IN,
-    LOCAL_TEST_BOOK_SCOPE, LiveAuthorization, LiveDestination, LiveGateError, LiveVerificationGate,
-    LocalAnvilSmokeAdapter, LocalAnvilSmokeRequest, ReleaseSmokeRunner, SmokeObservation,
+    AdapterErrorCategory, AuthorizationField, Capability, CapabilityInventoryError,
+    CostAuthorization, DataScope, LOCAL_ANVIL_CAPABILITY, LOCAL_ANVIL_DESTINATION,
+    LOCAL_ANVIL_SMOKE_PATH, LOCAL_SMOKE_OPT_IN, LOCAL_TEST_BOOK_SCOPE, LiveAuthorization,
+    LiveDestination, LiveGateError, LiveVerificationGate, LocalAnvilSmokeAdapter,
+    LocalAnvilSmokeRequest, REQUIRED_RELEASE_LIVE_CAPABILITIES, ReleaseCapabilityInventory,
+    ReleaseSmokeRunner, SmokeObservation,
 };
 
 #[derive(Default)]
@@ -58,10 +63,82 @@ fn complete_authorization() -> LiveAuthorization {
         .authorize_cost(CostAuthorization::NoPaidSpend)
 }
 
+fn bound_inventory() -> ReleaseCapabilityInventory {
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "release_id": "rc-test",
+        "inventory_complete": true,
+        "live_capabilities": REQUIRED_RELEASE_LIVE_CAPABILITIES,
+    });
+    ReleaseCapabilityInventory::from_manifest_bytes(
+        &serde_json::to_vec(&manifest).expect("serialize test release manifest"),
+    )
+    .expect("valid bound release inventory")
+}
+
+fn live_smoke_binary() -> OsString {
+    // Cargo 1.85 exports this only while compiling integration tests; newer
+    // Cargo versions may expose it only to the test process. Prefer the
+    // compile-time value so the MSRV path never depends on a runtime lookup.
+    if let Some(path) = option_env!("CARGO_BIN_EXE_terminalq-live-smoke") {
+        return OsString::from(path);
+    }
+    std::env::var_os("CARGO_BIN_EXE_terminalq-live-smoke")
+        .expect("Cargo did not expose the terminalq-live-smoke test binary")
+}
+
+#[test]
+fn capability_inventory_must_be_complete_bound_and_include_local_anvil() {
+    let incomplete = br#"{
+        "schema_version":1,
+        "release_id":"rc-test",
+        "inventory_complete":false,
+        "live_capabilities":["local-anvil-adapter","hosted-model"]
+    }"#;
+    assert_eq!(
+        ReleaseCapabilityInventory::from_manifest_bytes(incomplete).expect_err("incomplete scope"),
+        CapabilityInventoryError::Incomplete
+    );
+
+    let unbound = br#"{
+        "schema_version":1,
+        "release_id":"rc-test",
+        "live_capabilities":["local-anvil-adapter"]
+    }"#;
+    assert_eq!(
+        ReleaseCapabilityInventory::from_manifest_bytes(unbound).expect_err("unbound scope"),
+        CapabilityInventoryError::InvalidManifest
+    );
+
+    let omitted_local = br#"{
+        "schema_version":1,
+        "release_id":"rc-test",
+        "inventory_complete":true,
+        "live_capabilities":["hosted-model","personal-market-data"]
+    }"#;
+    assert_eq!(
+        ReleaseCapabilityInventory::from_manifest_bytes(omitted_local)
+            .expect_err("authorized capability omitted from inventory"),
+        CapabilityInventoryError::MissingLocalAnvil
+    );
+
+    let omitted_configured = br#"{
+        "schema_version":1,
+        "release_id":"rc-test",
+        "inventory_complete":true,
+        "live_capabilities":["local-anvil-adapter","personal-market-data"]
+    }"#;
+    assert_eq!(
+        ReleaseCapabilityInventory::from_manifest_bytes(omitted_configured)
+            .expect_err("source-controlled capability omitted from inventory"),
+        CapabilityInventoryError::MissingConfiguredCapability
+    );
+}
+
 #[test]
 fn default_and_invalid_opt_in_never_invoke_a_live_adapter() {
     let authorization = complete_authorization();
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
 
     for gate in [
         LiveVerificationGate::default(),
@@ -71,7 +148,7 @@ fn default_and_invalid_opt_in_never_invoke_a_live_adapter() {
     ] {
         let mut adapter = RecordingAdapter::default();
         let error = gate
-            .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+            .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
             .expect_err("live verification must be opt-in");
         assert_eq!(error, LiveGateError::NotOptedIn);
         assert_eq!(
@@ -93,11 +170,11 @@ fn default_production_runner_refuses_before_opening_a_loopback_socket() {
         .authorize_destination(LiveDestination::new(LOCAL_ANVIL_DESTINATION, address))
         .authorize_data_scope(DataScope::new(LOCAL_TEST_BOOK_SCOPE))
         .authorize_cost(CostAuthorization::NoPaidSpend);
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
     let mut runner = ReleaseSmokeRunner::default();
 
     let error = runner
-        .run(&authorization, &declared)
+        .run(&authorization, &inventory)
         .expect_err("default production runner must be disabled");
 
     assert_eq!(error, LiveGateError::NotOptedIn);
@@ -109,9 +186,50 @@ fn default_production_runner_refuses_before_opening_a_loopback_socket() {
 }
 
 #[test]
+fn runnable_smoke_refuses_unbound_inventory_without_connecting_or_hanging() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind inventory witness");
+    listener
+        .set_nonblocking(true)
+        .expect("make inventory witness nonblocking");
+    let address = listener.local_addr().expect("inventory witness address");
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop_server);
+    let server = thread::spawn(move || accept_with_stop(&listener, &server_stop).is_some());
+
+    let output = Command::new(live_smoke_binary())
+        .args([
+            "--opt-in",
+            LOCAL_SMOKE_OPT_IN,
+            "--capability",
+            LOCAL_ANVIL_CAPABILITY,
+            "--destination",
+            &address.to_string(),
+            "--data-scope",
+            LOCAL_TEST_BOOK_SCOPE,
+            "--cost",
+            "no-paid-spend",
+        ])
+        .output()
+        .expect("run release smoke without manifest");
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing --release-manifest"));
+    let cleanup_started = Instant::now();
+    stop_server.store(true, Ordering::Release);
+    assert!(
+        !server.join().expect("cancel inventory witness server"),
+        "unbound inventory must not connect"
+    );
+    assert!(
+        cleanup_started.elapsed() < Duration::from_secs(1),
+        "pre-connect failure cleanup must not wait for the server deadline"
+    );
+}
+
+#[test]
 fn every_authorization_dimension_is_explicit_and_checked_before_adapter_access() {
     let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
     let cases = [
         (
             LiveAuthorization::default()
@@ -146,7 +264,7 @@ fn every_authorization_dimension_is_explicit_and_checked_before_adapter_access()
     for (authorization, missing) in cases {
         let mut adapter = RecordingAdapter::default();
         let error = gate
-            .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+            .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
             .expect_err("incomplete authorization must be refused");
         assert_eq!(error, LiveGateError::MissingAuthorization(missing));
         assert_eq!(
@@ -159,7 +277,7 @@ fn every_authorization_dimension_is_explicit_and_checked_before_adapter_access()
 #[test]
 fn local_smoke_rejects_wrong_capability_destination_scope_and_paid_cost() {
     let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
     let non_loopback = LiveDestination::new(
         LOCAL_ANVIL_DESTINATION,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 9411),
@@ -176,7 +294,7 @@ fn local_smoke_rejects_wrong_capability_destination_scope_and_paid_cost() {
     for authorization in cases {
         let mut adapter = RecordingAdapter::default();
         let error = gate
-            .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+            .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
             .expect_err("the local no-spend policy must fail closed");
         assert!(matches!(error, LiveGateError::PolicyViolation(_)));
         assert_eq!(
@@ -191,16 +309,11 @@ fn authorized_local_anvil_smoke_records_only_exercised_capability_as_verified() 
     let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
     let authorization = complete_authorization();
     let local = Capability::new(LOCAL_ANVIL_CAPABILITY);
-    let declared = [
-        local.clone(),
-        Capability::new("hosted-model"),
-        Capability::new("personal-market-data"),
-        Capability::new("hosted-model"),
-    ];
+    let inventory = bound_inventory();
     let mut adapter = RecordingAdapter::default();
 
     let evidence = gate
-        .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+        .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
         .expect("authorized local smoke");
 
     assert_eq!(adapter.calls, 1);
@@ -213,6 +326,8 @@ fn authorized_local_anvil_smoke_records_only_exercised_capability_as_verified() 
             CostAuthorization::NoPaidSpend,
         ))
     );
+    assert_eq!(evidence.release_id, "rc-test");
+    assert_eq!(evidence.capability_manifest_sha256.len(), 64);
     assert_eq!(evidence.verified_capabilities, vec![local]);
     assert_eq!(
         evidence.unverified_capabilities,
@@ -228,14 +343,14 @@ fn authorized_local_anvil_smoke_records_only_exercised_capability_as_verified() 
 fn smoke_fails_if_adapter_reports_any_paid_spend() {
     let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
     let authorization = complete_authorization();
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
     let mut adapter = RecordingAdapter {
         observed_paid_spend_microunits: 1,
         ..RecordingAdapter::default()
     };
 
     let error = gate
-        .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+        .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
         .expect_err("paid spend invalidates local smoke evidence");
 
     assert_eq!(error, LiveGateError::PaidSpendObserved { microunits: 1 });
@@ -247,14 +362,14 @@ fn adapter_error_details_are_replaced_with_a_credential_free_category() {
     let marker = "Bearer release-owner-secret-marker";
     let gate = LiveVerificationGate::from_opt_in_value(Some(LOCAL_SMOKE_OPT_IN));
     let authorization = complete_authorization();
-    let declared = [Capability::new(LOCAL_ANVIL_CAPABILITY)];
+    let inventory = bound_inventory();
     let mut adapter = RecordingAdapter {
         error: Some(marker),
         ..RecordingAdapter::default()
     };
 
     let error = gate
-        .run_local_anvil_smoke(&authorization, &declared, &mut adapter)
+        .run_local_anvil_smoke(&authorization, &inventory, &mut adapter)
         .expect_err("adapter failure must be redacted");
 
     assert_eq!(
@@ -287,12 +402,39 @@ fn read_controlled_request(stream: &mut TcpStream) -> String {
     String::from_utf8(request).expect("smoke request is UTF-8")
 }
 
+fn accept_with_stop(listener: &TcpListener, stop: &AtomicBool) -> Option<(TcpStream, SocketAddr)> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match listener.accept() {
+            Ok(connection) => return Some(connection),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for smoke request"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept release smoke: {error}"),
+        }
+    }
+}
+
 #[test]
 fn production_release_runner_exercises_controlled_local_anvil_test_book() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind controlled local Anvil");
+    listener
+        .set_nonblocking(true)
+        .expect("make controlled listener nonblocking");
     let address = listener.local_addr().expect("controlled local address");
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop_server);
     let server = thread::spawn(move || {
-        let (mut stream, peer) = listener.accept().expect("accept release smoke");
+        let Some((mut stream, peer)) = accept_with_stop(&listener, &server_stop) else {
+            return false;
+        };
         assert!(peer.ip().is_loopback());
         let request = read_controlled_request(&mut stream);
         assert!(request.starts_with(&format!("POST {LOCAL_ANVIL_SMOKE_PATH} HTTP/1.1\r\n")));
@@ -310,11 +452,26 @@ fn production_release_runner_exercises_controlled_local_anvil_test_book() {
             body.len()
         )
         .expect("write controlled smoke response");
+        true
     });
 
-    let smoke_binary = std::env::var("CARGO_BIN_EXE_terminalq-live-smoke")
-        .expect("Cargo exposes the production release smoke binary");
-    let output = Command::new(smoke_binary)
+    let manifest_path = std::env::temp_dir().join(format!(
+        "terminalq-live-capabilities-{}-{}.json",
+        std::process::id(),
+        address.port()
+    ));
+    std::fs::write(
+        &manifest_path,
+        br#"{
+            "schema_version":1,
+            "release_id":"rc-integration",
+            "inventory_complete":true,
+            "live_capabilities":["local-anvil-adapter","hosted-model","personal-market-data"]
+        }"#,
+    )
+    .expect("write authoritative release manifest");
+    let manifest_arg = manifest_path.to_string_lossy().to_string();
+    let output = Command::new(live_smoke_binary())
         .args([
             "--opt-in",
             LOCAL_SMOKE_OPT_IN,
@@ -326,24 +483,31 @@ fn production_release_runner_exercises_controlled_local_anvil_test_book() {
             LOCAL_TEST_BOOK_SCOPE,
             "--cost",
             "no-paid-spend",
-            "--release-capability",
-            LOCAL_ANVIL_CAPABILITY,
-            "--release-capability",
-            "hosted-model",
+            "--release-manifest",
+            &manifest_arg,
         ])
         .output()
         .expect("run production release smoke binary");
-    server.join().expect("controlled local Anvil server");
+    if !output.status.success() {
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&manifest_path);
+        panic!(
+            "release smoke failed before server completion: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    stop_server.store(true, Ordering::Release);
+    let handled_request = server.join().expect("controlled local Anvil server");
+    std::fs::remove_file(&manifest_path).expect("remove release manifest fixture");
+    assert!(handled_request, "successful child must exercise the server");
 
-    assert!(
-        output.status.success(),
-        "release smoke failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let stdout = String::from_utf8(output.stdout).expect("runner output is UTF-8");
     assert!(stdout.contains("status=verified"));
+    assert!(stdout.contains("release_id=rc-integration"));
+    assert!(stdout.contains("capability_manifest_sha256="));
     assert!(stdout.contains("capability=local-anvil-adapter"));
     assert!(stdout.contains("data_scope=local-test-book"));
     assert!(stdout.contains("paid_spend_microunits=0"));
-    assert!(stdout.contains("unverified=hosted-model"));
+    assert!(stdout.contains("unverified=hosted-model,personal-market-data"));
 }

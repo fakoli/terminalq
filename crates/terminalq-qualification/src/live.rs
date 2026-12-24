@@ -6,9 +6,12 @@
 //! categories.
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::fmt;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
 /// Exact opt-in value required to enable the local smoke gate.
@@ -19,12 +22,23 @@ pub const LOCAL_ANVIL_CAPABILITY: &str = "local-anvil-adapter";
 pub const LOCAL_ANVIL_DESTINATION: &str = "local-anvil";
 /// Only data scope permitted by the local smoke policy.
 pub const LOCAL_TEST_BOOK_SCOPE: &str = "local-test-book";
+/// Complete release configuration of capabilities that may require live verification.
+///
+/// Adding a product capability requires updating this source-controlled inventory;
+/// per-run manifests may add entries, but cannot omit any configured entry.
+pub const REQUIRED_RELEASE_LIVE_CAPABILITIES: &[&str] = &[
+    LOCAL_ANVIL_CAPABILITY,
+    "hosted-model",
+    "personal-market-data",
+];
 /// Fixed credential-free endpoint exposed by the local Anvil test-book adapter.
 pub const LOCAL_ANVIL_SMOKE_PATH: &str = "/v1/qualification/local-test-book-smoke";
 
 const LOCAL_SMOKE_REQUEST_BODY: &str =
     r#"{"capability":"local-anvil-adapter","data_scope":"local-test-book","cost":"no-paid-spend"}"#;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
+const MAX_CAPABILITY_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_CAPABILITY_COUNT: usize = 128;
 const ADAPTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Stable identifier for a capability in release evidence.
@@ -41,6 +55,155 @@ impl Capability {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityManifestDocument {
+    schema_version: u32,
+    release_id: String,
+    inventory_complete: bool,
+    live_capabilities: Vec<String>,
+}
+
+/// Credential-free reasons an authoritative capability manifest is unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityInventoryError {
+    Unreadable,
+    TooLarge,
+    InvalidManifest,
+    UnsupportedSchema,
+    Incomplete,
+    InvalidReleaseId,
+    Empty,
+    InvalidCapability,
+    DuplicateCapability,
+    MissingLocalAnvil,
+    MissingConfiguredCapability,
+}
+
+impl fmt::Display for CapabilityInventoryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Unreadable => "release capability manifest is unreadable",
+            Self::TooLarge => "release capability manifest exceeds its size limit",
+            Self::InvalidManifest => "release capability manifest is invalid",
+            Self::UnsupportedSchema => "release capability manifest schema is unsupported",
+            Self::Incomplete => "release capability inventory is not marked complete",
+            Self::InvalidReleaseId => "release capability manifest has an invalid release id",
+            Self::Empty => "release capability inventory is empty",
+            Self::InvalidCapability => "release capability inventory has an invalid capability id",
+            Self::DuplicateCapability => "release capability inventory has a duplicate capability",
+            Self::MissingLocalAnvil => {
+                "release capability inventory omits the authorized local Anvil capability"
+            }
+            Self::MissingConfiguredCapability => {
+                "release capability inventory omits a source-controlled required capability"
+            }
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for CapabilityInventoryError {}
+
+/// Complete live-capability inventory bound to one release manifest and digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseCapabilityInventory {
+    release_id: String,
+    manifest_sha256: String,
+    capabilities: Vec<Capability>,
+}
+
+impl ReleaseCapabilityInventory {
+    /// Loads and validates a bounded authoritative release manifest.
+    pub fn load(path: &Path) -> Result<Self, CapabilityInventoryError> {
+        let file = File::open(path).map_err(|_| CapabilityInventoryError::Unreadable)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_CAPABILITY_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CapabilityInventoryError::Unreadable)?;
+        if bytes.len() as u64 > MAX_CAPABILITY_MANIFEST_BYTES {
+            return Err(CapabilityInventoryError::TooLarge);
+        }
+        Self::from_manifest_bytes(&bytes)
+    }
+
+    /// Validates manifest bytes and binds the resulting inventory to their SHA-256 digest.
+    pub fn from_manifest_bytes(bytes: &[u8]) -> Result<Self, CapabilityInventoryError> {
+        if bytes.len() as u64 > MAX_CAPABILITY_MANIFEST_BYTES {
+            return Err(CapabilityInventoryError::TooLarge);
+        }
+        let document: CapabilityManifestDocument =
+            serde_json::from_slice(bytes).map_err(|_| CapabilityInventoryError::InvalidManifest)?;
+        if document.schema_version != 1 {
+            return Err(CapabilityInventoryError::UnsupportedSchema);
+        }
+        if !document.inventory_complete {
+            return Err(CapabilityInventoryError::Incomplete);
+        }
+        if !is_safe_identifier(&document.release_id) {
+            return Err(CapabilityInventoryError::InvalidReleaseId);
+        }
+        if document.live_capabilities.is_empty() {
+            return Err(CapabilityInventoryError::Empty);
+        }
+        if document.live_capabilities.len() > MAX_CAPABILITY_COUNT {
+            return Err(CapabilityInventoryError::TooLarge);
+        }
+
+        let mut capabilities = Vec::with_capacity(document.live_capabilities.len());
+        for value in document.live_capabilities {
+            if !is_safe_identifier(&value) {
+                return Err(CapabilityInventoryError::InvalidCapability);
+            }
+            let capability = Capability::new(value);
+            if capabilities.contains(&capability) {
+                return Err(CapabilityInventoryError::DuplicateCapability);
+            }
+            capabilities.push(capability);
+        }
+        if !capabilities
+            .iter()
+            .any(|capability| capability.as_str() == LOCAL_ANVIL_CAPABILITY)
+        {
+            return Err(CapabilityInventoryError::MissingLocalAnvil);
+        }
+        if REQUIRED_RELEASE_LIVE_CAPABILITIES.iter().any(|required| {
+            !capabilities
+                .iter()
+                .any(|capability| capability.as_str() == *required)
+        }) {
+            return Err(CapabilityInventoryError::MissingConfiguredCapability);
+        }
+
+        let digest = Sha256::digest(bytes);
+        Ok(Self {
+            release_id: document.release_id,
+            manifest_sha256: format!("{digest:x}"),
+            capabilities,
+        })
+    }
+
+    /// Returns the release identifier bound by the manifest.
+    pub fn release_id(&self) -> &str {
+        &self.release_id
+    }
+
+    /// Returns the digest of the exact authoritative manifest bytes.
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+}
+
+fn is_safe_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
 }
 
 /// Stable identifier for the authorized data boundary.
@@ -213,6 +376,8 @@ pub trait LocalAnvilSmokeAdapter {
 /// Evidence emitted by one successful, zero-spend local smoke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveSmokeEvidence {
+    pub release_id: String,
+    pub capability_manifest_sha256: String,
     pub capability: Capability,
     pub destination: LiveDestination,
     pub data_scope: DataScope,
@@ -277,7 +442,7 @@ impl LiveVerificationGate {
     pub fn run_local_anvil_smoke<A: LocalAnvilSmokeAdapter>(
         &self,
         authorization: &LiveAuthorization,
-        release_capabilities: &[Capability],
+        release_inventory: &ReleaseCapabilityInventory,
         adapter: &mut A,
     ) -> Result<LiveSmokeEvidence, LiveGateError> {
         if !self.local_smoke_opted_in {
@@ -312,7 +477,7 @@ impl LiveVerificationGate {
             ))?;
 
         validate_local_policy(capability, destination, data_scope, cost)?;
-        if !release_capabilities.contains(capability) {
+        if !release_inventory.capabilities.contains(capability) {
             return Err(LiveGateError::PolicyViolation(
                 "the authorized capability is absent from the declared release scope",
             ));
@@ -333,14 +498,16 @@ impl LiveVerificationGate {
             });
         }
 
-        let mut unverified_capabilities = Vec::new();
-        for declared in release_capabilities {
-            if declared != capability && !unverified_capabilities.contains(declared) {
-                unverified_capabilities.push(declared.clone());
-            }
-        }
+        let unverified_capabilities = release_inventory
+            .capabilities
+            .iter()
+            .filter(|declared| *declared != capability)
+            .cloned()
+            .collect();
 
         Ok(LiveSmokeEvidence {
+            release_id: release_inventory.release_id.clone(),
+            capability_manifest_sha256: release_inventory.manifest_sha256.clone(),
             capability: capability.clone(),
             destination: destination.clone(),
             data_scope: data_scope.clone(),
@@ -509,10 +676,10 @@ impl ReleaseSmokeRunner {
     pub fn run(
         &mut self,
         authorization: &LiveAuthorization,
-        release_capabilities: &[Capability],
+        release_inventory: &ReleaseCapabilityInventory,
     ) -> Result<LiveSmokeEvidence, LiveGateError> {
         self.gate
-            .run_local_anvil_smoke(authorization, release_capabilities, &mut self.adapter)
+            .run_local_anvil_smoke(authorization, release_inventory, &mut self.adapter)
     }
 }
 
