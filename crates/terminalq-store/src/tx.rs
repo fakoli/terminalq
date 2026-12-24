@@ -1,5 +1,7 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
+pub use crate::events::DurableEvent;
+use crate::events::{EventStore, EventStoreError};
 use crate::idempotency::{
     NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
 };
@@ -442,43 +444,6 @@ impl ResourceState {
     }
 }
 
-/// A committed event available to replay consumers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DurableEvent {
-    event_id: EventId,
-    room_sequence: i64,
-    entity_revision: Revision,
-    event_type: String,
-    occurred_at: String,
-    payload_json: String,
-}
-
-impl DurableEvent {
-    pub fn event_id(&self) -> &str {
-        self.event_id.as_str()
-    }
-
-    pub const fn room_sequence(&self) -> i64 {
-        self.room_sequence
-    }
-
-    pub const fn entity_revision(&self) -> Revision {
-        self.entity_revision
-    }
-
-    pub fn event_type(&self) -> &str {
-        &self.event_type
-    }
-
-    pub fn occurred_at(&self) -> &str {
-        &self.occurred_at
-    }
-
-    pub fn payload_json(&self) -> &str {
-        &self.payload_json
-    }
-}
-
 /// Controlled durable-mutation failures.
 #[derive(Debug)]
 pub enum MutationError {
@@ -670,48 +635,31 @@ impl AtomicMutationStore {
         revision.map_or(Ok(Revision::zero()), persisted_revision)
     }
 
+    /// Returns a read handle over the same committed event log.
+    pub fn event_store(&self) -> EventStore {
+        EventStore::new(self.pool.clone())
+    }
+
     pub async fn committed_events(
         &self,
         room_id: &RoomId,
         after_sequence: i64,
     ) -> Result<Vec<DurableEvent>, MutationError> {
-        if after_sequence < 0 {
-            return Err(MutationError::InvalidMutation(
-                "event replay sequence must not be negative",
-            ));
-        }
-        let rows: Vec<(String, i64, i64, String, String, String)> = sqlx::query_as(
-            "SELECT event_id, room_sequence, entity_revision, event_type, occurred_at, payload_json \
-             FROM durable_events \
-             WHERE room_id = ? AND room_sequence > ? \
-             ORDER BY room_sequence ASC",
-        )
-        .bind(room_id.as_str())
-        .bind(after_sequence)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(
-                |(
-                    event_id,
-                    room_sequence,
-                    entity_revision,
-                    event_type,
-                    occurred_at,
-                    payload_json,
-                )| {
-                    Ok(DurableEvent {
-                        event_id: EventId::parse(event_id)
-                            .map_err(|_| MutationError::CorruptData("invalid event id"))?,
-                        room_sequence,
-                        entity_revision: persisted_revision(entity_revision)?,
-                        event_type,
-                        occurred_at,
-                        payload_json,
-                    })
-                },
-            )
-            .collect()
+        self.event_store()
+            .committed_after(room_id, after_sequence)
+            .await
+            .map_err(|error| match error {
+                EventStoreError::Storage(error) => MutationError::Storage(error),
+                EventStoreError::InvalidCursor => {
+                    MutationError::InvalidMutation("event replay sequence must not be negative")
+                }
+                EventStoreError::CorruptData(message) => MutationError::CorruptData(message),
+                EventStoreError::RoomNotFound | EventStoreError::Unauthorized => {
+                    MutationError::CorruptData(
+                        "unexpected authorization result in internal event read",
+                    )
+                }
+            })
     }
 }
 
