@@ -22,12 +22,66 @@ mod tests {
     const DOMAIN_MANIFEST: &str = include_str!("../Cargo.toml");
     const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
-    /// The domain crate is pure model code. Its resolved dependency graph (via
-    /// `cargo metadata`, which resolves manifest keys, workspace inheritance and
-    /// package aliases) may contain only these serialization/error utilities.
-    /// Any HTTP, browser-rendering, storage or bot-harness package is outside
-    /// this allowlist and fails the test.
-    const ALLOWED_DEPENDENCIES: &[&str] = &["chrono", "serde", "serde_json", "thiserror"];
+    /// Pure-domain allowlist applied to the full resolved dependency closure
+    /// (members plus transitive packages). Any HTTP, browser-rendering,
+    /// storage or bot-harness package is outside this allowlist and fails.
+    const ALLOWED_RESOLVED_PACKAGES: &[&str] = &[
+        "terminalq-domain",
+        "serde_json",
+        "serde_core",
+        "memchr",
+        "itoa",
+        "zmij",
+    ];
+
+    fn cargo_tree_packages() -> Vec<String> {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = Command::new("cargo")
+            .args([
+                "tree",
+                "--locked",
+                "--offline",
+                "-p",
+                CRATE_NAME,
+                "--edges",
+                "all",
+                "--prefix",
+                "none",
+            ])
+            .current_dir(manifest_dir)
+            .output()
+            .expect("cargo tree must be runnable from the workspace");
+        assert!(
+            output.status.success(),
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut packages: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.contains("feature \""))
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_string)
+            .filter(|token| !token.starts_with('['))
+            .collect();
+        packages.sort();
+        packages.dedup();
+        packages
+    }
+
+    fn cargo_metadata() -> serde_json::Value {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+            .current_dir(manifest_dir)
+            .output()
+            .expect("cargo metadata must be runnable from the workspace");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("cargo metadata must emit valid JSON")
+    }
 
     fn active_manifest_line(manifest: &str, line: &str) -> bool {
         manifest
@@ -50,21 +104,6 @@ mod tests {
                 raw.trim()
             })
             .any(|candidate| candidate == line)
-    }
-
-    fn cargo_metadata() -> serde_json::Value {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let output = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .current_dir(manifest_dir)
-            .output()
-            .expect("cargo metadata must be runnable from the workspace");
-        assert!(
-            output.status.success(),
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).expect("cargo metadata must emit valid JSON")
     }
 
     #[test]
@@ -130,9 +169,10 @@ mod tests {
     #[test]
     fn resolved_dependencies_stay_within_pure_domain_allowlist() {
         let metadata = cargo_metadata();
-        let package = metadata["packages"]
+        let packages = metadata["packages"]
             .as_array()
-            .expect("metadata contains packages")
+            .expect("metadata contains packages");
+        let package = packages
             .iter()
             .find(|package| package["name"] == CRATE_NAME)
             .expect("terminalq-domain must be resolved");
@@ -143,22 +183,26 @@ mod tests {
             let resolved_name = dependency["name"]
                 .as_str()
                 .expect("resolved dependency carries its real package name");
-            assert!(
-                ALLOWED_DEPENDENCIES.contains(&resolved_name),
-                "terminalq-domain resolved dependency {resolved_name:?} is outside the pure-domain allowlist (no HTTP, browser-rendering or bot-harness crates)"
+            assert_eq!(
+                dependency["kind"].as_str(),
+                Some("dev"),
+                "terminalq-domain dependency {resolved_name:?} must be dev-only (no runtime or build dependency)"
             );
         }
-        // The domain crate must not declare runtime [dependencies] in its
-        // manifest; only allowlisted dev-dependencies may appear.
-        let runtime_dependencies = DOMAIN_MANIFEST
-            .split("\n[dependencies]")
-            .nth(1)
-            .map(|section| section.split("\n[").next().unwrap_or("").trim())
-            .unwrap_or("");
+        // Validate the complete resolved closure from `cargo tree` (all edge
+        // kinds, features expanded): transitive dependencies of allowed packages
+        // must stay pure too.
+        let closure = cargo_tree_packages();
         assert!(
-            runtime_dependencies.is_empty(),
-            "domain crate must not declare runtime [dependencies]; resolved graph is allowlisted"
+            closure.iter().any(|name| name == CRATE_NAME),
+            "resolved closure must contain terminalq-domain"
         );
+        for resolved_name in &closure {
+            assert!(
+                ALLOWED_RESOLVED_PACKAGES.contains(&resolved_name.as_str()),
+                "terminalq-domain resolved closure contains {resolved_name:?}, which is outside the pure-domain allowlist (no HTTP, browser-rendering, storage or bot-harness crates)"
+            );
+        }
     }
 
     #[test]
