@@ -1,0 +1,478 @@
+use axum::body::{Body, to_bytes};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{Method, Request, StatusCode};
+use axum::response::Response;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use terminalq_api::auth::AuthState;
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::LiveDependencies;
+use terminalq_api::server::router_with_auth_and_preferences;
+use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::room::RoomId;
+use terminalq_store::preferences::PreferenceStore;
+use tower::ServiceExt;
+
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
+const OWNER_ID: &str = "prn_owner_human";
+const RETURN_ROOM_ID: &str = "room_night_wire";
+const PRIVATE_MARKER: &str = "PRIVATE-REVOKED-BRIEFING-CONTENT";
+const PRIVATE_ROOM_TITLE: &str = "Private Returning Reader Room";
+
+struct TestDatabase {
+    root: std::path::PathBuf,
+    store: PreferenceStore,
+    cleanup_on_drop: bool,
+}
+
+impl TestDatabase {
+    async fn new(label: &str) -> Self {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-preferences-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create preference test root");
+        let store = PreferenceStore::open(root.join("store.sqlite3"))
+            .await
+            .expect("open migrated preference store");
+        Self {
+            root,
+            store,
+            cleanup_on_drop: true,
+        }
+    }
+
+    async fn seed_principal(&self, id: &str, name: &str) {
+        sqlx::query(
+            "INSERT INTO principals (id, kind, display_name, created_at) VALUES (?, 'human', ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(self.store.pool())
+        .await
+        .expect("seed principal");
+    }
+
+    async fn seed_room(&self, id: &str, owner: &str, title: &str) {
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at) VALUES (?, ?, ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(title)
+        .execute(self.store.pool())
+        .await
+        .expect("seed room");
+    }
+
+    async fn add_member(&self, room_id: &str, principal_id: &str) {
+        sqlx::query(
+            "INSERT INTO room_members (room_id, principal_id, role) VALUES (?, ?, 'member')",
+        )
+        .bind(room_id)
+        .bind(principal_id)
+        .execute(self.store.pool())
+        .await
+        .expect("seed room member");
+    }
+
+    async fn save_snapshot(&self, room_id: &str, snapshot: &Value) {
+        sqlx::query(
+            "INSERT INTO room_snapshots (room_id, revision, snapshot_json, updated_at) VALUES (?, 7, ?, '2026-01-15T14:30:00Z')",
+        )
+        .bind(room_id)
+        .bind(snapshot.to_string())
+        .execute(self.store.pool())
+        .await
+        .expect("seed room snapshot");
+    }
+
+    async fn close(mut self) -> std::path::PathBuf {
+        self.store.close().await;
+        self.cleanup_on_drop = false;
+        self.root.clone()
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn app(root: &std::path::Path, secret: &str, store: PreferenceStore) -> axum::Router {
+    router_with_auth_and_preferences(
+        AppConfig::new(root, Mode::Synthetic),
+        LiveDependencies::default(),
+        AuthState::from_bootstrap_secret(secret, Mode::Synthetic),
+        store,
+    )
+}
+
+async fn send(
+    app: &axum::Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(HOST, "127.0.0.1:7313");
+    if method != Method::GET {
+        builder = builder.header(ORIGIN, "http://127.0.0.1:7313");
+    }
+    if let Some(cookie) = cookie {
+        builder = builder.header(COOKIE, cookie);
+    }
+    let body = match body {
+        Some(body) => {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    app.clone()
+        .oneshot(builder.body(body).expect("HTTP request"))
+        .await
+        .expect("router response")
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("bounded JSON body");
+    serde_json::from_slice(&bytes).expect("JSON response")
+}
+
+async fn establish_session(app: &axum::Router, secret: &str) -> String {
+    let response = send(
+        app,
+        Method::POST,
+        "/api/v1/session/bootstrap",
+        None,
+        Some(json!({"secret": secret})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("session cookie")
+        .to_owned()
+}
+
+fn saved_snapshot() -> Value {
+    let mut snapshot: Value = serde_json::from_str(include_str!(
+        "../../../contracts/examples/room-snapshot.json"
+    ))
+    .expect("valid golden room snapshot");
+    snapshot["room"]["title"] = Value::String(PRIVATE_ROOM_TITLE.to_owned());
+    snapshot["artifacts"][0]["lede"] = Value::String(PRIVATE_MARKER.to_owned());
+    snapshot
+}
+
+async fn seed_returning_reader(database: &TestDatabase) {
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    database
+        .seed_principal("prn_room_owner", "Room Owner")
+        .await;
+    database
+        .seed_room(RETURN_ROOM_ID, "prn_room_owner", PRIVATE_ROOM_TITLE)
+        .await;
+    database.add_member(RETURN_ROOM_ID, OWNER_ID).await;
+    database
+        .save_snapshot(RETURN_ROOM_ID, &saved_snapshot())
+        .await;
+}
+
+#[tokio::test]
+async fn authorized_user_reopens_persisted_room_and_saved_snapshot_after_restart() {
+    let database = TestDatabase::new("restart").await;
+    seed_returning_reader(&database).await;
+    let first_app = app(&database.root, "first-bootstrap", database.store.clone());
+    let first_cookie = establish_session(&first_app, "first-bootstrap").await;
+
+    let updated = send(
+        &first_app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&first_cookie),
+        Some(json!({
+            "last_selected_room_id": RETURN_ROOM_ID,
+            "expected_revision": 0
+        })),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    assert_eq!(updated.headers()[CACHE_CONTROL], "no-store");
+    let updated = body_json(updated).await;
+    assert_eq!(updated["principal_id"], OWNER_ID);
+    assert_eq!(updated["last_selected_room_id"], RETURN_ROOM_ID);
+    assert_eq!(updated["last_selected_status"], "available");
+    assert_eq!(updated["revision"], 1);
+
+    drop(first_app);
+    let root = database.close().await;
+    let reopened_store = PreferenceStore::open(root.join("store.sqlite3"))
+        .await
+        .expect("reopen existing store");
+    let reopened_app = app(&root, "second-bootstrap", reopened_store.clone());
+    let reopened_cookie = establish_session(&reopened_app, "second-bootstrap").await;
+
+    let preferences = send(
+        &reopened_app,
+        Method::GET,
+        "/api/v1/preferences",
+        Some(&reopened_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(preferences.status(), StatusCode::OK);
+    let preferences = body_json(preferences).await;
+    assert_eq!(preferences["last_selected_room_id"], RETURN_ROOM_ID);
+    assert_eq!(preferences["last_selected_status"], "available");
+    assert_eq!(preferences["revision"], 1);
+
+    let snapshot = send(
+        &reopened_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{RETURN_ROOM_ID}/snapshot"),
+        Some(&reopened_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    assert_eq!(snapshot.headers()[CACHE_CONTROL], "no-store");
+    let snapshot = body_json(snapshot).await;
+    assert_eq!(snapshot["room"]["room_id"], RETURN_ROOM_ID);
+    assert_eq!(snapshot["artifacts"][0]["artifact_id"], "brief_0001");
+    assert_eq!(snapshot["artifacts"][0]["lede"], PRIVATE_MARKER);
+    assert_eq!(
+        snapshot["artifacts"][0]["evidence_ids"][0],
+        "evd_filing_001"
+    );
+    assert_eq!(snapshot["evidence"][0]["evidence_id"], "evd_filing_001");
+
+    drop(reopened_app);
+    reopened_store.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn revoked_saved_room_returns_safe_unavailable_without_snapshot_content() {
+    let database = TestDatabase::new("revoked").await;
+    seed_returning_reader(&database).await;
+    let first_app = app(&database.root, "select-bootstrap", database.store.clone());
+    let cookie = establish_session(&first_app, "select-bootstrap").await;
+    let selected = send(
+        &first_app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({"last_selected_room_id": RETURN_ROOM_ID})),
+    )
+    .await;
+    assert_eq!(selected.status(), StatusCode::OK);
+
+    sqlx::query("DELETE FROM room_members WHERE room_id = ? AND principal_id = ?")
+        .bind(RETURN_ROOM_ID)
+        .bind(OWNER_ID)
+        .execute(database.store.pool())
+        .await
+        .expect("revoke non-owner room membership");
+    drop(first_app);
+    let root = database.close().await;
+
+    let reopened_store = PreferenceStore::open(root.join("store.sqlite3"))
+        .await
+        .expect("reopen revoked store");
+    let reopened_app = app(&root, "revoked-bootstrap", reopened_store.clone());
+    let cookie = establish_session(&reopened_app, "revoked-bootstrap").await;
+    let preferences = send(
+        &reopened_app,
+        Method::GET,
+        "/api/v1/preferences",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(preferences.status(), StatusCode::OK);
+    let preferences_text = to_bytes(preferences.into_body(), 16 * 1024)
+        .await
+        .expect("preference body");
+    let preferences_text = String::from_utf8(preferences_text.to_vec()).expect("UTF-8 JSON");
+    assert!(preferences_text.contains("\"last_selected_status\":\"unavailable\""));
+    assert!(preferences_text.contains("The previously selected room is unavailable."));
+    assert!(!preferences_text.contains(PRIVATE_MARKER));
+    assert!(!preferences_text.contains(PRIVATE_ROOM_TITLE));
+
+    let snapshot = send(
+        &reopened_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{RETURN_ROOM_ID}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(snapshot.status(), StatusCode::NOT_FOUND);
+    let snapshot_text = to_bytes(snapshot.into_body(), 16 * 1024)
+        .await
+        .expect("not-found body");
+    let snapshot_text = String::from_utf8(snapshot_text.to_vec()).expect("UTF-8 problem");
+    assert!(snapshot_text.contains("\"code\":\"room_not_found\""));
+    assert!(!snapshot_text.contains(PRIVATE_MARKER));
+    assert!(!snapshot_text.contains(PRIVATE_ROOM_TITLE));
+
+    drop(reopened_app);
+    reopened_store.close().await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn unauthorized_and_nonexistent_room_updates_fail_closed_and_preserve_preferences() {
+    let database = TestDatabase::new("denials").await;
+    seed_returning_reader(&database).await;
+    database
+        .seed_room("room_private_other", "prn_room_owner", "Secret Other Room")
+        .await;
+    let app = app(&database.root, "denial-bootstrap", database.store.clone());
+    let cookie = establish_session(&app, "denial-bootstrap").await;
+
+    let selected = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({"last_selected_room_id": RETURN_ROOM_ID})),
+    )
+    .await;
+    assert_eq!(selected.status(), StatusCode::OK);
+
+    let forbidden = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({"last_selected_room_id": "room_private_other"})),
+    )
+    .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let forbidden = body_json(forbidden).await;
+    assert_eq!(forbidden["code"], "forbidden");
+    assert!(!forbidden.to_string().contains("Secret Other Room"));
+
+    let missing = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({"last_selected_room_id": "room_missing_private"})),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing = body_json(missing).await;
+    assert_eq!(missing["code"], "room_not_found");
+
+    let missing_required_field = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({"expected_revision": 1})),
+    )
+    .await;
+    assert_eq!(missing_required_field.status(), StatusCode::BAD_REQUEST);
+    let missing_required_field = body_json(missing_required_field).await;
+    assert_eq!(missing_required_field["code"], "validation_error");
+
+    let current = send(
+        &app,
+        Method::GET,
+        "/api/v1/preferences",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(current.status(), StatusCode::OK);
+    let current = body_json(current).await;
+    assert_eq!(current["last_selected_room_id"], RETURN_ROOM_ID);
+    assert_eq!(current["revision"], 1);
+
+    let stale = send(
+        &app,
+        Method::PUT,
+        "/api/v1/preferences",
+        Some(&cookie),
+        Some(json!({
+            "last_selected_room_id": null,
+            "expected_revision": 0
+        })),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = body_json(stale).await;
+    assert_eq!(stale["code"], "stale_revision");
+
+    drop(app);
+    database.store.close().await;
+}
+
+#[tokio::test]
+async fn preferences_are_scoped_to_each_principal_not_process_global_state() {
+    let database = TestDatabase::new("per-user").await;
+    database.seed_principal(OWNER_ID, "Local Owner").await;
+    database
+        .seed_principal("prn_second_user", "Second User")
+        .await;
+    database
+        .seed_room("room_owner", OWNER_ID, "Owner Room")
+        .await;
+    database
+        .seed_room("room_second", "prn_second_user", "Second Room")
+        .await;
+
+    let owner = PrincipalId::parse(OWNER_ID).expect("owner id");
+    let second = PrincipalId::parse("prn_second_user").expect("second id");
+    let owner_room = RoomId::parse("room_owner").expect("owner room");
+    let second_room = RoomId::parse("room_second").expect("second room");
+    database
+        .store
+        .update(&owner, Some(&owner_room), Some(0), "2026-01-15T14:30:00Z")
+        .await
+        .expect("save owner preference");
+    database
+        .store
+        .update(&second, Some(&second_room), Some(0), "2026-01-15T14:31:00Z")
+        .await
+        .expect("save second preference");
+
+    let owner_preference = database.store.read(&owner).await.expect("owner preference");
+    let second_preference = database
+        .store
+        .read(&second)
+        .await
+        .expect("second preference");
+    assert_eq!(
+        owner_preference.last_selected_room_id().map(RoomId::as_str),
+        Some("room_owner")
+    );
+    assert_eq!(
+        second_preference
+            .last_selected_room_id()
+            .map(RoomId::as_str),
+        Some("room_second")
+    );
+    assert_ne!(
+        owner_preference.principal_id(),
+        second_preference.principal_id()
+    );
+
+    database.store.close().await;
+}

@@ -2,20 +2,33 @@
 
 use crate::auth::{AuthError, AuthState, Session};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
+use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::room::RoomId;
+use terminalq_store::preferences::{Preference, PreferenceError, PreferenceStore};
 
 const BOOTSTRAP_PATH: &str = "/api/v1/session/bootstrap";
 const SESSION_PATH: &str = "/api/v1/session";
+const PREFERENCES_PATH: &str = "/api/v1/preferences";
+const ROOM_SNAPSHOT_PATH: &str = "/api/v1/rooms/{room_id}/snapshot";
 const UNKNOWN_PATH: &str = "/unknown";
 const COOKIE_NAME: &str = "tq_session";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
+
+#[derive(Clone)]
+struct RouteState {
+    auth: AuthState,
+    preferences: Option<PreferenceStore>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,12 +55,64 @@ struct ProblemFieldError {
     message: &'static str,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferencesUpdate {
+    last_selected_room_id: serde_json::Value,
+    expected_revision: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct PreferencesResponse {
+    principal_id: String,
+    last_selected_room_id: Option<String>,
+    last_selected_status: &'static str,
+    unavailable_notice: Option<&'static str>,
+    revision: i64,
+    updated_at: String,
+}
+
+impl From<Preference> for PreferencesResponse {
+    fn from(preference: Preference) -> Self {
+        Self {
+            principal_id: preference.principal_id().as_str().to_owned(),
+            last_selected_room_id: preference
+                .last_selected_room_id()
+                .map(|room_id| room_id.as_str().to_owned()),
+            last_selected_status: preference.last_selected_status().as_str(),
+            unavailable_notice: preference.unavailable_notice(),
+            revision: preference.revision(),
+            updated_at: preference.updated_at().to_owned(),
+        }
+    }
+}
+
 /// Builds the one-time bootstrap and protected current-session routes.
 pub fn router(auth: AuthState) -> Router {
+    build_router(RouteState {
+        auth,
+        preferences: None,
+    })
+}
+
+/// Builds session, preference and authorized room-reopen routes.
+pub fn router_with_preferences(auth: AuthState, preferences: PreferenceStore) -> Router {
+    build_router(RouteState {
+        auth,
+        preferences: Some(preferences),
+    })
+}
+
+fn build_router(state: RouteState) -> Router {
     Router::new()
         .route(BOOTSTRAP_PATH, post(bootstrap))
         .route(SESSION_PATH, get(current_session))
-        .with_state(auth)
+        .route(
+            PREFERENCES_PATH,
+            get(get_preferences).put(update_preferences),
+        )
+        .route(ROOM_SNAPSHOT_PATH, get(room_snapshot))
+        .with_state(state)
 }
 
 /// Rejects DNS-rebinding and cross-origin requests before any route reads a body.
@@ -67,12 +132,13 @@ fn safe_problem_instance(path: &str) -> &'static str {
         "/api/v1/mode" => "/api/v1/mode",
         BOOTSTRAP_PATH => BOOTSTRAP_PATH,
         SESSION_PATH => SESSION_PATH,
+        PREFERENCES_PATH => PREFERENCES_PATH,
         _ => UNKNOWN_PATH,
     }
 }
 
 async fn bootstrap(
-    State(auth): State<AuthState>,
+    State(state): State<RouteState>,
     uri: Uri,
     headers: HeaderMap,
     payload: Result<Json<BootstrapRequest>, JsonRejection>,
@@ -111,7 +177,7 @@ async fn bootstrap(
         );
     }
 
-    match auth.exchange(&payload.secret) {
+    match state.auth.exchange(&payload.secret) {
         Ok(established) => bootstrap_success(established.session, &established.credential),
         Err(AuthError::InvalidBootstrapSecret) => problem(
             StatusCode::UNAUTHORIZED,
@@ -127,14 +193,141 @@ async fn bootstrap(
     }
 }
 
-async fn current_session(State(auth): State<AuthState>, uri: Uri, headers: HeaderMap) -> Response {
-    let Some(credential) = session_cookie(&headers) else {
-        return unauthorized(uri.path());
-    };
-    let Some(session) = auth.authenticate(credential) else {
+async fn current_session(
+    State(state): State<RouteState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = authenticated_session(&state.auth, &headers) else {
         return unauthorized(uri.path());
     };
     json_response(StatusCode::OK, session)
+}
+
+async fn get_preferences(State(state): State<RouteState>, headers: HeaderMap) -> Response {
+    let Some(principal) = authenticated_principal(&state.auth, &headers) else {
+        return unauthorized(PREFERENCES_PATH);
+    };
+    let Some(store) = state.preferences.as_ref() else {
+        return unavailable(PREFERENCES_PATH);
+    };
+    match store.read(&principal).await {
+        Ok(preference) => json_response(StatusCode::OK, PreferencesResponse::from(preference)),
+        Err(error) => preference_error(error, PREFERENCES_PATH),
+    }
+}
+
+async fn update_preferences(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    payload: Result<Json<PreferencesUpdate>, JsonRejection>,
+) -> Response {
+    let Some(principal) = authenticated_principal(&state.auth, &headers) else {
+        return unauthorized(PREFERENCES_PATH);
+    };
+    let Ok(Json(payload)) = payload else {
+        return validation(
+            PREFERENCES_PATH,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    };
+    if payload
+        .expected_revision
+        .is_some_and(|revision| revision < 0)
+    {
+        return validation(
+            PREFERENCES_PATH,
+            "expected_revision",
+            "out_of_range",
+            "Expected revision must not be negative.",
+        );
+    }
+    let room_id = match payload.last_selected_room_id {
+        serde_json::Value::String(room_id) => match RoomId::parse(room_id) {
+            Ok(room_id) => Some(room_id),
+            Err(_) => {
+                return validation(
+                    PREFERENCES_PATH,
+                    "last_selected_room_id",
+                    "invalid_identifier",
+                    "Room identifier is invalid.",
+                );
+            }
+        },
+        serde_json::Value::Null => None,
+        _ => {
+            return validation(
+                PREFERENCES_PATH,
+                "last_selected_room_id",
+                "invalid_type",
+                "Room identifier must be a string or null.",
+            );
+        }
+    };
+    let Some(store) = state.preferences.as_ref() else {
+        return unavailable(PREFERENCES_PATH);
+    };
+    let now: DateTime<Utc> = SystemTime::now().into();
+    let updated_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    match store
+        .update(
+            &principal,
+            room_id.as_ref(),
+            payload.expected_revision,
+            &updated_at,
+        )
+        .await
+    {
+        Ok(preference) => json_response(StatusCode::OK, PreferencesResponse::from(preference)),
+        Err(error) => preference_error(error, PREFERENCES_PATH),
+    }
+}
+
+async fn room_snapshot(
+    State(state): State<RouteState>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(principal) = authenticated_principal(&state.auth, &headers) else {
+        return unauthorized(UNKNOWN_PATH);
+    };
+    let Ok(room_id) = RoomId::parse(room_id) else {
+        return not_found(UNKNOWN_PATH);
+    };
+    let Some(store) = state.preferences.as_ref() else {
+        return unavailable(UNKNOWN_PATH);
+    };
+    match store.authorized_room_snapshot(&principal, &room_id).await {
+        Ok(Some(snapshot)) => json_response(StatusCode::OK, snapshot),
+        Ok(None) => not_found(UNKNOWN_PATH),
+        Err(error) => preference_error(error, UNKNOWN_PATH),
+    }
+}
+
+fn authenticated_session(auth: &AuthState, headers: &HeaderMap) -> Option<Session> {
+    session_cookie(headers).and_then(|credential| auth.authenticate(credential))
+}
+
+fn authenticated_principal(auth: &AuthState, headers: &HeaderMap) -> Option<PrincipalId> {
+    let session = authenticated_session(auth, headers)?;
+    PrincipalId::parse(session.principal.principal_id).ok()
+}
+
+fn preference_error(error: PreferenceError, instance: &'static str) -> Response {
+    match error {
+        PreferenceError::RoomNotFound => not_found(instance),
+        PreferenceError::RoomForbidden => forbidden("forbidden", instance),
+        PreferenceError::StaleRevision { .. } => stale_revision(instance),
+        PreferenceError::Storage(_)
+        | PreferenceError::Migration(_)
+        | PreferenceError::PrivateState(_)
+        | PreferenceError::InvalidTimestamp
+        | PreferenceError::PrincipalNotFound
+        | PreferenceError::RevisionExhausted
+        | PreferenceError::CorruptData(_) => unavailable(instance),
+    }
 }
 
 fn bootstrap_success(session: Session, credential: &str) -> Response {
@@ -195,6 +388,39 @@ fn unauthorized(instance: &str) -> Response {
         "Unauthorized",
         "A valid application session is required.",
         "unauthorized",
+        instance,
+    )
+}
+
+fn not_found(instance: &str) -> Response {
+    problem(
+        StatusCode::NOT_FOUND,
+        "https://terminalq.local/problems/not-found",
+        "Not found",
+        "The requested resource is not available.",
+        "room_not_found",
+        instance,
+    )
+}
+
+fn stale_revision(instance: &str) -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "https://terminalq.local/problems/stale-revision-conflict",
+        "Conflict",
+        "The preferences revision is stale.",
+        "stale_revision",
+        instance,
+    )
+}
+
+fn unavailable(instance: &str) -> Response {
+    problem(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "https://terminalq.local/problems/service-unavailable",
+        "Service unavailable",
+        "The store is temporarily unavailable.",
+        "store_unavailable",
         instance,
     )
 }

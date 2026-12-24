@@ -7,13 +7,14 @@
 #![forbid(unsafe_code)]
 
 pub mod idempotency;
+pub mod preferences;
 pub mod tx;
 
 /// Short identifier of the store crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-store";
 
 /// Store schema revision expected by this build.
-pub const STORE_SCHEMA_VERSION: u32 = 1;
+pub const STORE_SCHEMA_VERSION: u32 = 2;
 
 /// Startup probe used by lifecycle commands and the readiness report.
 pub const fn startup_ready() -> bool {
@@ -43,7 +44,7 @@ mod tests {
     #[test]
     fn startup_reports_store_readiness() {
         assert_eq!(CRATE_NAME, "terminalq-store");
-        assert_eq!(STORE_SCHEMA_VERSION, 1);
+        assert_eq!(STORE_SCHEMA_VERSION, 2);
         assert!(startup_ready());
     }
 
