@@ -10,8 +10,12 @@ description = "TerminalQ durable store: SQLite WAL persistence, migrations and a
 workspace = true
 
 [dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
+terminalq-domain = { path = "../terminalq-domain" }
 
 [dev-dependencies]
-serde_json.workspace = true
 tokio.workspace = true

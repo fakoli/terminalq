@@ -9,6 +9,7 @@
 
 pub mod authorization;
 pub mod identity;
+pub mod ids;
 pub mod room;
 
 /// Domain model schema revision used to tag serialized domain records.
