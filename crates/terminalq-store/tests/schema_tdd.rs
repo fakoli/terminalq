@@ -277,4 +277,11 @@ async fn schema_enforces_identifier_grammar_owner_membership_and_whitespace_rule
         update_resource_scope.is_err(),
         "resource ownership or room scope may not be reassigned by UPDATE"
     );
+    let replace_via_update = sqlx::query("UPDATE OR REPLACE room_members SET principal_id = 'prn_owner', role = 'member' WHERE room_id = 'room_night_wire' AND principal_id = 'prn_bot'")
+        .execute(&pool)
+        .await;
+    assert!(
+        replace_via_update.is_err(),
+        "UPDATE OR REPLACE must not demote the room owner membership"
+    );
 }
