@@ -1,0 +1,602 @@
+//! Production SQLite opening, initial migration and local owner seed.
+
+use fs2::FileExt;
+use sqlx::SqlitePool;
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+
+static MIGRATOR: Migrator = sqlx::migrate!();
+
+const BASE_TABLES: &[&str] = &[
+    "principals",
+    "rooms",
+    "room_members",
+    "resources",
+    "room_mutation_heads",
+    "resource_states",
+    "durable_events",
+    "idempotency_records",
+];
+const V2_TABLES: &[&str] = &["user_preferences", "room_snapshots"];
+const V3_TABLES: &[&str] = &["event_dispatch_cursors"];
+const REQUIRED_INDEXES: &[(&str, &str)] = &[
+    ("rooms_owner_principal_idx", "rooms"),
+    ("room_members_principal_idx", "room_members"),
+    ("resources_owner_principal_idx", "resources"),
+    ("resources_room_idx", "resources"),
+    ("resources_id_room_scope_idx", "resources"),
+    ("resource_states_room_idx", "resource_states"),
+];
+const V2_INDEXES: &[(&str, &str)] = &[("user_preferences_last_room_idx", "user_preferences")];
+const REQUIRED_TRIGGERS: &[(&str, &str)] = &[
+    ("rooms_owner_is_human", "rooms"),
+    ("rooms_owner_immutable", "rooms"),
+    ("rooms_owner_membership", "rooms"),
+    (
+        "room_members_role_owner_only_for_room_owner",
+        "room_members",
+    ),
+    ("room_members_protect_owner_delete", "room_members"),
+    ("room_members_protect_owner_update", "room_members"),
+    (
+        "room_members_role_owner_only_for_room_owner_update",
+        "room_members",
+    ),
+    ("room_members_owner_role_on_update", "room_members"),
+    ("principals_kind_immutable", "principals"),
+    ("principals_id_immutable_update", "principals"),
+    ("principals_no_replace_kind_mutation", "principals"),
+    (
+        "principals_room_owner_must_be_human_on_insert",
+        "principals",
+    ),
+    ("room_members_owner_role_on_insert", "room_members"),
+    ("rooms_no_replace_owner_change", "rooms"),
+    ("resources_no_replace_scope_change", "resources"),
+    ("resources_scope_immutable_update", "resources"),
+    ("resources_id_immutable_update", "resources"),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreOpenPlan {
+    Empty,
+    LegacyBaseline,
+    Managed,
+}
+
+/// Exclusive process lifetime ownership of one local store.
+///
+/// The advisory sidecar lock is released automatically when the owning server
+/// drops this value, including process termination. SQLite connections remain
+/// separate from this descriptor.
+#[derive(Debug)]
+pub struct LocalStoreOwnership {
+    _file: File,
+}
+
+/// Failure to acquire exclusive ownership of a local store.
+#[derive(Debug)]
+pub enum StoreOwnershipError {
+    AlreadyOwned,
+    Io(io::Error),
+}
+
+impl fmt::Display for StoreOwnershipError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyOwned => {
+                formatter.write_str("local store is already in use by another TerminalQ server")
+            }
+            Self::Io(error) => write!(formatter, "cannot lock local store: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreOwnershipError {}
+
+/// Opens a private sidecar without following symlinks and acquires a
+/// non-blocking exclusive ownership lock before any dispatcher or listener can
+/// start. Keeping ownership separate avoids interfering with SQLite's own
+/// locking protocol.
+pub fn acquire_local_ownership(path: &Path) -> Result<LocalStoreOwnership, StoreOwnershipError> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".owner.lock");
+    let file = open_private_store_file(Path::new(&lock_name)).map_err(StoreOwnershipError::Io)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(LocalStoreOwnership { _file: file }),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(StoreOwnershipError::AlreadyOwned)
+        }
+        Err(error) => Err(StoreOwnershipError::Io(error)),
+    }
+}
+
+fn open_private_store_file(path: &Path) -> Result<File, io::Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "local store path must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local store must have exactly one hard link",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Opens the private local database and installs the current foundation schema.
+/// Synthetic startup also seeds the deterministic owner and Night Wire room used
+/// by the local browser contract.
+pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool, sqlx::Error> {
+    drop(open_private_store_file(path).map_err(sqlx::Error::Io)?);
+
+    // Inspect with a read-only connection before enabling WAL or running a
+    // migration. Unknown, future, partial, or tampered stores must fail without
+    // mutating their database image or journal mode.
+    let inspect = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .read_only(true)
+                .foreign_keys(true),
+        )
+        .await?;
+    let plan = inspect_schema_before_open(&inspect).await;
+    inspect.close().await;
+    let plan = plan?;
+
+    let connect = SqliteConnectOptions::new()
+        .filename(path)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(connect)
+        .await?;
+
+    let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
+    if plan == StoreOpenPlan::LegacyBaseline {
+        baseline_initial_migration(&pool).await?;
+    }
+    MIGRATOR
+        .run(&pool)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(format!("store migration failed: {error}")))?;
+    sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
+        .execute(&pool)
+        .await?;
+    validate_schema(&pool).await?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_owner_human', 'human', 'Local Owner', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await?;
+    if seed_night_wire {
+        sqlx::query(
+            "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
+             VALUES ('room_night_wire', 'prn_owner_human', 'Night Wire', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await?;
+    }
+    Ok(pool)
+}
+
+async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, sqlx::Error> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?;
+    let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
+    if version < 0 || version > expected_version {
+        return Err(sqlx::Error::Protocol(format!(
+            "incompatible store schema version {version}; expected at most {expected_version}"
+        )));
+    }
+
+    let application_tables = application_table_names(pool).await?;
+    let has_ledger = has_schema_object(pool, "table", "_sqlx_migrations").await?;
+    if version == 0 && application_tables.is_empty() && !has_ledger {
+        return Ok(StoreOpenPlan::Empty);
+    }
+    if has_ledger {
+        // SQLx commits each migration and its ledger row atomically, while the
+        // compatibility PRAGMA is updated afterward. A process crash may
+        // therefore leave user_version behind the authoritative ledger.
+        let ledger_version = migration_ledger_version(pool).await?;
+        if version > ledger_version {
+            return Err(incompatible_schema());
+        }
+        let schema_version = u32::try_from(ledger_version).map_err(|_| incompatible_schema())?;
+        validate_exact_application_tables(&application_tables, schema_version)?;
+        validate_required_schema(pool, schema_version).await?;
+        validate_migration_ledger(pool, ledger_version).await?;
+        return Ok(StoreOpenPlan::Managed);
+    }
+
+    // Pre-SQLx v0/v1 stores are accepted only when they are the exact immutable
+    // initial schema. Baselining records migration 0001's canonical checksum so
+    // normal SQLx migration validation remains authoritative afterward.
+    if version == 0 || version == 1 {
+        validate_exact_application_tables(&application_tables, 1)?;
+        validate_required_schema(pool, 1).await?;
+        return Ok(StoreOpenPlan::LegacyBaseline);
+    }
+
+    Err(incompatible_schema())
+}
+
+async fn baseline_initial_migration(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let initial = MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 1)
+        .ok_or_else(incompatible_schema)?;
+    let mut transaction = pool.begin().await?;
+    sqlx::query(
+        "CREATE TABLE _sqlx_migrations (\
+             version BIGINT PRIMARY KEY, \
+             description TEXT NOT NULL, \
+             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+             success BOOLEAN NOT NULL, \
+             checksum BLOB NOT NULL, \
+             execution_time BIGINT NOT NULL\
+         )",
+    )
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations \
+         (version, description, success, checksum, execution_time) \
+         VALUES (?, ?, TRUE, ?, 0)",
+    )
+    .bind(initial.version)
+    .bind(initial.description.as_ref())
+    .bind(initial.checksum.as_ref())
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await
+}
+
+async fn validate_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await?;
+    if version != i64::from(crate::STORE_SCHEMA_VERSION) {
+        return Err(sqlx::Error::Protocol(format!(
+            "incompatible store schema version {version}; expected {}",
+            crate::STORE_SCHEMA_VERSION
+        )));
+    }
+    let application_tables = application_table_names(pool).await?;
+    validate_exact_application_tables(&application_tables, crate::STORE_SCHEMA_VERSION)?;
+    validate_required_schema(pool, crate::STORE_SCHEMA_VERSION).await?;
+    validate_migration_ledger(pool, version).await
+}
+
+async fn application_table_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM sqlite_schema \
+         WHERE type = 'table' \
+           AND name NOT LIKE 'sqlite_%' \
+           AND name <> '_sqlx_migrations' \
+         ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+fn validate_exact_application_tables(
+    actual: &[String],
+    schema_version: u32,
+) -> Result<(), sqlx::Error> {
+    let mut expected: Vec<&str> = BASE_TABLES.to_vec();
+    if schema_version >= 2 {
+        expected.extend_from_slice(V2_TABLES);
+    }
+    if schema_version >= 3 {
+        expected.extend_from_slice(V3_TABLES);
+    }
+    expected.sort_unstable();
+    if actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| actual.as_str() == *expected)
+    {
+        Ok(())
+    } else {
+        Err(incompatible_schema())
+    }
+}
+
+async fn validate_required_schema(
+    pool: &SqlitePool,
+    schema_version: u32,
+) -> Result<(), sqlx::Error> {
+    let integrity: String = sqlx::query_scalar("PRAGMA quick_check")
+        .fetch_one(pool)
+        .await?;
+    if integrity != "ok" {
+        return Err(sqlx::Error::Protocol(
+            "local store integrity check failed".to_owned(),
+        ));
+    }
+
+    for name in BASE_TABLES.iter().copied() {
+        require_schema_object(pool, "table", name, name).await?;
+    }
+    if schema_version >= 2 {
+        for name in V2_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
+    if schema_version >= 3 {
+        for name in V3_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
+    for (name, table) in REQUIRED_INDEXES.iter().copied() {
+        require_schema_object(pool, "index", name, table).await?;
+    }
+    if schema_version >= 2 {
+        for (name, table) in V2_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
+    for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
+        require_schema_object(pool, "trigger", name, table).await?;
+    }
+    validate_room_scope_unique_index(pool).await?;
+    validate_schema_object_definitions(pool, schema_version).await?;
+
+    // Resolve every column used by startup, authorization and durable events
+    // before the listener or browser is visible.
+    for probe in [
+        "SELECT id, kind, display_name, created_at FROM principals LIMIT 0",
+        "SELECT id, owner_principal_id, title, created_at FROM rooms LIMIT 0",
+        "SELECT room_id, principal_id, role FROM room_members LIMIT 0",
+        "SELECT id, owner_principal_id, room_id, created_at FROM resources LIMIT 0",
+        "SELECT room_id, revision, last_event_sequence FROM room_mutation_heads LIMIT 0",
+        "SELECT resource_id, room_id, revision, state_json, updated_at FROM resource_states LIMIT 0",
+        "SELECT event_id, room_id, room_sequence, event_type, entity_id, entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json FROM durable_events LIMIT 0",
+        "SELECT principal_id, room_id, operation, idempotency_key, request_fingerprint, resource_id, room_revision, entity_revision, first_event_sequence, last_event_sequence, created_at FROM idempotency_records LIMIT 0",
+    ] {
+        sqlx::query(probe).fetch_optional(pool).await?;
+    }
+    if schema_version >= 2 {
+        for probe in [
+            "SELECT principal_id, last_selected_room_id, revision, updated_at FROM user_preferences LIMIT 0",
+            "SELECT room_id, revision, snapshot_json, updated_at FROM room_snapshots LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
+    if schema_version >= 3 {
+        sqlx::query("SELECT room_id, last_dispatched_sequence FROM event_dispatch_cursors LIMIT 0")
+            .fetch_optional(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn validate_schema_object_definitions(
+    pool: &SqlitePool,
+    schema_version: u32,
+) -> Result<(), sqlx::Error> {
+    let canonical = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    for migration in MIGRATOR
+        .iter()
+        .filter(|migration| migration.version <= i64::from(schema_version))
+    {
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&canonical)
+            .await?;
+    }
+
+    let mut objects: Vec<(&str, &str, &str)> = BASE_TABLES
+        .iter()
+        .map(|name| ("table", *name, *name))
+        .collect();
+    if schema_version >= 2 {
+        objects.extend(V2_TABLES.iter().map(|name| ("table", *name, *name)));
+    }
+    if schema_version >= 3 {
+        objects.extend(V3_TABLES.iter().map(|name| ("table", *name, *name)));
+    }
+    objects.extend(
+        REQUIRED_INDEXES
+            .iter()
+            .map(|(name, table)| ("index", *name, *table)),
+    );
+    objects.extend(
+        REQUIRED_TRIGGERS
+            .iter()
+            .map(|(name, table)| ("trigger", *name, *table)),
+    );
+    if schema_version >= 2 {
+        objects.extend(
+            V2_INDEXES
+                .iter()
+                .map(|(name, table)| ("index", *name, *table)),
+        );
+    }
+
+    let mut result = Ok(());
+    for (object_type, name, table) in objects {
+        let expected = schema_object_sql(&canonical, object_type, name, table).await?;
+        let actual = schema_object_sql(pool, object_type, name, table).await?;
+        if expected.map(normalize_schema_sql) != actual.map(normalize_schema_sql) {
+            result = Err(incompatible_schema());
+            break;
+        }
+    }
+    canonical.close().await;
+    result
+}
+
+async fn schema_object_sql(
+    pool: &SqlitePool,
+    object_type: &str,
+    name: &str,
+    table: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT sql FROM sqlite_schema WHERE type = ? AND name = ? AND tbl_name = ?")
+        .bind(object_type)
+        .bind(name)
+        .bind(table)
+        .fetch_optional(pool)
+        .await
+}
+
+fn normalize_schema_sql(sql: String) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn migration_ledger_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(pool)
+        .await?;
+    let version = version.ok_or_else(incompatible_schema)?;
+    if version < 1 || version > i64::from(crate::STORE_SCHEMA_VERSION) {
+        return Err(incompatible_schema());
+    }
+    Ok(version)
+}
+
+async fn validate_migration_ledger(
+    pool: &SqlitePool,
+    schema_version: i64,
+) -> Result<(), sqlx::Error> {
+    require_schema_object(pool, "table", "_sqlx_migrations", "_sqlx_migrations").await?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('_sqlx_migrations') ORDER BY cid")
+            .fetch_all(pool)
+            .await?;
+    let expected_columns = [
+        "version",
+        "description",
+        "installed_on",
+        "success",
+        "checksum",
+        "execution_time",
+    ];
+    if columns.len() != expected_columns.len()
+        || !columns
+            .iter()
+            .zip(expected_columns.iter())
+            .all(|(actual, expected)| actual.as_str() == *expected)
+    {
+        return Err(incompatible_schema());
+    }
+
+    let rows: Vec<(i64, String, i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, success, checksum \
+         FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await?;
+    let expected: Vec<_> = MIGRATOR
+        .iter()
+        .filter(|migration| migration.version <= schema_version)
+        .collect();
+    if rows.len() != expected.len() {
+        return Err(incompatible_schema());
+    }
+    for (row, migration) in rows.iter().zip(expected.iter()) {
+        if row.0 != migration.version
+            || row.1 != migration.description.as_ref()
+            || row.2 != 1
+            || row.3.as_slice() != migration.checksum.as_ref()
+        {
+            return Err(incompatible_schema());
+        }
+    }
+    Ok(())
+}
+
+async fn has_schema_object(
+    pool: &SqlitePool,
+    object_type: &str,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE type = ? AND name = ?")
+            .bind(object_type)
+            .bind(name)
+            .fetch_one(pool)
+            .await?;
+    Ok(count == 1)
+}
+
+async fn require_schema_object(
+    pool: &SqlitePool,
+    object_type: &str,
+    name: &str,
+    table: &str,
+) -> Result<(), sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = ? AND name = ? AND tbl_name = ?",
+    )
+    .bind(object_type)
+    .bind(name)
+    .bind(table)
+    .fetch_one(pool)
+    .await?;
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(incompatible_schema())
+    }
+}
+
+async fn validate_room_scope_unique_index(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let indexes: Vec<(i64, String, i64, String, i64)> =
+        sqlx::query_as("PRAGMA index_list('resources')")
+            .fetch_all(pool)
+            .await?;
+    let unique = indexes.iter().any(|(_, name, unique, _, partial)| {
+        name == "resources_id_room_scope_idx" && *unique == 1 && *partial == 0
+    });
+    let columns: Vec<(i64, i64, String)> =
+        sqlx::query_as("PRAGMA index_info('resources_id_room_scope_idx')")
+            .fetch_all(pool)
+            .await?;
+    let expected_columns = columns.len() == 2 && columns[0].2 == "id" && columns[1].2 == "room_id";
+    if unique && expected_columns {
+        Ok(())
+    } else {
+        Err(incompatible_schema())
+    }
+}
+
+fn incompatible_schema() -> sqlx::Error {
+    sqlx::Error::Protocol("local store schema is partial or incompatible".to_owned())
+}
