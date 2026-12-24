@@ -119,7 +119,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
         &live,
         &LiveDependencies {
             opt_in: true,
-            endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),
+            endpoint: Some("http://192.0.2.1:9/smoke".to_owned()),
         },
     );
     assert_eq!(unavailable_live.status, HealthStatus::Unconfigured);

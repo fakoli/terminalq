@@ -86,6 +86,9 @@ fn live_endpoint_available(endpoint: &str) -> bool {
         return false;
     };
     for addr in addrs {
+        if !addr.ip().is_loopback() {
+            continue;
+        }
         if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
             .is_ok()
         {
