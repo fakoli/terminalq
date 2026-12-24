@@ -466,6 +466,8 @@ async fn create_resource_in_transaction(
     mutation: &CreateResourceMutation,
 ) -> Result<CreateResourceOutcome, MutationError> {
     let connection = &mut **transaction;
+    let (room_revision, last_event_sequence) =
+        load_or_create_room_head(connection, &mutation.room_id).await?;
     authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
 
     if let Some(stored) = load_record(
@@ -494,8 +496,6 @@ async fn create_resource_in_transaction(
         });
     }
 
-    let (room_revision, last_event_sequence) =
-        load_or_create_room_head(connection, &mutation.room_id).await?;
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
     let entity_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
@@ -575,9 +575,9 @@ async fn update_resource_in_transaction(
     mutation: &UpdateResourceMutation,
 ) -> Result<MutationReceipt, MutationError> {
     let connection = &mut **transaction;
-    authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
     let (room_revision, last_event_sequence) =
         load_or_create_room_head(connection, &mutation.room_id).await?;
+    authorize_actor(connection, &mutation.room_id, &mutation.actor_principal_id).await?;
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
 
     let state: Option<(String, i64)> =

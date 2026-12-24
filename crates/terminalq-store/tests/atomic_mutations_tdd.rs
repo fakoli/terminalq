@@ -252,6 +252,69 @@ async fn failure_mid_transaction_rolls_back_state_revision_events_and_replay_rec
 }
 
 #[tokio::test]
+async fn nonexistent_room_is_distinguished_from_existing_room_authorization_denial() {
+    let database = test_store().await;
+    let missing_room = room("room_missing");
+
+    let mut create = create_request(
+        "submission_missing_room",
+        "request:missing1",
+        b"prompt=missing-room",
+        Revision::zero(),
+        &["evt_missing.0001"],
+    );
+    create.room_id = missing_room.clone();
+    let create_error = database
+        .store
+        .create_resource(create)
+        .await
+        .expect_err("creating in a nonexistent room fails");
+    assert!(matches!(create_error, MutationError::RoomNotFound));
+
+    let update_error = database
+        .store
+        .update_resource(UpdateResourceMutation {
+            actor_principal_id: principal("prn_owner"),
+            room_id: missing_room,
+            resource_id: resource("submission_missing_room"),
+            expected_room_revision: Revision::zero(),
+            state_json: r#"{"status":"overwritten"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:02Z".to_string(),
+            events: vec![event("evt_missing.0002", "complete")],
+        })
+        .await
+        .expect_err("updating in a nonexistent room fails");
+    assert!(matches!(update_error, MutationError::RoomNotFound));
+
+    sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_outsider', 'human', 'Outsider', '2026-01-01T00:00:00Z')")
+        .execute(&database.pool)
+        .await
+        .expect("seed non-member principal");
+    let mut unauthorized = create_request(
+        "submission_unauthorized",
+        "request:denied01",
+        b"prompt=denied",
+        Revision::zero(),
+        &["evt_denied.0001"],
+    );
+    unauthorized.actor_principal_id = principal("prn_outsider");
+    let denied = database
+        .store
+        .create_resource(unauthorized)
+        .await
+        .expect_err("non-member remains denied for an existing room");
+    assert!(matches!(denied, MutationError::ActorNotRoomMember));
+
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM resources), (SELECT COUNT(*) FROM resource_states), (SELECT COUNT(*) FROM durable_events), (SELECT COUNT(*) FROM idempotency_records)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("count denied mutation rows");
+    assert_eq!(counts, (0, 0, 0, 0));
+}
+
+#[tokio::test]
 async fn retry_after_lost_ack_replays_original_and_conflicting_key_reuse_is_rejected() {
     let database = test_store().await;
     let first = database
