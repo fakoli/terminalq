@@ -101,6 +101,8 @@ fn state_layout_remediation(config: &AppConfig) -> String {
         "Remove symlinked or unsafe state paths (symlinks, hard links, or non-real entries) and replace them with real private directories and files, then run `tq setup` again.".to_owned()
     } else if config.state_paths_have_missing_entries() {
         "Run `tq setup` to recreate missing state directories and files.".to_owned()
+    } else if config.state_paths_have_unreadable_entries() {
+        "Managed state permissions block owner access; restore owner access manually with `chmod 700` for state directories and `chmod 600` for state files, then run `tq setup`.".to_owned()
     } else {
         "Run `tq setup` to restore private permissions (0700 directories, 0600 files) for managed state paths.".to_owned()
     }

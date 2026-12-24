@@ -843,6 +843,53 @@ fn diagnose_reports_running_terminalq_as_prepared() {
 
 #[cfg(unix)]
 #[test]
+fn setup_recovers_interrupted_temp_link_and_reports_unreadable_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home = scratch_home("temp-link-recovery");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let config_path = home.join("synthetic").join("config.toml");
+    let leftover = home.join("synthetic").join(".config.toml.tmp-999999-0");
+    std::fs::hard_link(&config_path, &leftover).expect("simulate crashed publication temp");
+    let repaired = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(
+        repaired.status.success(),
+        "setup recovers leftover temp hard link"
+    );
+    assert!(!leftover.exists());
+    assert_eq!(
+        std::fs::symlink_metadata(&config_path)
+            .expect("config metadata")
+            .nlink(),
+        1
+    );
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o000))
+        .expect("make config unreadable");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose unreadable config");
+    assert!(diagnose.status.success());
+    assert!(
+        String::from_utf8_lossy(&diagnose.stdout).contains("chmod 600"),
+        "unreadable permissions remediation is truthful"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
 fn diagnose_reports_mode_config_drift_as_unconfigured() {
     let home = scratch_home("config-drift");
     let home_arg = home.to_string_lossy().to_string();

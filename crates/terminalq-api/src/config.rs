@@ -98,6 +98,38 @@ impl AppConfig {
         }
     }
 
+    /// True when managed state permissions omit owner access needed for repair.
+    pub fn state_paths_have_unreadable_entries(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut paths: Vec<std::path::PathBuf> = vec![
+                self.home.clone(),
+                self.synthetic_root.clone(),
+                self.live_root.clone(),
+                self.home.join("environment.json"),
+            ];
+            for root in [&self.synthetic_root, &self.live_root] {
+                for leaf in ["data", "cache", "runtime"] {
+                    paths.push(root.join(leaf));
+                }
+                paths.push(root.join("config.toml"));
+            }
+            paths.iter().any(|path| {
+                std::fs::symlink_metadata(path)
+                    .map(|metadata| {
+                        let needed = if metadata.is_dir() { 0o500 } else { 0o600 };
+                        metadata.permissions().mode() & needed != needed
+                    })
+                    .unwrap_or(false)
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Durable store location for the selected mode.
     pub fn store_path(&self) -> PathBuf {
         self.active_root().join("store.sqlite3")

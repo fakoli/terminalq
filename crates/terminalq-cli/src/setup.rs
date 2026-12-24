@@ -32,6 +32,44 @@ fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn remove_matching_temp_links(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!(".{name}.tmp-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name();
+        let Some(entry_name) = entry_name.to_str() else {
+            continue;
+        };
+        if !entry_name.starts_with(&prefix) {
+            continue;
+        }
+        let entry_path = entry.path();
+        if let Ok(temp_metadata) = fs::symlink_metadata(&entry_path) {
+            if !temp_metadata.file_type().is_symlink()
+                && temp_metadata.is_file()
+                && temp_metadata.dev() == metadata.dev()
+                && temp_metadata.ino() == metadata.ino()
+            {
+                let _ = fs::remove_file(&entry_path);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reject_unsafe_file(path: &Path) -> io::Result<()> {
     for attempt in 0..100 {
         match fs::symlink_metadata(path) {
@@ -46,6 +84,10 @@ fn reject_unsafe_file(path: &Path) -> io::Result<()> {
                 {
                     use std::os::unix::fs::MetadataExt;
                     if metadata.nlink() != 1 {
+                        if attempt == 0 {
+                            let _ = remove_matching_temp_links(path);
+                            continue;
+                        }
                         if attempt + 1 < 100 {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                             continue;
@@ -164,17 +206,18 @@ fn create_if_absent(path: &Path, contents: &str) -> io::Result<bool> {
         return Err(error);
     }
     drop(temp_file);
-    if let Err(error) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            tighten_file_permissions(path)?;
-            return Ok(false);
+    let created = match fs::hard_link(&temp_path, path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
+    let _ = fs::remove_file(&temp_path);
     reject_unsafe_file(path)?;
     tighten_file_permissions(path)?;
-    Ok(true)
+    Ok(created)
 }
 
 /// Prepares isolated synthetic and live directories and default configuration.
