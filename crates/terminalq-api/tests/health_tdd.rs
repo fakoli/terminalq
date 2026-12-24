@@ -104,15 +104,31 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     assert!(!remediation.contains("synthetic store"));
     std::fs::write(&live.config_path, "mode = \"live\"\n").expect("live config");
 
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("dummy live endpoint");
+    let live_port = live_listener.local_addr().expect("dummy live addr").port();
     let ready_live = HealthReport::for_config(
+        &live,
+        &LiveDependencies {
+            opt_in: true,
+            endpoint: Some(format!("http://127.0.0.1:{live_port}/smoke")),
+        },
+    );
+    assert_eq!(ready_live.status, HealthStatus::Ready);
+    assert_eq!(ready_live.chrome_mode_label(), "live");
+    let unavailable_live = HealthReport::for_config(
         &live,
         &LiveDependencies {
             opt_in: true,
             endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),
         },
     );
-    assert_eq!(ready_live.status, HealthStatus::Ready);
-    assert_eq!(ready_live.chrome_mode_label(), "live");
+    assert_eq!(unavailable_live.status, HealthStatus::Unconfigured);
+    assert!(
+        unavailable_live
+            .remediation
+            .expect("unavailable remediation")
+            .contains("Live endpoint is unavailable")
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -229,9 +245,11 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
     std::fs::create_dir_all(config.active_root()).expect("live root");
     std::fs::create_dir_all(&config.synthetic_root).expect("synthetic root");
     std::fs::write(&config.config_path, "mode = \"live\"\n").expect("live config");
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("dummy live endpoint");
+    let live_port = live_listener.local_addr().expect("dummy live addr").port();
     let live = LiveDependencies {
         opt_in: true,
-        endpoint: Some("http://127.0.0.1:9/smoke".to_owned()),
+        endpoint: Some(format!("http://127.0.0.1:{live_port}/smoke")),
     };
     let report = HealthReport::for_config(&config, &live);
     assert_eq!(report.status, HealthStatus::Ready);

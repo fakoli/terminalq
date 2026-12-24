@@ -2,6 +2,7 @@
 
 use crate::config::{AppConfig, Mode};
 use serde::Serialize;
+use std::net::ToSocketAddrs;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
 
@@ -44,6 +45,19 @@ pub struct HealthReport {
     pub store_configured: bool,
     pub synthetic_isolated: bool,
     pub remediation: Option<String>,
+}
+
+/// Returns true when the local live smoke endpoint accepts a TCP connection.
+fn live_endpoint_available(endpoint: &str) -> bool {
+    let rest = endpoint.strip_prefix("http://").unwrap_or(endpoint);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let Ok(mut addrs) = host_port.to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok()
 }
 
 /// Returns actionable remediation for an unsafe or permission-drifted layout.
@@ -102,7 +116,13 @@ impl HealthReport {
                     .endpoint
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty());
-                let configured = isolated && safe && live.opt_in && endpoint_present;
+                let endpoint_available = live
+                    .endpoint
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .is_some_and(live_endpoint_available);
+                let configured =
+                    isolated && safe && live.opt_in && endpoint_present && endpoint_available;
                 Self {
                     status: if configured {
                         HealthStatus::Ready
@@ -129,6 +149,11 @@ impl HealthReport {
                         )
                     } else if !config.synthetic_root.is_dir() || !config.live_root.is_dir() {
                         Some("Run `tq setup` to prepare the live environment.".to_owned())
+                    } else if live.opt_in && endpoint_present && !endpoint_available {
+                        Some(
+                            "Live endpoint is unavailable; start the local Anvil smoke adapter or use `--mode synthetic`."
+                                .to_owned(),
+                        )
                     } else {
                         Some(
                             "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."

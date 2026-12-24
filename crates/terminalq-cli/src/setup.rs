@@ -80,21 +80,24 @@ struct SetupLock {
 
 impl Drop for SetupLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self._file);
+        let _ = self._file.unlock();
     }
 }
 
 fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
-    let path = home.join(".setup.lock");
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
+    let legacy_path = home.join(".setup.lock");
+    if let Ok(metadata) = fs::symlink_metadata(&legacy_path) {
         if metadata.is_dir() {
-            match fs::remove_dir_all(&path) {
+            match fs::remove_dir_all(&legacy_path) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(20) => {}
                 Err(error) => return Err(error),
             }
         }
     }
+    let path = home.join(".setup.lockfile");
     reject_unsafe_file(&path)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -107,12 +110,12 @@ fn acquire_setup_lock(home: &Path) -> io::Result<SetupLock> {
     reject_unsafe_file(&path)?;
     tighten_file_permissions(&path)?;
     for _ in 0..2000 {
-        match fs2::FileExt::try_lock_exclusive(&file) {
+        match file.try_lock() {
             Ok(()) => return Ok(SetupLock { _file: file }),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(error) => return Err(error),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
         }
     }
     Err(io::Error::new(

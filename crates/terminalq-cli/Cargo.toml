@@ -14,7 +14,6 @@ name = "tq"
 path = "src/main.rs"
 
 [dependencies]
-fs2 = "0.4.3"
 terminalq-api = { path = "../terminalq-api" }
 terminalq-domain = { path = "../terminalq-domain" }
 terminalq-runtime = { path = "../terminalq-runtime" }

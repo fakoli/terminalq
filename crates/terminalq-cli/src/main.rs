@@ -45,8 +45,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if command != "start" && port.is_some() {
-        eprintln!("error: --port is only valid for start");
+    if command == "setup" && port.is_some() {
+        eprintln!("error: --port is only valid for start or diagnose");
         std::process::exit(2);
     }
     match command {
@@ -102,7 +102,18 @@ fn main() {
                         std::process::exit(2);
                     }
                 };
-            let report = terminalq_cli::diagnose::diagnose(&config.app, &config.live);
+            let port_for_diagnose = match port {
+                Some(value) => match value.parse::<u16>() {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        eprintln!("error: port must be an integer between 0 and 65535");
+                        std::process::exit(2);
+                    }
+                },
+                None => terminalq_cli::config::DEFAULT_PORT,
+            };
+            let report =
+                terminalq_cli::diagnose::diagnose(&config.app, &config.live, port_for_diagnose);
             for line in terminalq_cli::diagnose::format_report(&report) {
                 println!("{line}");
             }
@@ -116,7 +127,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_LIVE_OPT_IN, TERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides\nTERMINALQ_MODE. Synthetic and live state live under separate home subdirectories."
+        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_LIVE_OPT_IN, TERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides\nTERMINALQ_MODE. Synthetic and live state live under separate home subdirectories."
     );
 }
 

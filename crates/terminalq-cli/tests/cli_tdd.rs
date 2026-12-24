@@ -186,9 +186,7 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
     );
     let port_on_setup = run_tq(&["setup", "--home", &home_arg, "--port", "1234"]);
     assert!(!port_on_setup.status.success());
-    assert!(
-        String::from_utf8_lossy(&port_on_setup.stderr).contains("--port is only valid for start")
-    );
+    assert!(String::from_utf8_lossy(&port_on_setup.stderr).contains("--port is only valid"));
 
     let help = run_tq(&["--help"]);
     assert!(help.status.success());
@@ -256,9 +254,23 @@ fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
 fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     let home = scratch_home("live");
     let home_arg = home.to_string_lossy().to_string();
-    let endpoint = "http://127.0.0.1:9/smoke";
     let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
     assert!(setup.status.success());
+    let unavailable = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "live"])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose unavailable live");
+    assert!(unavailable.status.success());
+    let unavailable_text = String::from_utf8_lossy(&unavailable.stdout);
+    assert!(unavailable_text.contains("startup_stage: unconfigured"));
+    assert!(unavailable_text.contains("Live endpoint is unavailable"));
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("dummy live endpoint");
+    let live_port = live_listener.local_addr().expect("dummy live addr").port();
+    let endpoint_owned = format!("http://127.0.0.1:{live_port}/smoke");
+    let endpoint = endpoint_owned.as_str();
     let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args(["diagnose", "--home", &home_arg, "--mode", "live"])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
@@ -607,6 +619,53 @@ fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
     assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_occupied_default_port_as_unconfigured() {
+    let home = scratch_home("port-occupied");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &occupied_port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose occupied port");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains(&format!("Port 127.0.0.1:{occupied_port} is already in use")));
+    drop(occupied);
+    let recovered = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &occupied_port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose after freeing port");
+    assert!(recovered.status.success());
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("startup_stage: prepared"));
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]

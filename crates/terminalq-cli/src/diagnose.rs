@@ -1,6 +1,7 @@
 //! `tq diagnose`: readiness, versions, mode and actionable remediation.
 
 use std::fmt;
+use std::net::TcpListener;
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
 
@@ -31,15 +32,19 @@ pub struct DiagnoseReport {
 }
 
 /// Computes the diagnose report from filesystem metadata and mode settings.
-pub fn diagnose(config: &AppConfig, live: &LiveDependencies) -> DiagnoseReport {
+pub fn diagnose(config: &AppConfig, live: &LiveDependencies, port: u16) -> DiagnoseReport {
     let report = HealthReport::for_config(config, live);
-    let stage = if report.status == HealthStatus::Ready {
+    let port_available = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let stage = if report.status == HealthStatus::Ready && port_available {
         StartupStage::Prepared
     } else {
         StartupStage::Unconfigured
     };
     let remediation = match stage {
         StartupStage::Prepared => None,
+        StartupStage::Unconfigured if report.status == HealthStatus::Ready => Some(format!(
+            "Port 127.0.0.1:{port} is already in use; stop the process using it or run `tq start --port <free-port>`."
+        )),
         StartupStage::Unconfigured => report.remediation.clone(),
     };
     DiagnoseReport {

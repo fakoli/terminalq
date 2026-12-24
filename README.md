@@ -113,7 +113,7 @@ tq setup [--home PATH] [--mode synthetic|live]
 tq start [--home PATH] [--mode synthetic|live] [--port N]
 
 # Report startup stage, versions, mode and remediation without reading private data
-tq diagnose [--home PATH] [--mode synthetic|live]
+tq diagnose [--home PATH] [--mode synthetic|live] [--port N]
 
 tq --help
 ```
