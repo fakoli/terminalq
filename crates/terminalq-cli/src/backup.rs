@@ -989,9 +989,22 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                  SELECT events.event_id
                  FROM durable_events AS events
                  LEFT JOIN room_mutation_heads AS heads ON heads.room_id = events.room_id
+                 LEFT JOIN resource_states AS states
+                   ON states.resource_id = events.entity_id
+                  AND states.room_id = events.room_id
                  WHERE heads.room_id IS NULL
+                    OR states.resource_id IS NULL
                     OR events.room_sequence > heads.last_event_sequence
                     OR events.entity_revision > heads.revision
+                    OR events.entity_revision > states.revision
+                    OR EXISTS (
+                        SELECT 1
+                        FROM durable_events AS earlier
+                        WHERE earlier.room_id = events.room_id
+                          AND earlier.entity_id = events.entity_id
+                          AND earlier.room_sequence < events.room_sequence
+                          AND earlier.entity_revision > events.entity_revision
+                    )
              ),
              state_violations AS (
                  SELECT states.resource_id
@@ -1003,8 +1016,14 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                  SELECT records.idempotency_key
                  FROM idempotency_records AS records
                  LEFT JOIN room_mutation_heads AS heads ON heads.room_id = records.room_id
+                 LEFT JOIN resource_states AS states
+                   ON states.resource_id = records.resource_id
+                  AND states.room_id = records.room_id
                  WHERE heads.room_id IS NULL
+                    OR states.resource_id IS NULL
                     OR records.room_revision > heads.revision
+                    OR records.room_revision < records.entity_revision
+                    OR records.entity_revision > states.revision
                     OR records.last_event_sequence > heads.last_event_sequence
                     OR (SELECT COUNT(*)
                         FROM durable_events AS events

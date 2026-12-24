@@ -422,6 +422,67 @@ async fn idempotency_receipt_revision_mismatch_is_not_a_verified_or_restorable_b
     assert_eq!(recovery_snapshot(&unchanged).await, before);
 }
 
+async fn assert_history_corruption_is_not_verified_or_restored(update_sql: &str) {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let artifact_path = directory.path().join("history.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &artifact_path)
+        .await
+        .expect("create official backup before adversarial mutation");
+    source.close().await;
+
+    let artifact = connect(&artifact_path, false).await;
+    sqlx::query(update_sql)
+        .execute(&artifact)
+        .await
+        .expect("create structurally valid but inconsistent history");
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&artifact)
+        .await
+        .expect("materialize adversarial artifact");
+    assert_eq!(journal, "delete");
+    artifact.close().await;
+    let adversarial_digest = sha256(&artifact_path);
+
+    let destination = seed_v1(&destination_path).await;
+    let before = recovery_snapshot(&destination).await;
+    destination.close().await;
+
+    let verification_error = verify_backup(&artifact_path).await.unwrap_err().to_string();
+    assert!(
+        verification_error.contains("history"),
+        "unexpected verification error: {verification_error}"
+    );
+    assert!(
+        restore_verified_backup(&artifact_path, &adversarial_digest, &destination_path)
+            .await
+            .is_err(),
+        "restore must reject an artifact with inconsistent durable history"
+    );
+
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, before);
+}
+
+#[tokio::test]
+async fn event_and_receipt_revisions_cannot_exceed_the_resource_state_revision() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE resource_states SET revision = 1 WHERE resource_id = 'res_brief'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn idempotency_room_revision_cannot_precede_its_entity_revision() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE idempotency_records SET room_revision = 1 WHERE resource_id = 'res_brief'",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn corrupt_or_unverified_backup_never_replaces_the_existing_store() {
     let directory = TestDirectory::new();
