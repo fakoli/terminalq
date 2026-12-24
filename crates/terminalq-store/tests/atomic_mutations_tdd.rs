@@ -94,11 +94,17 @@ fn key(value: &str) -> IdempotencyKey {
     IdempotencyKey::parse(value).expect("valid idempotency key")
 }
 
-fn event(value: &str, status: &str) -> NewEvent {
+fn event(value: &str, submission_id: &str, status: &str) -> NewEvent {
     NewEvent::new(
         EventId::parse(value).expect("valid event id"),
         "submission.filing",
-        format!(r#"{{"status":"{status}"}}"#),
+        serde_json::json!({
+            "submission_id": submission_id,
+            "step_id": "step_filing",
+            "label": "File submission",
+            "status": status,
+        })
+        .to_string(),
         "2026-01-01T00:00:01Z",
     )
     .expect("valid event")
@@ -118,14 +124,18 @@ fn create_request(
         request_fingerprint: RequestFingerprint::from_bytes(fingerprint),
         room_id: room("room_night_wire"),
         resource_id: resource(resource_id),
-        expected_room_revision: expected_revision,
+        expected_room_revision: Some(expected_revision),
         state_json: r#"{"status":"filed"}"#.to_string(),
         occurred_at: "2026-01-01T00:00:01Z".to_string(),
         events: event_ids
             .iter()
             .enumerate()
             .map(|(index, event_id)| {
-                event(event_id, if index == 0 { "active" } else { "complete" })
+                event(
+                    event_id,
+                    resource_id,
+                    if index == 0 { "active" } else { "complete" },
+                )
             })
             .collect(),
     }
@@ -141,6 +151,110 @@ fn durable_identifiers_match_the_public_contract() {
     assert!(EventId::parse("event_submission.0001").is_err());
     assert!(Revision::from_i64(-1).is_err());
     assert_eq!(Revision::zero().get(), 0);
+}
+
+#[test]
+fn durable_event_payloads_match_the_declared_contract() {
+    let _submission = event("evt_valid.submission", "submission_valid", "active");
+
+    let missing_submission_fields = NewEvent::new(
+        EventId::parse("evt_invalid.missing_fields").unwrap(),
+        "submission.filing",
+        r#"{"status":"complete"}"#,
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(matches!(
+        missing_submission_fields,
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let undeclared_type = NewEvent::new(
+        EventId::parse("evt_invalid.undeclared").unwrap(),
+        "submission.unknown",
+        r#"{}"#,
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(matches!(
+        undeclared_type,
+        Err(MutationError::InvalidMutation(_))
+    ));
+
+    let contribution = NewEvent::new(
+        EventId::parse("evt_valid.contribution").unwrap(),
+        "contribution.created",
+        serde_json::json!({
+            "contribution_id": "contribution_valid",
+            "order": 1,
+            "author": {
+                "principal_id": "prn_owner",
+                "kind": "human",
+                "display_name": "Desk Owner",
+            },
+            "contribution_kind": "message",
+            "title": "Opening note",
+            "summary": "A contract-valid contribution.",
+            "status": "filed",
+            "stance": null,
+        })
+        .to_string(),
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(contribution.is_ok());
+
+    let artifact = NewEvent::new(
+        EventId::parse("evt_valid.artifact").unwrap(),
+        "artifact.published",
+        serde_json::json!({
+            "artifact_id": "artifact_valid",
+            "artifact_kind": "briefing",
+            "revision": 1,
+            "version": null,
+            "status": "current",
+        })
+        .to_string(),
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(artifact.is_ok());
+}
+
+#[tokio::test]
+async fn malformed_or_wrong_entity_events_are_rejected_without_writes() {
+    let database = test_store().await;
+
+    let malformed = NewEvent::new(
+        EventId::parse("evt_invalid.malformed").unwrap(),
+        "submission.filing",
+        r#"{"submission_id":"submission_rejected"}"#,
+        "2026-01-01T00:00:01Z",
+    );
+    assert!(matches!(malformed, Err(MutationError::InvalidMutation(_))));
+
+    let mut mismatched = create_request(
+        "submission_rejected",
+        "request:rejected",
+        b"prompt=rejected",
+        Revision::zero(),
+        &["evt_invalid.binding"],
+    );
+    mismatched.events = vec![event(
+        "evt_invalid.binding",
+        "submission_different",
+        "complete",
+    )];
+    let error = database
+        .store
+        .create_resource(mismatched)
+        .await
+        .expect_err("event entity must match the mutated resource");
+    assert!(matches!(error, MutationError::InvalidMutation(_)));
+
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM resources), (SELECT COUNT(*) FROM resource_states), (SELECT COUNT(*) FROM durable_events), (SELECT COUNT(*) FROM idempotency_records), (SELECT COUNT(*) FROM room_mutation_heads)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("count rejected mutation rows");
+    assert_eq!(counts, (0, 0, 0, 0, 0));
 }
 
 #[tokio::test]
@@ -160,7 +274,13 @@ async fn invalid_json_objects_and_non_utc_timestamps_are_rejected_before_writes(
         NewEvent::new(
             EventId::parse("evt_invalid.timestamp").unwrap(),
             "submission.filing",
-            r#"{"status":"complete"}"#,
+            serde_json::json!({
+                "submission_id": "submission_invalid_timestamp",
+                "step_id": "step_filing",
+                "label": "File submission",
+                "status": "complete",
+            })
+            .to_string(),
             "2026-01-01T01:00:01+01:00",
         ),
         Err(MutationError::InvalidMutation(_))
@@ -274,6 +394,66 @@ async fn one_commit_persists_state_revision_events_and_idempotency_record() {
 }
 
 #[tokio::test]
+async fn unguarded_creates_advance_revision_while_stale_guarded_create_is_rejected() {
+    let database = test_store().await;
+
+    let mut first = create_request(
+        "submission_unguarded_one",
+        "request:unguard1",
+        b"prompt=unguarded-one",
+        Revision::zero(),
+        &["evt_unguarded.0001"],
+    );
+    first.expected_room_revision = None;
+    let first = database
+        .store
+        .create_resource(first)
+        .await
+        .expect("first unguarded create commits");
+    assert_eq!(first.receipt().room_revision(), Revision::new(1).unwrap());
+
+    let mut second = create_request(
+        "submission_unguarded_two",
+        "request:unguard2",
+        b"prompt=unguarded-two",
+        Revision::zero(),
+        &["evt_unguarded.0002"],
+    );
+    second.expected_room_revision = None;
+    let second = database
+        .store
+        .create_resource(second)
+        .await
+        .expect("sequential unguarded create commits");
+    assert_eq!(second.receipt().room_revision(), Revision::new(2).unwrap());
+
+    let stale = database
+        .store
+        .create_resource(create_request(
+            "submission_guarded_stale",
+            "request:guarded1",
+            b"prompt=guarded-stale",
+            Revision::zero(),
+            &["evt_guarded.stale"],
+        ))
+        .await
+        .expect_err("explicitly stale create guard is rejected");
+    assert!(matches!(
+        stale,
+        MutationError::StaleRevision { expected, actual }
+            if expected == Revision::zero() && actual == Revision::new(2).unwrap()
+    ));
+
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM resource_states), (SELECT COUNT(*) FROM durable_events), (SELECT COUNT(*) FROM idempotency_records)",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("count unguarded creates");
+    assert_eq!(counts, (2, 2, 2));
+}
+
+#[tokio::test]
 async fn failure_mid_transaction_rolls_back_state_revision_events_and_replay_record() {
     let database = test_store().await;
     let error = database
@@ -351,7 +531,11 @@ async fn nonexistent_room_is_distinguished_from_existing_room_authorization_deni
             expected_room_revision: Revision::zero(),
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
-            events: vec![event("evt_missing.0002", "complete")],
+            events: vec![event(
+                "evt_missing.0002",
+                "submission_missing_room",
+                "complete",
+            )],
         })
         .await
         .expect_err("updating in a nonexistent room fails");
@@ -418,7 +602,11 @@ async fn authoritative_resource_scope_blocks_cross_room_mutation_and_mismatched_
             expected_room_revision: Revision::zero(),
             state_json: r#"{"status":"cross-room"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
-            events: vec![event("evt_cross_room.0001", "complete")],
+            events: vec![event(
+                "evt_cross_room.0001",
+                "submission_room_a",
+                "complete",
+            )],
         })
         .await
         .expect_err("room B member cannot mutate room A resource");
@@ -565,7 +753,7 @@ async fn stale_conditional_update_preserves_committed_state_and_event_history() 
             expected_room_revision: Revision::zero(),
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
-            events: vec![event("evt_update.stale", "complete")],
+            events: vec![event("evt_update.stale", "submission_update", "complete")],
         })
         .await
         .expect_err("stale compare-and-swap fails");

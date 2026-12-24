@@ -2,6 +2,7 @@
 
 use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record, load_record};
 use chrono::DateTime;
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::fmt;
@@ -80,6 +81,112 @@ pub struct NewEvent {
     event_type: String,
     payload_json: String,
     occurred_at: String,
+    binding: EventBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EventBinding {
+    Entity(ResourceId),
+    EntityRevision(ResourceId, Revision),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionFilingPayload {
+    submission_id: String,
+    step_id: String,
+    label: String,
+    status: FilingStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FilingStatus {
+    Pending,
+    Active,
+    Complete,
+    Skipped,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContributionCreatedPayload {
+    contribution_id: String,
+    order: u64,
+    author: ContributionAuthor,
+    contribution_kind: ContributionKind,
+    title: String,
+    summary: String,
+    status: ContributionStatus,
+    stance: Option<ContributionStance>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContributionAuthor {
+    principal_id: String,
+    kind: PrincipalKind,
+    display_name: String,
+    handle: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PrincipalKind {
+    Human,
+    Bot,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ContributionKind {
+    Message,
+    Dispatch,
+    Synthesis,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ContributionStatus {
+    Filing,
+    Filed,
+    Superseded,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ContributionStance {
+    Supports,
+    Challenges,
+    Neutral,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactPublishedPayload {
+    artifact_id: String,
+    artifact_kind: ArtifactKind,
+    revision: u64,
+    version: Option<u64>,
+    status: ArtifactStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ArtifactKind {
+    Briefing,
+    Mandate,
+    Book,
+    Ledger,
+    Verdict,
+    Watchlist,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ArtifactStatus {
+    Current,
+    Superseded,
 }
 
 impl NewEvent {
@@ -92,12 +199,8 @@ impl NewEvent {
         let event_type = event_type.into();
         let payload_json = payload_json.into();
         let occurred_at = occurred_at.into();
-        if !valid_event_type(&event_type) {
-            return Err(MutationError::InvalidMutation(
-                "event type must contain lowercase alphanumeric dot-separated segments",
-            ));
-        }
         validate_json_object(&payload_json, "event payload must be a valid JSON object")?;
+        let binding = parse_event_payload(&event_type, &payload_json)?;
         validate_utc_timestamp(
             &occurred_at,
             "event timestamp must be an RFC 3339 UTC timestamp ending in Z",
@@ -107,31 +210,156 @@ impl NewEvent {
             event_type,
             payload_json,
             occurred_at,
+            binding,
         })
+    }
+
+    fn validate_binding(
+        &self,
+        resource_id: &ResourceId,
+        entity_revision: Option<Revision>,
+    ) -> Result<(), MutationError> {
+        let (payload_id, payload_revision) = match &self.binding {
+            EventBinding::Entity(payload_id) => (payload_id, None),
+            EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
+        };
+        if payload_id != resource_id {
+            return Err(MutationError::InvalidMutation(
+                "event payload entity id must match the mutated resource",
+            ));
+        }
+        if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision)
+        {
+            if payload_revision != entity_revision {
+                return Err(MutationError::InvalidMutation(
+                    "event payload revision must match the committed entity revision",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-fn valid_event_type(value: &str) -> bool {
-    let mut segments = value.split('.');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    if first.is_empty()
-        || !first.starts_with(|character: char| character.is_ascii_lowercase())
-        || !first
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
-    {
-        return false;
+fn parse_event_payload(
+    event_type: &str,
+    payload_json: &str,
+) -> Result<EventBinding, MutationError> {
+    match event_type {
+        "submission.filing" => {
+            let payload: SubmissionFilingPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "submission.filing payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.label, &payload.status);
+            let SubmissionFilingPayload {
+                submission_id,
+                step_id,
+                label: _,
+                status: _,
+            } = payload;
+            ResourceId::parse(step_id).map_err(|_| {
+                MutationError::InvalidMutation(
+                    "submission.filing step_id must be a contract identifier",
+                )
+            })?;
+            Ok(EventBinding::Entity(parse_event_resource_id(
+                submission_id,
+            )?))
+        }
+        "contribution.created" => {
+            let payload: ContributionCreatedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "contribution.created payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (
+                &payload.contribution_kind,
+                &payload.title,
+                &payload.summary,
+                &payload.status,
+                &payload.stance,
+                &payload.author.kind,
+                &payload.author.display_name,
+                &payload.author.handle,
+            );
+            let ContributionCreatedPayload {
+                contribution_id,
+                order,
+                author,
+                contribution_kind: _,
+                title: _,
+                summary: _,
+                status: _,
+                stance: _,
+            } = payload;
+            if order == 0 {
+                return Err(MutationError::InvalidMutation(
+                    "contribution.created order must be at least one",
+                ));
+            }
+            let ContributionAuthor {
+                principal_id,
+                kind: _,
+                display_name: _,
+                handle: _,
+            } = author;
+            PrincipalId::parse(principal_id).map_err(|_| {
+                MutationError::InvalidMutation(
+                    "contribution.created author principal_id must be a contract identifier",
+                )
+            })?;
+            Ok(EventBinding::Entity(parse_event_resource_id(
+                contribution_id,
+            )?))
+        }
+        "artifact.published" => {
+            let payload: ArtifactPublishedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "artifact.published payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.artifact_kind, &payload.status);
+            let ArtifactPublishedPayload {
+                artifact_id,
+                artifact_kind: _,
+                revision,
+                version,
+                status: _,
+            } = payload;
+            let revision = Revision::new(revision).map_err(|_| {
+                MutationError::InvalidMutation(
+                    "artifact.published revision must be a positive SQLite revision",
+                )
+            })?;
+            if revision == Revision::zero() {
+                return Err(MutationError::InvalidMutation(
+                    "artifact.published revision must be at least one",
+                ));
+            }
+            if version == Some(0) {
+                return Err(MutationError::InvalidMutation(
+                    "artifact.published version must be at least one",
+                ));
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(artifact_id)?,
+                revision,
+            ))
+        }
+        _ => Err(MutationError::InvalidMutation(
+            "event type must be declared in contracts/events.yaml",
+        )),
     }
-    let remaining: Vec<_> = segments.collect();
-    !remaining.is_empty()
-        && remaining.iter().all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .chars()
-                    .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
-        })
+}
+
+fn parse_event_resource_id(value: String) -> Result<ResourceId, MutationError> {
+    ResourceId::parse(value).map_err(|_| {
+        MutationError::InvalidMutation("event entity id must be a contract identifier")
+    })
 }
 
 /// Idempotent room-scoped resource creation.
@@ -143,7 +371,8 @@ pub struct CreateResourceMutation {
     pub request_fingerprint: RequestFingerprint,
     pub room_id: RoomId,
     pub resource_id: ResourceId,
-    pub expected_room_revision: Revision,
+    /// Optional compare-and-swap guard against the current room revision.
+    pub expected_room_revision: Option<Revision>,
     pub state_json: String,
     pub occurred_at: String,
     pub events: Vec<NewEvent>,
@@ -434,6 +663,12 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
         &mutation.state_json,
         &mutation.occurred_at,
         &mutation.events,
+    )?;
+    let first_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
+    validate_event_bindings(
+        &mutation.events,
+        &mutation.resource_id,
+        Some(first_revision),
     )
 }
 
@@ -442,7 +677,8 @@ fn validate_update(mutation: &UpdateResourceMutation) -> Result<(), MutationErro
         &mutation.state_json,
         &mutation.occurred_at,
         &mutation.events,
-    )
+    )?;
+    validate_event_bindings(&mutation.events, &mutation.resource_id, None)
 }
 
 fn validate_mutation_body(
@@ -459,6 +695,17 @@ fn validate_mutation_body(
         return Err(MutationError::InvalidMutation(
             "durable mutation must emit at least one event",
         ));
+    }
+    Ok(())
+}
+
+fn validate_event_bindings(
+    events: &[NewEvent],
+    resource_id: &ResourceId,
+    entity_revision: Option<Revision>,
+) -> Result<(), MutationError> {
+    for event in events {
+        event.validate_binding(resource_id, entity_revision)?;
     }
     Ok(())
 }
@@ -594,8 +841,7 @@ async fn update_resource_in_transaction(
     mutation: &UpdateResourceMutation,
 ) -> Result<MutationReceipt, MutationError> {
     let connection = &mut **transaction;
-    let (room_revision, last_event_sequence) =
-        load_or_create_room_head(connection, &mutation.room_id).await?;
+    ensure_room_exists(connection, &mutation.room_id).await?;
 
     let state: Option<(Option<String>, i64)> = sqlx::query_as(
         "SELECT resources.room_id, resource_states.revision \
@@ -627,12 +873,19 @@ async fn update_resource_in_transaction(
     if authoritative_room_id != mutation.room_id {
         return Err(MutationError::ResourceRoomMismatch);
     }
-    ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
 
     let entity_revision = persisted_revision(entity_revision)?;
     let next_entity_revision = entity_revision
         .checked_next()
         .map_err(|_| MutationError::RevisionExhausted)?;
+    validate_event_bindings(
+        &mutation.events,
+        &mutation.resource_id,
+        Some(next_entity_revision),
+    )?;
+    let (room_revision, last_event_sequence) =
+        load_or_create_room_head(connection, &mutation.room_id).await?;
+    ensure_expected_revision(Some(mutation.expected_room_revision), room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
 
     let updated = sqlx::query(
@@ -681,6 +934,21 @@ async fn update_resource_in_transaction(
     })
 }
 
+async fn ensure_room_exists(
+    connection: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<(), MutationError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+        .bind(room_id.as_str())
+        .fetch_one(connection)
+        .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(MutationError::RoomNotFound)
+    }
+}
+
 async fn authorize_actor(
     connection: &mut SqliteConnection,
     room_id: &RoomId,
@@ -724,11 +992,14 @@ async fn load_or_create_room_head(
     Ok((persisted_revision(revision)?, last_event_sequence))
 }
 
-fn ensure_expected_revision(expected: Revision, actual: Revision) -> Result<(), MutationError> {
-    if expected == actual {
-        Ok(())
-    } else {
-        Err(MutationError::StaleRevision { expected, actual })
+fn ensure_expected_revision(
+    expected: Option<Revision>,
+    actual: Revision,
+) -> Result<(), MutationError> {
+    match expected {
+        None => Ok(()),
+        Some(expected) if expected == actual => Ok(()),
+        Some(expected) => Err(MutationError::StaleRevision { expected, actual }),
     }
 }
 
@@ -747,6 +1018,7 @@ async fn append_events(
     prior_sequence: i64,
     events: &[NewEvent],
 ) -> Result<(i64, i64), MutationError> {
+    validate_event_bindings(events, resource_id, Some(entity_revision))?;
     let first_event_sequence = prior_sequence
         .checked_add(1)
         .ok_or(MutationError::RevisionExhausted)?;
