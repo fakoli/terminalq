@@ -146,7 +146,7 @@ describe("typed component contracts", () => {
     await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
-  it("accepts a contract-valid exactly representable integer above the safe range", async () => {
+  it("preserves a contract-valid exact integer above the safe range", async () => {
     server.use(
       http.get(
         "http://terminalq.test/api/v1/rooms",
@@ -160,10 +160,10 @@ describe("typed component contracts", () => {
     const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
 
     const response = await client.listRooms();
-    expect(response.rooms[0]?.revision).toBe(9007199254740992);
+    expect(response.rooms[0]?.revision).toBe(9007199254740992n);
   });
 
-  it("fails closed rather than returning a precision-corrupted authoritative integer", async () => {
+  it("preserves an exact integer that JSON number parsing would otherwise corrupt", async () => {
     server.use(
       http.get(
         "http://terminalq.test/api/v1/rooms",
@@ -176,8 +176,55 @@ describe("typed component contracts", () => {
     );
     const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
 
-    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+    const response = await client.listRooms();
+    expect(response.rooms[0]?.revision).toBe(9007199254740993n);
   });
+
+  it.each([
+    ["9007199254740992.0", 9007199254740992n],
+    ["9007199254740992e0", 9007199254740992n],
+    ["1e20", 100000000000000000000n],
+  ])("preserves mathematically integral JSON number lexeme %s", async (revisionLexeme, expected) => {
+    server.use(
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(
+            `{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":${revisionLexeme},"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}`,
+            { headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    const response = await client.listRooms();
+    expect(response.rooms[0]?.revision).toBe(expected);
+  });
+
+  it.each([
+    "1e-400",
+    "-1e-400",
+    "1.0000000000000000000001",
+    "9007199254740991.4",
+    "-0",
+  ])(
+    "rejects non-canonical authoritative integer lexeme %s",
+    async (revisionLexeme) => {
+      server.use(
+        http.get(
+          "http://terminalq.test/api/v1/rooms",
+          () =>
+            new HttpResponse(
+              `{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":${revisionLexeme},"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}`,
+              { headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+      await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+    },
+  );
 
   it("preserves AbortError cancellation while parsing a successful response", async () => {
     const abortError = new DOMException("The operation was aborted", "AbortError");
@@ -193,6 +240,56 @@ describe("typed component contracts", () => {
     });
 
     await expect(client.listRooms()).rejects.toBe(abortError);
+  });
+
+  it("preserves mid-stream transport failures while reading a successful response", async () => {
+    const disconnect = new TypeError("response body terminated");
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () => {
+            throw disconnect;
+          },
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms()).rejects.toBe(disconnect);
+  });
+
+  it("preserves timeout cancellation while reading a successful response", async () => {
+    const timeout = new DOMException("The operation timed out", "TimeoutError");
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () => {
+            throw timeout;
+          },
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms()).rejects.toBe(timeout);
+  });
+
+  it("preserves a caller-provided abort reason while reading a successful response", async () => {
+    const controller = new AbortController();
+    const cancellation = new Error("room navigation superseded the request");
+    controller.abort(cancellation);
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () => {
+            throw cancellation;
+          },
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms(controller.signal)).rejects.toBe(cancellation);
   });
 
   it("keeps subscription setup and cleanup inside the room hook", async () => {

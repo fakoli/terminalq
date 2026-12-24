@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && vite build",
-    "prepare:deps": "npm ci --no-audit --no-fund --prefer-offline",
+    "prepare:deps": "node scripts/ensure-dependencies.mjs",
     "pretest": "npm run prepare:deps",
     "test": "vitest run",
     "pretypecheck": "npm run prepare:deps",

@@ -1,14 +1,16 @@
 export type RoomProfile = "night_wire" | "general";
 export type RoomRole = "owner" | "member" | "bot";
 
+export type ContractInteger = number | bigint;
+
 export interface RoomSummary {
   readonly room_id: string;
   readonly title: string;
   readonly profile: RoomProfile;
-  readonly revision: number;
+  readonly revision: ContractInteger;
   readonly role: RoomRole;
-  readonly participant_count: number;
-  readonly contribution_count: number;
+  readonly participant_count: ContractInteger;
+  readonly contribution_count: ContractInteger;
   readonly last_selected: boolean;
   readonly updated_at: string;
 }
@@ -152,8 +154,10 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
   return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 }
 
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+function isNonNegativeInteger(value: unknown): value is ContractInteger {
+  return typeof value === "bigint"
+    ? value >= 0n
+    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isUtcTimestamp(value: string): boolean {
@@ -181,10 +185,6 @@ function isUtcTimestamp(value: string): boolean {
   );
 }
 
-function isAbortError(error: unknown): boolean {
-  return isRecord(error) && error.name === "AbortError";
-}
-
 function isRoomSummary(value: unknown): value is RoomSummary {
   if (!isRecord(value) || !hasExactKeys(value, ROOM_SUMMARY_KEYS)) {
     return false;
@@ -204,7 +204,44 @@ function isRoomSummary(value: unknown): value is RoomSummary {
   );
 }
 
-function authoritativeIntegerLosesPrecision(rawPayload: string): boolean {
+type AuthoritativeIntegerKey = (typeof ROOM_SUMMARY_KEYS)[3 | 5 | 6];
+type AuthoritativeIntegerValues = Record<AuthoritativeIntegerKey, ContractInteger[]>;
+
+function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractInteger | null {
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(numberToken);
+  if (!match || match[1] === "-") {
+    return null;
+  }
+  const [, , integerDigits, fractionDigits = "", exponentText = "0"] = match;
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent)) {
+    return null;
+  }
+
+  let value = BigInt(`${integerDigits}${fractionDigits}`);
+  const scale = exponent - fractionDigits.length;
+  if (Math.abs(scale) > 100_000) {
+    return value === 0n ? 0 : null;
+  }
+  if (scale > 0) {
+    value *= 10n ** BigInt(scale);
+  } else if (scale < 0) {
+    const divisor = 10n ** BigInt(-scale);
+    if (value % divisor !== 0n) {
+      return null;
+    }
+    value /= divisor;
+  }
+
+  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+}
+
+function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
+  const values: AuthoritativeIntegerValues = {
+    revision: [],
+    participant_count: [],
+    contribution_count: [],
+  };
   for (let index = 0; index < rawPayload.length; index += 1) {
     if (rawPayload[index] !== '"') {
       continue;
@@ -223,7 +260,7 @@ function authoritativeIntegerLosesPrecision(rawPayload: string): boolean {
       }
     }
     if (end >= rawPayload.length) {
-      return false;
+      return null;
     }
 
     const token = rawPayload.slice(index, end + 1);
@@ -231,7 +268,7 @@ function authoritativeIntegerLosesPrecision(rawPayload: string): boolean {
     try {
       key = JSON.parse(token);
     } catch {
-      return false;
+      return null;
     }
     index = end;
     if (typeof key !== "string" || !AUTHORITATIVE_INTEGER_KEYS.has(key)) {
@@ -251,28 +288,20 @@ function authoritativeIntegerLosesPrecision(rawPayload: string): boolean {
     }
     const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0];
     if (!numberToken) {
-      continue;
+      return null;
     }
-    const numericValue = Number(numberToken);
-    if (!Number.isInteger(numericValue) || numericValue < 0 || Number.isSafeInteger(numericValue)) {
-      continue;
+    const value = parseExactNonNegativeIntegerLexeme(numberToken);
+    if (value === null) {
+      return null;
     }
-    if (!/^\d+$/u.test(numberToken)) {
-      return true;
-    }
-    try {
-      if (BigInt(numberToken) !== BigInt(numericValue)) {
-        return true;
-      }
-    } catch {
-      return true;
-    }
+    values[key as AuthoritativeIntegerKey].push(value);
   }
-  return false;
+  return values;
 }
 
 function parseRoomListText(rawPayload: string): RoomList {
-  if (authoritativeIntegerLosesPrecision(rawPayload)) {
+  const integers = authoritativeIntegerValues(rawPayload);
+  if (!integers) {
     throw new ApiPayloadError();
   }
   let payload: unknown;
@@ -281,7 +310,28 @@ function parseRoomListText(rawPayload: string): RoomList {
   } catch {
     throw new ApiPayloadError();
   }
-  return parseRoomList(payload);
+  if (!isRecord(payload) || !Array.isArray(payload.rooms)) {
+    throw new ApiPayloadError();
+  }
+  const roomCount = payload.rooms.length;
+  if (
+    integers.revision.length !== roomCount ||
+    integers.participant_count.length !== roomCount ||
+    integers.contribution_count.length !== roomCount
+  ) {
+    throw new ApiPayloadError();
+  }
+  const rooms = payload.rooms.map((room, index) =>
+    isRecord(room)
+      ? {
+          ...room,
+          revision: integers.revision[index],
+          participant_count: integers.participant_count[index],
+          contribution_count: integers.contribution_count[index],
+        }
+      : room,
+  );
+  return parseRoomList({ ...payload, rooms });
 }
 
 function parseRoomList(value: unknown): RoomList {
@@ -316,15 +366,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         throw new ApiResponseError(response.status);
       }
 
-      let rawPayload: string;
-      try {
-        rawPayload = await response.text();
-      } catch (error) {
-        if (isAbortError(error)) {
-          throw error;
-        }
-        throw new ApiPayloadError();
-      }
+      const rawPayload = await response.text();
       return parseRoomListText(rawPayload);
     },
   };

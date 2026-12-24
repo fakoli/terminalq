@@ -200,7 +200,17 @@ function directReturnExpressions(body: ts.Block): readonly ts.Expression[] {
 }
 
 function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
-  const aliases = new Set(["window", "globalThis", "self", "navigator", "document"]);
+  const aliases = new Set([
+    "window",
+    "globalThis",
+    "self",
+    "navigator",
+    "document",
+    "top",
+    "parent",
+    "frames",
+    "opener",
+  ]);
   const factories = new Set<string>();
   const identityFactories = new Set<string>();
   const source = parse(file);
@@ -220,8 +230,15 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
     if (ts.isNewExpression(unwrapped)) {
       const constructorName = loaderAccessPath(unwrapped.expression)?.split(".").at(-1);
       if (
-        (constructorName === "Set" || constructorName === "WeakSet") &&
-        (unwrapped.arguments ?? []).some((argument) => nodeReferencesBrowserAlias(argument, aliases))
+        ((constructorName === "Set" || constructorName === "WeakSet") &&
+          (unwrapped.arguments ?? []).some((argument) =>
+            nodeReferencesBrowserAlias(argument, aliases),
+          )) ||
+        (constructorName === "Proxy" &&
+          Boolean(
+            unwrapped.arguments?.[0] &&
+              nodeReferencesBrowserAlias(unwrapped.arguments[0], aliases),
+          ))
       ) {
         return true;
       }
@@ -263,8 +280,14 @@ function browserGlobalAliases(file: SourceFile): ReadonlySet<string> {
         return true;
       }
       return (
-        (callee === "Object.assign" || callee === "Object.create") &&
-        unwrapped.arguments.some((argument) => nodeReferencesBrowserAlias(argument, aliases))
+        ((callee === "Object" || callee === "Object.assign" || callee === "Object.create") &&
+          unwrapped.arguments.some((argument) =>
+            nodeReferencesBrowserAlias(argument, aliases),
+          )) ||
+        (callee === "Proxy.revocable" &&
+          Boolean(
+            unwrapped.arguments[0] && nodeReferencesBrowserAlias(unwrapped.arguments[0], aliases),
+          ))
       );
     }
     return false;
@@ -705,7 +728,10 @@ function expressionReferencesBrowserAlias(
     }
     const callee = loaderAccessPath(unwrapped.expression);
     if (
-      (callee === "Object.assign" || callee === "Object.create") &&
+      (callee === "Object" ||
+        callee === "Object.assign" ||
+        callee === "Object.create" ||
+        callee === "Proxy.revocable") &&
       unwrapped.arguments.some((argument) => nodeReferencesBrowserAlias(argument, aliases))
     ) {
       return true;
@@ -1221,7 +1247,7 @@ function hasReflectAccess(file: SourceFile): boolean {
   return found;
 }
 
-type RuntimeLoaderKind = "require" | "glob" | "unmodeled";
+type RuntimeLoaderKind = "require" | "requireFactory" | "glob" | "unmodeled";
 
 function unwrapExpression(expression: ts.Expression): ts.Expression {
   if (
@@ -1268,6 +1294,19 @@ function runtimeLoaderKind(
   aliases: ReadonlyMap<string, RuntimeLoaderKind>,
 ): RuntimeLoaderKind | null {
   const unwrapped = unwrapExpression(expression);
+
+  if (unwrapped.kind === ts.SyntaxKind.ImportKeyword) {
+    return "require";
+  }
+  if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+    const returnedExpressions = ts.isBlock(unwrapped.body)
+      ? directReturnExpressions(unwrapped.body)
+      : [unwrapped.body];
+    const returnedKinds = returnedExpressions
+      .map((returned) => runtimeLoaderKind(returned, aliases))
+      .filter((kind): kind is RuntimeLoaderKind => kind !== null);
+    return returnedKinds.length > 0 ? mergeKinds(returnedKinds) : null;
+  }
 
   function mergeKinds(kinds: readonly RuntimeLoaderKind[]): RuntimeLoaderKind | null {
     let merged: RuntimeLoaderKind | undefined;
@@ -1337,11 +1376,15 @@ function runtimeLoaderKind(
         }
       }
     }
-    return runtimeLoaderKind(unwrapped.expression, aliases);
+    const calleeKind = runtimeLoaderKind(unwrapped.expression, aliases);
+    return calleeKind === "requireFactory" ? "require" : calleeKind;
   }
   if (ts.isIdentifier(unwrapped)) {
     if (unwrapped.text === "require") {
       return "require";
+    }
+    if (unwrapped.text === "createRequire") {
+      return "requireFactory";
     }
     if (unwrapped.text === "eval" || unwrapped.text === "Function" || unwrapped.text === "importScripts") {
       return "unmodeled";
@@ -1416,6 +1459,12 @@ function runtimeLoaderKind(
     const rootKind = root ? aliases.get(root) : null;
     if (rootKind) {
       return name === "context" && rootKind === "require" ? "glob" : rootKind;
+    }
+    if (name === "importActual") {
+      return "require";
+    }
+    if (name === "createRequire") {
+      return "requireFactory";
     }
     if (name === "require") {
       return "require";
@@ -1644,7 +1693,23 @@ function runtimeLoaderAliases(file: SourceFile): ReadonlyMap<string, RuntimeLoad
   for (let pass = 0; pass < maxPasses; pass += 1) {
     changed = false;
     function visit(node: ts.Node): void {
-      if (ts.isVariableDeclaration(node)) {
+      if (ts.isImportDeclaration(node) && literalText(node.moduleSpecifier) === "node:module") {
+        const bindings = node.importClause?.namedBindings;
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const element of bindings.elements) {
+            if ((element.propertyName?.text ?? element.name.text) === "createRequire") {
+              recordAlias(element.name.text, "requireFactory");
+            }
+          }
+        }
+      } else if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+        for (const returned of directReturnExpressions(node.body)) {
+          const kind = runtimeLoaderKind(returned, aliases);
+          if (kind) {
+            recordAlias(node.name.text, kind);
+          }
+        }
+      } else if (ts.isVariableDeclaration(node)) {
         record(node.name, node.initializer);
       } else if (
         ts.isBinaryExpression(node) &&
@@ -1903,6 +1968,31 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
     addDynamic(target, node);
   }
 
+  function isForwardedDynamicImport(node: ts.CallExpression): boolean {
+    const firstArgument = node.arguments[0];
+    if (!firstArgument) {
+      return false;
+    }
+    const argument = unwrapExpression(firstArgument);
+    if (!ts.isIdentifier(argument)) {
+      return false;
+    }
+    let current: ts.Node | undefined = node.parent;
+    while (current && !ts.isSourceFile(current)) {
+      if (
+        ts.isArrowFunction(current) ||
+        ts.isFunctionExpression(current) ||
+        ts.isFunctionDeclaration(current)
+      ) {
+        return current.parameters.some((parameter) =>
+          bindingIdentifiers(parameter.name).includes(argument.text),
+        );
+      }
+      current = current.parent;
+    }
+    return false;
+  }
+
   function visit(node: ts.Node): void {
     if (ts.isImportDeclaration(node)) {
       const clause = node.importClause;
@@ -1935,7 +2025,9 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
       }
     } else if (ts.isCallExpression(node)) {
       if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-        addDynamic(node.arguments[0], node);
+        if (!isForwardedDynamicImport(node)) {
+          addDynamic(node.arguments[0], node);
+        }
       } else if (node.arguments[1] && isImportMetaUrl(node.arguments[1])) {
         const constructorName = loaderAccessPath(node.expression)?.split(".").at(-1);
         addDynamic(constructorName === "URL" ? node.arguments[0] : undefined, node);
@@ -1951,6 +2043,7 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
             : null;
         if (
           loaderKind &&
+          loaderKind !== "requireFactory" &&
           !["bind", "entries", "keys", "next", "values"].includes(loaderMember ?? "")
         ) {
           addLoaderArguments(node, loaderKind);
@@ -2040,7 +2133,17 @@ function hasBrowserGlobalAccess(file: SourceFile): boolean {
   function visit(node: ts.Node): void {
     if (
       ts.isIdentifier(node) &&
-      ["window", "globalThis", "self", "document", "navigator"].includes(node.text) &&
+      [
+        "window",
+        "globalThis",
+        "self",
+        "document",
+        "navigator",
+        "top",
+        "parent",
+        "frames",
+        "opener",
+      ].includes(node.text) &&
       !isNamePosition(node)
     ) {
       found = true;
@@ -4261,6 +4364,18 @@ describe("browser transport boundaries", () => {
         source: "interface Props { title: string } export function AssignedArrayBrowserAliasRoom({ title }: Props) { const aliases = [window]; aliases[0].fetch('/rooms'); return <main>{title}</main>; }",
       },
       {
+        path: "src/components/WindowProxyGlobalsRoom.tsx",
+        source: "interface Props { title: string } export function WindowProxyGlobalsRoom({ title }: Props) { void top?.fetch('/rooms'); void parent.fetch('/rooms'); void frames.fetch('/rooms'); void opener?.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
+        path: "src/components/ProxyWrappedBrowserRoom.tsx",
+        source: "interface Props { title: string } export function ProxyWrappedBrowserRoom({ title }: Props) { const browser = new Proxy(window, {}); browser.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
+        path: "src/components/ObjectWrappedBrowserRoom.tsx",
+        source: "interface Props { title: string } export function ObjectWrappedBrowserRoom({ title }: Props) { const browser = Object(window); browser.fetch('/rooms'); return <main>{title}</main>; }",
+      },
+      {
         path: "src/components/DynamicArrayBrowserAliasRoom.tsx",
         source: "interface Props { index: number } export function DynamicArrayBrowserAliasRoom({ index }: Props) { const browsers = [window]; browsers[index].fetch('/rooms'); return <main />; }",
       },
@@ -5152,6 +5267,22 @@ describe("browser transport boundaries", () => {
       path: "e2e/method-msw.spec.cjs",
       source: "const loaders = { server() { return require; } }; loaders.server('msw/node');",
     };
+    const vitestImportActual = {
+      path: "acceptance/vitest-import-actual.test.ts",
+      source: "import { vi } from 'vitest'; await vi.importActual('msw/node');",
+    };
+    const aliasedVitestImportActual = {
+      path: "acceptance/aliased-vitest-import-actual.test.ts",
+      source: "import { vi } from 'vitest'; const load = vi.importActual.bind(vi); await load('msw/node');",
+    };
+    const nodeCreateRequireAlias = {
+      path: "acceptance/create-require.test.ts",
+      source: "import { createRequire as makeRequire } from 'node:module'; const load = makeRequire(import.meta.url); load('msw/node');",
+    };
+    const dynamicImportAlias = {
+      path: "acceptance/dynamic-import-alias.test.ts",
+      source: "const load = (specifier: string) => import(specifier); await load('msw/node');",
+    };
     const viteWorkerEntry = {
       path: "src/main.tsx",
       source: "new Worker(new URL('./mocks/browser.ts', import.meta.url), { type: 'module' });",
@@ -5191,6 +5322,10 @@ describe("browser transport boundaries", () => {
       dynamicArrayRequireAlias,
       setRequireAlias,
       methodRequireAlias,
+      vitestImportActual,
+      aliasedVitestImportActual,
+      nodeCreateRequireAlias,
+      dynamicImportAlias,
       viteWorkerEntry,
       viteSharedWorkerEntry,
       unresolvedImportMetaUrl,
@@ -5218,6 +5353,10 @@ describe("browser transport boundaries", () => {
     );
     expect(environmentImportViolation(setRequireAlias, graph, clientMethods)).toContain("msw/node");
     expect(environmentImportViolation(methodRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(testMswReachabilityViolation(vitestImportActual, graph)).toContain("msw/node");
+    expect(testMswReachabilityViolation(aliasedVitestImportActual, graph)).toContain("msw/node");
+    expect(testMswReachabilityViolation(nodeCreateRequireAlias, graph)).toContain("msw/node");
+    expect(testMswReachabilityViolation(dynamicImportAlias, graph)).toContain("msw/node");
     expect(environmentImportViolation(viteWorkerEntry, graph, clientMethods)).toContain("src/mocks");
     expect(environmentImportViolation(viteSharedWorkerEntry, graph, clientMethods)).toContain("src/dev");
     expect(environmentImportViolation(unresolvedImportMetaUrl, graph, clientMethods)).toContain(
@@ -5302,6 +5441,25 @@ describe("browser transport boundaries", () => {
     expect(toolsConfig.compilerOptions?.types).toContain("node");
     expect(toolsConfig.include).toContain("vite.config.ts");
     expect(toolsConfig.include).toContain("tests");
+  });
+
+  it("shares one lockfile-aware dependency installation across local and CI lifecycle hooks", () => {
+    const packageManifest = JSON.parse(
+      readFileSync(resolve(WEB_ROOT, "package.json"), "utf8"),
+    ) as { scripts?: Record<string, string> };
+    const scripts = packageManifest.scripts ?? {};
+    const dependencyInstaller = readFileSync(
+      resolve(WEB_ROOT, "scripts/ensure-dependencies.mjs"),
+      "utf8",
+    );
+
+    expect(scripts["prepare:deps"]).toBe("node scripts/ensure-dependencies.mjs");
+    expect(scripts.pretypecheck).toBe("npm run prepare:deps");
+    expect(scripts.pretest).toBe("npm run prepare:deps");
+    expect(dependencyInstaller).toContain("createHash");
+    expect(dependencyInstaller).toContain(".terminalq-dependencies.sha256");
+    expect(dependencyInstaller).toContain("npm ci");
+    expect(dependencyInstaller).toContain("installedDigest === expectedDigest");
   });
 
   it("rejects component and non-component test helpers that transitively reach MSW", () => {
