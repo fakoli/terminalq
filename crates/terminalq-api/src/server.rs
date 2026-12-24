@@ -1,0 +1,162 @@
+//! Local Axum HTTP server for the TerminalQ browser application.
+
+use crate::config::AppConfig;
+use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use axum::Router;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::response::Html;
+use axum::routing::get;
+use std::net::SocketAddr;
+use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_store::STORE_SCHEMA_VERSION;
+use tokio::net::TcpListener;
+
+/// Error returned when the local listener cannot start or serve.
+#[derive(Debug)]
+pub enum ServerError {
+    Bind { port: u16, message: String },
+    Serve { message: String },
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerError::Bind { port, message } => {
+                write!(f, "cannot bind 127.0.0.1:{port}: {message}")
+            }
+            ServerError::Serve { message } => write!(f, "local server failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
+    let mode = config.mode;
+    let instance_id = crate::health::instance_identity(&config);
+    match tokio::task::spawn_blocking(move || HealthReport::for_config(&config, &live)).await {
+        Ok(report) => report,
+        Err(_) => HealthReport {
+            status: HealthStatus::Unconfigured,
+            mode,
+            instance_id,
+            application_version: APPLICATION_VERSION,
+            schema_version: STORE_SCHEMA_VERSION,
+            domain_model_version: DOMAIN_MODEL_VERSION,
+            store_configured: false,
+            synthetic_isolated: false,
+            remediation: Some(
+                "Readiness report is temporarily unavailable; retry the request.".to_owned(),
+            ),
+        },
+    }
+}
+
+/// Builds the local router serving chrome and public readiness endpoints.
+pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
+    let index_config = config.clone();
+    let index_live = live.clone();
+    let index = move || {
+        let config = index_config.clone();
+        let live = index_live.clone();
+        async move {
+            let report = compute_report(config, live).await;
+            (
+                [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
+                Html(format!(
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main></body></html>",
+                    mode = report.chrome_mode_label(),
+                    status = report.status.as_str(),
+                    remediation = report.remediation.as_deref().unwrap_or("none")
+                )),
+            )
+        }
+    };
+
+    let health_config = config.clone();
+    let health_live = live.clone();
+    let health = move || {
+        let config = health_config.clone();
+        let live = health_live.clone();
+        async move {
+            let report = compute_report(config, live).await;
+            let body = serde_json::to_string(&report)
+                .unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
+            (
+                [
+                    (CONTENT_TYPE, "application/json"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                body,
+            )
+        }
+    };
+
+    let diagnostics_config = config.clone();
+    let diagnostics_live = live.clone();
+    let diagnostics = move || {
+        let config = diagnostics_config.clone();
+        let live = diagnostics_live.clone();
+        async move {
+            let report = compute_report(config, live).await;
+            let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+            (
+                [
+                    (CONTENT_TYPE, "application/json"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                body,
+            )
+        }
+    };
+
+    let mode_config = config;
+    let mode = move || {
+        let config = mode_config.clone();
+        async move {
+            let mode_label = config.mode.as_str();
+            (
+                [
+                    (CONTENT_TYPE, "application/json"),
+                    (CACHE_CONTROL, "no-store"),
+                ],
+                format!("{{\"mode\":\"{mode_label}\"}}"),
+            )
+        }
+    };
+
+    Router::new()
+        .route("/", get(index))
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/mode", get(mode))
+}
+
+/// Binds the local loopback address on an explicit port.
+pub async fn bind(port: u16) -> Result<(TcpListener, SocketAddr), ServerError> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|error| ServerError::Bind {
+            port,
+            message: error.to_string(),
+        })?;
+    let local = listener.local_addr().map_err(|error| ServerError::Bind {
+        port,
+        message: error.to_string(),
+    })?;
+    Ok((listener, local))
+}
+
+/// Serves the local application on an already-bound listener until shutdown.
+pub async fn serve_on(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router(config, live))
+        .await
+        .map_err(|error| ServerError::Serve {
+            message: error.to_string(),
+        })
+}

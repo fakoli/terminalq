@@ -14,10 +14,12 @@ name = "tq"
 path = "src/main.rs"
 
 [dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
 terminalq-api = { path = "../terminalq-api" }
 terminalq-domain = { path = "../terminalq-domain" }
 terminalq-runtime = { path = "../terminalq-runtime" }
 terminalq-store = { path = "../terminalq-store" }
+tokio.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

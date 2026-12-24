@@ -28,7 +28,138 @@ pub fn startup_summary() -> String {
 }
 
 fn main() {
-    println!("{}", startup_summary());
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let Some(command) = args.first().map(String::as_str) else {
+        print_usage();
+        std::process::exit(2);
+    };
+    if matches!(command, "--help" | "-h" | "help")
+        || args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--help" || arg == "-h")
+    {
+        print_usage();
+        return;
+    }
+    let flags = parse_flags(&args[1..]);
+    let (home, mode, port) = match flags {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("error: {message}");
+            std::process::exit(2);
+        }
+    };
+    if command == "setup" && port.is_some() {
+        eprintln!("error: --port is only valid for start or diagnose");
+        std::process::exit(2);
+    }
+    match command {
+        "setup" => {
+            let config =
+                match terminalq_cli::config::CliConfig::resolve_non_server(home, mode.as_deref()) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        std::process::exit(2);
+                    }
+                };
+            match terminalq_cli::setup::prepare(&config.app) {
+                Ok(report) => {
+                    println!(
+                        "setup complete: mode={} config_created={} existing_state_preserved={}",
+                        report.mode.as_str(),
+                        report.config_created,
+                        report.existing_state_preserved
+                    );
+                }
+                Err(error) => {
+                    eprintln!("error: setup failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "start" => {
+            let config = match terminalq_cli::config::CliConfig::resolve(
+                home,
+                mode.as_deref(),
+                port.as_deref(),
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) =
+                terminalq_cli::start::run_blocking(&config.app, &config.live, config.port)
+            {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        }
+        "diagnose" => {
+            let config = match terminalq_cli::config::CliConfig::resolve(
+                home,
+                mode.as_deref(),
+                port.as_deref(),
+            ) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::exit(2);
+                }
+            };
+            let report = terminalq_cli::diagnose::diagnose(&config.app, &config.live, config.port);
+            for line in terminalq_cli::diagnose::format_report(&report) {
+                println!("{line}");
+            }
+        }
+        other => {
+            eprintln!("unknown command {other:?}; usage: tq <setup|start|diagnose>");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_LIVE_OPT_IN, TERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides\nTERMINALQ_MODE. Synthetic and live state live under separate home subdirectories."
+    );
+}
+
+fn parse_flags(
+    args: &[String],
+) -> Result<(Option<std::path::PathBuf>, Option<String>, Option<String>), String> {
+    let mut home = None;
+    let mut mode = None;
+    let mut port = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--home" | "--mode" | "--port" => {
+                let value = args.get(index + 1).cloned();
+                let Some(value) = value else {
+                    return Err(format!("missing value for {flag}"));
+                };
+                match flag {
+                    "--home" => {
+                        if value.trim().is_empty() {
+                            return Err("empty value for --home".to_owned());
+                        }
+                        home = Some(std::path::PathBuf::from(value));
+                    }
+                    "--mode" => mode = Some(value),
+                    "--port" => port = Some(value),
+                    _ => {}
+                }
+            }
+            other => return Err(format!("unknown option {other:?}")),
+        }
+        index += 2;
+    }
+    Ok((home, mode, port))
 }
 
 #[cfg(test)]

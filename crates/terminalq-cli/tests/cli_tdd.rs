@@ -1,0 +1,1094 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn scratch_home(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let mut path = std::env::temp_dir();
+    path.push(format!("tq-cli-{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("scratch home");
+    path
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn run_tq(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(args)
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env_remove("TERMINALQ_LIVE_OPT_IN")
+        .env_remove("TERMINALQ_LIVE_ENDPOINT")
+        .output()
+        .expect("run tq")
+}
+
+#[test]
+fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
+    let home = scratch_home("setup");
+    let home_arg = home.to_string_lossy().to_string();
+    let before = run_tq(&["diagnose", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(before.status.success(), "diagnose runs before setup");
+    let before_text = String::from_utf8_lossy(&before.stdout);
+    assert!(before_text.contains("startup_stage: unconfigured"));
+    assert!(before_text.contains("application_version: 0.1.0"));
+    assert!(before_text.contains("schema_version: 1"));
+    assert!(before_text.contains("mode: synthetic"));
+    assert!(before_text.contains("remediation: Run `tq setup`"));
+
+    let first = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(first.status.success(), "setup succeeds");
+    let first_text = String::from_utf8_lossy(&first.stdout);
+    assert!(first_text.contains("setup complete: mode=synthetic"));
+    assert!(first_text.contains("config_created=true"));
+
+    let private_file = home
+        .join("synthetic")
+        .join("data")
+        .join("private-briefing.txt");
+    std::fs::write(&private_file, "SECRET-PRIVATE-MARKER").expect("write private data");
+    let second = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(second.status.success(), "repeat setup succeeds");
+    let second_text = String::from_utf8_lossy(&second.stdout);
+    assert!(second_text.contains("config_created=false"));
+    assert!(second_text.contains("existing_state_preserved=true"));
+    assert_eq!(
+        std::fs::read_to_string(&private_file).expect("read preserved data"),
+        "SECRET-PRIVATE-MARKER"
+    );
+
+    let after = run_tq(&["diagnose", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(after.status.success());
+    let after_text = String::from_utf8_lossy(&after.stdout);
+    assert!(after_text.contains("startup_stage: prepared"));
+    assert!(after_text.contains("application_version: 0.1.0"));
+    assert!(after_text.contains("schema_version: 1"));
+    assert!(after_text.contains("mode: synthetic"));
+    assert!(after_text.contains("remediation: none"));
+    assert!(!after_text.contains("SECRET-PRIVATE-MARKER"));
+
+    let live = run_tq(&["diagnose", "--home", &home_arg, "--mode", "live"]);
+    assert!(live.status.success());
+    let live_text = String::from_utf8_lossy(&live.stdout);
+    assert!(live_text.contains("mode: live"));
+    assert!(live_text.contains("startup_stage: unconfigured"));
+    assert!(live_text.contains("Live mode is unconfigured"));
+    assert!(live_text.contains("--mode synthetic"));
+    assert!(!live_text.contains("SECRET-PRIVATE-MARKER"));
+
+    let invalid = run_tq(&["diagnose", "--home", &home_arg, "--mode", "bogus"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unsupported mode"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
+    let home = scratch_home("start");
+    let home_arg = home.to_string_lossy().to_string();
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read readiness");
+    assert!(ready_line.starts_with("TerminalQ ready: http://127.0.0.1:"));
+    assert!(ready_line.contains("mode=synthetic"));
+    let url = ready_line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("ready URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+
+    let mut stream = TcpStream::connect(address).expect("connect tq start");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write chrome request");
+    let mut chrome = String::new();
+    stream.read_to_string(&mut chrome).expect("read chrome");
+    assert!(chrome.starts_with("HTTP/1.1 200"));
+    assert!(chrome.contains("TerminalQ"));
+    assert!(chrome.contains("data-mode=\"synthetic\""));
+
+    let mut stream = TcpStream::connect(address).expect("connect health");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write health request");
+    let mut health = String::new();
+    stream.read_to_string(&mut health).expect("read health");
+    assert!(health.starts_with("HTTP/1.1 200"));
+    assert!(health.contains("\"status\":\"ready\""));
+    assert!(health.contains("\"mode\":\"synthetic\""));
+    assert!(health.contains("\"schema_version\":1"));
+    assert!(
+        health
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn explicit_mode_overrides_bad_env_help_lists_commands_and_setup_is_private() {
+    let home = scratch_home("mode");
+    let home_arg = home.to_string_lossy().to_string();
+    let overridden = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env("TERMINALQ_MODE", "bogus")
+        .output()
+        .expect("run diagnose with bad env and explicit mode");
+    assert!(
+        overridden.status.success(),
+        "explicit mode overrides bad env"
+    );
+    let text = String::from_utf8_lossy(&overridden.stdout);
+    assert!(text.contains("mode: synthetic"));
+    assert!(!text.contains("bogus"));
+    let bad_env_port = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env("TERMINALQ_PORT", "not-a-port")
+        .output()
+        .expect("run diagnose with bad port env");
+    assert!(
+        bad_env_port.status.success(),
+        "diagnose ignores TERMINALQ_PORT when --port is explicit"
+    );
+    let invalid_env_port = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", "not-a-port")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("run diagnose with invalid env port");
+    assert!(!invalid_env_port.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_env_port.stderr).contains("invalid port"),
+        "diagnose rejects malformed TERMINALQ_PORT like start"
+    );
+    let port_on_setup = run_tq(&["setup", "--home", &home_arg, "--port", "1234"]);
+    assert!(!port_on_setup.status.success());
+    assert!(String::from_utf8_lossy(&port_on_setup.stderr).contains("--port is only valid"));
+
+    let help = run_tq(&["--help"]);
+    assert!(help.status.success());
+    let subcommand_help = run_tq(&["setup", "--help"]);
+    assert!(subcommand_help.status.success());
+    assert!(String::from_utf8_lossy(&subcommand_help.stdout).contains("Usage:"));
+    let unknown_option = run_tq(&["setup", "--bogus"]);
+    assert!(!unknown_option.status.success());
+    assert!(String::from_utf8_lossy(&unknown_option.stderr).contains("unknown option"));
+    let empty_home = run_tq(&["setup", "--home", ""]);
+    assert!(!empty_home.status.success());
+    assert!(String::from_utf8_lossy(&empty_home.stderr).contains("empty value for --home"));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("Usage:"));
+    assert!(help_text.contains("tq setup"));
+    assert!(help_text.contains("tq start"));
+    assert!(help_text.contains("tq diagnose"));
+    assert!(help_text.contains("Defaults:"));
+    assert!(help_text.contains("mode: synthetic"));
+
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            home.join("synthetic").join("config.toml"),
+            "mode = \"synthetic\"\n",
+        )
+        .expect("seed config");
+        std::fs::set_permissions(
+            home.join("synthetic").join("data"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("make data permissive");
+        std::fs::set_permissions(
+            home.join("synthetic").join("config.toml"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .expect("make config permissive");
+        let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+        assert!(second_setup.status.success());
+        let dir_mode = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(dir_mode(&home.join("synthetic").join("data")), 0o700);
+        assert_eq!(dir_mode(&home.join("synthetic").join("cache")), 0o700);
+        assert_eq!(dir_mode(&home.join("live").join("runtime")), 0o700);
+        assert_eq!(
+            std::fs::metadata(home.join("synthetic").join("config.toml"))
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(home.join("environment.json"))
+                .expect("marker metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn configured_live_mode_agrees_across_start_health_and_diagnose() {
+    let home = scratch_home("live");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
+    assert!(setup.status.success());
+    let unavailable = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose unavailable live");
+    assert!(unavailable.status.success());
+    let unavailable_text = String::from_utf8_lossy(&unavailable.stdout);
+    assert!(unavailable_text.contains("startup_stage: unconfigured"));
+    assert!(unavailable_text.contains("Live endpoint is unavailable"));
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("dummy live endpoint");
+    let live_port = live_listener.local_addr().expect("dummy live addr").port();
+    let endpoint_owned = format!("http://127.0.0.1:{live_port}/smoke");
+    let endpoint = endpoint_owned.as_str();
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose configured live");
+    assert!(diagnose.status.success());
+    let diagnose_text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(diagnose_text.contains("startup_stage: prepared"));
+    assert!(diagnose_text.contains("mode: live"));
+    assert!(diagnose_text.contains("remediation: none"));
+    assert!(!diagnose_text.contains(endpoint));
+
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start live");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let child = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read readiness");
+    assert!(ready_line.contains("mode=live"), "ready line: {ready_line}");
+    let url = ready_line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("ready URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let mut stream = TcpStream::connect(address).expect("connect live health");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write health request");
+    let mut health = String::new();
+    stream.read_to_string(&mut health).expect("read health");
+    assert!(health.contains("\"status\":\"ready\""));
+    assert!(health.contains("\"mode\":\"live\""));
+    assert!(health.contains("\"store_configured\":true"));
+    drop(child);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("symlink");
+    let home_arg = home.to_string_lossy().to_string();
+    let synthetic_root = home.join("synthetic");
+    let live_root = home.join("live");
+    std::fs::create_dir_all(&synthetic_root).expect("synthetic dir");
+    std::fs::write(synthetic_root.join("config.toml"), "mode = \"synthetic\"\n")
+        .expect("synthetic config");
+    symlink(&synthetic_root, &live_root).expect("symlink live root to synthetic root");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose symlinked roots");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(
+        text.contains("Run `tq setup`") || text.contains("Remove symlinked or unsafe state paths")
+    );
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!setup.status.success());
+    assert!(String::from_utf8_lossy(&setup.stderr).contains("real directory"));
+    std::fs::remove_file(&live_root).expect("remove live symlink");
+
+    let outside_root = scratch_home("outside-live");
+    std::fs::write(outside_root.join("config.toml"), "mode = \"live\"\n").expect("outside config");
+    symlink(&outside_root, &live_root).expect("symlink live to distinct outside root");
+    let distinct_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose distinct symlinked root");
+    assert!(distinct_diagnose.status.success());
+    let distinct_text = String::from_utf8_lossy(&distinct_diagnose.stdout);
+    assert!(distinct_text.contains("startup_stage: unconfigured"));
+    assert!(!distinct_text.contains("remediation: none"));
+    std::fs::remove_file(&live_root).expect("remove distinct live symlink");
+    let _ = std::fs::remove_dir_all(&outside_root);
+
+    let target_home = scratch_home("symlink-target");
+    let target_file = target_home.join("outside-config.toml");
+    std::fs::write(&target_file, "outside\n").expect("outside config");
+    std::fs::create_dir_all(&live_root).expect("real live dir");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644))
+        .expect("set outside mode");
+    let config_link = synthetic_root.join("config.toml");
+    std::fs::remove_file(&config_link).expect("remove config");
+    symlink(&target_file, &config_link).expect("symlink config");
+    let config_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose symlinked config");
+    assert!(config_diagnose.status.success());
+    let config_text = String::from_utf8_lossy(&config_diagnose.stdout);
+    assert!(config_text.contains("startup_stage: unconfigured"));
+    assert!(!config_text.contains("remediation: none"));
+    assert!(
+        config_text.contains("Run `tq setup`")
+            || config_text.contains("symlinked or unsafe state paths")
+    );
+    let setup_link = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!setup_link.status.success());
+    assert!(String::from_utf8_lossy(&setup_link.stderr).contains("real file"));
+    assert_eq!(
+        std::fs::metadata(&target_file)
+            .expect("outside metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target_file).expect("outside content"),
+        "outside\n"
+    );
+    std::fs::remove_file(&config_link).expect("remove config symlink");
+    std::fs::hard_link(&target_file, &config_link).expect("hard link config");
+    let hard_link_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!hard_link_setup.status.success());
+    assert!(String::from_utf8_lossy(&hard_link_setup.stderr).contains("hard-linked"));
+    assert_eq!(
+        std::fs::metadata(&target_file)
+            .expect("outside metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&target_home);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_managed_leaf_makes_diagnose_unconfigured() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("leaf-symlink");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let cache = home.join("synthetic").join("cache");
+    let outside = scratch_home("leaf-outside");
+    std::fs::remove_dir_all(&cache).expect("remove cache dir");
+    symlink(&outside, &cache).expect("symlink managed cache leaf");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose leaf symlink");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(!text.contains("remediation: none"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
+    std::fs::remove_file(&cache).expect("remove cache symlink");
+    std::fs::create_dir_all(&cache).expect("restore cache dir");
+    let live_config = home.join("live").join("config.toml");
+    let outside_config = outside.join("outside-live-config.toml");
+    std::fs::write(&outside_config, "mode = \"live\"\n").expect("outside live config");
+    std::fs::remove_file(&live_config).expect("remove live config");
+    symlink(&outside_config, &live_config).expect("symlink inactive live config");
+    let inactive_diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose inactive config symlink");
+    assert!(inactive_diagnose.status.success());
+    let inactive_text = String::from_utf8_lossy(&inactive_diagnose.stdout);
+    assert!(inactive_text.contains("startup_stage: unconfigured"));
+    assert!(!inactive_text.contains("remediation: none"));
+    let third_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!third_setup.status.success());
+    assert!(String::from_utf8_lossy(&third_setup.stderr).contains("real file"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_store_path_makes_diagnose_unconfigured() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("store-symlink");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let outside = scratch_home("store-outside");
+    let outside_store = outside.join("outside.sqlite3");
+    std::fs::write(&outside_store, "not-a-db").expect("outside store");
+    let store = home.join("synthetic").join("store.sqlite3");
+    symlink(&outside_store, &store).expect("symlink store");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose store symlink");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(!text.contains("remediation: none"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("store"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_and_permission_drifted_state_get_actionable_remediation() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = scratch_home("layout-drift");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let cache = home.join("synthetic").join("cache");
+    std::fs::remove_dir_all(&cache).expect("remove cache dir");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose missing cache");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("recreate missing state directories"));
+    let repaired = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(repaired.status.success());
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o777))
+        .expect("widen cache mode");
+    let config_path = home.join("synthetic").join("config.toml");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o666))
+        .expect("widen config mode");
+    let drift = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose permission drift");
+    assert!(drift.status.success());
+    let drift_text = String::from_utf8_lossy(&drift.stdout);
+    assert!(drift_text.contains("startup_stage: unconfigured"));
+    assert!(drift_text.contains("private permissions"));
+    let tightened = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(tightened.status.success());
+    assert_eq!(
+        std::fs::metadata(&cache)
+            .expect("cache meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&config_path)
+            .expect("config meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let ready = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose repaired");
+    assert!(ready.status.success());
+    assert!(String::from_utf8_lossy(&ready.stdout).contains("startup_stage: prepared"));
+    let lock_path = home.join(".setup.lock");
+    let _ = std::fs::remove_file(&lock_path);
+    let _ = std::fs::remove_dir_all(&lock_path);
+    std::fs::create_dir(&lock_path).expect("simulate residual stale lock directory");
+    std::fs::write(lock_path.join("owner"), "999999 0\n").expect("dead owner marker");
+    let mut children: Vec<std::process::Child> = (0..8)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_tq"))
+                .args(["setup", "--home", &home_arg, "--mode", "synthetic"])
+                .spawn()
+                .expect("spawn concurrent setup")
+        })
+        .collect();
+    for child in &mut children {
+        let status = child.wait().expect("wait concurrent setup");
+        assert!(
+            status.success(),
+            "concurrent setup succeeds alongside legacy lock path"
+        );
+    }
+    assert!(!home.join(".setup.lockfile").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_root_with_missing_descendants_prioritizes_removal_remediation() {
+    use std::os::unix::fs::symlink;
+    let home = scratch_home("unsafe-root-missing");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let live_root = home.join("live");
+    let outside = scratch_home("empty-live-target");
+    std::fs::remove_dir_all(&live_root).expect("remove live root");
+    symlink(&outside, &live_root).expect("symlink live root to empty dir");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose unsafe root");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("Remove symlinked or unsafe state paths"));
+    assert!(!text.contains("recreate missing state directories"));
+    let second_setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(!second_setup.status.success());
+    assert!(String::from_utf8_lossy(&second_setup.stderr).contains("real directory"));
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_honors_terminalq_port_for_running_instance() {
+    let home = scratch_home("running-env-port");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+    let port = reserved.local_addr().expect("reserved addr").port();
+    drop(reserved);
+    let port_text = port.to_string();
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["start", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", &port_text)
+        .env_remove("TERMINALQ_MODE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start env port");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", &port_text)
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose env port");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: prepared"));
+    assert!(text.contains(&format!("already running on http://127.0.0.1:{port}")));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_running_terminalq_as_prepared() {
+    let home = scratch_home("running-server");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    let url = line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("startup URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let port = address
+        .rsplit_once(':')
+        .expect("host:port")
+        .1
+        .parse::<u16>()
+        .expect("port");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose running server");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: prepared"));
+    assert!(text.contains("already running"));
+    let other_home = scratch_home("running-server-other");
+    let other_arg = other_home.to_string_lossy().to_string();
+    let other_setup = run_tq(&["setup", "--home", &other_arg, "--mode", "synthetic"]);
+    assert!(other_setup.status.success());
+    let wrong_home = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &other_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose other home on occupied port");
+    assert!(wrong_home.status.success());
+    let wrong_text = String::from_utf8_lossy(&wrong_home.stdout);
+    assert!(wrong_text.contains("startup_stage: unconfigured"));
+    assert!(!wrong_text.contains("already running"));
+    let _ = std::fs::remove_dir_all(&other_home);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_recovers_interrupted_temp_link_and_reports_unreadable_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home = scratch_home("temp-link-recovery");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let config_path = home.join("synthetic").join("config.toml");
+    let leftover = home.join("synthetic").join(".config.toml.tmp-999999-0");
+    std::fs::hard_link(&config_path, &leftover).expect("simulate crashed publication temp");
+    let repaired = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(
+        repaired.status.success(),
+        "setup recovers leftover temp hard link"
+    );
+    assert!(!leftover.exists());
+    assert_eq!(
+        std::fs::symlink_metadata(&config_path)
+            .expect("config metadata")
+            .nlink(),
+        1
+    );
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o000))
+        .expect("make config unreadable");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose unreadable config");
+    assert!(diagnose.status.success());
+    assert!(
+        String::from_utf8_lossy(&diagnose.stdout).contains("chmod 600"),
+        "unreadable permissions remediation is truthful"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_mode_config_drift_as_unconfigured() {
+    let home = scratch_home("config-drift");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let config_path = home.join("synthetic").join("config.toml");
+    std::fs::write(&config_path, "mode = \"live\"\n").expect("drift config mode");
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose drifted config");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains("Configuration drift"));
+    std::fs::write(&config_path, "[other]\nmode = \"synthetic\"\n")
+        .expect("table-scoped config drift");
+    let tabled = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose table-scoped config");
+    assert!(tabled.status.success());
+    assert!(
+        String::from_utf8_lossy(&tabled.stdout).contains("Configuration drift"),
+        "mode inside a table is not top-level mode"
+    );
+    std::fs::write(&config_path, "mode = \"synthetic\" # selected mode\n")
+        .expect("commented valid config");
+    let commented = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose commented config");
+    assert!(commented.status.success());
+    assert!(
+        String::from_utf8_lossy(&commented.stdout).contains("startup_stage: prepared"),
+        "top-level mode with inline comment is valid"
+    );
+    std::fs::write(
+        &config_path,
+        "description = \"\"\"\nmode = \"synthetic\"\n\"\"\"\n",
+    )
+    .expect("multiline string containing mode text");
+    let multiline = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose multiline config");
+    assert!(multiline.status.success());
+    assert!(
+        String::from_utf8_lossy(&multiline.stdout).contains("Configuration drift"),
+        "mode text inside multiline string is not a top-level mode key"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn diagnose_reports_occupied_default_port_as_unconfigured() {
+    let home = scratch_home("port-occupied");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success());
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy loopback port");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &occupied_port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose occupied port");
+    assert!(diagnose.status.success());
+    let text = String::from_utf8_lossy(&diagnose.stdout);
+    assert!(text.contains("startup_stage: unconfigured"));
+    assert!(text.contains(&format!("Port 127.0.0.1:{occupied_port} is already in use")));
+    drop(occupied);
+    let recovered = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &occupied_port.to_string(),
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("diagnose after freeing port");
+    assert!(recovered.status.success());
+    assert!(String::from_utf8_lossy(&recovered.stdout).contains("startup_stage: prepared"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unconfigured_live_start_reports_shared_unconfigured_state() {
+    let home = scratch_home("live-unconfigured");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "live"]);
+    assert!(setup.status.success());
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .env_remove("TERMINALQ_LIVE_OPT_IN")
+        .env_remove("TERMINALQ_LIVE_ENDPOINT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unconfigured live start");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+    assert!(line.starts_with("TerminalQ unconfigured: http://127.0.0.1:"));
+    assert!(line.contains("mode=live"));
+    assert!(line.contains("status=unconfigured"));
+    let url = line
+        .trim()
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("startup URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let mut stream = TcpStream::connect(address).expect("connect chrome");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write chrome request");
+    let mut chrome = String::new();
+    stream.read_to_string(&mut chrome).expect("read chrome");
+    assert!(chrome.contains("data-mode=\"live\""));
+    assert!(chrome.contains("data-status=\"unconfigured\""));
+    assert!(chrome.contains("Status: unconfigured"));
+    assert!(chrome.contains("Live mode is unconfigured"));
+    let mut stream = TcpStream::connect(address).expect("connect health");
+    stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .expect("write health request");
+    let mut health = String::new();
+    stream.read_to_string(&mut health).expect("read health");
+    assert!(health.contains("\"status\":\"unconfigured\""));
+    assert!(health.contains("\"mode\":\"live\""));
+    let _ = std::fs::remove_dir_all(&home);
+}

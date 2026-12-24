@@ -103,6 +103,31 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 
 ## Commands
 
+### TerminalQ local application
+
+```bash
+# Prepare isolated synthetic and live state under ~/.terminalq-standalone (or TERMINALQ_HOME)
+tq setup [--home PATH] [--mode synthetic|live]
+
+# Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
+tq start [--home PATH] [--mode synthetic|live] [--port N]
+
+# Report startup stage, versions, mode and remediation without reading private data
+tq diagnose [--home PATH] [--mode synthetic|live] [--port N]
+
+tq --help
+```
+
+Defaults: synthetic mode, loopback port `7313`, home `$TERMINALQ_HOME` or
+`~/.terminalq-standalone`. `TERMINALQ_MODE` sets a default mode; an explicit
+`--mode` overrides it. Synthetic and live stores, caches and configuration live
+in separate `synthetic/` and `live/` directories. Live mode reports an
+unconfigured readiness state until the opt-in local Anvil smoke adapter
+(`TERMINALQ_LIVE_OPT_IN` plus `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health,
+diagnostics and browser chrome share the same mode and status vocabulary.
+
+### Anvil State administration
+
 ```bash
 anvil-rs status --json                         # workspace state
 anvil-rs prd list --json                      # PRD states, revisions, holders

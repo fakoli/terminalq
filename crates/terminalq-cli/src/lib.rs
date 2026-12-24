@@ -1,0 +1,11 @@
+//! TerminalQ CLI library modules used by the `tq` binary and its integration tests.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod diagnose;
+pub mod setup;
+pub mod start;
+
+/// Binary name installed by Cargo.
+pub const BINARY_NAME: &str = "tq";
