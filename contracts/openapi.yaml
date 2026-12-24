@@ -69,6 +69,8 @@ paths:
                 $ref: '#/components/schemas/Health'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/session/bootstrap:
     post:
       operationId: sessionBootstrap
@@ -119,6 +121,10 @@ paths:
                 $ref: '#/components/schemas/UnauthorizedProblem'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/session:
     get:
       operationId: sessionCurrent
@@ -141,6 +147,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms:
     get:
       operationId: roomsList
@@ -166,6 +176,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/snapshot:
     get:
       operationId: roomSnapshotGet
@@ -190,12 +204,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RoomSnapshot'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/submissions:
     post:
       operationId: roomSubmissionCreate
@@ -248,6 +268,8 @@ paths:
                 $ref: '#/components/schemas/ConflictProblem'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/events:
     get:
       operationId: roomEventsStream
@@ -296,12 +318,18 @@ paths:
                   SSE frame stream governed by `contracts/events.yaml`
                   (interface `terminalq-sse-v1`). Payload schemas are declared
                   there independently of ordinary JSON responses.
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/preferences:
     get:
       operationId: preferencesGet
@@ -329,6 +357,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     put:
       operationId: preferencesUpdate
       tags: [preferences]
@@ -373,6 +405,10 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ConflictProblem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     cookieAuth:
@@ -445,6 +481,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/InternalProblem'
+    Unavailable:
+      description: Store or required local service is unavailable; writes stop without exposing private content.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/UnavailableProblem'
   schemas:
     Identifier:
       type: string
@@ -461,11 +506,13 @@ components:
       example: '2026-01-15T14:30:00Z'
     ProblemFieldError:
       type: object
+      additionalProperties: false
       required: [field, code, message]
       properties:
         field:
           type: string
-          description: JSON pointer or request field name that failed validation.
+          minLength: 1
+          description: JSON pointer or request field name that failed validation; never the submitted value.
           example: prompt
         code:
           type: string
@@ -478,6 +525,7 @@ components:
           example: prompt is required
     Problem:
       type: object
+      additionalProperties: false
       description: |
         RFC 9457 problem details for failed HTTP requests. HTTP status equals
         `status`; `code` is a stable machine-readable code; `detail` and
@@ -520,6 +568,7 @@ components:
         errors:
           type: array
           description: Field-level validation failures, present for validation problems.
+          minItems: 1
           items:
             $ref: '#/components/schemas/ProblemFieldError'
     ValidationProblem:
@@ -591,6 +640,16 @@ components:
               const: 500
             code:
               enum: [internal_error]
+    UnavailableProblem:
+      description: RFC 9457 store or service unavailability (HTTP 503).
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            status:
+              const: 503
+            code:
+              enum: [store_unavailable]
     Health:
       type: object
       description: Server-owned readiness report shared by health endpoints, diagnostics and chrome.
@@ -678,6 +737,7 @@ components:
           description: For bot principals, the human principal that owns the bot; null for humans.
     Session:
       type: object
+      additionalProperties: false
       required: [session_id, principal, mode, issued_at, expires_at]
       properties:
         session_id:

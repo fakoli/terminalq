@@ -22,13 +22,29 @@ cursor:
   pattern: '^[0-9]+$'
   resume_rule: Replay durable events for the authorized room with room_seq greater than the cursor, ascending.
   missing_cursor_rule: When Last-Event-ID is absent, replay from the earliest retained durable event; if retained replay history is expired, emit reset (reason replay_expired) requiring a fresh snapshot before any live event.
+  cursor_ahead_rule: When Last-Event-ID exceeds the room's latest committed room_seq, emit reset (reason sequence_gap) requiring a fresh snapshot before any live event.
+  sequence_gap_rule: Committed room_seq values are contiguous starting at 1; observing expected+1 != observed emits reset (reason sequence_gap) requiring a fresh snapshot before resuming.
   snapshot_watermark_rule: A fetched snapshot's watermark.event_seq becomes the next subscription cursor; events with room_seq at or below it are already included.
 initial_handshake:
   order: [authenticate, fetch_snapshot, subscribe]
   snapshot_operation: roomSnapshotGet
   subscription_cursor: snapshot watermark.event_seq
   stale_event_rule: Ignore any durable event whose room_seq is at or below the applied snapshot watermark; never apply an event twice.
+  application_rule: Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone.
   duplicate_suppression_keys: [contribution_id, artifact_id, evidence_id, dissent_id, submission_id]
+entity_bindings:
+  submission.filing:
+    entity_id_field: submission_id
+    revision_field: null
+    rule: entity_id equals payload.submission_id and entity_revision is the submission's committed revision.
+  contribution.created:
+    entity_id_field: contribution_id
+    revision_field: null
+    rule: entity_id equals payload.contribution_id and entity_revision is the contribution's committed revision.
+  artifact.published:
+    entity_id_field: artifact_id
+    revision_field: revision
+    rule: entity_id equals payload.artifact_id and entity_revision equals payload.revision.
 polling_fallback:
   trigger: [stream_unavailable, reconnect_budget_exhausted, reset_required_without_stream]
   endpoint: /api/v1/rooms/{room_id}/snapshot
@@ -74,6 +90,7 @@ reset:
   id_field: absent
   reasons: [replay_expired, sequence_gap, authorization_changed, queue_overflow]
   requires_snapshot_before_resume: true
+  snapshot_url_template: /api/v1/rooms/{room_id}/snapshot
   delivery: Server emits reset before closing the affected stream; after queue overflow the lagging stream closes and the next subscription receives reset (reason queue_overflow) before any live event, or the client uses polling fallback.
   behavior: |
     The client must discard incremental state, fetch `snapshot_url`, replace
@@ -91,6 +108,7 @@ reset:
         enum: [replay_expired, sequence_gap, authorization_changed, queue_overflow]
       snapshot_url:
         type: string
+        pattern: '^/api/v[0-9]+/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$'
         description: Path of the authoritative snapshot operation to fetch.
 bounded_queues:
   subscriber_queue_bound: 64

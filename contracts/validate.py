@@ -40,6 +40,7 @@ controlled fixture trees.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -66,6 +67,9 @@ OPENAPI_BASE_URI = "urn:terminalq:openapi"
 EXPECTED_SSE_INTERFACE = "terminalq-sse-v1"
 EXPECTED_BASELINE_INTERFACE = "terminalq-openapi-v1"
 BASELINE_FILE = "v1-baseline.json"
+# SHA-256 digest of the reviewed frozen baseline payload (updated only through
+# reviewed compatibility-policy changes, never silently from a candidate tree).
+BASELINE_DIGEST = "041096330ce8ee5ed5886765912597ec33a1070adb33ac17d85d413e671066b0"
 
 REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
@@ -107,6 +111,7 @@ REQUIRED_SCHEMAS = [
     "NotFoundProblem",
     "ConflictProblem",
     "InternalProblem",
+    "UnavailableProblem",
     "Health",
     "BootstrapRequest",
     "Session",
@@ -127,6 +132,7 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
     "NotFoundProblem": (404, {"room_not_found", "not_found"}, False, None),
     "ConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
     "InternalProblem": (500, {"internal_error"}, False, None),
+    "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
 PROBLEM_SCHEMA_BY_STATUS = {str(spec[0]): name for name, spec in PROBLEM_SCHEMA_SPECS.items()}
 REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
@@ -135,8 +141,24 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "Forbidden": (403, "ForbiddenProblem"),
     "NotFound": (404, "NotFoundProblem"),
     "InternalError": (500, "InternalProblem"),
+    "Unavailable": (503, "UnavailableProblem"),
 }
 PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap"}
+FORBIDDEN_CREDENTIAL_PROPERTIES = {
+    "access_token",
+    "refresh_token",
+    "bearer_token",
+    "bearer",
+    "token",
+    "session_cookie",
+    "cookie_value",
+    "password",
+    "credential",
+    "credentials",
+    "secret",
+}
+EXEMPT_SECRET_REQUEST_SCHEMAS = {"BootstrapRequest"}
+OPENAPI_HTTP_METHODS = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
 
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
@@ -155,6 +177,7 @@ REQUIRED_EVENT_TOP_LEVEL = [
     "auth",
     "cursor",
     "initial_handshake",
+    "entity_bindings",
     "polling_fallback",
     "framing",
     "ordering",
@@ -356,6 +379,14 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 f"openapi.yaml: Problem schema must require RFC 9457 fields (missing {', '.join(missing)})",
             )
         props = problem.get("properties") if isinstance(problem.get("properties"), dict) else {}
+        allowed_problem_fields = set(REQUIRED_PROBLEM_FIELDS) | {"errors"}
+        unexpected_problem_fields = sorted(set(props) - allowed_problem_fields)
+        if unexpected_problem_fields:
+            _error(
+                errors,
+                f"openapi.yaml: Problem schema allows unexpected field(s) {unexpected_problem_fields} "
+                "(must not echo input or carry extra payload)",
+            )
 
         def _expect_type(name: str, expected: str) -> dict[str, Any]:
             prop = props.get(name)
@@ -385,6 +416,10 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
                 _error(errors, "openapi.yaml: Problem.errors must be an array schema")
             elif schema_ref_name(errors_prop.get("items")) != "ProblemFieldError":
                 _error(errors, "openapi.yaml: Problem.errors items must reference ProblemFieldError")
+            elif not is_integer(errors_prop.get("minItems")) or errors_prop["minItems"] < 1:
+                _error(errors, "openapi.yaml: Problem.errors must require at least one field error")
+        if problem.get("additionalProperties") is not False:
+            _error(errors, "openapi.yaml: Problem schema must set additionalProperties: false")
 
     field_error = schemas.get("ProblemFieldError")
     if not isinstance(field_error, dict):
@@ -394,11 +429,24 @@ def validate_problem_schemas(schemas: dict[str, Any], errors: list[str]) -> None
         for field in ("field", "code", "message"):
             if field not in required:
                 _error(errors, f"openapi.yaml: ProblemFieldError must require {field}")
-        props = field_error.get("properties") if isinstance(field_error.get("properties"), dict) else {}
+        props = field_error.get("properties")
+        props = props if isinstance(props, dict) else {}
+        unexpected_field_error_props = sorted(set(props) - {"field", "code", "message"})
+        if unexpected_field_error_props:
+            _error(
+                errors,
+                "openapi.yaml: ProblemFieldError must not declare field(s) "
+                f"{unexpected_field_error_props} that could echo input values",
+            )
         for field in ("field", "code", "message"):
             prop = props.get(field)
             if not isinstance(prop, dict) or prop.get("type") != "string":
                 _error(errors, f"openapi.yaml: ProblemFieldError.{field} must be a string")
+        field_prop = props.get("field")
+        if not isinstance(field_prop, dict) or not is_integer(field_prop.get("minLength")) or field_prop["minLength"] < 1:
+            _error(errors, "openapi.yaml: ProblemFieldError.field must be non-empty (minLength >= 1)")
+        if field_error.get("additionalProperties") is not False:
+            _error(errors, "openapi.yaml: ProblemFieldError schema must set additionalProperties: false")
 
     for schema_name, (status, codes, errors_required, errors_min) in PROBLEM_SCHEMA_SPECS.items():
         schema = schemas.get(schema_name)
@@ -525,6 +573,13 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     security_schemes = optional_mapping(
         components, "securitySchemes", "openapi.yaml components", errors
     )
+    unexpected_schemes = sorted(set(security_schemes) - {"cookieAuth"})
+    if unexpected_schemes:
+        _error(
+            errors,
+            "openapi.yaml: only cookieAuth may be declared as a security scheme "
+            f"(found unexpected {unexpected_schemes})",
+        )
     cookie = security_schemes.get("cookieAuth")
     if not isinstance(cookie, dict):
         _error(errors, "openapi.yaml: missing cookieAuth security scheme")
@@ -533,11 +588,50 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             _error(errors, "openapi.yaml: cookieAuth must be an apiKey cookie scheme")
         if cookie.get("name") != "tq_session":
             _error(errors, "openapi.yaml: cookieAuth cookie name must be tq_session")
-        description = str(cookie.get("description", "")).lower()
-        if "httponly" not in description or "samesite=strict" not in description:
+        description = str(cookie.get("description", ""))
+        lowered = description.lower()
+        if (
+            "HttpOnly, SameSite=Strict" not in description
+            or "not httponly" in lowered
+            or "not samesite" in lowered
+        ):
             _error(
                 errors,
-                "openapi.yaml: cookieAuth description must state HttpOnly and SameSite=Strict",
+                "openapi.yaml: cookieAuth description must state HttpOnly, SameSite=Strict "
+                "without negation",
+            )
+
+    # Output schemas must not carry credential-like fields; request schemas may
+    # accept an input secret (BootstrapRequest).
+    for schema_name, schema in schemas.items():
+        if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS or not isinstance(schema, dict):
+            continue
+        props = schema.get("properties")
+        if not isinstance(props, dict):
+            continue
+        found_secrets = sorted(
+            set(props) & FORBIDDEN_CREDENTIAL_PROPERTIES
+        )
+        if found_secrets:
+            _error(
+                errors,
+                f"openapi.yaml: schema {schema_name} exposes credential-like fields {found_secrets}",
+            )
+    session_schema = schemas.get("Session")
+    if isinstance(session_schema, dict):
+        if session_schema.get("additionalProperties") is not False:
+            _error(errors, "openapi.yaml: Session schema must set additionalProperties: false")
+        session_props = session_schema.get("properties")
+        session_props = session_props if isinstance(session_props, dict) else {}
+        unexpected_session_fields = sorted(
+            set(session_props)
+            - {"session_id", "principal", "mode", "issued_at", "expires_at"}
+        )
+        if unexpected_session_fields:
+            _error(
+                errors,
+                "openapi.yaml: Session schema must not expose fields "
+                f"{unexpected_session_fields} beyond its non-secret identity payload",
             )
 
     responses = optional_mapping(components, "responses", "openapi.yaml components", errors)
@@ -596,6 +690,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 return
             label = f"{label} via {ref}"
         content = effective.get("content")
+        _check_cache_control(effective.get("headers"), label)
         media = content.get("application/problem+json") if isinstance(content, dict) else None
         schema = media.get("schema") if isinstance(media, dict) else None
         expected_schema = PROBLEM_SCHEMA_BY_STATUS.get(status)
@@ -617,6 +712,17 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         op_responses = optional_mapping(
             operation, "responses", f"openapi.yaml {op_id}", errors
         )
+        if "default" in op_responses:
+            _error(
+                errors,
+                f"openapi.yaml: {method.upper()} {path} must not use an unbounded 'default' response",
+            )
+        for required_status in ("500", "503"):
+            if required_status not in op_responses:
+                _error(
+                    errors,
+                    f"openapi.yaml: {method.upper()} {path} must declare failure response {required_status}",
+                )
         for status, response in op_responses.items():
             _check_failure_response(f"{method.upper()} {path}", str(status), response)
         success = op_responses.get("200")
@@ -634,16 +740,17 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         success = op_responses.get("200")
         headers = success.get("headers") if isinstance(success, dict) else None
         cookie_header = headers.get("Set-Cookie") if isinstance(headers, dict) else None
-        description = (
-            str(cookie_header.get("description", "")).lower()
-            if isinstance(cookie_header, dict)
-            else ""
-        )
-        if "httponly" not in description or "samesite=strict" not in description:
+        description = str(cookie_header.get("description", "")) if isinstance(cookie_header, dict) else ""
+        lowered_cookie = description.lower()
+        if (
+            "HttpOnly, SameSite=Strict" not in description
+            or "not httponly" in lowered_cookie
+            or "not samesite" in lowered_cookie
+        ):
             _error(
                 errors,
                 "openapi.yaml: sessionBootstrap 200 Set-Cookie header must describe "
-                "HttpOnly and SameSite=Strict",
+                "HttpOnly, SameSite=Strict without negation",
             )
 
     sse_operation = operations.get("roomEventsStream")
@@ -747,6 +854,14 @@ def validate_events_structure(
     watermark_rule = str(cursor.get("snapshot_watermark_rule", ""))
     if "watermark.event_seq" not in watermark_rule:
         _error(errors, "events.yaml: cursor.snapshot_watermark_rule must reference watermark.event_seq")
+    ahead_rule = str(cursor.get("cursor_ahead_rule", "")).lower()
+    for token in ("reset", "sequence_gap", "snapshot"):
+        if token not in ahead_rule:
+            _error(errors, f"events.yaml: cursor.cursor_ahead_rule must define {token} behavior")
+    gap_rule = str(cursor.get("sequence_gap_rule", "")).lower()
+    for token in ("contiguous", "reset", "sequence_gap"):
+        if token not in gap_rule:
+            _error(errors, f"events.yaml: cursor.sequence_gap_rule must define {token} behavior")
 
     handshake = optional_mapping(events_doc, "initial_handshake", "events.yaml", errors)
     if handshake.get("order") != ["authenticate", "fetch_snapshot", "subscribe"]:
@@ -760,6 +875,19 @@ def validate_events_structure(
         _error(errors, "events.yaml: initial_handshake.subscription_cursor must be snapshot watermark.event_seq")
     if "at or below" not in str(handshake.get("stale_event_rule", "")).lower():
         _error(errors, "events.yaml: initial_handshake.stale_event_rule must ignore events at or below watermark")
+    application_rule = str(handshake.get("application_rule", ""))
+    application_lower = application_rule.lower()
+    if (
+        "roomSnapshotGet" not in application_rule
+        or "snapshot" not in application_lower
+        or "watermark" not in application_lower
+        or "not reconstruct" not in application_lower
+    ):
+        _error(
+            errors,
+            "events.yaml: initial_handshake.application_rule must require snapshot refresh via "
+            "roomSnapshotGet with watermark and forbid reconstructing resources from events",
+        )
     duplicate_keys = handshake.get("duplicate_suppression_keys")
     if not isinstance(duplicate_keys, list) or not {"contribution_id", "artifact_id", "evidence_id"}.issubset(
         {str(key) for key in duplicate_keys}
@@ -864,6 +992,11 @@ def validate_events_structure(
         _error(errors, "events.yaml: reset.id_field must be absent")
     if reset.get("requires_snapshot_before_resume") is not True:
         _error(errors, "events.yaml: reset must require a fresh snapshot before resuming")
+    if reset.get("snapshot_url_template") != expected_snapshot:
+        _error(
+            errors,
+            f"events.yaml: reset.snapshot_url_template must be {expected_snapshot}",
+        )
     if not isinstance(reset.get("delivery"), str) or "closes" not in reset["delivery"].lower():
         _error(errors, "events.yaml: reset.delivery must explain stream close/reset delivery")
     behavior = str(reset.get("behavior", "")).lower()
@@ -899,8 +1032,16 @@ def validate_events_structure(
         if not isinstance(reason_enum, list) or {str(r) for r in reason_enum} != SSE_RESET_REASONS:
             _error(errors, "events.yaml: reset.data_schema.reason enum must match reset reasons exactly")
         snapshot_prop = props.get("snapshot_url")
-        if not isinstance(snapshot_prop, dict) or snapshot_prop.get("type") != "string":
-            _error(errors, "events.yaml: reset.data_schema.snapshot_url must be a string")
+        if (
+            not isinstance(snapshot_prop, dict)
+            or snapshot_prop.get("type") != "string"
+            or not isinstance(snapshot_prop.get("pattern"), str)
+            or "/snapshot$" not in snapshot_prop["pattern"]
+        ):
+            _error(
+                errors,
+                "events.yaml: reset.data_schema.snapshot_url must be a string bound to a room snapshot path",
+            )
 
     queues = optional_mapping(events_doc, "bounded_queues", "events.yaml", errors)
     if not is_positive_integer(queues.get("subscriber_queue_bound")):
@@ -1030,6 +1171,32 @@ def validate_events_structure(
                 f"events.yaml: canonical event {canonical_name!r} payload_schema must require {missing}",
             )
 
+    bindings = optional_mapping(events_doc, "entity_bindings", "events.yaml", errors)
+    for binding_name in sorted(set(bindings) - seen_names):
+        _error(errors, f"events.yaml: entity_bindings references unknown event {binding_name!r}")
+    for canonical_name in CANONICAL_EVENT_PAYLOADS:
+        binding = bindings.get(canonical_name)
+        if not isinstance(binding, dict):
+            _error(errors, f"events.yaml: entity_bindings must define {canonical_name!r}")
+            continue
+        payload_fields = payload_required_by_name.get(canonical_name, set())
+        entity_field = binding.get("entity_id_field")
+        if not isinstance(entity_field, str) or entity_field not in payload_fields:
+            _error(
+                errors,
+                f"events.yaml: {canonical_name}.entity_id_field must name a required payload field",
+            )
+        revision_field = binding.get("revision_field")
+        if revision_field is not None and (
+            not isinstance(revision_field, str) or revision_field not in payload_fields
+        ):
+            _error(
+                errors,
+                f"events.yaml: {canonical_name}.revision_field must be null or a required payload field",
+            )
+        if not isinstance(binding.get("rule"), str) or not binding.get("rule"):
+            _error(errors, f"events.yaml: {canonical_name} entity binding must explain its rule")
+
 
 # ---------------------------------------------------------------------------
 # Frozen v1 baseline and additive-only compatibility checks
@@ -1063,7 +1230,14 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
         "maxItems",
         "minLength",
         "maxLength",
+        "minProperties",
+        "maxProperties",
+        "multipleOf",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "uniqueItems",
         "additionalProperties",
+        "unevaluatedProperties",
     ):
         if key in schema:
             out[key] = schema[key]
@@ -1079,12 +1253,24 @@ def normalize_schema(schema: Any) -> dict[str, Any]:
         out["properties"] = {
             str(name): normalize_schema(prop) for name, prop in schema["properties"].items()
         }
-    if isinstance(schema.get("items"), dict):
-        out["items"] = normalize_schema(schema["items"])
-    if isinstance(schema.get("allOf"), list):
-        out["allOf"] = [normalize_schema(branch) for branch in schema["allOf"]]
-    if isinstance(schema.get("oneOf"), list):
-        out["oneOf"] = [normalize_schema(branch) for branch in schema["oneOf"]]
+    if isinstance(schema.get("patternProperties"), dict):
+        out["patternProperties"] = {
+            str(pattern): normalize_schema(prop)
+            for pattern, prop in schema["patternProperties"].items()
+        }
+    if isinstance(schema.get("dependentRequired"), dict):
+        out["dependentRequired"] = {
+            str(field): sorted(str(dep) for dep in deps)
+            if isinstance(deps, list)
+            else deps
+            for field, deps in schema["dependentRequired"].items()
+        }
+    for key in ("items", "contains", "propertyNames", "not", "if", "then", "else"):
+        if isinstance(schema.get(key), dict):
+            out[key] = normalize_schema(schema[key])
+    for key in ("allOf", "oneOf", "anyOf", "prefixItems"):
+        if isinstance(schema.get(key), list):
+            out[key] = [normalize_schema(branch) for branch in schema[key]]
     if isinstance(schema.get("discriminator"), dict):
         discriminator = schema["discriminator"]
         mapping = discriminator.get("mapping") if isinstance(discriminator.get("mapping"), dict) else {}
@@ -1111,6 +1297,18 @@ def _normalize_content(content: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_header(header: Any) -> dict[str, Any]:
+    if not isinstance(header, dict):
+        return {"invalid": True}
+    reference = header.get("$ref")
+    if isinstance(reference, str):
+        return {"ref": reference.rsplit("/", 1)[-1]}
+    return {
+        "schema": normalize_schema(header.get("schema")),
+        "required": bool(header.get("required", False)),
+    }
+
+
 def _normalize_response_shape(response: Any) -> dict[str, Any]:
     if not isinstance(response, dict):
         return {"invalid": True}
@@ -1120,8 +1318,29 @@ def _normalize_response_shape(response: Any) -> dict[str, Any]:
     headers = response.get("headers") if isinstance(response.get("headers"), dict) else {}
     return {
         "content": _normalize_content(response.get("content")),
-        "headers": sorted(str(name) for name in headers.keys()),
+        "headers": {str(name): _normalize_header(header) for name, header in headers.items()},
     }
+
+
+def _normalize_parameters(raw_parameters: Any) -> list[dict[str, Any]]:
+    parameters: list[dict[str, Any]] = []
+    if not isinstance(raw_parameters, list):
+        return parameters
+    for parameter in raw_parameters:
+        if not isinstance(parameter, dict):
+            continue
+        if isinstance(parameter.get("$ref"), str):
+            parameters.append({"ref": str(parameter["$ref"]).rsplit("/", 1)[-1]})
+        else:
+            parameters.append(
+                {
+                    "name": parameter.get("name"),
+                    "in": parameter.get("in"),
+                    "required": bool(parameter.get("required", False)),
+                    "schema": normalize_schema(parameter.get("schema")),
+                }
+            )
+    return parameters
 
 
 def _collect_operations(openapi_doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[str]]]:
@@ -1131,30 +1350,17 @@ def _collect_operations(openapi_doc: dict[str, Any]) -> tuple[dict[str, Any], di
     for path, methods in paths.items():
         if not isinstance(path, str) or not isinstance(methods, dict):
             continue
-        path_methods[path] = sorted(str(m) for m in methods.keys())
+        path_methods[path] = sorted(
+            str(method) for method in methods.keys() if str(method).lower() in OPENAPI_HTTP_METHODS
+        )
+        path_parameters = _normalize_parameters(methods.get("parameters"))
         for method, operation in methods.items():
-            if not isinstance(operation, dict):
+            if str(method).lower() not in OPENAPI_HTTP_METHODS or not isinstance(operation, dict):
                 continue
             op_id = operation.get("operationId")
             if not isinstance(op_id, str):
                 continue
-            parameters: list[dict[str, Any]] = []
-            raw_params = operation.get("parameters")
-            if isinstance(raw_params, list):
-                for parameter in raw_params:
-                    if not isinstance(parameter, dict):
-                        continue
-                    if isinstance(parameter.get("$ref"), str):
-                        parameters.append({"ref": str(parameter["$ref"]).rsplit("/", 1)[-1]})
-                    else:
-                        parameters.append(
-                            {
-                                "name": parameter.get("name"),
-                                "in": parameter.get("in"),
-                                "required": bool(parameter.get("required", False)),
-                                "schema": normalize_schema(parameter.get("schema")),
-                            }
-                        )
+            parameters = list(path_parameters) + _normalize_parameters(operation.get("parameters"))
             request_body = operation.get("requestBody")
             request_body_shape: Any = None
             if isinstance(request_body, dict):
@@ -1200,15 +1406,21 @@ def build_baseline_snapshot(
     response_components = {
         str(name): {
             "content": _normalize_content(response.get("content")),
-            "headers": sorted(
-                str(header)
-                for header in (
+            "headers": {
+                str(header_name): _normalize_header(header)
+                for header_name, header in (
                     response.get("headers") if isinstance(response.get("headers"), dict) else {}
-                ).keys()
-            ),
+                ).items()
+            },
         }
         for name, response in raw_responses.items()
         if isinstance(response, dict)
+    }
+    raw_headers = components.get("headers") if isinstance(components.get("headers"), dict) else {}
+    header_components = {
+        str(name): _normalize_header(header)
+        for name, header in raw_headers.items()
+        if isinstance(header, dict)
     }
     raw_parameters = components.get("parameters") if isinstance(components.get("parameters"), dict) else {}
     parameter_components = {
@@ -1241,6 +1453,7 @@ def build_baseline_snapshot(
         "auth": events_doc.get("auth"),
         "cursor": events_doc.get("cursor"),
         "initial_handshake": events_doc.get("initial_handshake"),
+        "entity_bindings": events_doc.get("entity_bindings"),
         "polling_fallback": events_doc.get("polling_fallback"),
         "framing": events_doc.get("framing"),
         "ordering": events_doc.get("ordering"),
@@ -1269,7 +1482,7 @@ def build_baseline_snapshot(
         "heartbeat_data": normalize_schema(heartbeat.get("data_schema")),
         "reset_data": normalize_schema(reset.get("data_schema")),
     }
-    return {
+    snapshot = {
         "interface": EXPECTED_BASELINE_INTERFACE,
         "openapi_version": version,
         "major": major,
@@ -1281,10 +1494,18 @@ def build_baseline_snapshot(
             "name": cookie.get("name"),
         },
         "response_components": response_components,
+        "header_components": header_components,
         "parameter_components": parameter_components,
         "schemas": {str(name): normalize_schema(schema) for name, schema in schemas.items()},
         "events": events_snapshot,
     }
+    snapshot["digest"] = baseline_digest(snapshot)
+    return snapshot
+
+
+def baseline_digest(snapshot: dict[str, Any]) -> str:
+    payload = {key: value for key, value in snapshot.items() if key != "digest"}
+    return hashlib.sha256(_canon(payload).encode("utf-8")).hexdigest()
 
 
 def _compatible_branch(base: dict[str, Any], current: dict[str, Any]) -> bool:
@@ -1320,7 +1541,14 @@ def _compat_shape(
         "maxItems",
         "minLength",
         "maxLength",
+        "minProperties",
+        "maxProperties",
+        "multipleOf",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "uniqueItems",
         "additionalProperties",
+        "unevaluatedProperties",
         "const",
         "enum",
     ]
@@ -1360,7 +1588,24 @@ def _compat_shape(
     elif "items" in current:
         _error(errors, f"{label}: breaking added array items constraint")
 
-    for keyword in ("allOf", "oneOf"):
+    for strict_key in (
+        "contains",
+        "propertyNames",
+        "not",
+        "if",
+        "then",
+        "else",
+        "patternProperties",
+        "dependentRequired",
+        "prefixItems",
+    ):
+        if strict_key in base:
+            if strict_key not in current or _canon(current[strict_key]) != _canon(base[strict_key]):
+                _error(errors, f"{label}: breaking {strict_key} constraint change")
+        elif strict_key in current:
+            _error(errors, f"{label}: breaking added {strict_key} constraint")
+
+    for keyword in ("allOf", "oneOf", "anyOf"):
         base_branches = base.get(keyword)
         current_branches = current.get(keyword)
         if isinstance(base_branches, list):
@@ -1447,6 +1692,21 @@ def validate_baseline_compatibility(
             )
         summary["baseline"] = f"new-major-v{current_major}"
         return
+
+    stored_digest = baseline.get("digest")
+    computed_digest = baseline_digest(baseline)
+    if stored_digest != computed_digest:
+        _error(
+            errors,
+            f"contracts/{BASELINE_FILE}: digest does not match baseline payload "
+            "(baseline tampered or regenerated without updating the digest)",
+        )
+    if BASELINE_DIGEST == "PENDING_BASELINE_DIGEST" or computed_digest != BASELINE_DIGEST:
+        _error(
+            errors,
+            f"contracts/{BASELINE_FILE}: baseline digest {computed_digest} is not the reviewed "
+            f"pinned digest {BASELINE_DIGEST} in validate.py",
+        )
 
     # Operations, parameters, request bodies and responses must retain their
     # baseline wire contract and security requirements.
@@ -1537,6 +1797,42 @@ def validate_baseline_compatibility(
             _error(errors, f"{label}: breaking request body required flag change")
         _compat_content(base_body.get("content"), current_body.get("content"), label)
 
+    def _compat_header(base_header: Any, current_header: Any, label: str) -> None:
+        if not isinstance(base_header, dict) or not isinstance(current_header, dict):
+            _error(errors, f"{label}: breaking header shape change")
+            return
+        if "ref" in base_header:
+            if current_header.get("ref") != base_header.get("ref"):
+                _error(errors, f"{label}: breaking header component reference change")
+            return
+        if "ref" in current_header:
+            _error(errors, f"{label}: breaking header representation change")
+            return
+        if bool(current_header.get("required", False)) != bool(
+            base_header.get("required", False)
+        ):
+            _error(errors, f"{label}: breaking header required flag change")
+        _compat_shape(
+            base_header.get("schema") or {},
+            current_header.get("schema") or {},
+            f"{label} schema",
+            errors,
+            0,
+        )
+
+    def _compat_headers(base_headers: Any, current_headers: Any, label: str) -> None:
+        base_map = base_headers if isinstance(base_headers, dict) else {}
+        current_map = current_headers if isinstance(current_headers, dict) else {}
+        for header_name in sorted(base_map):
+            if header_name not in current_map:
+                _error(errors, f"{label}: breaking removed header {header_name}")
+                continue
+            _compat_header(
+                base_map[header_name],
+                current_map[header_name],
+                f"{label} header {header_name}",
+            )
+
     def _compat_response_shape(base_response: Any, current_response: Any, label: str) -> None:
         if not isinstance(base_response, dict) or not isinstance(current_response, dict):
             _error(errors, f"{label}: breaking response shape change")
@@ -1548,11 +1844,7 @@ def validate_baseline_compatibility(
         if "ref" in current_response:
             _error(errors, f"{label}: breaking response representation change")
             return
-        base_headers = set(base_response.get("headers") or [])
-        current_headers = set(current_response.get("headers") or [])
-        removed_headers = sorted(base_headers - current_headers)
-        if removed_headers:
-            _error(errors, f"{label}: breaking removed headers {removed_headers}")
+        _compat_headers(base_response.get("headers"), current_response.get("headers"), label)
         _compat_content(base_response.get("content"), current_response.get("content"), label)
 
     base_operations = baseline.get("operations") if isinstance(baseline.get("operations"), dict) else {}
@@ -1594,14 +1886,20 @@ def validate_baseline_compatibility(
         if not isinstance(base_shape, dict) or not isinstance(current_shape, dict):
             _error(errors, f"{label}: breaking response shape change")
             continue
-        removed_headers = sorted(
-            set(base_shape.get("headers") or []) - set(current_shape.get("headers") or [])
-        )
-        if removed_headers:
-            _error(errors, f"{label}: breaking removed headers {removed_headers}")
+        _compat_headers(base_shape.get("headers"), current_shape.get("headers"), label)
         _compat_content(
             base_shape.get("content"), current_shape.get("content"), label
         )
+
+    base_headers = baseline.get("header_components")
+    base_headers = base_headers if isinstance(base_headers, dict) else {}
+    current_headers = current_snapshot.get("header_components") or {}
+    for header_name in sorted(base_headers):
+        label = f"v1 baseline component header {header_name}"
+        if header_name not in current_headers:
+            _error(errors, f"{label}: was removed")
+            continue
+        _compat_header(base_headers[header_name], current_headers[header_name], label)
 
     base_params = baseline.get("parameter_components")
     base_params = base_params if isinstance(base_params, dict) else {}
@@ -1669,6 +1967,7 @@ def validate_baseline_compatibility(
         "auth",
         "cursor",
         "initial_handshake",
+        "entity_bindings",
         "polling_fallback",
         "framing",
         "ordering",
@@ -1814,6 +2113,9 @@ def validate_transcript(
     heartbeat_obj = heartbeat_obj if isinstance(heartbeat_obj, dict) else {}
     reset_obj = events_doc.get("reset")
     reset_obj = reset_obj if isinstance(reset_obj, dict) else {}
+    bindings_obj = events_doc.get("entity_bindings")
+    entity_bindings = bindings_obj if isinstance(bindings_obj, dict) else {}
+    reset_template = str(reset_obj.get("snapshot_url_template", ""))
     envelope_schema = events_doc.get("event_envelope_schema")
     heartbeat_schema = heartbeat_obj.get("data_schema") or {}
     reset_schema = reset_obj.get("data_schema") or {}
@@ -1830,6 +2132,7 @@ def validate_transcript(
     durable_names = set(event_payload_validators)
 
     previous_seq: int | None = None
+    reset_since_last_durable = True
     transcript_room: str | None = None
     durable_count = 0
     heartbeat_count = 0
@@ -1882,10 +2185,26 @@ def validate_transcript(
             if "id" in fields:
                 _error(errors, f"{label}: reset frame must not carry an id")
             reset_count += 1
+            reset_since_last_durable = True
             for problem in _jsonschema_errors(reset_validator, payload):
                 _error(errors, f"{label}: reset data invalid: {problem}")
             if payload.get("required") is not True:
                 _error(errors, f"{label}: reset must require a fresh snapshot")
+            snapshot_url = payload.get("snapshot_url")
+            if not reset_template:
+                _error(errors, f"{label}: reset has no snapshot_url_template to bind against")
+            elif isinstance(snapshot_url, str):
+                if transcript_room is None:
+                    pattern = "^" + reset_template.replace("{room_id}", "[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*") + "$"
+                    if not re.match(pattern, snapshot_url):
+                        _error(errors, f"{label}: reset snapshot_url {snapshot_url!r} is not bound to a room snapshot")
+                else:
+                    expected_url = reset_template.replace("{room_id}", transcript_room)
+                    if snapshot_url != expected_url:
+                        _error(
+                            errors,
+                            f"{label}: reset snapshot_url must be {expected_url!r} for the transcript room",
+                        )
             continue
 
         if event_name not in durable_names:
@@ -1900,12 +2219,19 @@ def validate_transcript(
                 _error(errors, f"{label}: id must be a decimal room sequence")
             else:
                 frame_seq = int(fields["id"])
-                if previous_seq is not None and frame_seq <= previous_seq:
-                    _error(
-                        errors,
-                        f"{label}: room sequence {frame_seq} is not strictly greater than {previous_seq}",
-                    )
+                if previous_seq is not None and frame_seq != previous_seq + 1:
+                    if not reset_since_last_durable:
+                        _error(
+                            errors,
+                            f"{label}: room sequence gap {previous_seq} -> {frame_seq} requires a reset frame",
+                        )
+                    elif frame_seq <= previous_seq:
+                        _error(
+                            errors,
+                            f"{label}: room sequence {frame_seq} is not strictly greater than {previous_seq}",
+                        )
                 previous_seq = frame_seq
+        reset_since_last_durable = False
         for problem in _jsonschema_errors(envelope_validator, payload):
             _error(errors, f"{label}: envelope invalid: {problem}")
         if payload.get("event_type") != event_name:
@@ -1926,6 +2252,20 @@ def validate_transcript(
         inner = payload.get("payload")
         for problem in _jsonschema_errors(payload_validator, inner):
             _error(errors, f"{label}: {event_name} payload invalid: {problem}")
+        binding = entity_bindings.get(event_name)
+        if isinstance(binding, dict) and isinstance(inner, dict):
+            entity_field = binding.get("entity_id_field")
+            if isinstance(entity_field, str) and payload.get("entity_id") != inner.get(entity_field):
+                _error(
+                    errors,
+                    f"{label}: envelope entity_id must equal payload.{entity_field} for {event_name}",
+                )
+            revision_field = binding.get("revision_field")
+            if isinstance(revision_field, str) and payload.get("entity_revision") != inner.get(revision_field):
+                _error(
+                    errors,
+                    f"{label}: envelope entity_revision must equal payload.{revision_field} for {event_name}",
+                )
 
     if durable_count == 0:
         _error(errors, "events.stream.txt: transcript must include at least one durable event frame")
@@ -1996,7 +2336,7 @@ def write_baseline(root: Path) -> int:
     print(
         f"baseline written: contracts/{BASELINE_FILE} "
         f"(openapi {snapshot['openapi_version']}, {len(snapshot['schemas'])} schemas, "
-        f"{len(snapshot['events']['payloads'])} event payloads)"
+        f"{len(snapshot['events']['payloads'])} event payloads, digest={snapshot['digest']})"
     )
     return 0
 

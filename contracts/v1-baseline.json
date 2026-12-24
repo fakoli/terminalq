@@ -4,6 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
+  "digest": "041096330ce8ee5ed5886765912597ec33a1070adb33ac17d85d413e671066b0",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -19,15 +20,34 @@
       "writer_blocking": "forbidden"
     },
     "cursor": {
+      "cursor_ahead_rule": "When Last-Event-ID exceeds the room's latest committed room_seq, emit reset (reason sequence_gap) requiring a fresh snapshot before any live event.",
       "frame_field": "id",
       "header": "Last-Event-ID",
       "missing_cursor_rule": "When Last-Event-ID is absent, replay from the earliest retained durable event; if retained replay history is expired, emit reset (reason replay_expired) requiring a fresh snapshot before any live event.",
       "pattern": "^[0-9]+$",
       "resume_rule": "Replay durable events for the authorized room with room_seq greater than the cursor, ascending.",
+      "sequence_gap_rule": "Committed room_seq values are contiguous starting at 1; observing expected+1 != observed emits reset (reason sequence_gap) requiring a fresh snapshot before resuming.",
       "snapshot_watermark_rule": "A fetched snapshot's watermark.event_seq becomes the next subscription cursor; events with room_seq at or below it are already included.",
       "value": "decimal room sequence of the last observed durable event"
     },
     "endpoint": "/api/v1/rooms/{room_id}/events",
+    "entity_bindings": {
+      "artifact.published": {
+        "entity_id_field": "artifact_id",
+        "revision_field": "revision",
+        "rule": "entity_id equals payload.artifact_id and entity_revision equals payload.revision."
+      },
+      "contribution.created": {
+        "entity_id_field": "contribution_id",
+        "revision_field": null,
+        "rule": "entity_id equals payload.contribution_id and entity_revision is the contribution's committed revision."
+      },
+      "submission.filing": {
+        "entity_id_field": "submission_id",
+        "revision_field": null,
+        "rule": "entity_id equals payload.submission_id and entity_revision is the submission's committed revision."
+      }
+    },
     "envelope": {
       "properties": {
         "cause": {
@@ -150,6 +170,7 @@
       "type": "object"
     },
     "initial_handshake": {
+      "application_rule": "Every durable event is a notification, not a complete REST resource patch; the client refreshes the authoritative snapshot via roomSnapshotGet using the event room_seq as the minimum watermark before rendering new state, and must not reconstruct REST resources from event payloads alone.",
       "duplicate_suppression_keys": [
         "contribution_id",
         "artifact_id",
@@ -377,6 +398,7 @@
           "type": "boolean"
         },
         "snapshot_url": {
+          "pattern": "^/api/v[0-9]+/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$",
           "type": "string"
         }
       },
@@ -392,6 +414,14 @@
       "expiry_reason": "replay_expired",
       "min_events": 10000,
       "min_hours": 24
+    }
+  },
+  "header_components": {
+    "CacheControlNoStore": {
+      "required": false,
+      "schema": {
+        "type": "string"
+      }
     }
   },
   "interface": "terminalq-openapi-v1",
@@ -410,12 +440,17 @@
               "ref": "Health"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "500": {
           "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": []
@@ -432,15 +467,23 @@
               "ref": "Preferences"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "401": {
           "ref": "Unauthorized"
         },
         "403": {
           "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -468,9 +511,11 @@
               "ref": "Preferences"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "400": {
           "ref": "ValidationProblem"
@@ -490,9 +535,17 @@
               "ref": "ConflictProblem"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -526,10 +579,21 @@
               "type": "string"
             }
           },
-          "headers": [
-            "Cache-Control",
-            "Content-Type"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            },
+            "Content-Type": {
+              "required": false,
+              "schema": {
+                "const": "text/event-stream",
+                "type": "string"
+              }
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
         },
         "401": {
           "ref": "Unauthorized"
@@ -539,6 +603,12 @@
         },
         "404": {
           "ref": "NotFound"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -563,9 +633,14 @@
               "ref": "RoomSnapshot"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
+        },
+        "400": {
+          "ref": "ValidationProblem"
         },
         "401": {
           "ref": "Unauthorized"
@@ -575,6 +650,12 @@
         },
         "404": {
           "ref": "NotFound"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -606,9 +687,11 @@
               "ref": "SubmissionResult"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "400": {
           "ref": "ValidationProblem"
@@ -628,12 +711,17 @@
               "ref": "ConflictProblem"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "500": {
           "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -654,15 +742,23 @@
               "ref": "RoomList"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "401": {
           "ref": "Unauthorized"
         },
         "403": {
           "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -690,10 +786,17 @@
               "ref": "Session"
             }
           },
-          "headers": [
-            "Cache-Control",
-            "Set-Cookie"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            },
+            "Set-Cookie": {
+              "required": false,
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
         },
         "400": {
           "ref": "ValidationProblem"
@@ -704,12 +807,20 @@
               "ref": "UnauthorizedProblem"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "403": {
           "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": []
@@ -726,15 +837,23 @@
               "ref": "Session"
             }
           },
-          "headers": [
-            "Cache-Control"
-          ]
+          "headers": {
+            "Cache-Control": {
+              "ref": "CacheControlNoStore"
+            }
+          }
         },
         "401": {
           "ref": "Unauthorized"
         },
         "403": {
           "ref": "Forbidden"
+        },
+        "500": {
+          "ref": "InternalError"
+        },
+        "503": {
+          "ref": "Unavailable"
         }
       },
       "security": [
@@ -788,9 +907,11 @@
           "ref": "ForbiddenProblem"
         }
       },
-      "headers": [
-        "Cache-Control"
-      ]
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
     },
     "InternalError": {
       "content": {
@@ -798,9 +919,11 @@
           "ref": "InternalProblem"
         }
       },
-      "headers": [
-        "Cache-Control"
-      ]
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
     },
     "NotFound": {
       "content": {
@@ -808,9 +931,11 @@
           "ref": "NotFoundProblem"
         }
       },
-      "headers": [
-        "Cache-Control"
-      ]
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
     },
     "Unauthorized": {
       "content": {
@@ -818,9 +943,23 @@
           "ref": "UnauthorizedProblem"
         }
       },
-      "headers": [
-        "Cache-Control"
-      ]
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
+    },
+    "Unavailable": {
+      "content": {
+        "application/problem+json": {
+          "ref": "UnavailableProblem"
+        }
+      },
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
     },
     "ValidationProblem": {
       "content": {
@@ -828,9 +967,11 @@
           "ref": "ValidationProblem"
         }
       },
-      "headers": [
-        "Cache-Control"
-      ]
+      "headers": {
+        "Cache-Control": {
+          "ref": "CacheControlNoStore"
+        }
+      }
     }
   },
   "schemas": {
@@ -1893,6 +2034,7 @@
       "type": "object"
     },
     "Problem": {
+      "additionalProperties": false,
       "properties": {
         "code": {
           "pattern": "^[a-z][a-z0-9_.]*$",
@@ -1905,6 +2047,7 @@
           "items": {
             "ref": "ProblemFieldError"
           },
+          "minItems": 1,
           "type": "array"
         },
         "instance": {
@@ -1934,12 +2077,14 @@
       "type": "object"
     },
     "ProblemFieldError": {
+      "additionalProperties": false,
       "properties": {
         "code": {
           "pattern": "^[a-z][a-z0-9_.]*$",
           "type": "string"
         },
         "field": {
+          "minLength": 1,
           "type": "string"
         },
         "message": {
@@ -2130,6 +2275,7 @@
       "type": "object"
     },
     "Session": {
+      "additionalProperties": false,
       "properties": {
         "expires_at": {
           "ref": "Timestamp"
@@ -2321,6 +2467,26 @@
             },
             "status": {
               "const": 401
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "UnavailableProblem": {
+      "allOf": [
+        {
+          "ref": "Problem"
+        },
+        {
+          "properties": {
+            "code": {
+              "enum": [
+                "store_unavailable"
+              ]
+            },
+            "status": {
+              "const": 503
             }
           },
           "type": "object"
