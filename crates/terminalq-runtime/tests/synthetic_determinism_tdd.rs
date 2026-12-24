@@ -1,10 +1,13 @@
 use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::ids::{EventId, Revision};
+use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_runtime::clock::ScriptedClock;
 use terminalq_runtime::fixture::night_wire_scenario;
 use terminalq_runtime::ids::ScriptedIdentifiers;
 use terminalq_runtime::synthetic::{ScriptedScheduler, SyntheticRuntime};
-use terminalq_store::tx::AtomicMutationStore;
+use terminalq_store::tx::{AtomicMutationStore, NewEvent, UpdateResourceMutation};
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 
@@ -240,6 +243,74 @@ async fn retry_with_new_generated_ids_replays_original_resources_and_events() {
     let room = terminalq_domain::room::RoomId::parse("room_night_wire").unwrap();
     assert_eq!(store.room_revision(&room).await.unwrap().get(), 3);
     assert_eq!(store.committed_events(&room, 0).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn retry_reconstructs_original_result_after_resource_is_legally_updated() {
+    let store = initialized_store(true).await;
+    let first_scenario = night_wire_scenario().expect("embedded fixture is valid");
+    let first = SyntheticRuntime::new(
+        store.clone(),
+        first_scenario.clock,
+        first_scenario.ids,
+        first_scenario.scheduler,
+        first_scenario.adapter,
+    )
+    .run(first_scenario.plan)
+    .await
+    .expect("initial synthetic operation succeeds");
+
+    let room_id = RoomId::parse("room_night_wire").unwrap();
+    let submission_id = ResourceId::parse("submission_synthetic_001").unwrap();
+    store
+        .update_resource(UpdateResourceMutation {
+            actor_principal_id: PrincipalId::parse("prn_owner_human").unwrap(),
+            room_id: room_id.clone(),
+            resource_id: submission_id.clone(),
+            expected_room_revision: Revision::new(3).unwrap(),
+            state_json: json!({"status": "legally-updated-after-original-result"}).to_string(),
+            occurred_at: "2026-01-15T14:31:00Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_submission.updated").unwrap(),
+                    "submission.filing",
+                    json!({
+                        "submission_id": "submission_synthetic_001",
+                        "step_id": "step_followup_001",
+                        "label": "Later legal update",
+                        "status": "complete"
+                    })
+                    .to_string(),
+                    "2026-01-15T14:31:00Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("later resource update is legal");
+    let current = store
+        .resource_state(&submission_id)
+        .await
+        .unwrap()
+        .expect("updated state exists");
+    assert_eq!(current.revision(), Revision::new(2).unwrap());
+    assert!(current.state_json().contains("legally-updated"));
+
+    let retry = night_wire_scenario().expect("embedded fixture is valid");
+    let replay = SyntheticRuntime::new(
+        store.clone(),
+        retry.clock,
+        retry.ids,
+        retry.scheduler,
+        retry.adapter,
+    )
+    .run(retry.plan)
+    .await
+    .expect("retry reconstructs the immutable original result");
+
+    assert_eq!(replay, first);
+    assert_eq!(store.room_revision(&room_id).await.unwrap().get(), 4);
+    assert_eq!(store.committed_events(&room_id, 0).await.unwrap().len(), 4);
 }
 
 #[tokio::test]

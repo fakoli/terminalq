@@ -441,6 +441,7 @@ pub struct DurableEvent {
     room_sequence: i64,
     entity_revision: Revision,
     event_type: String,
+    occurred_at: String,
     payload_json: String,
 }
 
@@ -459,6 +460,10 @@ impl DurableEvent {
 
     pub fn event_type(&self) -> &str {
         &self.event_type
+    }
+
+    pub fn occurred_at(&self) -> &str {
+        &self.occurred_at
     }
 
     pub fn payload_json(&self) -> &str {
@@ -619,8 +624,8 @@ impl AtomicMutationStore {
                 "event replay sequence must not be negative",
             ));
         }
-        let rows: Vec<(String, i64, i64, String, String)> = sqlx::query_as(
-            "SELECT event_id, room_sequence, entity_revision, event_type, payload_json \
+        let rows: Vec<(String, i64, i64, String, String, String)> = sqlx::query_as(
+            "SELECT event_id, room_sequence, entity_revision, event_type, occurred_at, payload_json \
              FROM durable_events \
              WHERE room_id = ? AND room_sequence > ? \
              ORDER BY room_sequence ASC",
@@ -631,13 +636,21 @@ impl AtomicMutationStore {
         .await?;
         rows.into_iter()
             .map(
-                |(event_id, room_sequence, entity_revision, event_type, payload_json)| {
+                |(
+                    event_id,
+                    room_sequence,
+                    entity_revision,
+                    event_type,
+                    occurred_at,
+                    payload_json,
+                )| {
                     Ok(DurableEvent {
                         event_id: EventId::parse(event_id)
                             .map_err(|_| MutationError::CorruptData("invalid event id"))?,
                         room_sequence,
                         entity_revision: persisted_revision(entity_revision)?,
                         event_type,
+                        occurred_at,
                         payload_json,
                     })
                 },

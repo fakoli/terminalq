@@ -7,7 +7,9 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::idempotency::RequestFingerprint;
-use terminalq_store::tx::{AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent};
+use terminalq_store::tx::{
+    AtomicMutationStore, CreateResourceMutation, DurableEvent, MutationError, NewEvent,
+};
 
 use crate::adapters::ScriptedAdapter;
 use crate::clock::ScriptedClock;
@@ -171,12 +173,22 @@ impl From<MutationError> for SyntheticError {
 
 struct PreparedMutation {
     job_key: String,
+    event_type: SyntheticEventType,
     resource_id: ResourceId,
     idempotency_key: IdempotencyKey,
     occurred_at: String,
     state_json: String,
     request_fingerprint: RequestFingerprint,
     event: NewEvent,
+}
+
+struct CommittedMutation {
+    job_key: String,
+    event_type: SyntheticEventType,
+    resource_id: ResourceId,
+    entity_revision: u64,
+    room_revision: u64,
+    event_sequence: i64,
 }
 
 /// Runs synthetic work through the real authorization, atomic mutation,
@@ -254,6 +266,7 @@ impl SyntheticRuntime {
             .map_err(|error| SyntheticError::Script(error.to_string()))?;
             prepared.push(PreparedMutation {
                 job_key: job.key.clone(),
+                event_type: job.event_type,
                 resource_id,
                 idempotency_key,
                 occurred_at,
@@ -268,10 +281,10 @@ impl SyntheticRuntime {
         self.adapter.ensure_consumed()?;
 
         let mut relevant_sequences = BTreeSet::new();
-        let mut resources = Vec::with_capacity(prepared.len());
-        let mut event_times = BTreeMap::new();
+        let mut committed = Vec::with_capacity(prepared.len());
         for mutation in prepared {
             let expected_room_revision = self.store.room_revision(&room_id).await?;
+            let generated_resource_id = mutation.resource_id.clone();
             let outcome = self
                 .store
                 .create_resource(CreateResourceMutation {
@@ -287,66 +300,73 @@ impl SyntheticRuntime {
                     events: vec![mutation.event],
                 })
                 .await?;
-            let persisted_resource_id = outcome.receipt().resource_id().clone();
-            let state = self
-                .store
-                .resource_state(&persisted_resource_id)
-                .await?
-                .ok_or_else(|| {
-                    SyntheticError::Script("committed synthetic state is missing".to_string())
-                })?;
-            let state_json: Value = serde_json::from_str(state.state_json())
-                .map_err(|error| SyntheticError::Script(error.to_string()))?;
-            let persisted_occurred_at = state_json["occurred_at"]
-                .as_str()
-                .ok_or_else(|| {
-                    SyntheticError::Script(
-                        "committed synthetic state is missing its timestamp".to_string(),
-                    )
-                })?
-                .to_string();
-            for sequence in
-                outcome.receipt().first_event_sequence()..=outcome.receipt().last_event_sequence()
-            {
-                relevant_sequences.insert(sequence);
-                event_times.insert(sequence, persisted_occurred_at.clone());
+            let receipt = outcome.receipt();
+            if !outcome.replayed() && receipt.resource_id() != &generated_resource_id {
+                return Err(SyntheticError::Script(
+                    "new synthetic commit returned a different resource id".to_string(),
+                ));
             }
-            resources.push(SyntheticResourceSnapshot {
-                resource_id: persisted_resource_id.to_string(),
-                revision: state.revision().get(),
-                state: state_json,
+            if receipt.first_event_sequence() != receipt.last_event_sequence() {
+                return Err(SyntheticError::Script(
+                    "synthetic mutation receipt must identify exactly one durable event"
+                        .to_string(),
+                ));
+            }
+            relevant_sequences.insert(receipt.first_event_sequence());
+            committed.push(CommittedMutation {
+                job_key: mutation.job_key,
+                event_type: mutation.event_type,
+                resource_id: receipt.resource_id().clone(),
+                entity_revision: receipt.entity_revision().get(),
+                room_revision: receipt.room_revision().get(),
+                event_sequence: receipt.first_event_sequence(),
             });
         }
 
-        let revision = self.store.room_revision(&room_id).await?.get();
         let durable_events = self.store.committed_events(&room_id, 0).await?;
-        let watermark = durable_events
-            .last()
-            .map_or(0, terminalq_store::tx::DurableEvent::room_sequence);
-        let events = durable_events
-            .into_iter()
+        let events_by_sequence: BTreeMap<i64, &DurableEvent> = durable_events
+            .iter()
             .filter(|event| relevant_sequences.contains(&event.room_sequence()))
-            .map(|event| {
-                let occurred_at = event_times
-                    .get(&event.room_sequence())
-                    .cloned()
+            .map(|event| (event.room_sequence(), event))
+            .collect();
+        if events_by_sequence.len() != relevant_sequences.len() {
+            return Err(SyntheticError::Script(
+                "synthetic mutation receipt refers to a missing durable event".to_string(),
+            ));
+        }
+        let resources = committed
+            .iter()
+            .map(|mutation| {
+                let event = events_by_sequence
+                    .get(&mutation.event_sequence)
+                    .copied()
                     .ok_or_else(|| {
                         SyntheticError::Script(format!(
-                            "scripted timestamp is missing for durable event sequence {}",
-                            event.room_sequence()
+                            "durable event sequence {} is missing",
+                            mutation.event_sequence
                         ))
                     })?;
-                Ok(SyntheticEvent {
-                    event_id: event.event_id().to_string(),
-                    room_sequence: event.room_sequence(),
-                    entity_revision: event.entity_revision().get(),
-                    event_type: event.event_type().to_string(),
-                    occurred_at,
-                    payload: serde_json::from_str(event.payload_json())
-                        .map_err(|error| SyntheticError::Script(error.to_string()))?,
-                })
+                resource_snapshot_from_event(mutation, event)
             })
             .collect::<Result<Vec<_>, SyntheticError>>()?;
+        let events = relevant_sequences
+            .iter()
+            .map(|sequence| {
+                let event = events_by_sequence.get(sequence).copied().ok_or_else(|| {
+                    SyntheticError::Script(format!("durable event sequence {sequence} is missing"))
+                })?;
+                synthetic_event_from_durable(event)
+            })
+            .collect::<Result<Vec<_>, SyntheticError>>()?;
+        let revision = committed
+            .iter()
+            .map(|mutation| mutation.room_revision)
+            .max()
+            .ok_or_else(|| SyntheticError::Script("synthetic result is empty".to_string()))?;
+        let watermark = relevant_sequences
+            .last()
+            .copied()
+            .ok_or_else(|| SyntheticError::Script("synthetic result has no events".to_string()))?;
 
         Ok(SyntheticRun {
             snapshot: SyntheticSnapshot {
@@ -359,6 +379,71 @@ impl SyntheticRuntime {
             events,
         })
     }
+}
+
+fn resource_snapshot_from_event(
+    mutation: &CommittedMutation,
+    event: &DurableEvent,
+) -> Result<SyntheticResourceSnapshot, SyntheticError> {
+    if event.entity_revision().get() != mutation.entity_revision {
+        return Err(SyntheticError::Script(format!(
+            "durable event sequence {} has an unexpected entity revision",
+            mutation.event_sequence
+        )));
+    }
+    if event.event_type() != mutation.event_type.as_str() {
+        return Err(SyntheticError::Script(format!(
+            "durable event sequence {} has an unexpected event type",
+            mutation.event_sequence
+        )));
+    }
+    let Value::Object(mut output) = serde_json::from_str(event.payload_json())
+        .map_err(|error| SyntheticError::Script(error.to_string()))?
+    else {
+        return Err(SyntheticError::Script(format!(
+            "durable event sequence {} does not contain an object payload",
+            mutation.event_sequence
+        )));
+    };
+    let persisted_resource_id = output
+        .remove(mutation.event_type.entity_field())
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            SyntheticError::Script(format!(
+                "durable event sequence {} is missing its resource id",
+                mutation.event_sequence
+            ))
+        })?;
+    if persisted_resource_id != mutation.resource_id.as_str() {
+        return Err(SyntheticError::Script(format!(
+            "durable event sequence {} refers to a different resource",
+            mutation.event_sequence
+        )));
+    }
+
+    Ok(SyntheticResourceSnapshot {
+        resource_id: mutation.resource_id.to_string(),
+        revision: mutation.entity_revision,
+        state: json!({
+            "event_type": event.event_type(),
+            "job_key": mutation.job_key,
+            "occurred_at": event.occurred_at(),
+            "output": Value::Object(output),
+            "synthetic": true
+        }),
+    })
+}
+
+fn synthetic_event_from_durable(event: &DurableEvent) -> Result<SyntheticEvent, SyntheticError> {
+    Ok(SyntheticEvent {
+        event_id: event.event_id().to_string(),
+        room_sequence: event.room_sequence(),
+        entity_revision: event.entity_revision().get(),
+        event_type: event.event_type().to_string(),
+        occurred_at: event.occurred_at().to_string(),
+        payload: serde_json::from_str(event.payload_json())
+            .map_err(|error| SyntheticError::Script(error.to_string()))?,
+    })
 }
 
 fn event_payload(
