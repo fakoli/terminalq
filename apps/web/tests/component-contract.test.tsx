@@ -67,7 +67,7 @@ const server = setupServer(
   ),
 );
 
-beforeAll(() => server.listen());
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   cleanup();
   server.resetHandlers();
@@ -93,12 +93,14 @@ function RoomListView({ rooms }: RoomListProps) {
 interface StreamProbeProps {
   readonly roomId: string;
   readonly transport: RoomStreamTransport;
+  readonly initialEvents?: readonly RoomEvent[];
   readonly onRender?: (value: string) => void;
 }
 
-function StreamProbe({ roomId, transport, onRender }: StreamProbeProps) {
-  const stream = useRoomStream({ roomId, transport });
-  const value = `${stream.status}:${stream.events.at(-1)?.event_type ?? "none"}`;
+function StreamProbe({ roomId, transport, initialEvents, onRender }: StreamProbeProps) {
+  const stream = useRoomStream({ roomId, transport, initialEvents });
+  const eventIds = stream.events.map(({ event_id }) => event_id).join(",") || "none";
+  const value = `${stream.status}:${eventIds}`;
   onRender?.(`${roomId}:${value}`);
   return <output>{value}</output>;
 }
@@ -131,13 +133,13 @@ describe("typed component contracts", () => {
     const view = render(<StreamProbe roomId={roomFixture.room_id} transport={transport} />);
 
     await waitFor(() => {
-      expect(screen.getByText("open:contribution.created")).toBeTruthy();
+      expect(screen.getByText(`open:${eventFixture.event_id}`)).toBeTruthy();
     });
     view.unmount();
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it("never exposes the previous room's events while switching rooms", async () => {
+  it("never exposes or accepts another room's events while switching rooms", async () => {
     const handlers = new Map<string, RoomStreamHandlers>();
     const transport: RoomStreamTransport = {
       subscribe(roomId, roomHandlers) {
@@ -148,6 +150,23 @@ describe("typed component contracts", () => {
     const renders: string[] = [];
     const onRender = (value: string) => renders.push(value);
     const nextRoomId = "room_general";
+    const nextRoomEvent = {
+      ...eventFixture,
+      event_id: "evt_general_1",
+      room_id: nextRoomId,
+      room_seq: 1,
+      entity_id: "contribution_general_1",
+      payload: {
+        ...eventFixture.payload,
+        contribution_id: "contribution_general_1",
+        order: 1,
+      },
+    } satisfies RoomEvent;
+    const latePreviousRoomEvent = {
+      ...eventFixture,
+      event_id: "evt_late_night_wire",
+      room_seq: 14,
+    } satisfies RoomEvent;
     const view = render(
       <StreamProbe roomId={roomFixture.room_id} transport={transport} onRender={onRender} />,
     );
@@ -161,13 +180,88 @@ describe("typed component contracts", () => {
       roomHandlers.onOpen();
       roomHandlers.onEvent(eventFixture);
     });
-    await waitFor(() => expect(screen.getByText("open:contribution.created")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(`open:${eventFixture.event_id}`)).toBeTruthy());
 
     const switchRender = renders.length;
     view.rerender(<StreamProbe roomId={nextRoomId} transport={transport} onRender={onRender} />);
 
-    expect(renders.slice(switchRender)).not.toContain(`${nextRoomId}:open:contribution.created`);
     expect(screen.getByText("connecting:none")).toBeTruthy();
     await waitFor(() => expect(handlers.has(nextRoomId)).toBe(true));
+
+    act(() => {
+      handlers.get(roomFixture.room_id)?.onEvent(latePreviousRoomEvent);
+      const nextHandlers = handlers.get(nextRoomId);
+      if (!nextHandlers) {
+        throw new Error("next room subscription missing");
+      }
+      nextHandlers.onOpen();
+      nextHandlers.onEvent(eventFixture);
+    });
+
+    expect(screen.getByText("open:none")).toBeTruthy();
+    expect(renders.slice(switchRender)).not.toContain(`${nextRoomId}:open:${eventFixture.event_id}`);
+    expect(renders.slice(switchRender)).not.toContain(
+      `${nextRoomId}:open:${latePreviousRoomEvent.event_id}`,
+    );
+
+    act(() => handlers.get(nextRoomId)?.onEvent(nextRoomEvent));
+    await waitFor(() => expect(screen.getByText(`open:${nextRoomEvent.event_id}`)).toBeTruthy());
+  });
+
+  it("filters initial event snapshots to the selected room", () => {
+    const selectedRoomId = "room_general";
+    const selectedRoomEvent = {
+      ...eventFixture,
+      event_id: "evt_general_initial",
+      room_id: selectedRoomId,
+      room_seq: 1,
+      entity_id: "contribution_general_initial",
+      payload: {
+        ...eventFixture.payload,
+        contribution_id: "contribution_general_initial",
+        order: 1,
+      },
+    } satisfies RoomEvent;
+    const transport: RoomStreamTransport = {
+      subscribe() {
+        return { close: vi.fn() };
+      },
+    };
+
+    render(
+      <StreamProbe
+        roomId={selectedRoomId}
+        transport={transport}
+        initialEvents={[eventFixture, selectedRoomEvent]}
+      />,
+    );
+
+    expect(screen.getByText(`connecting:${selectedRoomEvent.event_id}`)).toBeTruthy();
+    expect(screen.queryByText(new RegExp(eventFixture.event_id))).toBeNull();
+  });
+
+  it("stabilizes semantically unchanged inline initial event arrays", async () => {
+    const subscribe = vi.fn<RoomStreamTransport["subscribe"]>(() => ({ close: vi.fn() }));
+    const transport: RoomStreamTransport = { subscribe };
+
+    function InlineInitialEventsProbe() {
+      const stream = useRoomStream({
+        roomId: roomFixture.room_id,
+        transport,
+        initialEvents: [{ ...eventFixture, payload: { ...eventFixture.payload } }],
+      });
+      const eventIds = stream.events.map(({ event_id }) => event_id).join(",") || "none";
+      return <output>{`${stream.status}:${eventIds}`}</output>;
+    }
+
+    const view = render(<InlineInitialEventsProbe />);
+
+    await waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+    view.rerender(<InlineInitialEventsProbe />);
+    await act(async () => {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    });
+    expect(subscribe).toHaveBeenCalledOnce();
+    expect(screen.getByText(`connecting:${eventFixture.event_id}`)).toBeTruthy();
   });
 });

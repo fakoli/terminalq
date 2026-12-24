@@ -19,7 +19,8 @@ const SOURCE_EXTENSIONS = [
 const SOURCE_EXTENSION_SET: ReadonlySet<string> = new Set(SOURCE_EXTENSIONS);
 const IGNORED_DIRECTORIES = new Set(["dist", "node_modules"]);
 const SAFE_COMPONENT_EXTERNAL_MODULES = ["react", "react-dom"] as const;
-const SAFE_ENVIRONMENT_EXTERNAL_MODULES = ["react", "react-dom", "@playwright/test"] as const;
+const SAFE_PRODUCTION_EXTERNAL_MODULES = ["react", "react-dom"] as const;
+const SAFE_END_TO_END_EXTERNAL_MODULES = ["@playwright/test"] as const;
 const SAFE_TEST_EXTERNAL_MODULES = [
   "node:",
   "react",
@@ -294,9 +295,185 @@ function transportReferences(file: SourceFile, clientMethods: ReadonlySet<string
   return [...references];
 }
 
+type RuntimeLoaderKind = "require" | "glob" | "unmodeled";
+
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  if (
+    ts.isParenthesizedExpression(expression) ||
+    ts.isAsExpression(expression) ||
+    ts.isTypeAssertionExpression(expression) ||
+    ts.isNonNullExpression(expression)
+  ) {
+    return unwrapExpression(expression.expression);
+  }
+  return expression;
+}
+
+function isImportMeta(expression: ts.Expression): boolean {
+  const unwrapped = unwrapExpression(expression);
+  return (
+    ts.isMetaProperty(unwrapped) &&
+    unwrapped.keywordToken === ts.SyntaxKind.ImportKeyword &&
+    unwrapped.name.text === "meta"
+  );
+}
+
+function loaderAccessPath(expression: ts.Expression): string | null {
+  const unwrapped = unwrapExpression(expression);
+  if (ts.isIdentifier(unwrapped)) {
+    return unwrapped.text;
+  }
+  if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped)) {
+    const parent = loaderAccessPath(unwrapped.expression);
+    const name = ts.isPropertyAccessExpression(unwrapped)
+      ? unwrapped.name.text
+      : literalText(unwrapped.argumentExpression);
+    return parent && name ? `${parent}.${name}` : null;
+  }
+  return null;
+}
+
+function runtimeLoaderKind(
+  expression: ts.Expression,
+  aliases: ReadonlyMap<string, RuntimeLoaderKind>,
+): RuntimeLoaderKind | null {
+  const unwrapped = unwrapExpression(expression);
+  if (ts.isCallExpression(unwrapped)) {
+    return runtimeLoaderKind(unwrapped.expression, aliases);
+  }
+  if (ts.isIdentifier(unwrapped)) {
+    if (unwrapped.text === "require") {
+      return "require";
+    }
+    if (unwrapped.text === "eval" || unwrapped.text === "Function" || unwrapped.text === "importScripts") {
+      return "unmodeled";
+    }
+    return aliases.get(unwrapped.text) ?? null;
+  }
+  if (ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped)) {
+    const aliasedKind = aliases.get(loaderAccessPath(unwrapped) ?? "");
+    if (aliasedKind) {
+      return aliasedKind;
+    }
+    const name = ts.isPropertyAccessExpression(unwrapped)
+      ? unwrapped.name.text
+      : literalText(unwrapped.argumentExpression);
+    if (name === "bind" || name === "call" || name === "apply") {
+      return runtimeLoaderKind(unwrapped.expression, aliases);
+    }
+    if (isImportMeta(unwrapped.expression)) {
+      return name === "glob" || name === "globEager" ? "glob" : "unmodeled";
+    }
+    const root = rootIdentifier(unwrapped.expression);
+    if (root === "module" && name === "require") {
+      return "require";
+    }
+    if (root === "require") {
+      return name === "context" ? "glob" : "unmodeled";
+    }
+    const rootKind = root ? aliases.get(root) : null;
+    if (rootKind) {
+      return name === "context" && rootKind === "require" ? "glob" : rootKind;
+    }
+    if (name === "require") {
+      return "require";
+    }
+    if (name && ["glob", "globEager", "import", "loadModule", "loadRuntime"].includes(name)) {
+      return "unmodeled";
+    }
+  }
+  return null;
+}
+
+function runtimeLoaderAliases(file: SourceFile): ReadonlyMap<string, RuntimeLoaderKind> {
+  const aliases = new Map<string, RuntimeLoaderKind>();
+  const source = parse(file);
+  let changed = true;
+
+  function record(name: ts.BindingName, initializer: ts.Expression | undefined): void {
+    if (!initializer) {
+      return;
+    }
+    if (ts.isIdentifier(name)) {
+      const unwrappedInitializer = unwrapExpression(initializer);
+      if (ts.isObjectLiteralExpression(unwrappedInitializer)) {
+        for (const property of unwrappedInitializer.properties) {
+          if (!ts.isPropertyAssignment(property)) {
+            continue;
+          }
+          const propertyKey = propertyName(property.name);
+          const propertyKind = runtimeLoaderKind(property.initializer, aliases);
+          if (propertyKey && propertyKind) {
+            const aliasKey = `${name.text}.${propertyKey}`;
+            if (aliases.get(aliasKey) !== propertyKind) {
+              aliases.set(aliasKey, propertyKind);
+              changed = true;
+            }
+          }
+        }
+      }
+      const kind = runtimeLoaderKind(initializer, aliases);
+      if (kind && aliases.get(name.text) !== kind) {
+        aliases.set(name.text, kind);
+        changed = true;
+      }
+      return;
+    }
+
+    const unwrappedInitializer = unwrapExpression(initializer);
+    for (const element of name.elements) {
+      if (ts.isOmittedExpression(element) || !ts.isIdentifier(element.name)) {
+        continue;
+      }
+      const importedName = propertyName(element.propertyName) ?? element.name.text;
+      let kind: RuntimeLoaderKind | null = null;
+      if (isImportMeta(unwrappedInitializer)) {
+        kind = importedName === "glob" || importedName === "globEager" ? "glob" : "unmodeled";
+      } else if (ts.isIdentifier(unwrappedInitializer) && unwrappedInitializer.text === "module") {
+        kind = importedName === "require" ? "require" : "unmodeled";
+      } else {
+        const initializerPath = loaderAccessPath(unwrappedInitializer);
+        kind = initializerPath ? (aliases.get(`${initializerPath}.${importedName}`) ?? null) : null;
+      }
+      if (kind && aliases.get(element.name.text) !== kind) {
+        aliases.set(element.name.text, kind);
+        changed = true;
+      }
+    }
+  }
+
+  while (changed) {
+    changed = false;
+    function visit(node: ts.Node): void {
+      if (ts.isVariableDeclaration(node)) {
+        record(node.name, node.initializer);
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        if (ts.isIdentifier(node.left)) {
+          record(node.left, node.right);
+        } else if (ts.isPropertyAccessExpression(node.left) || ts.isElementAccessExpression(node.left)) {
+          const aliasKey = loaderAccessPath(node.left);
+          const kind = runtimeLoaderKind(node.right, aliases);
+          if (aliasKey && kind && aliases.get(aliasKey) !== kind) {
+            aliases.set(aliasKey, kind);
+            changed = true;
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
+
+  return aliases;
+}
+
 function runtimeImports(file: SourceFile): RuntimeImport[] {
   const source = parse(file);
   const imports: RuntimeImport[] = [];
+  const loaderAliases = runtimeLoaderAliases(file);
 
   function addStatic(node: ts.Expression | undefined): void {
     const specifier = literalText(node);
@@ -305,12 +482,30 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
     }
   }
 
-  function addDynamic(node: ts.Expression | undefined): void {
+  function addDynamic(node: ts.Expression | undefined, expression: ts.Node): void {
     imports.push({
       specifier: literalText(node),
       dynamic: true,
-      expression: node ? node.getText(source) : "<missing>",
+      expression: expression.getText(source),
     });
+  }
+
+  function addLoaderArguments(node: ts.CallExpression, kind: RuntimeLoaderKind): void {
+    if (kind === "unmodeled") {
+      addDynamic(undefined, node);
+      return;
+    }
+    const target = node.arguments[0];
+    if (kind === "glob" && target && ts.isArrayLiteralExpression(target)) {
+      if (target.elements.length === 0) {
+        addDynamic(undefined, node);
+      }
+      for (const element of target.elements) {
+        addDynamic(ts.isSpreadElement(element) ? undefined : element, node);
+      }
+      return;
+    }
+    addDynamic(target, node);
   }
 
   function visit(node: ts.Node): void {
@@ -331,10 +526,21 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
         addStatic(node.moduleSpecifier);
       }
     } else if (ts.isCallExpression(node)) {
-      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require";
-      if (isDynamicImport || isRequire) {
-        addDynamic(node.arguments[0]);
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        addDynamic(node.arguments[0], node);
+      } else {
+        const loaderKind = runtimeLoaderKind(node.expression, loaderAliases);
+        const loaderMember =
+          ts.isPropertyAccessExpression(node.expression) || ts.isElementAccessExpression(node.expression)
+            ? propertyName(
+                ts.isPropertyAccessExpression(node.expression)
+                  ? node.expression.name
+                  : node.expression.argumentExpression,
+              )
+            : null;
+        if (loaderKind && loaderMember !== "bind") {
+          addLoaderArguments(node, loaderKind);
+        }
       }
     }
     ts.forEachChild(node, visit);
@@ -402,7 +608,16 @@ function isMsw(module: string): boolean {
 }
 
 function isRestrictedSupportPath(path: string): boolean {
-  return path.startsWith("tests/") || path.startsWith("src/mocks/") || path.startsWith("src/dev/");
+  return path.startsWith("tests/") || isDevelopmentMockPath(path);
+}
+
+function isDevelopmentMockPath(path: string): boolean {
+  return (
+    path === "src/mocks" ||
+    path.startsWith("src/mocks/") ||
+    path === "src/dev" ||
+    path.startsWith("src/dev/")
+  );
 }
 
 function isEndToEndPath(path: string): boolean {
@@ -572,7 +787,10 @@ function environmentImportViolation(
         return `${root.path}: local import escapes the browser package (${module})`;
       }
       if (!base) {
-        if (!isAllowedExternal(module, SAFE_ENVIRONMENT_EXTERNAL_MODULES)) {
+        const allowedExternalModules = production
+          ? SAFE_PRODUCTION_EXTERNAL_MODULES
+          : SAFE_END_TO_END_EXTERNAL_MODULES;
+        if (!isAllowedExternal(module, allowedExternalModules)) {
           return `${root.path}: unaudited external runtime import ${module}`;
         }
         continue;
@@ -650,8 +868,8 @@ function directMswViolation(file: SourceFile): string | null {
   const importsMsw = runtimeImports(file).some(
     ({ specifier }) => specifier !== null && isMsw(specifier),
   );
-  if (importsMsw && !isIsolatedComponentTest(file)) {
-    return `${file.path}: MSW is allowed only inside isolated component tests that call render()`;
+  if (importsMsw && !isDevelopmentMockPath(file.path) && !isIsolatedComponentTest(file)) {
+    return `${file.path}: MSW is allowed only inside development mocks or isolated component tests that call render()`;
   }
   return null;
 }
@@ -825,6 +1043,10 @@ describe("browser transport boundaries", () => {
       path: "e2e/external-wrapper.spec.ts",
       source: "import 'unreviewed-mock-wrapper';",
     };
+    const productionTestFramework = {
+      path: "src/test-framework-entry.ts",
+      source: "import { test } from '@playwright/test'; export { test };",
+    };
     const graph = fileGraph([
       ...files,
       productionEntry,
@@ -832,12 +1054,16 @@ describe("browser transport boundaries", () => {
       e2eEntry,
       e2eHelper,
       externalWrapper,
+      productionTestFramework,
     ]);
 
     expect(environmentImportViolation(productionEntry, graph, clientMethods)).toContain("tests/support");
     expect(environmentImportViolation(e2eEntry, graph, clientMethods)).toContain("fetch");
     expect(environmentImportViolation(externalWrapper, graph, clientMethods)).toContain(
       "unaudited external runtime import",
+    );
+    expect(environmentImportViolation(productionTestFramework, graph, clientMethods)).toContain(
+      "@playwright/test",
     );
   });
 
@@ -893,7 +1119,58 @@ describe("browser transport boundaries", () => {
     );
   });
 
-  it("allows MSW only in component tests that render components", () => {
+  it("fails closed on eager, aliased and unmodeled runtime loaders", () => {
+    const globEntry = {
+      path: "src/main.tsx",
+      source: "const loadMocks = import.meta.glob; loadMocks('./mocks/**/*.ts', { eager: true });",
+    };
+    const eagerGlobEntry = {
+      path: "src/eager.ts",
+      source: "import.meta.globEager('./dev/*.ts');",
+    };
+    const cjsRequireAlias = {
+      path: "e2e/aliased-msw.spec.cjs",
+      source: "const load = require; const { setupServer } = load('msw/node'); setupServer();",
+    };
+    const boundRequireAlias = {
+      path: "e2e/bound-msw.spec.cjs",
+      source: "const load = require.bind(module); load('msw/node');",
+    };
+    const objectRequireAlias = {
+      path: "e2e/object-msw.spec.cjs",
+      source: "const loaders = { server: require }; loaders.server('msw/node');",
+    };
+    const requireContextEntry = {
+      path: "src/context-loader.ts",
+      source: "const loadAll = require.context; loadAll('./mocks', true, /\\.ts$/);",
+    };
+    const unknownMetaLoader = {
+      path: "e2e/unknown-loader.spec.ts",
+      source: "import.meta.loadRuntime('../src/dev/mockApi');",
+    };
+    const graph = fileGraph([
+      ...files,
+      globEntry,
+      eagerGlobEntry,
+      cjsRequireAlias,
+      boundRequireAlias,
+      objectRequireAlias,
+      requireContextEntry,
+      unknownMetaLoader,
+    ]);
+
+    expect(environmentImportViolation(globEntry, graph, clientMethods)).toContain("src/mocks");
+    expect(environmentImportViolation(eagerGlobEntry, graph, clientMethods)).toContain("src/dev");
+    expect(environmentImportViolation(cjsRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(environmentImportViolation(boundRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(environmentImportViolation(objectRequireAlias, graph, clientMethods)).toContain("msw/node");
+    expect(environmentImportViolation(requireContextEntry, graph, clientMethods)).toContain("src/mocks");
+    expect(environmentImportViolation(unknownMetaLoader, graph, clientMethods)).toContain(
+      "unresolved runtime import",
+    );
+  });
+
+  it("allows direct MSW imports only in development mocks and rendered component tests", () => {
     expect(files.map(directMswViolation).filter(Boolean)).toEqual([]);
     expect(
       files.map((file) => testMswReachabilityViolation(file, filesByPath)).filter(Boolean),
@@ -912,9 +1189,28 @@ describe("browser transport boundaries", () => {
       source: "import { setupServer } from 'msw/node'; const fixture = <main />; setupServer();",
     };
 
+    const allowedDevelopmentMock = {
+      path: "src/dev/mockApi.ts",
+      source: "import { setupWorker } from 'msw/browser'; export const worker = setupWorker();",
+    };
+    const allowedMockModule = {
+      path: "src/mocks/browser.ts",
+      source: "import { setupWorker } from 'msw/browser'; export const worker = setupWorker();",
+    };
+    const productionEntry = {
+      path: "src/main.tsx",
+      source: "import { worker } from './dev/mockApi'; worker.start();",
+    };
+    const developmentGraph = fileGraph([...files, allowedDevelopmentMock, productionEntry]);
+
     expect(directMswViolation(allowedComponentTest)).toBeNull();
+    expect(directMswViolation(allowedDevelopmentMock)).toBeNull();
+    expect(directMswViolation(allowedMockModule)).toBeNull();
     expect(directMswViolation(nonComponentTest)).toContain("isolated component tests");
     expect(directMswViolation(noRenderTest)).toContain("isolated component tests");
+    expect(environmentImportViolation(productionEntry, developmentGraph, clientMethods)).toContain(
+      "src/dev/mockApi.ts",
+    );
   });
 
   it("rejects component and non-component test helpers that transitively reach MSW", () => {
