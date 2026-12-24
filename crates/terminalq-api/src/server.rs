@@ -1,15 +1,41 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
+use crate::auth::AuthState;
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use axum::response::Html;
+use axum::middleware;
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use std::net::SocketAddr;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
 use tokio::net::TcpListener;
+
+const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
+(() => {
+  const opener = window.opener;
+  if (!opener) return;
+  window.addEventListener("message", async event => {
+    if (event.source !== opener || event.origin !== "null" || event.data?.type !== "terminalq-bootstrap") return;
+    const secret = event.data.secret;
+    if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) return;
+    event.data.secret = "";
+    const response = await fetch("/api/v1/session/bootstrap", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({secret}),
+      credentials: "same-origin"
+    });
+    if (response.ok) {
+      opener.postMessage({type: "terminalq-bootstrap-complete"}, "*");
+      location.reload();
+    }
+  });
+  opener.postMessage({type: "terminalq-bootstrap-ready"}, "*");
+})();
+</script>"#;
 
 /// Error returned when the local listener cannot start or serve.
 #[derive(Debug)]
@@ -52,8 +78,14 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     }
 }
 
-/// Builds the local router serving chrome and public readiness endpoints.
+/// Builds the local router with a fresh fail-closed authentication state.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
+    let auth = AuthState::disabled(config.mode);
+    router_with_auth(config, live, auth)
+}
+
+/// Builds the local router with launcher-provided one-time authentication.
+pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -64,12 +96,14 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
             (
                 [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
                 Html(format!(
-                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main></body></html>",
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main>{bootstrap_relay}</body></html>",
                     mode = report.chrome_mode_label(),
                     status = report.status.as_str(),
-                    remediation = report.remediation.as_deref().unwrap_or("none")
+                    remediation = report.remediation.as_deref().unwrap_or("none"),
+                    bootstrap_relay = BOOTSTRAP_RELAY_SCRIPT,
                 )),
             )
+                .into_response()
         }
     };
 
@@ -130,6 +164,8 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
+        .merge(crate::routes::router(auth))
+        .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
@@ -154,7 +190,18 @@ pub async fn serve_on(
     config: AppConfig,
     live: LiveDependencies,
 ) -> Result<(), ServerError> {
-    axum::serve(listener, router(config, live))
+    let auth = AuthState::disabled(config.mode);
+    serve_on_with_auth(listener, config, live, auth).await
+}
+
+/// Serves with the one-time authentication state created by the launcher.
+pub async fn serve_on_with_auth(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router_with_auth(config, live, auth))
         .await
         .map_err(|error| ServerError::Serve {
             message: error.to_string(),

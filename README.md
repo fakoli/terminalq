@@ -120,11 +120,14 @@ tq --help
 
 Defaults: synthetic mode, loopback port `7313`, home `$TERMINALQ_HOME` or
 `~/.terminalq-standalone`. `TERMINALQ_MODE` sets a default mode; an explicit
-`--mode` overrides it. Synthetic and live stores, caches and configuration live
-in separate `synthetic/` and `live/` directories. Live mode reports an
-unconfigured readiness state until the opt-in local Anvil smoke adapter
-(`TERMINALQ_LIVE_OPT_IN` plus `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health,
-diagnostics and browser chrome share the same mode and status vocabulary.
+`--mode` overrides it. Set `TERMINALQ_BROWSER` to the browser launcher executable
+when overriding the platform default (`xdg-open` on Linux or `open` on macOS);
+the launcher receives only a private one-time handoff file path. Synthetic and
+live stores, caches and configuration live in separate `synthetic/` and `live/`
+directories. Live mode reports an unconfigured readiness state until the opt-in
+local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
+`TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
+share the same mode and status vocabulary.
 
 ### Anvil State administration
 

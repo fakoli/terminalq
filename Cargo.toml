@@ -14,6 +14,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc", "std", "serde"] }
+getrandom = "0.2"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

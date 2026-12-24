@@ -7,8 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod config;
 pub mod health;
+pub mod routes;
 pub mod server;
 
 use axum::Router;
