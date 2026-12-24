@@ -536,7 +536,7 @@ components:
           type: string
           minLength: 1
           maxLength: 240
-          pattern: '^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]).*$'
+          pattern: '^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]).*$'
           description: Safe explanation that never echoes submitted values, 
             credentials or sensitive input.
           example: prompt is required
@@ -572,7 +572,7 @@ components:
           minLength: 1
           maxLength: 240
           pattern: 
-            ^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]).*$
+            ^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss]).*$
         code:
           type: string
           pattern: '^[a-z][a-z0-9_.]*$'
@@ -588,6 +588,7 @@ components:
           description: Request instance identifier (path or diagnostic handle), 
             never a credential.
           example: /api/v1/rooms
+          pattern: ^/[A-Za-z0-9_./-]*$
         errors:
           type: array
           description: Field-level validation failures, present for validation 
@@ -1590,6 +1591,64 @@ components:
         generated_at:
           $ref: '#/components/schemas/Timestamp'
       additionalProperties: false
+      allOf:
+      - if:
+          properties:
+            status:
+              const: filed
+          required:
+          - status
+        then:
+          properties:
+            scope_explanation:
+              type: 'null'
+            lede:
+              type: string
+              minLength: 1
+            dispatches:
+              type: array
+              minItems: 1
+            artifact_ids:
+              type: array
+              minItems: 1
+            filing:
+              properties:
+                status:
+                  const: filed
+                scope_explanation:
+                  type: 'null'
+              required:
+              - status
+              - scope_explanation
+      - if:
+          properties:
+            status:
+              const: unsupported
+          required:
+          - status
+        then:
+          properties:
+            scope_explanation:
+              type: string
+              minLength: 1
+            lede:
+              type: 'null'
+            dispatches:
+              type: array
+              maxItems: 0
+            artifact_ids:
+              type: array
+              maxItems: 0
+            filing:
+              properties:
+                status:
+                  const: unsupported
+                scope_explanation:
+                  type: string
+                  minLength: 1
+              required:
+              - status
+              - scope_explanation
     PreferencesUpdate:
       type: object
       required: [last_selected_room_id]
@@ -1598,6 +1657,7 @@ components:
           type: [string, 'null']
           description: Room identifier to remember for this principal, or null 
             to clear.
+          pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
         expected_revision:
           type: integer
           minimum: 0
@@ -1615,6 +1675,7 @@ components:
           type: [string, 'null']
           description: Persisted last selected room identifier for this 
             principal.
+          pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
         last_selected_status:
           type: string
           enum: [available, unavailable, none]
@@ -1630,3 +1691,43 @@ components:
         updated_at:
           $ref: '#/components/schemas/Timestamp'
       additionalProperties: false
+      allOf:
+      - if:
+          properties:
+            last_selected_status:
+              const: available
+          required:
+          - last_selected_status
+        then:
+          properties:
+            last_selected_room_id:
+              type: string
+              pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
+            unavailable_notice:
+              type: 'null'
+      - if:
+          properties:
+            last_selected_status:
+              const: unavailable
+          required:
+          - last_selected_status
+        then:
+          properties:
+            last_selected_room_id:
+              type: string
+              pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
+            unavailable_notice:
+              type: string
+              minLength: 1
+      - if:
+          properties:
+            last_selected_status:
+              const: none
+          required:
+          - last_selected_status
+        then:
+          properties:
+            last_selected_room_id:
+              type: 'null'
+            unavailable_notice:
+              type: 'null'

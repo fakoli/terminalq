@@ -4,7 +4,7 @@
     "name": "tq_session",
     "type": "apiKey"
   },
-  "digest": "82ad9e2b2b26cfeb01fb45e9fc090e470dea9cba2ffdcfbe5656a9c7853a40a3",
+  "digest": "4c03dc63bf0866b8a5e8853d6b4fe2194e74246f7346430a95fb092037c78807",
   "events": {
     "auth": {
       "authorized_only": true,
@@ -408,7 +408,7 @@
           "type": "boolean"
         },
         "snapshot_url": {
-          "pattern": "^/api/v[0-9]+/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$",
+          "pattern": "^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$",
           "type": "string"
         }
       },
@@ -1980,8 +1980,80 @@
     },
     "Preferences": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "available"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "unavailable_notice": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                "type": "string"
+              },
+              "unavailable_notice": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "last_selected_status": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "last_selected_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "last_selected_room_id": {
+                "type": "null"
+              },
+              "unavailable_notice": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "last_selected_room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
           "type": [
             "null",
             "string"
@@ -2030,6 +2102,7 @@
           "type": "integer"
         },
         "last_selected_room_id": {
+          "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
           "type": [
             "null",
             "string"
@@ -2171,7 +2244,7 @@
         "detail": {
           "maxLength": 240,
           "minLength": 1,
-          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]).*$",
+          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
           "type": "string"
         },
         "errors": {
@@ -2182,6 +2255,7 @@
           "type": "array"
         },
         "instance": {
+          "pattern": "^/[A-Za-z0-9_./-]*$",
           "type": "string"
         },
         "status": {
@@ -2223,7 +2297,7 @@
         "message": {
           "maxLength": 240,
           "minLength": 1,
-          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]).*$",
+          "pattern": "^(?!.*([Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr])\\s*[:=]|[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\\s+[Ww][Aa][Ss]).*$",
           "type": "string"
         }
       },
@@ -2574,6 +2648,99 @@
     },
     "SubmissionResult": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "filed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "artifact_ids": {
+                "minItems": 1,
+                "type": "array"
+              },
+              "dispatches": {
+                "minItems": 1,
+                "type": "array"
+              },
+              "filing": {
+                "properties": {
+                  "scope_explanation": {
+                    "type": "null"
+                  },
+                  "status": {
+                    "const": "filed"
+                  }
+                },
+                "required": [
+                  "scope_explanation",
+                  "status"
+                ]
+              },
+              "lede": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "scope_explanation": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "unsupported"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "artifact_ids": {
+                "maxItems": 0,
+                "type": "array"
+              },
+              "dispatches": {
+                "maxItems": 0,
+                "type": "array"
+              },
+              "filing": {
+                "properties": {
+                  "scope_explanation": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "unsupported"
+                  }
+                },
+                "required": [
+                  "scope_explanation",
+                  "status"
+                ]
+              },
+              "lede": {
+                "type": "null"
+              },
+              "scope_explanation": {
+                "minLength": 1,
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "artifact_ids": {
           "items": {

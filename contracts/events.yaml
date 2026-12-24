@@ -146,7 +146,7 @@ reset:
             queue_overflow]
       snapshot_url:
         type: string
-        pattern: '^/api/v[0-9]+/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$'
+        pattern: '^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/snapshot$'
         description: Path of the authoritative snapshot operation to fetch.
     additionalProperties: false
 bounded_queues:
