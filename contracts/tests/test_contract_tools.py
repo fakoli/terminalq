@@ -4142,7 +4142,9 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
     nodes = _all_contract_test_nodes(test_file)
     if not nodes:
         return 1
-    worker_count = min(8, len(nodes))
+    # Cargo-backed probes compile isolated fixtures; a bounded pool avoids
+    # resource-pressure flakes while keeping the packet's 60-second budget.
+    worker_count = min(4, len(nodes))
     groups = [nodes[index::worker_count] for index in range(worker_count)]
     environment = os.environ.copy()
     environment["TERMINALQ_CONTRACT_TOOLS_WORKER"] = "1"
