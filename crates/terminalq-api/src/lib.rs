@@ -12,6 +12,7 @@ pub mod config;
 pub mod health;
 pub mod routes;
 pub mod server;
+pub mod submission;
 
 use axum::Router;
 use terminalq_domain::{CRATE_NAME as DOMAIN_CRATE_NAME, DOMAIN_MODEL_VERSION};
