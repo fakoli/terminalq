@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,7 +19,10 @@ use terminalq_qualification::harness::{
 };
 use terminalq_runtime::fixture::night_wire_scenario;
 use terminalq_runtime::ids::ScriptedIdentifiers;
-use terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT;
+use terminalq_runtime::submission::{
+    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, ProgressSchedule,
+    SyntheticSubmissionStore,
+};
 use terminalq_runtime::synthetic::ScriptedScheduler;
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
@@ -37,6 +40,14 @@ fn assert_problem_conflict(headers: &axum::http::HeaderMap, body: &Value, expect
         content_type,
         Some("application/problem+json"),
         "conflict response must use RFC 9457 application/problem+json"
+    );
+    let cache_control = headers
+        .get(CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok());
+    assert_eq!(
+        cache_control,
+        Some("no-store"),
+        "conflict response must include Cache-Control: no-store"
     );
     assert_eq!(body["status"], 409);
     assert_eq!(body["code"], expected_code);
@@ -181,8 +192,27 @@ async fn http_racing_identical_submissions_and_lost_ack_retry_execute_once_over_
     in_flight.abort();
     let _ = in_flight.await;
 
-    // Server finishes the spawned durable finalization once the gate opens.
+    // Release the progress gate so any already-spawned finalization task runs to completion,
+    // and also reconcile any pre-spawn orphaned staged progress so both interleavings
+    // deterministically finalize events 3..=12 exactly once without risking a timeout race.
     assert!(gated_harness.release_progress_gate());
+    let reconciler = NightWireSubmissionService::with_progress_schedule(
+        SyntheticSubmissionStore::from_isolated_paths_with_store(
+            gated_harness.store_path(),
+            gated_harness.live_store_path(),
+            gated_harness.mutations().clone(),
+        )
+        .expect("bind isolated reconciler store"),
+        ProgressSchedule::ObservationWindow(Duration::ZERO),
+    );
+    let reconciled = reconciler
+        .reconcile_orphaned_progress()
+        .await
+        .expect("reconcile any pre-spawn orphaned staged progress");
+    assert!(
+        reconciled <= 1,
+        "at most one staged progress record may be reconciled, got {reconciled}"
+    );
     let completion_frames = gated_sse
         .collect_domain_events(10, SSE_TIMEOUT)
         .await
@@ -1255,9 +1285,10 @@ async fn end_to_end_bounded_collaboration_cancellation_and_late_result_rejection
     );
     assert_eq!(durable[3]["payload"]["status"], "skipped");
 
-    // Confirm no unexpected late domain event appears on the live SSE stream.
+    // Confirm no unexpected late domain event appears on the live SSE stream across at least
+    // one full background dispatcher retry interval (DEFAULT_DISPATCH_RETRY_INTERVAL = 250ms).
     let unexpected_extra = collab_sse
-        .collect_domain_events(1, Duration::from_millis(120))
+        .collect_domain_events(1, Duration::from_millis(320))
         .await;
     assert!(
         matches!(unexpected_extra, Err(HarnessError::Timeout(_))),

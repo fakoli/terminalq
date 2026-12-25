@@ -24,15 +24,10 @@ use terminalq_runtime::synthetic::{
     SyntheticRuntime,
 };
 use terminalq_store::idempotency::RequestFingerprint;
-use terminalq_store::migrations::migrate;
 use terminalq_store::tx::{
     AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, UpdateResourceMutation,
 };
 use tokio::sync::{Barrier, Notify};
-
-const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
-const DISPATCH_MIGRATION: &str =
-    include_str!("../../terminalq-store/migrations/0003_event_dispatch_cursors.sql");
 
 static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(1);
 
@@ -65,14 +60,8 @@ impl IsolatedRuntimeStore {
             .expect("create live root");
 
         let pool = open_pool(&store_path).await;
-        sqlx::raw_sql(INITIAL_MIGRATION)
-            .execute(&pool)
-            .await
-            .expect("apply initial migration");
-        sqlx::raw_sql(DISPATCH_MIGRATION)
-            .execute(&pool)
-            .await
-            .expect("apply dispatch migration");
+        let store = AtomicMutationStore::new(pool.clone());
+        store.initialize().await.expect("initialize mutation store");
 
         for (id, kind, name) in [
             ("prn_owner_human", "human", "Demo Owner"),
@@ -128,10 +117,6 @@ impl IsolatedRuntimeStore {
             }
         }
 
-        migrate(&pool).await.expect("migrate runtime test store");
-        let store = AtomicMutationStore::new(pool.clone());
-        store.initialize().await.expect("initialize mutation store");
-
         Self {
             root,
             store_path,
@@ -155,24 +140,17 @@ impl IsolatedRuntimeStore {
         self.submission_service(ProgressSchedule::ObservationWindow(Duration::ZERO))
     }
 
-    async fn close_and_reopen_service(&self) -> (SqlitePool, NightWireSubmissionService) {
+    async fn reopen_service(&mut self) -> NightWireSubmissionService {
+        self.pool.close().await;
         let reopened_pool = open_pool(&self.store_path).await;
         let reopened_store = AtomicMutationStore::new(reopened_pool.clone());
         reopened_store
             .initialize()
             .await
             .expect("reinitialize reopened store");
-        let capability = SyntheticSubmissionStore::from_isolated_paths_with_store(
-            &self.store_path,
-            &self.live_store_path,
-            reopened_store,
-        )
-        .expect("rebind isolated store");
-        let service = NightWireSubmissionService::with_progress_schedule(
-            capability,
-            ProgressSchedule::ObservationWindow(Duration::ZERO),
-        );
-        (reopened_pool, service)
+        self.pool = reopened_pool;
+        self.store = reopened_store;
+        self.immediate_service()
     }
 }
 
@@ -352,7 +330,7 @@ async fn commit_bounded_handoff(
 #[tokio::test]
 async fn identical_submissions_racing_and_retrying_after_lost_ack_execute_once() {
     const RACERS: usize = 8;
-    let db = IsolatedRuntimeStore::create("identical-race").await;
+    let mut db = IsolatedRuntimeStore::create("identical-race").await;
     let service = db.immediate_service();
     let barrier = Arc::new(Barrier::new(RACERS));
 
@@ -409,8 +387,9 @@ async fn identical_submissions_racing_and_retrying_after_lost_ack_execute_once()
     );
     assert!(durable.iter().all(|e| e.cause_kind() == "mutation"));
 
-    // Simulate client losing acknowledgement and retrying after reopening the store.
-    let (reopened_pool, reopened_service) = db.close_and_reopen_service().await;
+    // Simulate client losing acknowledgement and retrying after closing & reopening the store.
+    drop(service);
+    let reopened_service = db.reopen_service().await;
     let lost_ack_retry = reopened_service
         .submit(command_for(
             "prn_owner_human",
@@ -423,7 +402,7 @@ async fn identical_submissions_racing_and_retrying_after_lost_ack_execute_once()
     assert_eq!(&lost_ack_retry, canonical);
     assert_eq!(db.store.room_revision(&room).await.unwrap().get(), 5);
     assert_eq!(db.store.committed_events(&room, 0).await.unwrap().len(), 12);
-    reopened_pool.close().await;
+    drop(reopened_service);
 
     // Simulate client disconnect mid-flight while staged progress is durable, then
     // reconcile orphaned progress and verify subsequent client retry replays cleanly.
@@ -501,6 +480,9 @@ async fn identical_submissions_racing_and_retrying_after_lost_ack_execute_once()
         12
     );
 
+    // Wake any detached finalization task waiting on `gate` so it exits cleanly before closing.
+    gate.notify_one();
+    tokio::task::yield_now().await;
     db_orphan.pool.close().await;
     db.pool.close().await;
 }
@@ -1372,6 +1354,35 @@ async fn bounded_handoffs_enforce_limit_reject_recursive_delegation_and_preserve
     }
     assert_eq!(slot_winners, vec![Revision::new(4).unwrap()]);
     assert_eq!(slot_stale, 1);
+
+    // 5b. In-bound handoff targeting a non-member bot is denied by authorization without writing.
+    let unauthorized = commit_bounded_handoff(
+        &db.store,
+        &domain_room,
+        MAX_HANDOFFS,
+        HandoffRequest {
+            room_id: "room_collab".to_owned(),
+            contribution_id: "ctb_unauth_001".to_owned(),
+            event_id: "evt_collab.unauth".to_owned(),
+            idempotency_key: "handoff-unauth:0001".to_owned(),
+            from_actor: wire_bot.id().to_string(),
+            to_bot: domain_principal("prn_outsider_bot", PrincipalKind::Bot, "Outsider Desk"),
+            to_handle: "@outsider".to_owned(),
+            root_submission_id: root_submission.to_owned(),
+            parent_contribution_id: "ctb_wire_001".to_owned(),
+            prior_chain: vec![owner.id().to_string(), wire_bot.id().to_string()],
+            handoff_depth: 1,
+            order: 4,
+            expected_room_revision: Revision::new(4).unwrap(),
+            title: "Unauthorized handoff".to_owned(),
+            summary: "Non-member bot must fail authorization.".to_owned(),
+            occurred_at: "2026-01-15T15:00:18Z".to_owned(),
+        },
+    )
+    .await
+    .expect_err("non-member handoff target must be denied");
+    assert!(matches!(unauthorized, HandoffRejection::Unauthorized(_)));
+    assert_eq!(db.store.room_revision(&room_id).await.unwrap().get(), 4);
 
     // 6. Excessive handoff (depth 3 > MAX_HANDOFFS = 2) is rejected without writing.
     let excess = commit_bounded_handoff(
