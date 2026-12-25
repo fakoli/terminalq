@@ -9,8 +9,8 @@ use terminalq_finance::{Coverage, Horizon, MandateConfig, RiskBand};
 use terminalq_runtime::night_wire_mandate::{
     FinanceRebriefGenerator, GeneratedRebriefBundle, MANDATE_CONFLICT_DETAIL,
     MANDATE_CONFLICT_TITLE, MANDATE_CONFLICT_TYPE, MandateConflictCode, MandateConflictProblem,
-    MandateError, MandateUpdateCommand, NightWireMandateCoordinator, RebriefContext,
-    RebriefContribution, RebriefGenerator, RebriefStatus, mandate_problem_instance,
+    MandateError, MandateUpdateCommand, MandateUpdateResult, NightWireMandateCoordinator,
+    RebriefContext, RebriefContribution, RebriefGenerator, RebriefStatus, mandate_problem_instance,
 };
 use terminalq_store::tx::{AtomicMutationStore, MutationError, NewEvent};
 
@@ -1323,4 +1323,128 @@ async fn custom_generator_bundle_integrity_and_non_null_dissent_deserialization_
         serde_json::from_value::<RebriefContribution>(with_null).is_err(),
         "explicit JSON null for non-nullable dissent field must fail closed"
     );
+}
+
+#[derive(Debug)]
+struct MaxOrderCorruptGenerator;
+
+impl RebriefGenerator for MaxOrderCorruptGenerator {
+    fn generate(&self, ctx: &RebriefContext) -> Result<GeneratedRebriefBundle, MandateError> {
+        let mut bundle = FinanceRebriefGenerator.generate(ctx)?;
+        bundle.contributions[0].order = u64::MAX;
+        bundle.contributions[1].order = u64::MAX;
+        Ok(bundle)
+    }
+}
+
+#[derive(Debug)]
+struct DuplicateEvidenceCorruptGenerator;
+
+impl RebriefGenerator for DuplicateEvidenceCorruptGenerator {
+    fn generate(&self, ctx: &RebriefContext) -> Result<GeneratedRebriefBundle, MandateError> {
+        let mut bundle = FinanceRebriefGenerator.generate(ctx)?;
+        let dup = bundle.evidence[0].clone();
+        bundle.evidence.push(dup);
+        Ok(bundle)
+    }
+}
+
+#[derive(Debug)]
+struct DanglingDissentEvidenceCorruptGenerator;
+
+impl RebriefGenerator for DanglingDissentEvidenceCorruptGenerator {
+    fn generate(&self, ctx: &RebriefContext) -> Result<GeneratedRebriefBundle, MandateError> {
+        let mut bundle = FinanceRebriefGenerator.generate(ctx)?;
+        bundle.verdict.dissent[0].evidence_ids = vec!["evd_missing_999".to_string()];
+        Ok(bundle)
+    }
+}
+
+#[tokio::test]
+async fn unkeyed_synthetic_runs_reproduce_identical_ids_and_guards_handle_overflow_and_schema_bounds()
+ {
+    // 1. Two independent stores running identical unkeyed updates in the same process
+    // must produce identical artifact IDs, contribution IDs, and durable event IDs (F-002).
+    let h1 = setup_harness("det-unkeyed-a").await;
+    let h2 = setup_harness("det-unkeyed-b").await;
+    let room = RoomId::parse("room_night_wire").expect("room");
+
+    let r1 = h1
+        .coordinator
+        .update_mandate(update_cmd(Some("conservative"), None, None, Some(0), None))
+        .await
+        .expect("run 1 succeeds");
+    let r2 = h2
+        .coordinator
+        .update_mandate(update_cmd(Some("conservative"), None, None, Some(0), None))
+        .await
+        .expect("run 2 succeeds");
+    assert_eq!(r1, r2);
+    let e1: Vec<String> = h1
+        .store
+        .committed_events(&room, 0)
+        .await
+        .expect("events 1")
+        .into_iter()
+        .map(|e| e.event_id().to_string())
+        .collect();
+    let e2: Vec<String> = h2
+        .store
+        .committed_events(&room, 0)
+        .await
+        .expect("events 2")
+        .into_iter()
+        .map(|e| e.event_id().to_string())
+        .collect();
+    assert_eq!(e1, e2);
+
+    // 2. Overflow / duplicate u64::MAX order, duplicate evidence_id, and dangling nested evidence_id fail closed (F-003, F-004).
+    let h3 = setup_harness("overflow-and-evidence").await;
+    for generator in [
+        std::sync::Arc::new(MaxOrderCorruptGenerator) as std::sync::Arc<dyn RebriefGenerator>,
+        std::sync::Arc::new(DuplicateEvidenceCorruptGenerator),
+        std::sync::Arc::new(DanglingDissentEvidenceCorruptGenerator),
+    ] {
+        let coord = h3.coordinator.clone().with_generator(generator);
+        let err = coord
+            .update_mandate(update_cmd(Some("conservative"), None, None, Some(0), None))
+            .await
+            .expect_err("corrupt custom generator bundle must fail closed");
+        assert!(matches!(err, MandateError::CorruptState(_)));
+    }
+    assert!(
+        h3.store
+            .committed_events(&room, 0)
+            .await
+            .expect("events")
+            .is_empty()
+    );
+
+    // 3. Problem.instance obeys OpenAPI maxLength: 240 and oversized room_id fails validation (F-005).
+    let long_room = format!("room_{}", "a".repeat(230));
+    assert!(mandate_problem_instance(&long_room).chars().count() <= 240);
+    assert!(matches!(
+        h3.coordinator
+            .update_mandate(MandateUpdateCommand {
+                room_id: long_room,
+                actor_principal_id: "prn_owner_human".to_string(),
+                risk_band: Some("conservative".to_string()),
+                horizon: None,
+                coverage: None,
+                expected_revision: None,
+                idempotency_key: None,
+            })
+            .await,
+        Err(MandateError::Validation(_))
+    ));
+
+    // 4. MandateUpdateResult deserializes cleanly when optional nullable fields are omitted (F-006).
+    let mut minimal_result = serde_json::to_value(&r1).expect("serialize result");
+    let obj = minimal_result.as_object_mut().expect("object");
+    obj.remove("superseded_artifact_id");
+    obj.remove("briefing_artifact_id");
+    let parsed: MandateUpdateResult =
+        serde_json::from_value(minimal_result).expect("omitted optional nullable fields allowed");
+    assert_eq!(parsed.superseded_artifact_id, None);
+    assert_eq!(parsed.briefing_artifact_id, None);
 }

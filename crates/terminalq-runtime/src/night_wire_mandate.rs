@@ -72,11 +72,19 @@ pub const DEFAULT_MANDATE_TIMESTAMP: &str = "2026-12-22T22:45:00Z";
 const MAX_UNGUARDED_CAS_RETRIES: usize = 8;
 const PROBE_RESOURCE_ID: &str = "mandate_nw_preflight";
 const PROBE_EVENT_ID: &str = "evt_nw_preflight.0001";
+const MAX_PROBLEM_INSTANCE_LEN: usize = 240;
+const MAX_ROOM_ID_LEN: usize = MAX_PROBLEM_INSTANCE_LEN - "/api/v1/rooms//mandate".len();
 static AUTO_IDEMPOTENCY_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// Canonical RFC 9457 `instance` URI path for room mandate problem responses.
+/// Canonical RFC 9457 `instance` URI path for room mandate problem responses,
+/// bounded to OpenAPI `Problem.instance` `maxLength: 240`.
 pub fn mandate_problem_instance(room_id: &str) -> String {
-    format!("/api/v1/rooms/{room_id}/mandate")
+    let candidate = format!("/api/v1/rooms/{room_id}/mandate");
+    if candidate.chars().count() <= MAX_PROBLEM_INSTANCE_LEN {
+        candidate
+    } else {
+        "/api/v1/rooms/mandate".to_string()
+    }
 }
 
 /// Machine-readable RFC 9457 conflict code for `MandateConflictProblem`.
@@ -240,7 +248,9 @@ pub struct MandateUpdateResult {
     pub room_revision: u64,
     pub changed: bool,
     pub rebrief_status: RebriefStatus,
+    #[serde(default)]
     pub superseded_artifact_id: Option<String>,
+    #[serde(default)]
     pub briefing_artifact_id: Option<String>,
 }
 
@@ -1156,12 +1166,12 @@ impl NightWireMandateCoordinator {
             room_id: room_id.to_string(),
             mandate,
             mandate_version: 1,
-            briefing_version: room_state.next_briefing_version(),
+            briefing_version: room_state.next_briefing_version()?,
             prior_mandate_id: None,
             prior_briefing_id: room_state
                 .current_briefing()
                 .map(|brief| brief.artifact_id.clone()),
-            next_contribution_order: room_state.next_contribution_order(),
+            next_contribution_order: room_state.next_contribution_order()?,
             occurred_at: occurred_at.clone(),
             id_suffix,
         };
@@ -1296,34 +1306,50 @@ impl NightWireMandateCoordinator {
                 });
             }
 
-            let effective_key = match validated.idempotency_key.clone() {
-                Some(key) => key,
-                None => synthesize_auto_idempotency_key(
-                    &validated.room_id,
-                    &validated.actor_principal_id,
-                    current_room_revision,
-                    room_state.next_mandate_version(),
-                    &fingerprint,
-                    &occurred_at,
-                )?,
+            let next_mandate_version = room_state.next_mandate_version()?;
+            let next_briefing_version = room_state.next_briefing_version()?;
+            let next_contribution_order = room_state.next_contribution_order()?;
+            let (effective_key, id_suffix) = match validated.idempotency_key.clone() {
+                Some(key) => {
+                    let suffix = deterministic_suffix(
+                        &validated.room_id,
+                        &validated.actor_principal_id,
+                        MANDATE_UPDATE_OPERATION,
+                        key.as_str(),
+                    );
+                    (key, suffix)
+                }
+                None => {
+                    let key = synthesize_auto_idempotency_key(
+                        &validated.room_id,
+                        &validated.actor_principal_id,
+                        current_room_revision,
+                        next_mandate_version,
+                        &fingerprint,
+                        &occurred_at,
+                    )?;
+                    let suffix = deterministic_unkeyed_suffix(
+                        &validated.room_id,
+                        &validated.actor_principal_id,
+                        current_room_revision,
+                        next_mandate_version,
+                        &fingerprint,
+                        &occurred_at,
+                    );
+                    (key, suffix)
+                }
             };
-            let id_suffix = deterministic_suffix(
-                &validated.room_id,
-                &validated.actor_principal_id,
-                MANDATE_UPDATE_OPERATION,
-                effective_key.as_str(),
-            );
             let ctx = RebriefContext {
                 room_id: validated.room_id.as_str().to_string(),
                 mandate: target_config,
-                mandate_version: room_state.next_mandate_version(),
-                briefing_version: room_state.next_briefing_version(),
+                mandate_version: next_mandate_version,
+                briefing_version: next_briefing_version,
                 prior_mandate_id: active_mandate_record
                     .map(|record| record.mandate.artifact_id.clone()),
                 prior_briefing_id: room_state
                     .current_briefing()
                     .map(|brief| brief.artifact_id.clone()),
-                next_contribution_order: room_state.next_contribution_order(),
+                next_contribution_order,
                 occurred_at: occurred_at.clone(),
                 id_suffix,
             };
@@ -1573,31 +1599,40 @@ struct ParsedMandateResources {
 }
 
 impl NightWireMandateRoomState {
-    fn next_mandate_version(&self) -> u64 {
+    fn next_mandate_version(&self) -> Result<u64, MandateError> {
         self.mandates
             .iter()
             .map(|record| record.version)
             .max()
             .unwrap_or(0)
-            + 1
+            .checked_add(1)
+            .ok_or_else(|| {
+                MandateError::CorruptState("mandate version counter overflow".to_string())
+            })
     }
 
-    fn next_briefing_version(&self) -> u64 {
+    fn next_briefing_version(&self) -> Result<u64, MandateError> {
         self.briefings
             .iter()
             .map(|briefing| briefing.version)
             .max()
             .unwrap_or(0)
-            + 1
+            .checked_add(1)
+            .ok_or_else(|| {
+                MandateError::CorruptState("briefing version counter overflow".to_string())
+            })
     }
 
-    fn next_contribution_order(&self) -> u64 {
+    fn next_contribution_order(&self) -> Result<u64, MandateError> {
         self.contributions
             .iter()
             .map(|contribution| contribution.order)
             .max()
             .unwrap_or(0)
-            + 1
+            .checked_add(1)
+            .ok_or_else(|| {
+                MandateError::CorruptState("contribution order counter overflow".to_string())
+            })
     }
 }
 
@@ -1617,12 +1652,15 @@ fn validate_update_command(
     let mut errors = Vec::new();
 
     let room_id = match RoomId::parse(&command.room_id) {
-        Ok(id) if is_contract_identifier(id.as_str()) => Some(id),
+        Ok(id) if is_contract_identifier(id.as_str()) && id.as_str().len() <= MAX_ROOM_ID_LEN => {
+            Some(id)
+        }
         _ => {
             errors.push(MandateValidationFieldError {
                 field: "room_id".to_string(),
                 code: "invalid_identifier".to_string(),
-                message: "room_id must match the contract identifier pattern".to_string(),
+                message: "room_id must match the contract identifier pattern within length bounds"
+                    .to_string(),
             });
             None
         }
@@ -1732,12 +1770,13 @@ fn validate_update_command(
 fn parse_room_id(value: &str) -> Result<RoomId, MandateError> {
     RoomId::parse(value)
         .ok()
-        .filter(|id| is_contract_identifier(id.as_str()))
+        .filter(|id| is_contract_identifier(id.as_str()) && id.as_str().len() <= MAX_ROOM_ID_LEN)
         .ok_or_else(|| {
             MandateError::Validation(vec![MandateValidationFieldError {
                 field: "room_id".to_string(),
                 code: "invalid_identifier".to_string(),
-                message: "room_id must match the contract identifier pattern".to_string(),
+                message: "room_id must match the contract identifier pattern within length bounds"
+                    .to_string(),
             }])
         })
 }
@@ -2536,7 +2575,11 @@ fn validate_generated_bundle(
                 "generated contribution order must be strictly monotonic".to_string(),
             ));
         }
-        min_order = contribution.order.saturating_add(1);
+        min_order = contribution.order.checked_add(1).ok_or_else(|| {
+            MandateError::CorruptState(
+                "generated contribution order reached u64::MAX and cannot advance".to_string(),
+            )
+        })?;
     }
 
     let mut seen_evidence_ids = BTreeSet::new();
@@ -2546,7 +2589,11 @@ fn validate_generated_bundle(
                 "generated evidence room_id does not match context".to_string(),
             ));
         }
-        seen_evidence_ids.insert(item.evidence_id.as_str());
+        if !seen_evidence_ids.insert(item.evidence_id.as_str()) {
+            return Err(MandateError::CorruptState(
+                "generated bundle contains duplicate evidence_id".to_string(),
+            ));
+        }
     }
 
     for cid in &bundle.briefing.contribution_ids {
@@ -2561,6 +2608,35 @@ fn validate_generated_bundle(
             return Err(MandateError::CorruptState(format!(
                 "generated briefing references unknown evidence_id {eid}"
             )));
+        }
+    }
+    for contribution in &bundle.contributions {
+        for eid in &contribution.evidence_ids {
+            if !seen_evidence_ids.contains(eid.as_str()) {
+                return Err(MandateError::CorruptState(format!(
+                    "generated contribution references unknown evidence_id {eid}"
+                )));
+            }
+        }
+    }
+    for dissent in &bundle.verdict.dissent {
+        for eid in &dissent.evidence_ids {
+            if !seen_evidence_ids.contains(eid.as_str()) {
+                return Err(MandateError::CorruptState(format!(
+                    "generated dissent references unknown evidence_id {eid}"
+                )));
+            }
+        }
+    }
+    if let Some(entries) = bundle.ledger.provenance_entries.as_ref() {
+        for entry in entries {
+            for eid in &entry.evidence_ids {
+                if !seen_evidence_ids.contains(eid.as_str()) {
+                    return Err(MandateError::CorruptState(format!(
+                        "generated provenance entry references unknown evidence_id {eid}"
+                    )));
+                }
+            }
         }
     }
 
@@ -2776,6 +2852,33 @@ fn deterministic_suffix(
         )
         .as_bytes(),
     );
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn deterministic_unkeyed_suffix(
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    room_revision: u64,
+    next_version: u64,
+    fingerprint: &RequestFingerprint,
+    occurred_at: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(room_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(actor_principal_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(MANDATE_UPDATE_OPERATION.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(room_revision.to_le_bytes());
+    hasher.update(next_version.to_le_bytes());
+    hasher.update(fingerprint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(occurred_at.as_bytes());
+    let digest = hasher.finalize();
     digest[..8]
         .iter()
         .map(|byte| format!("{byte:02x}"))
