@@ -656,3 +656,31 @@ async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
         (r#"{"status":"complete"}"#.to_string(), 2)
     );
 }
+
+#[tokio::test]
+async fn preference_store_open_initializes_without_synthetic_sqlx_migrations_table() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("fresh-preferences.sqlite3");
+
+    let store = PreferenceStore::open(&path)
+        .await
+        .expect("open and initialize fresh preference store");
+    assert_eq!(
+        inspect(store.pool())
+            .await
+            .expect("inspect fresh preference store")
+            .version,
+        terminalq_store::STORE_SCHEMA_VERSION
+    );
+    let has_sqlx_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name = '_sqlx_migrations'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("check sqlite_schema for _sqlx_migrations");
+    assert_eq!(
+        has_sqlx_table, 0,
+        "PreferenceStore::open must use migrate() without creating a synthetic _sqlx_migrations table"
+    );
+    store.close().await;
+}

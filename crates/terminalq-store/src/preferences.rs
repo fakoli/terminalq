@@ -147,7 +147,8 @@ pub struct PreferenceStore {
 }
 
 impl PreferenceStore {
-    /// Opens a private SQLite store in WAL mode and applies pending migrations.
+    /// Opens a private SQLite store in WAL mode, initializes fresh stores, and
+    /// refuses unbacked upgrades.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, PreferenceError> {
         let path = path.as_ref();
         prepare_private_store_file(path)?;
@@ -183,7 +184,7 @@ impl PreferenceStore {
             .into());
         }
         if inspection.version == 0 {
-            migrations::initialize_fresh(&self.pool).await?;
+            migrations::migrate(&self.pool).await?;
         }
         Ok(())
     }

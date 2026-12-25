@@ -3405,3 +3405,147 @@ async fn fully_pruned_stores_have_migration_and_backup_history_parity() {
     );
     upgraded.close().await;
 }
+
+#[tokio::test]
+async fn fully_pruned_v2_rejects_head_revision_exceeding_last_event_sequence() {
+    let directory = TestDirectory::new();
+    let artifact_path = directory.path().join("forged-fully-pruned-v2.sqlite3");
+
+    let store = seed_v1(&artifact_path).await;
+    migrate(&store).await.expect("upgrade fixture to v2");
+    sqlx::raw_sql(
+        "UPDATE resource_states
+             SET revision = 9
+           WHERE resource_id = 'res_brief';
+         UPDATE room_mutation_heads
+             SET revision = 9, last_event_sequence = 1
+           WHERE room_id = 'room_wire';
+         DELETE FROM durable_events;
+         DELETE FROM idempotency_records;
+         UPDATE durable_event_retention_floors
+             SET first_retained_sequence = 2
+           WHERE room_id = 'room_wire';",
+    )
+    .execute(&store)
+    .await
+    .expect("write forged fully-pruned v2 head revision");
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&store)
+        .await
+        .expect("materialize artifact");
+    assert_eq!(journal, "delete");
+    store.close().await;
+
+    let error = verify_backup(&artifact_path)
+        .await
+        .expect_err("fully-pruned v2 with head_revision > last_event_sequence must be rejected")
+        .to_string();
+    assert!(
+        error.contains("durable history"),
+        "unexpected error for forged fully-pruned v2: {error}"
+    );
+}
+
+#[tokio::test]
+async fn partially_pruned_v2_with_only_unreceipted_updates_is_verified_and_bounded() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("partially-pruned-updates-v2.sqlite3");
+    let backup_path = directory.path().join("partially-pruned-updates-v2.backup.sqlite3");
+
+    let pool = connect(&store_path, true).await;
+    migrate(&pool).await.expect("initialize v2 store");
+    sqlx::raw_sql(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+             VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z');
+         INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_wire', 'prn_owner', 'Night Wire', '2026-01-01T00:00:00Z');",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed owner and room");
+    create_then_update_resource(&pool).await;
+    // Prune the initial create_resource event (seq 1) and its receipt, leaving
+    // only the retained unreceipted update_resource event (seq 2, entity_rev 2).
+    sqlx::raw_sql(
+        "DELETE FROM durable_events WHERE room_sequence < 2;
+         DELETE FROM idempotency_records WHERE last_event_sequence < 2;
+         UPDATE durable_event_retention_floors
+            SET first_retained_sequence = 2
+          WHERE room_id = 'room_wire';",
+    )
+    .execute(&pool)
+    .await
+    .expect("prune create event and receipt while retaining update suffix");
+    pool.close().await;
+
+    let backup = create_verified_backup(&store_path, &backup_path)
+        .await
+        .expect("partially pruned v2 room with retained unreceipted update must pass backup");
+    assert_eq!(backup.schema_version, 2);
+    assert_eq!(verify_backup(&backup_path).await.unwrap(), backup);
+
+    // Tampering head_revision above the pruned-plus-retained bound must fail.
+    let tampered = connect(&backup_path, false).await;
+    sqlx::raw_sql(
+        "UPDATE room_mutation_heads SET revision = 5 WHERE room_id = 'room_wire';
+         PRAGMA journal_mode = DELETE;",
+    )
+    .execute(&tampered)
+    .await
+    .expect("tamper head revision");
+    tampered.close().await;
+    assert!(
+        verify_backup(&backup_path).await.is_err(),
+        "forged head revision on partially pruned unreceipted room must be rejected"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn initialize_and_restore_reject_symlink_before_creating_maintenance_lock() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let real_target = directory.path().join("real-target.sqlite3");
+    let symlink_store = directory.path().join("symlink-store.sqlite3");
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let backup = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create valid backup");
+    source.close().await;
+
+    let target_pool = connect(&real_target, true).await;
+    migrate(&target_pool).await.expect("seed target");
+    target_pool.close().await;
+    symlink(&real_target, &symlink_store).expect("create symlink store path");
+
+    let lock_path = directory
+        .path()
+        .join(".symlink-store.sqlite3.terminalq-maintenance.lock");
+
+    assert!(initialize_application_store(&symlink_store).await.is_err());
+    assert!(
+        !lock_path.exists(),
+        "initialize_application_store must reject symlink before creating maintenance lock"
+    );
+
+    assert!(initialize_application_store_for_runtime(&symlink_store)
+        .await
+        .is_err());
+    assert!(
+        !lock_path.exists(),
+        "initialize_application_store_for_runtime must reject symlink before creating maintenance lock"
+    );
+
+    assert!(
+        restore_verified_backup(&backup_path, &backup.sha256, &symlink_store)
+            .await
+            .is_err()
+    );
+    assert!(
+        !lock_path.exists(),
+        "restore_verified_backup must reject symlink before creating maintenance lock"
+    );
+}

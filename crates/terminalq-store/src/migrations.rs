@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::fmt;
-use std::future::Future;
 use std::str::FromStr;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
@@ -174,82 +173,6 @@ where
             Ok(inspection)
         }
     }
-}
-
-/// Initializes an empty pool atomically with the application schema, migration
-/// ledger, and declared version. A concurrent initializer that commits first is
-/// accepted as the same completed initialization.
-pub(crate) fn initialize_fresh(
-    pool: &SqlitePool,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<MigrationReport, MigrationError>> + Send + '_>> {
-    Box::pin(async move {
-        let before = inspect(pool).await?;
-        if before.version == STORE_SCHEMA_VERSION {
-            return Ok(MigrationReport {
-                from_version: before.version,
-                to_version: before.version,
-                applied_versions: Vec::new(),
-            });
-        }
-        if before.version != 0 {
-            return Err(incompatible(
-                i64::from(before.version),
-                "fresh initialization requires an empty store",
-            ));
-        }
-
-        let migration = sqlx::migrate::Migration::new(
-            1,
-            std::borrow::Cow::Borrowed("atomic_terminalq_schema"),
-            sqlx::migrate::MigrationType::Simple,
-            std::borrow::Cow::Owned(fresh_initialization_sql()),
-            false,
-        );
-        let migrator = sqlx::migrate::Migrator {
-            migrations: std::borrow::Cow::Owned(vec![migration]),
-            ignore_missing: false,
-            locking: true,
-            no_tx: false,
-        };
-        if let Err(error) = migrator.run(pool).await {
-            let after_error = inspect(pool).await?;
-            if after_error.version == STORE_SCHEMA_VERSION {
-                return Ok(MigrationReport {
-                    from_version: after_error.version,
-                    to_version: after_error.version,
-                    applied_versions: Vec::new(),
-                });
-            }
-            return Err(MigrationError::Storage(sqlx::Error::Protocol(
-                error.to_string(),
-            )));
-        }
-
-        let final_version = inspect(pool).await?.version;
-        Ok(MigrationReport {
-            from_version: 0,
-            to_version: final_version,
-            applied_versions: MIGRATIONS
-                .iter()
-                .map(|migration| migration.version)
-                .collect(),
-        })
-    })
-}
-
-fn fresh_initialization_sql() -> String {
-    let initial_checksum = format!("{:x}", Sha256::digest(INITIAL_MIGRATION.as_bytes()));
-    let versioned_checksum = format!("{:x}", Sha256::digest(VERSIONED_MIGRATION.as_bytes()));
-    format!(
-        "{INITIAL_MIGRATION}\n\
-         {PREFERENCES_MIGRATION}\n\
-         {VERSIONED_MIGRATION}\n\
-         INSERT INTO terminalq_schema_migrations (version, name, checksum)\n\
-         VALUES (1, 'initial', X'{initial_checksum}');\n\
-         INSERT INTO terminalq_schema_migrations (version, name, checksum)\n\
-         VALUES (2, 'versioned_migrations', X'{versioned_checksum}');\n\
-         PRAGMA user_version = {STORE_SCHEMA_VERSION};"
-    )
 }
 
 /// Applies every pending migration in one `BEGIN IMMEDIATE` transaction.

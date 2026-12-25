@@ -276,8 +276,10 @@ struct CoordinatedStorePoolInner {
 }
 
 /// Cloneable application pool handle whose maintenance lease remains live until
-/// every pool clone and acquired connection is gone. Raw `SqlitePool` handles
-/// are never exposed, so a detached handle cannot outlive the lease.
+/// every pool clone and acquired connection is gone. Public callers cannot
+/// extract a raw `SqlitePool`; crate-internal callers that construct a
+/// `PreferenceStore` via [`Self::preference_store`] must drop it before closing
+/// the coordinated pool so no detached handle outlives the lease.
 #[derive(Debug, Clone)]
 pub struct CoordinatedStorePool {
     inner: Arc<CoordinatedStorePoolInner>,
@@ -568,9 +570,11 @@ impl Drop for PrivateWorkspace {
 pub async fn initialize_application_store(
     store: &Path,
 ) -> Result<StoreInitializationReceipt, StoreInitializationError> {
-    require_real_parent(store)?;
+    require_application_store_path(store)?;
     let maintenance = StoreMaintenanceLock::exclusive(store).await?;
-    let result = initialize_application_store_locked(store).await;
+    let result = initialize_application_store_locked(store)
+        .await
+        .map(|(receipt, _identity)| receipt);
     let release = maintenance.release().await;
     match (result, release) {
         (Ok(mut receipt), Err(error)) => {
@@ -591,23 +595,20 @@ pub async fn initialize_application_store(
 pub async fn initialize_application_store_for_runtime(
     store: &Path,
 ) -> Result<(StoreInitializationReceipt, CoordinatedStorePool), StoreInitializationError> {
-    require_real_parent(store)?;
+    require_application_store_path(store)?;
     let maintenance = StoreMaintenanceLock::exclusive(store).await?;
-    let receipt = match initialize_application_store_locked(store).await {
-        Ok(receipt) => receipt,
+    let (receipt, identity) = match initialize_application_store_locked(store).await {
+        Ok(result) => result,
         Err(error) => {
             let _ = maintenance.release().await;
             return Err(error);
         }
     };
 
-    let identity = match OpenedStoreIdentity::open(store) {
-        Ok(identity) => identity,
-        Err(error) => {
-            let _ = maintenance.release().await;
-            return Err(error.into());
-        }
-    };
+    if let Err(error) = identity.require_alias_unchanged() {
+        let _ = maintenance.release().await;
+        return Err(error.into());
+    }
     let canonical = identity.canonical_path().to_path_buf();
     let options = SqliteConnectOptions::new()
         .filename(&canonical)
@@ -626,6 +627,11 @@ pub async fn initialize_application_store_for_runtime(
             return Err(BackupError::Sqlite(error).into());
         }
     };
+    if let Err(error) = identity.require_alias_unchanged() {
+        pool.close().await;
+        let _ = maintenance.release().await;
+        return Err(error.into());
+    }
     let mut pinned = match pool.acquire().await {
         Ok(connection) => connection,
         Err(error) => {
@@ -690,7 +696,7 @@ pub async fn initialize_application_store_for_runtime(
 
 async fn initialize_application_store_locked(
     store: &Path,
-) -> Result<StoreInitializationReceipt, StoreInitializationError> {
+) -> Result<(StoreInitializationReceipt, OpenedStoreIdentity), StoreInitializationError> {
     let exists = match fs::symlink_metadata(store) {
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -707,11 +713,14 @@ async fn initialize_application_store_locked(
             .map_err(StoreInitializationError::Backup)?;
         pool.close().await;
         store_identity.require_alias_unchanged()?;
-        return Ok(StoreInitializationReceipt {
-            migration,
-            recovery_backup: None,
-            maintenance_warning: None,
-        });
+        return Ok((
+            StoreInitializationReceipt {
+                migration,
+                recovery_backup: None,
+                maintenance_warning: None,
+            },
+            store_identity,
+        ));
     }
 
     // Bind inspection, permission tightening and every later open to one
@@ -726,15 +735,18 @@ async fn initialize_application_store_locked(
     store_identity.require_alias_unchanged()?;
 
     if inspection.version == STORE_SCHEMA_VERSION {
-        return Ok(StoreInitializationReceipt {
-            migration: MigrationReport {
-                from_version: inspection.version,
-                to_version: inspection.version,
-                applied_versions: Vec::new(),
+        return Ok((
+            StoreInitializationReceipt {
+                migration: MigrationReport {
+                    from_version: inspection.version,
+                    to_version: inspection.version,
+                    applied_versions: Vec::new(),
+                },
+                recovery_backup: None,
+                maintenance_warning: None,
             },
-            recovery_backup: None,
-            maintenance_warning: None,
-        });
+            store_identity,
+        ));
     }
     if inspection.version == 0 {
         // Tighten the validated descriptor before SQLite performs the first
@@ -747,59 +759,29 @@ async fn initialize_application_store_locked(
             .map_err(StoreInitializationError::Backup)?;
         pool.close().await;
         store_identity.require_alias_unchanged()?;
-        return Ok(StoreInitializationReceipt {
-            migration,
-            recovery_backup: None,
-            maintenance_warning: None,
-        });
+        return Ok((
+            StoreInitializationReceipt {
+                migration,
+                recovery_backup: None,
+                maintenance_warning: None,
+            },
+            store_identity,
+        ));
     }
 
-    initialize_upgrade_locked(&store_identity, inspection.version).await
+    let receipt = initialize_upgrade_locked(&store_identity, inspection.version).await?;
+    Ok((receipt, store_identity))
 }
 
 async fn initialize_upgrade_locked(
     store_identity: &OpenedStoreIdentity,
-    expected_version: u32,
+    source_version: u32,
 ) -> Result<StoreInitializationReceipt, StoreInitializationError> {
-    let inspection_pool = open_read_only_pool_bound(store_identity).await?;
-    let inspection = inspect(&inspection_pool)
-        .await
-        .map_err(BackupError::Schema)
-        .map_err(StoreInitializationError::Backup)?;
-    inspection_pool.close().await;
-    store_identity.require_alias_unchanged()?;
-    if inspection.version == STORE_SCHEMA_VERSION {
-        return Ok(StoreInitializationReceipt {
-            migration: MigrationReport {
-                from_version: inspection.version,
-                to_version: inspection.version,
-                applied_versions: Vec::new(),
-            },
-            recovery_backup: None,
-            maintenance_warning: None,
-        });
-    }
-    if inspection.version != expected_version {
-        return Err(BackupError::Verification(format!(
-            "store schema changed from version {expected_version} to {} before upgrade maintenance began",
-            inspection.version
-        ))
-        .into());
-    }
-
-    let recovery_path =
-        pre_upgrade_backup_path(store_identity.canonical_path(), inspection.version);
+    let recovery_path = pre_upgrade_backup_path(store_identity.canonical_path(), source_version);
     let recovery_backup = create_verified_backup_locked(store_identity, &recovery_path).await?;
     if recovery_backup.outcome != BackupOutcome::VerifiedDurable {
         return Err(BackupError::Verification(
             "pre-upgrade recovery backup was published with a durability warning".to_owned(),
-        )
-        .into());
-    }
-    let verified_again = verify_backup(&recovery_backup.path).await?;
-    if !same_artifact(&verified_again, &recovery_backup) {
-        return Err(BackupError::Verification(
-            "pre-upgrade recovery backup changed before migration".to_owned(),
         )
         .into());
     }
@@ -1033,6 +1015,7 @@ pub async fn restore_verified_backup(
 ) -> Result<RestoreReceipt, BackupError> {
     validate_expected_digest(expected_sha256)?;
     reject_same_restore_path(backup, destination)?;
+    require_restore_destination(destination)?;
     reject_reserved_sidecar_destination(destination, backup, "restore destination")?;
     let maintenance = StoreMaintenanceLock::exclusive(destination).await?;
     let result = restore_verified_backup_locked(backup, expected_sha256, destination).await;
@@ -1396,6 +1379,7 @@ fn atomic_replace_bound(
         destination,
         replacement,
         opened_destination,
+        || {},
         |source, published| fs::hard_link(source, published),
         |path| fs::remove_file(path),
         || Ok(()),
@@ -1432,15 +1416,17 @@ impl AtomicReplaceFailure {
     }
 }
 
-fn atomic_replace_bound_with<P, R, V>(
+fn atomic_replace_bound_with<B, P, R, V>(
     destination: &Path,
     replacement: &Path,
     opened_destination: &mut OpenedBackup,
+    before_rename: B,
     publish: P,
     remove: R,
     post_commit_verify: V,
 ) -> Result<Vec<String>, AtomicReplaceFailure>
 where
+    B: FnOnce(),
     P: FnOnce(&Path, &Path) -> io::Result<()>,
     R: FnOnce(&Path) -> io::Result<()>,
     V: FnOnce() -> Result<(), BackupError>,
@@ -1470,6 +1456,7 @@ where
             return Err(AtomicReplaceFailure::precommit(BackupError::Io(error)));
         }
     }
+    before_rename();
     fs::rename(destination, &displaced)
         .map_err(|error| AtomicReplaceFailure::precommit(BackupError::Io(error)))?;
     let displaced_validation = opened_destination
@@ -1477,7 +1464,13 @@ where
         .and_then(|()| opened_destination.hash().map(|_| ()))
         .and_then(|()| opened_destination.require_path_unchanged(&displaced));
     if let Err(error) = displaced_validation {
-        return Err(failure_after_displacement(error, &displaced, destination));
+        // Attempt to put the displaced file back without overwriting any newer
+        // replacement, but never classify it as restoring the original inode:
+        // validation failed, so callers must retain the durable recovery copy
+        // and skip WAL revert on the detached original pool.
+        let mut failure = failure_after_displacement(error, &displaced, destination);
+        failure.original_restored = false;
+        return Err(failure);
     }
 
     // Publish only if the destination name is still absent. A concurrent
@@ -1929,7 +1922,8 @@ async fn validate_durable_history(
         "NULL"
     };
     let fully_pruned_floor_filter = if has_retention_floors {
-        "AND retention_floor = last_event_sequence + 1"
+        "AND retention_floor = last_event_sequence + 1
+         AND last_event_sequence >= head_revision"
     } else {
         "AND last_event_sequence >= head_revision"
     };
@@ -1995,6 +1989,21 @@ async fn validate_durable_history(
              FROM unreceipted_update_groups
              GROUP BY room_id
          ),
+         retained_unreceipted_groups AS (
+             SELECT DISTINCT events.room_id,
+                    events.entity_id,
+                    events.entity_revision
+             FROM durable_events AS events
+             LEFT JOIN room_receipt_stats AS receipts
+               ON receipts.room_id = events.room_id
+             WHERE receipts.room_id IS NULL
+         ),
+         room_retained_unreceipted_stats AS (
+             SELECT room_id,
+                    COUNT(*) AS update_group_count
+             FROM retained_unreceipted_groups
+             GROUP BY room_id
+         ),
          room_floor_state AS (
              SELECT heads.room_id,
                     heads.revision AS head_revision,
@@ -2025,6 +2034,8 @@ async fn validate_durable_history(
                ON room_receipts.room_id = heads.room_id
              LEFT JOIN room_update_stats AS update_stats
                ON update_stats.room_id = heads.room_id
+             LEFT JOIN room_retained_unreceipted_stats AS retained_updates
+               ON retained_updates.room_id = heads.room_id
              LEFT JOIN fully_pruned_rooms AS fully_pruned
                ON fully_pruned.room_id = heads.room_id
              WHERE (fully_pruned.room_id IS NULL
@@ -2034,11 +2045,23 @@ async fn validate_durable_history(
                             AND (event_stats.event_count IS NULL
                                  OR event_stats.max_sequence <> heads.last_event_sequence))
                        OR (heads.revision > 0
-                            AND (COALESCE(event_stats.event_count, 0) = 0
-                                 OR room_receipts.max_room_revision IS NULL))
-                       OR (heads.revision
-                            <> COALESCE(room_receipts.max_room_revision, 0)
-                               + COALESCE(update_stats.update_group_count, 0))))
+                            AND COALESCE(event_stats.event_count, 0) = 0)
+                       OR (heads.revision > 0
+                            AND room_receipts.max_room_revision IS NOT NULL
+                            AND heads.revision
+                                <> room_receipts.max_room_revision
+                                   + COALESCE(update_stats.update_group_count, 0))
+                       OR (heads.revision > 0
+                            AND room_receipts.max_room_revision IS NULL
+                            AND (COALESCE(event_stats.min_sequence, 1) <= 1
+                                 OR COALESCE(retained_updates.update_group_count, 0) = 0
+                                 OR heads.revision <= retained_updates.update_group_count
+                                 OR heads.revision
+                                    > (event_stats.min_sequence - 1)
+                                      + retained_updates.update_group_count))
+                       OR (heads.revision = 0
+                            AND (room_receipts.max_room_revision IS NOT NULL
+                                 OR COALESCE(update_stats.update_group_count, 0) <> 0))))
                 OR (event_stats.event_count IS NOT NULL
                        AND event_stats.event_count
                            <> event_stats.max_sequence - event_stats.min_sequence + 1)
@@ -2068,6 +2091,7 @@ async fn validate_durable_history(
              SELECT states.resource_id
              FROM resource_states AS states
              LEFT JOIN room_mutation_heads AS heads ON heads.room_id = states.room_id
+             LEFT JOIN event_stats AS room_events ON room_events.room_id = states.room_id
              LEFT JOIN resource_event_stats AS events
                ON events.room_id = states.room_id
               AND events.entity_id = states.resource_id
@@ -2080,10 +2104,19 @@ async fn validate_durable_history(
                 OR states.revision > heads.revision
                 OR (fully_pruned.room_id IS NULL
                     AND states.revision > 0
-                    AND (events.max_entity_revision IS NULL
-                         OR events.max_entity_revision <> states.revision
-                         OR receipts.max_entity_revision IS NULL
-                         OR receipts.max_entity_revision > states.revision))
+                    AND (receipts.max_entity_revision > states.revision
+                         OR (COALESCE(room_events.min_sequence, 1) <= 1
+                             AND (events.max_entity_revision IS NULL
+                                  OR events.max_entity_revision <> states.revision
+                                  OR receipts.max_entity_revision IS NULL))
+                         OR (COALESCE(room_events.min_sequence, 1) > 1
+                             AND ((events.max_entity_revision IS NOT NULL
+                                   AND (events.max_entity_revision <> states.revision
+                                        OR (receipts.max_entity_revision IS NULL
+                                            AND states.revision < 2)))
+                                  OR (events.max_entity_revision IS NULL
+                                      AND (receipts.max_entity_revision IS NOT NULL
+                                           OR states.revision > room_events.min_sequence - 1))))))
          ),
          idempotency_violations AS (
              SELECT records.idempotency_key
@@ -2331,6 +2364,18 @@ fn require_new_destination(path: &Path) -> Result<(), BackupError> {
             "destination {} already exists",
             path.display()
         ))),
+        Err(error) => Err(BackupError::Io(error)),
+    }
+}
+
+fn require_application_store_path(path: &Path) -> Result<(), BackupError> {
+    require_real_parent(path)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => {
+            require_regular_file(path, "application store")?;
+            Ok(())
+        }
         Err(error) => Err(BackupError::Io(error)),
     }
 }
@@ -2973,6 +3018,7 @@ mod tests {
             &destination,
             &replacement,
             &mut opened_destination,
+            || {},
             |_, _| {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -3007,6 +3053,7 @@ mod tests {
             &destination,
             &replacement,
             &mut opened_destination,
+            || {},
             |source, published| fs::hard_link(source, published),
             |path| fs::remove_file(path),
             || {
@@ -3423,6 +3470,52 @@ mod tests {
         assert_eq!(position.retention_floor_total, 2);
 
         drop(opened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn displaced_validation_failure_preserves_swapped_file_and_retains_recovery() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-displaced-swap-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+        let swapped = root.join("swapped.sqlite3");
+        fs::write(&destination, b"original-store").unwrap();
+        fs::write(&replacement, b"replacement-store").unwrap();
+        fs::write(&swapped, b"concurrent-swapped-store").unwrap();
+
+        let mut opened_destination = OpenedBackup::open(&destination).unwrap();
+        let dest_for_swap = destination.clone();
+        let swapped_for_swap = swapped.clone();
+        let failure = atomic_replace_bound_with(
+            &destination,
+            &replacement,
+            &mut opened_destination,
+            move || {
+                fs::rename(&swapped_for_swap, &dest_for_swap).unwrap();
+            },
+            |source, published| fs::hard_link(source, published),
+            |path| fs::remove_file(path),
+            || Ok(()),
+        )
+        .expect_err("concurrent pre-rename swap must fail displaced validation");
+
+        assert!(
+            !failure.original_restored,
+            "swapped file restored at destination must not be classified as original_restored"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"concurrent-swapped-store");
+        let message = failure
+            .with_recovery_context(&root.join("recovery.sqlite3"))
+            .to_string();
+        assert!(message.contains("was not restored"));
+        assert!(message.contains("durable recovery was retained"));
+
+        drop(opened_destination);
         fs::remove_dir_all(root).unwrap();
     }
 }
