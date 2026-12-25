@@ -41,9 +41,6 @@ struct ConvergenceClientState {
     applied_watermark: i64,
     room_revision: u64,
     snapshot: Option<Value>,
-    seen_event_seqs: BTreeSet<i64>,
-    applied_events: Vec<ParsedSseFrame>,
-    reset_reasons: Vec<String>,
     rejected_stale_snapshots: usize,
     ignored_duplicate_events: usize,
 }
@@ -70,9 +67,6 @@ impl ConvergenceClientState {
             applied_watermark: 0,
             room_revision: 0,
             snapshot: None,
-            seen_event_seqs: BTreeSet::new(),
-            applied_events: Vec::new(),
-            reset_reasons: Vec::new(),
             rejected_stale_snapshots: 0,
             ignored_duplicate_events: 0,
         }
@@ -108,9 +102,6 @@ impl ConvergenceClientState {
 
         self.applied_watermark = watermark;
         self.room_revision = revision;
-        for seq in 1..=watermark {
-            self.seen_event_seqs.insert(seq);
-        }
         self.snapshot = Some(canonical);
         true
     }
@@ -139,7 +130,6 @@ impl ConvergenceClientState {
                     format!("/api/v1/rooms/{}/snapshot", self.room_id),
                     "reset snapshot_url must target the authoritative room snapshot"
                 );
-                self.reset_reasons.push(reason.clone());
                 FrameApplyOutcome::ResetRequired {
                     reason,
                     snapshot_url,
@@ -150,7 +140,7 @@ impl ConvergenceClientState {
                 assert_eq!(frame.data["room_seq"].as_i64(), Some(seq));
                 assert_eq!(frame.data["room_id"].as_str(), Some(self.room_id.as_str()));
 
-                if seq <= self.applied_watermark || self.seen_event_seqs.contains(&seq) {
+                if seq <= self.applied_watermark {
                     self.ignored_duplicate_events += 1;
                     return FrameApplyOutcome::IgnoredDuplicate(seq);
                 }
@@ -161,9 +151,7 @@ impl ConvergenceClientState {
                         observed: seq,
                     };
                 }
-                self.seen_event_seqs.insert(seq);
                 self.applied_watermark = seq;
-                self.applied_events.push(frame);
                 FrameApplyOutcome::Applied(seq)
             }
         }
@@ -174,8 +162,6 @@ impl ConvergenceClientState {
         self.snapshot = None;
         self.applied_watermark = 0;
         self.room_revision = 0;
-        self.seen_event_seqs.clear();
-        self.applied_events.clear();
     }
 
     /// Canonical projection of visible room state (excluding wall-clock `generated_at` /
@@ -212,64 +198,76 @@ fn canonical_snapshot_view_sha256(snapshot: &Value) -> String {
 
 fn assert_snapshot_has_no_duplicate_entities(snapshot: &Value) {
     let mut contribution_ids = BTreeSet::new();
-    if let Some(contributions) = snapshot["contributions"].as_array() {
-        for item in contributions {
-            let id = item["contribution_id"]
-                .as_str()
-                .expect("contribution missing contribution_id");
-            assert!(
-                contribution_ids.insert(id.to_owned()),
-                "duplicate visible contribution_id detected in snapshot: {id}"
-            );
-        }
-        assert_eq!(
-            snapshot["counts"]["contributions"].as_u64(),
-            Some(contributions.len() as u64),
-            "snapshot counts.contributions must equal deduplicated contributions length"
+    let contributions = snapshot["contributions"]
+        .as_array()
+        .expect("snapshot missing contributions array");
+    for item in contributions {
+        let id = item["contribution_id"]
+            .as_str()
+            .expect("contribution missing contribution_id");
+        assert!(
+            contribution_ids.insert(id.to_owned()),
+            "duplicate visible contribution_id detected in snapshot: {id}"
         );
     }
+    assert_eq!(
+        snapshot["counts"]["contributions"].as_u64(),
+        Some(contributions.len() as u64),
+        "snapshot counts.contributions must equal deduplicated contributions length"
+    );
 
     let mut artifact_ids = BTreeSet::new();
     let mut dissent_ids = BTreeSet::new();
-    if let Some(artifacts) = snapshot["artifacts"].as_array() {
-        for artifact in artifacts {
-            let id = artifact["artifact_id"]
-                .as_str()
-                .expect("artifact missing artifact_id");
-            assert!(
-                artifact_ids.insert(id.to_owned()),
-                "duplicate visible artifact_id detected in snapshot: {id}"
-            );
-            if let Some(dissent) = artifact["dissent"].as_array() {
-                for item in dissent {
-                    if let Some(dissent_id) = item["dissent_id"].as_str() {
-                        assert!(
-                            dissent_ids.insert(dissent_id.to_owned()),
-                            "duplicate visible dissent_id detected in snapshot: {dissent_id}"
-                        );
-                    }
-                }
+    let artifacts = snapshot["artifacts"]
+        .as_array()
+        .expect("snapshot missing artifacts array");
+    for artifact in artifacts {
+        let id = artifact["artifact_id"]
+            .as_str()
+            .expect("artifact missing artifact_id");
+        assert!(
+            artifact_ids.insert(id.to_owned()),
+            "duplicate visible artifact_id detected in snapshot: {id}"
+        );
+        if let Some(dissent) = artifact.get("dissent") {
+            let dissent_items = dissent
+                .as_array()
+                .expect("artifact dissent field must be an array");
+            for item in dissent_items {
+                let dissent_id = item["dissent_id"]
+                    .as_str()
+                    .expect("dissent entry missing dissent_id");
+                assert!(
+                    dissent_ids.insert(dissent_id.to_owned()),
+                    "duplicate visible dissent_id detected in snapshot: {dissent_id}"
+                );
             }
         }
     }
+    assert_eq!(
+        snapshot["counts"]["dissent_items"].as_u64(),
+        Some(dissent_ids.len() as u64),
+        "snapshot counts.dissent_items must equal deduplicated dissent_ids length"
+    );
 
     let mut evidence_ids = BTreeSet::new();
-    if let Some(evidence) = snapshot["evidence"].as_array() {
-        for item in evidence {
-            let id = item["evidence_id"]
-                .as_str()
-                .expect("evidence missing evidence_id");
-            assert!(
-                evidence_ids.insert(id.to_owned()),
-                "duplicate visible evidence_id detected in snapshot: {id}"
-            );
-        }
-        assert_eq!(
-            snapshot["counts"]["evidence_items"].as_u64(),
-            Some(evidence.len() as u64),
-            "snapshot counts.evidence_items must equal deduplicated evidence length"
+    let evidence = snapshot["evidence"]
+        .as_array()
+        .expect("snapshot missing evidence array");
+    for item in evidence {
+        let id = item["evidence_id"]
+            .as_str()
+            .expect("evidence missing evidence_id");
+        assert!(
+            evidence_ids.insert(id.to_owned()),
+            "duplicate visible evidence_id detected in snapshot: {id}"
         );
     }
+    assert_eq!(
+        snapshot["counts"]["evidence_items"].as_u64(),
+        Some(evidence.len() as u64),
+        "snapshot counts.evidence_items must equal deduplicated evidence length"
+    );
 }
 
 async fn next_non_heartbeat_frame(
@@ -680,6 +678,7 @@ async fn sequence_gap_and_retention_expiry_emit_reset_and_converge_via_snapshot_
             .await
             .expect("open SSE across internal gap");
         let mut client_state = ConvergenceClientState::new(NIGHT_WIRE_ROOM_ID);
+        client_state.applied_watermark = 3;
         let mut saw_gap_reset = false;
         for _ in 0..8 {
             let frame = next_non_heartbeat_frame(&mut gap_stream, SSE_TIMEOUT)
@@ -698,8 +697,10 @@ async fn sequence_gap_and_retention_expiry_emit_reset_and_converge_via_snapshot_
                     saw_gap_reset = true;
                     break;
                 }
-                FrameApplyOutcome::Applied(_) | FrameApplyOutcome::GapDetected { .. } => {}
-                other => panic!("unexpected frame outcome during internal gap: {other:?}"),
+                FrameApplyOutcome::Applied(seq) if seq < 6 => {}
+                other => panic!(
+                    "unexpected frame outcome during internal gap (must not leak seq >= 7): {other:?}"
+                ),
             }
         }
         assert!(
