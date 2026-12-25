@@ -15,15 +15,15 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
@@ -702,7 +702,20 @@ def test_rejects_tampered_baseline_without_suggesting_major_bump(tmp_path: Path)
     root = _make_fixture_repo(tmp_path)
     baseline_path = root / "contracts" / "v1-baseline.json"
     baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
+    # Mutate compared payload fields (operations + schemas + openapi_version)
+    # and recompute self-digest so it fails pinned BASELINE_DIGEST check.
     baseline_doc["openapi_version"] = "1.9.9"
+    baseline_doc["operations"]["phantomOp"] = {
+        "path": "/api/v1/phantom",
+        "method": "get",
+        "summary": "Tampered",
+        "description": "Tampered",
+        "security": [{"cookieAuth": []}],
+        "parameters": [],
+        "request_body": None,
+        "responses": {},
+    }
+    baseline_doc["schemas"]["RoomSummary"]["properties"]["phantom_prop"] = {"type": "string"}
     baseline_doc["digest"] = validate.baseline_digest(baseline_doc)
     baseline_path.write_text(json.dumps(baseline_doc, indent=2) + "\n", encoding="utf-8")
 
@@ -710,10 +723,169 @@ def test_rejects_tampered_baseline_without_suggesting_major_bump(tmp_path: Path)
 
     assert report["compatible"] is False
     assert report["requires_major_bump"] is False
-    assert report["summary"]["breaking_by_category"].get("baseline", 0) >= 1
+    assert report["major_version_guidance"] is None
+    assert report["baseline_state"] == "invalid"
+    assert report["summary"]["breaking_by_category"] == {"baseline": 1}
 
 
-def test_rejects_symlinked_baseline_and_symlinked_record_output(tmp_path: Path) -> None:
+def test_reports_corrupt_baseline_even_when_yaml_fails_to_load(tmp_path: Path) -> None:
+    root = _make_fixture_repo(tmp_path)
+    (root / "contracts" / "openapi.yaml").write_text(":::bad yaml\n\t[\n", encoding="utf-8")
+    (root / "contracts" / "v1-baseline.json").write_text("{not json\n", encoding="utf-8")
+
+    report = check_compat.check_compatibility(root)
+
+    assert report["compatible"] is False
+    messages = "\n".join(item["message"] for item in report["breaking_changes"])
+    assert "invalid YAML in openapi.yaml" in messages
+    assert "contracts/v1-baseline.json: invalid or ambiguous JSON" in messages
+
+
+def test_rejects_malformed_non_list_parameters_without_crashing(tmp_path: Path) -> None:
+    root = _make_fixture_repo(tmp_path)
+    openapi_doc = _load_openapi(root)
+    openapi_doc["paths"]["/api/v1/rooms"]["parameters"] = 123
+    openapi_doc["paths"]["/api/v1/rooms"]["get"]["parameters"] = True
+    _save_openapi(root, openapi_doc)
+
+    report = check_compat.check_compatibility(root)
+
+    assert report["compatible"] is False
+    assert report["summary"]["breaking_count"] >= 1
+
+
+def test_rejects_policy_violations_on_new_v1_operations_components_and_ref_headers(
+    tmp_path: Path,
+) -> None:
+    # 1. Newly added v1 operation with non-problem media on 401 and required header
+    root_op = _make_fixture_repo(tmp_path / "new_op")
+    openapi_doc = _load_openapi(root_op)
+    openapi_doc["components"]["headers"]["FixedPlainContentType"] = {
+        "description": "Fixed text/plain content type.",
+        "schema": {"type": "string", "const": "text/plain"},
+    }
+    openapi_doc["components"]["headers"]["RequiredTraceHeader"] = {
+        "required": True,
+        "description": "Disallowed required component header.",
+        "schema": {"type": "string"},
+    }
+    openapi_doc["components"]["parameters"]["RequiredFilter"] = {
+        "name": "filter",
+        "in": "query",
+        "required": True,
+        "schema": {"type": "string"},
+    }
+    openapi_doc["components"]["parameters"]["ExtraPathId"] = {
+        "name": "extra_id",
+        "in": "path",
+        "required": True,
+        "schema": {"type": "string"},
+    }
+    openapi_doc["components"]["responses"]["ExtraProblem"] = {
+        "description": "Extra failure response with non-problem media.",
+        "headers": {
+            "Cache-Control": {"$ref": "#/components/headers/CacheControlNoStore"},
+        },
+        "content": {
+            "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/NotFoundProblem"}
+            },
+            "text/plain": {"schema": {"type": "string"}},
+        },
+    }
+    openapi_doc["paths"]["/api/v1/rooms/{room_id}/notes"] = {
+        "get": {
+            "operationId": "roomNotesGet",
+            "summary": "Fetch room notes.",
+            "security": [{"cookieAuth": []}],
+            "parameters": [{"$ref": "#/components/parameters/RoomId"}],
+            "responses": {
+                "200": {
+                    "description": "Notes.",
+                    "headers": {
+                        "Cache-Control": {"$ref": "#/components/headers/CacheControlNoStore"},
+                        "Content-Type": {"$ref": "#/components/headers/FixedPlainContentType"},
+                    },
+                    "content": {
+                        "text/plain": {"schema": {"type": "string"}},
+                        "application/json": {"schema": {"$ref": "#/components/schemas/Health"}},
+                    },
+                },
+                "401": {
+                    "description": "Unauthorized",
+                    "headers": {
+                        "Cache-Control": {"$ref": "#/components/headers/CacheControlNoStore"},
+                    },
+                    "content": {
+                        "application/problem+json": {
+                            "schema": {"$ref": "#/components/schemas/UnauthorizedProblem"}
+                        },
+                        "text/plain": {"schema": {"type": "string"}},
+                    },
+                },
+                "403": {"$ref": "#/components/responses/Forbidden"},
+                "500": {"$ref": "#/components/responses/InternalError"},
+                "503": {"$ref": "#/components/responses/Unavailable"},
+            },
+        }
+    }
+    _save_openapi(root_op, openapi_doc)
+
+    report = check_compat.check_compatibility(root_op)
+
+    assert report["compatible"] is False
+    messages = "\n".join(item["message"] for item in report["breaking_changes"])
+    assert "added components.parameters.RequiredFilter must not set required: true" in messages
+    assert "added components.parameters.ExtraPathId must not use in: path" in messages
+    assert "added components.headers.RequiredTraceHeader must not set required: true" in messages
+    assert "added component response ExtraProblem: breaking added non-problem media type" in messages
+    assert "added operation roomNotesGet response 401: breaking added non-problem media type" in messages
+    assert "added operation roomNotesGet response 200: breaking added media type 'application/json' incompatible with fixed Content-Type 'text/plain'" in messages
+
+
+def test_rejects_nested_anyof_and_heartbeat_anyof_via_check_compatibility(
+    tmp_path: Path,
+) -> None:
+    root = _make_fixture_repo(tmp_path)
+    openapi_doc = _load_openapi(root)
+    events_doc = _load_events(root)
+
+    # Seed baseline with an anyOf inside allOf on Health and inside heartbeat.data_schema
+    openapi_doc["components"]["schemas"]["Health"]["properties"]["mode_tag"] = {
+        "allOf": [{"anyOf": [{"type": "string"}, {"type": "integer"}]}]
+    }
+    events_doc["heartbeat"]["data_schema"]["properties"]["hint"] = {
+        "anyOf": [{"type": "string"}, {"type": "integer"}]
+    }
+    synthetic_baseline = validate.build_baseline_snapshot(openapi_doc, events_doc)
+    (root / "contracts" / "v1-baseline.json").write_text(
+        json.dumps(synthetic_baseline, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    # Now expand both anyOf lists in the candidate
+    openapi_doc["components"]["schemas"]["Health"]["properties"]["mode_tag"]["allOf"][0][
+        "anyOf"
+    ].append({"type": "boolean"})
+    events_doc["heartbeat"]["data_schema"]["properties"]["hint"]["anyOf"].append(
+        {"type": "boolean"}
+    )
+    _save_openapi(root, openapi_doc)
+    _save_events(root, events_doc)
+
+    with mock.patch.object(validate, "BASELINE_DIGEST", synthetic_baseline["digest"]):
+        report = check_compat.check_compatibility(root)
+
+    assert report["compatible"] is False
+    assert report["requires_major_bump"] is True
+    messages = "\n".join(item["message"] for item in report["breaking_changes"])
+    assert "v1 baseline schema Health.mode_tag.allOf[0]: breaking anyOf branch count change 2 -> 3" in messages
+    assert "v1 baseline SSE heartbeat data.hint: breaking anyOf branch count change 2 -> 3" in messages
+
+
+def test_rejects_symlinked_baseline_grandparent_and_fifo_record_output(
+    tmp_path: Path,
+) -> None:
     root = _make_fixture_repo(tmp_path)
     baseline = root / "contracts" / "v1-baseline.json"
     target = tmp_path / "external-baseline.json"
@@ -724,8 +896,9 @@ def test_rejects_symlinked_baseline_and_symlinked_record_output(tmp_path: Path) 
     assert report["compatible"] is False
     assert report["summary"]["breaking_by_category"].get("baseline", 0) >= 1
 
-    # Symlinked --record target must fail closed without clobbering target
     clean_root = _make_fixture_repo(tmp_path / "clean")
+
+    # 1. Symlinked leaf --record target must fail closed without clobbering target
     victim = tmp_path / "victim.json"
     victim.write_text("original\n", encoding="utf-8")
     symlink_record = tmp_path / "link-record.json"
@@ -736,6 +909,28 @@ def test_rejects_symlinked_baseline_and_symlinked_record_output(tmp_path: Path) 
     assert code == 1
     assert "symbolic link" in stderr
     assert victim.read_text(encoding="utf-8") == "original\n"
+
+    # 2. Symlinked grandparent directory traversal must fail closed
+    real_dir = tmp_path / "real-out"
+    real_dir.mkdir()
+    symlink_dir = tmp_path / "sym-out"
+    symlink_dir.symlink_to(real_dir, target_is_directory=True)
+    nested_record = symlink_dir / "nested" / "compat.json"
+
+    code_gp, _, stderr_gp = _run_cli(["--root", str(clean_root), "--record", str(nested_record)])
+
+    assert code_gp == 1
+    assert "symbolic link" in stderr_gp
+    assert not (real_dir / "nested").exists()
+
+    # 3. Non-regular FIFO target must fail closed without hanging
+    fifo_path = tmp_path / "record.fifo"
+    os.mkfifo(fifo_path)
+
+    code_fifo, _, stderr_fifo = _run_cli(["--root", str(clean_root), "--record", str(fifo_path)])
+
+    assert code_fifo == 1
+    assert "regular file" in stderr_fifo
 
 
 def test_rejects_unsafe_additive_changes_violating_v1_invariants(tmp_path: Path) -> None:
@@ -808,12 +1003,60 @@ def test_rejects_unsafe_additive_changes_violating_v1_invariants(tmp_path: Path)
     assert report_event["summary"]["breaking_by_category"].get("event", 0) >= 1
 
 
-def test_rejects_malformed_and_regressing_semver() -> None:
+def test_rejects_malformed_trailing_newline_and_regressing_semver(tmp_path: Path) -> None:
     assert check_compat.parse_strict_semver("1.0.0") == (1, 0, 0)
     assert check_compat.parse_strict_semver("2.10.3") == (2, 10, 3)
     assert check_compat.parse_strict_semver("01.0.0") is None
     assert check_compat.parse_strict_semver("1.0") is None
     assert check_compat.parse_strict_semver("v1.0.0") is None
+    assert check_compat.parse_strict_semver("1.0.0\n") is None
+
+    # End-to-end same-major semver regression check against a synthetic 1.2.0 baseline
+    root = _make_fixture_repo(tmp_path)
+    openapi_doc = _load_openapi(root)
+    events_doc = _load_events(root)
+    openapi_doc["info"]["version"] = "1.2.0"
+    baseline_120 = validate.build_baseline_snapshot(openapi_doc, events_doc)
+    (root / "contracts" / "v1-baseline.json").write_text(
+        json.dumps(baseline_120, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    openapi_doc["info"]["version"] = "1.1.0"
+    _save_openapi(root, openapi_doc)
+
+    with mock.patch.object(validate, "BASELINE_DIGEST", baseline_120["digest"]):
+        report = check_compat.check_compatibility(root)
+
+    assert report["compatible"] is False
+    assert any(
+        item["category"] == "version" and "semver regression" in item["message"]
+        for item in report["breaking_changes"]
+    )
+
+
+def test_classify_error_edge_cases() -> None:
+    assert (
+        check_compat.classify_error(
+            "v1 baseline schema Sample: breaking removed property 'credential_hint'"
+        )
+        == "schema"
+    )
+    assert (
+        check_compat.classify_error(
+            "v1 baseline operation op response 400 (application/problem+json) schema: breaking type change"
+        )
+        == "schema"
+    )
+    assert (
+        check_compat.classify_error("events.yaml: endpoint must be /api/v2/rooms/{room_id}/events")
+        == "version"
+    )
+    assert (
+        check_compat.classify_error(
+            "openapi.yaml: schema Health: schema exposes credential-like fields ['access_token']"
+        )
+        == "authorization"
+    )
 
 
 if __name__ == "__main__":

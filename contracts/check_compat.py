@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -54,16 +55,7 @@ if str(CONTRACTS_DIR) not in sys.path:
 
 import validate  # noqa: E402
 
-STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-
-BREAKING_CATEGORIES = (
-    "schema",
-    "event",
-    "authorization",
-    "behavioral",
-    "version",
-    "baseline",
-)
+STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 
 def parse_strict_semver(version: str) -> tuple[int, int, int] | None:
@@ -109,14 +101,32 @@ def classify_error(message: str) -> str:
     )
     if any(marker in lowered for marker in version_markers):
         return "version"
+    if lowered.startswith("events.yaml:") and "/api/v" in lowered and (
+        "endpoint must be /api/v" in lowered
+        or "snapshot_url_template must be /api/v" in lowered
+        or "snapshot_url must use the exact anchored pattern ^/api/v" in lowered
+    ):
+        return "version"
 
-    # 3. Authorization and security boundaries
+    # 3. Explicit schema/event baseline-diff prefixes (checked before broad
+    #    substring markers so e.g. removing a property named 'credential_hint'
+    #    stays in 'schema' rather than matching 'credential').
+    if lowered.startswith(("v1 baseline sse", "v1 baseline event payload")):
+        return "event"
+    if lowered.startswith("v1 baseline schema "):
+        return "schema"
+
+    # 4. Authorization and security boundaries
     auth_markers = (
         "security",
         "cookieauth",
         "tq_session",
         "set-cookie",
-        "credential",
+        "exposes credential-like",
+        "looks like a credential",
+        "credential-like",
+        "credential parameter",
+        "credential header",
         "bootstraprequest",
         "authorization_change_rule",
         "authorization_changed",
@@ -131,11 +141,9 @@ def classify_error(message: str) -> str:
     if any(marker in lowered for marker in auth_markers):
         return "authorization"
 
-    # 4. SSE event contract changes
+    # 5. SSE event contract changes
     event_markers = (
         "events.yaml:",
-        "v1 baseline sse",
-        "v1 baseline event payload",
         "breaking sse change",
         "breaking entity binding change",
         "payload schema for event",
@@ -147,12 +155,10 @@ def classify_error(message: str) -> str:
     if any(marker in lowered for marker in event_markers) or ": event '" in lowered:
         return "event"
 
-    # 5. Behavioral contract changes (operations, status codes, headers,
-    #    RFC 9457 problem codes, parameters, request/response framing, servers)
+    # 6. Schema vs behavioral contract changes
     if "schema" in lowered and any(
         token in lowered
         for token in (
-            "v1 baseline schema ",
             "component schema ",
             " schema:",
             " schema ",
@@ -160,11 +166,11 @@ def classify_error(message: str) -> str:
             "object schema must set additionalproperties",
         )
     ):
-        # Problem variant schema rules (status/code/detail/title/type/errors)
-        # are behavioral error-contract guarantees even though they live under
-        # components.schemas.
+        # OpenAPI structural Problem variant rules (status/code/title/detail/
+        # type/errors) are behavioral error-contract guarantees, whereas inline
+        # baseline shape diffs (`(application/problem+json) schema:`) are schema.
+        is_inline_media_schema_diff = ") schema:" in lowered
         problem_behavioral_markers = (
-            "problem",
             "allow exactly codes",
             "bind payload status",
             "safe constant",
@@ -172,9 +178,12 @@ def classify_error(message: str) -> str:
             "forbid errors",
             "errors requirement",
             "field error",
+            "problem schema",
+            "problemfielderror",
+            "missing derived problem schema",
         )
-        if any(marker in lowered for marker in problem_behavioral_markers) and (
-            not lowered.startswith("v1 baseline schema ")
+        if not is_inline_media_schema_diff and any(
+            marker in lowered for marker in problem_behavioral_markers
         ):
             return "behavioral"
         return "schema"
@@ -214,19 +223,17 @@ def classify_error(message: str) -> str:
     if any(marker in lowered for marker in behavioral_markers):
         return "behavioral"
 
-    # 6. Fallback schema changes
+    # 7. Fallback schema changes
     schema_markers = (
         "breaking required-field",
         "breaking removed property",
         "breaking added constraint",
         "breaking $ref change",
-        "breaking change from inline schema",
         "breaking items",
         "breaking allof",
         "breaking oneof",
         "breaking anyof",
         "breaking discriminator",
-        "breaking unrecognized schema",
         "additionalproperties",
         "schema",
     )
@@ -234,6 +241,31 @@ def classify_error(message: str) -> str:
         return "schema"
 
     return "behavioral"
+
+
+def _resolve_header_chain(
+    header_shape: Any, header_components: dict[str, Any]
+) -> tuple[dict[str, Any] | None, bool]:
+    """Resolve $ref chains in normalized header shapes, returning (resolved, required)."""
+    if not isinstance(header_shape, dict):
+        return None, False
+    seen_refs: set[str] = set()
+    current: Any = header_shape
+    required = bool(current.get("required", False))
+    while isinstance(current, dict) and isinstance(current.get("ref"), str):
+        ref_name = current["ref"]
+        if ref_name in seen_refs:
+            return None, required
+        seen_refs.add(ref_name)
+        target = header_components.get(ref_name)
+        if not isinstance(target, dict):
+            return None, required
+        current = target
+        if bool(current.get("required", False)):
+            required = True
+    if not isinstance(current, dict):
+        return None, required
+    return current, required
 
 
 def _check_anyof_branch_counts(
@@ -250,22 +282,52 @@ def _check_anyof_branch_counts(
                 f"{label}: breaking anyOf branch count change "
                 f"{len(base_anyof)} -> {len(current_anyof)}"
             )
-    base_props = base.get("properties")
-    current_props = current.get("properties")
-    if isinstance(base_props, dict) and isinstance(current_props, dict):
-        for prop_name in sorted(base_props):
-            if prop_name in current_props:
-                _check_anyof_branch_counts(
-                    base_props[prop_name],
-                    current_props[prop_name],
-                    f"{label}.{prop_name}",
-                    errors,
-                    depth + 1,
+    for map_key in ("properties", "patternProperties", "dependentSchemas"):
+        base_map = base.get(map_key)
+        curr_map = current.get(map_key)
+        if isinstance(base_map, dict) and isinstance(curr_map, dict):
+            for key_name in sorted(base_map):
+                if key_name in curr_map:
+                    _check_anyof_branch_counts(
+                        base_map[key_name],
+                        curr_map[key_name],
+                        f"{label}.{key_name}" if map_key == "properties" else f"{label}.{map_key}[{key_name}]",
+                        errors,
+                        depth + 1,
+                    )
+    for sub_key in ("items", "additionalProperties", "not", "if", "then", "else"):
+        if isinstance(base.get(sub_key), dict) and isinstance(current.get(sub_key), dict):
+            _check_anyof_branch_counts(
+                base[sub_key], current[sub_key], f"{label}.{sub_key}", errors, depth + 1
+            )
+    for keyword in ("allOf", "oneOf", "anyOf"):
+        base_branches = base.get(keyword)
+        curr_branches = current.get(keyword)
+        if (
+            isinstance(base_branches, list)
+            and isinstance(curr_branches, list)
+            and len(base_branches) == len(curr_branches)
+        ):
+            for idx, b_branch in enumerate(base_branches):
+                if not isinstance(b_branch, dict):
+                    continue
+                matched = next(
+                    (
+                        c_branch
+                        for c_branch in curr_branches
+                        if isinstance(c_branch, dict)
+                        and validate._compatible_branch(b_branch, c_branch)
+                    ),
+                    curr_branches[idx] if isinstance(curr_branches[idx], dict) else None,
                 )
-    if isinstance(base.get("items"), dict) and isinstance(current.get("items"), dict):
-        _check_anyof_branch_counts(
-            base["items"], current["items"], f"{label}.items", errors, depth + 1
-        )
+                if isinstance(matched, dict):
+                    _check_anyof_branch_counts(
+                        b_branch,
+                        matched,
+                        f"{label}.{keyword}[{idx}]",
+                        errors,
+                        depth + 1,
+                    )
 
 
 def _check_supplemental_v1_rules(
@@ -289,22 +351,26 @@ def _check_supplemental_v1_rules(
     for path, methods in sorted(paths.items()):
         if not isinstance(methods, dict):
             continue
-        for param in methods.get("parameters") or []:
-            if isinstance(param, dict) and param.get("in") == "cookie":
-                errors.append(
-                    f"openapi.yaml: path {path} declares forbidden in: cookie parameter "
-                    f"{param.get('name')!r}; cookieAuth owns cookie transport"
-                )
+        raw_path_params = methods.get("parameters")
+        if isinstance(raw_path_params, list):
+            for param in raw_path_params:
+                if isinstance(param, dict) and param.get("in") == "cookie":
+                    errors.append(
+                        f"openapi.yaml: path {path} declares forbidden in: cookie parameter "
+                        f"{param.get('name')!r}; cookieAuth owns cookie transport"
+                    )
         for method, op in sorted(methods.items()):
             if str(method).lower() not in validate.OPENAPI_HTTP_METHODS or not isinstance(op, dict):
                 continue
             op_id = op.get("operationId") or f"{method.upper()} {path}"
-            for param in op.get("parameters") or []:
-                if isinstance(param, dict) and param.get("in") == "cookie":
-                    errors.append(
-                        f"openapi.yaml: operation {op_id} declares forbidden in: cookie parameter "
-                        f"{param.get('name')!r}; cookieAuth owns cookie transport"
-                    )
+            raw_op_params = op.get("parameters")
+            if isinstance(raw_op_params, list):
+                for param in raw_op_params:
+                    if isinstance(param, dict) and param.get("in") == "cookie":
+                        errors.append(
+                            f"openapi.yaml: operation {op_id} declares forbidden in: cookie parameter "
+                            f"{param.get('name')!r}; cookieAuth owns cookie transport"
+                        )
     components = (
         openapi_doc.get("components") if isinstance(openapi_doc.get("components"), dict) else {}
     )
@@ -317,52 +383,102 @@ def _check_supplemental_v1_rules(
                 "in: cookie parameter; cookieAuth owns cookie transport"
             )
 
-    # 3. Forbid adding a new required=true response header on baseline responses,
-    #    forbid adding non-problem media types on baseline 4xx/5xx responses,
-    #    and forbid extra media types when Content-Type is fixed by const.
+    # 3. Enforce optional-only new component parameters and headers (matching
+    #    contracts/compat-policy.md).
+    base_param_components = (
+        baseline.get("parameter_components")
+        if isinstance(baseline.get("parameter_components"), dict)
+        else {}
+    )
+    curr_param_components = current_snapshot.get("parameter_components") or {}
+    for param_name in sorted(set(curr_param_components) - set(base_param_components)):
+        param = curr_param_components[param_name]
+        if not isinstance(param, dict):
+            continue
+        if bool(param.get("required", False)):
+            errors.append(
+                f"openapi.yaml: added components.parameters.{param_name} must not set required: true in v1"
+            )
+        if param.get("in") == "path":
+            errors.append(
+                f"openapi.yaml: added components.parameters.{param_name} must not use in: path in v1"
+            )
+
+    base_header_components = (
+        baseline.get("header_components")
+        if isinstance(baseline.get("header_components"), dict)
+        else {}
+    )
+    curr_header_components = current_snapshot.get("header_components") or {}
+    for header_name in sorted(set(curr_header_components) - set(base_header_components)):
+        _, is_required = _resolve_header_chain(
+            curr_header_components[header_name], curr_header_components
+        )
+        if is_required:
+            errors.append(
+                f"openapi.yaml: added components.headers.{header_name} must not set required: true in v1"
+            )
+
+    # 4. Enforce response failure-media exclusivity, fixed Content-Type
+    #    exclusivity (including $ref-backed headers), and optional-only headers
+    #    on baseline operations/components AND newly added operations/components.
     base_ops = baseline.get("operations") if isinstance(baseline.get("operations"), dict) else {}
     curr_ops = current_snapshot.get("operations") or {}
-    curr_header_components = current_snapshot.get("header_components") or {}
-
-    def _header_is_required(header_shape: Any) -> bool:
-        if not isinstance(header_shape, dict):
-            return False
-        if "ref" in header_shape:
-            target = curr_header_components.get(header_shape["ref"])
-            return bool(target.get("required", False)) if isinstance(target, dict) else False
-        return bool(header_shape.get("required", False))
 
     def _fixed_content_type(headers_map: Any) -> str | None:
         if not isinstance(headers_map, dict):
             return None
         for header_name, header_shape in headers_map.items():
             if isinstance(header_name, str) and header_name.lower() == "content-type":
-                schema = header_shape.get("schema") if isinstance(header_shape, dict) else None
+                resolved, _ = _resolve_header_chain(header_shape, curr_header_components)
+                schema = resolved.get("schema") if isinstance(resolved, dict) else None
                 if isinstance(schema, dict) and isinstance(schema.get("const"), str):
                     return schema["const"]
         return None
 
-    def _check_added_response_constraints(
-        base_resp: Any, curr_resp: Any, label: str, is_failure: bool
+    def _check_response_constraints(
+        curr_resp: Any,
+        label: str,
+        *,
+        is_failure: bool,
+        base_resp: Any = None,
     ) -> None:
-        if (
-            not isinstance(base_resp, dict)
-            or not isinstance(curr_resp, dict)
-            or "ref" in base_resp
-            or "ref" in curr_resp
-        ):
+        if not isinstance(curr_resp, dict) or "ref" in curr_resp:
             return
-        base_headers = base_resp.get("headers") if isinstance(base_resp.get("headers"), dict) else {}
+        if base_resp is not None and (not isinstance(base_resp, dict) or "ref" in base_resp):
+            return
+        base_headers = (
+            base_resp.get("headers")
+            if isinstance(base_resp, dict) and isinstance(base_resp.get("headers"), dict)
+            else {}
+        )
         curr_headers = curr_resp.get("headers") if isinstance(curr_resp.get("headers"), dict) else {}
-        for header_name in sorted(set(curr_headers) - set(base_headers)):
-            if _header_is_required(curr_headers[header_name]):
+        headers_to_check = (
+            sorted(set(curr_headers) - set(base_headers))
+            if base_resp is not None
+            else sorted(curr_headers)
+        )
+        for header_name in headers_to_check:
+            _, is_required = _resolve_header_chain(
+                curr_headers[header_name], curr_header_components
+            )
+            if is_required:
                 errors.append(
                     f"{label}: breaking added required response header {header_name!r}"
                 )
-        base_content = base_resp.get("content") if isinstance(base_resp.get("content"), dict) else {}
+        base_content = (
+            base_resp.get("content")
+            if isinstance(base_resp, dict) and isinstance(base_resp.get("content"), dict)
+            else {}
+        )
         curr_content = curr_resp.get("content") if isinstance(curr_resp.get("content"), dict) else {}
-        fixed_ct = _fixed_content_type(base_headers)
-        for media_type in sorted(set(curr_content) - set(base_content)):
+        fixed_ct = _fixed_content_type(base_headers if base_resp is not None else curr_headers)
+        media_to_check = (
+            sorted(set(curr_content) - set(base_content))
+            if base_resp is not None
+            else sorted(curr_content)
+        )
+        for media_type in media_to_check:
             if is_failure and media_type != "application/problem+json":
                 errors.append(
                     f"{label}: breaking added non-problem media type {media_type!r} "
@@ -374,20 +490,36 @@ def _check_supplemental_v1_rules(
                     f"with fixed Content-Type {fixed_ct!r}"
                 )
 
-    for op_name in sorted(base_ops):
-        base_op = base_ops[op_name]
-        curr_op = curr_ops.get(op_name)
-        if not isinstance(base_op, dict) or not isinstance(curr_op, dict):
+    failure_component_refs: set[str] = set()
+    for op_name in sorted(curr_ops):
+        curr_op = curr_ops[op_name]
+        if not isinstance(curr_op, dict):
             continue
-        base_resps = base_op.get("responses") if isinstance(base_op.get("responses"), dict) else {}
         curr_resps = curr_op.get("responses") if isinstance(curr_op.get("responses"), dict) else {}
-        for status in sorted(base_resps):
-            if status in curr_resps:
-                _check_added_response_constraints(
-                    base_resps[status],
+        for status, resp in curr_resps.items():
+            if str(status).startswith(("4", "5")) and isinstance(resp, dict) and isinstance(resp.get("ref"), str):
+                failure_component_refs.add(resp["ref"])
+        if op_name in base_ops and isinstance(base_ops[op_name], dict):
+            base_resps = (
+                base_ops[op_name].get("responses")
+                if isinstance(base_ops[op_name].get("responses"), dict)
+                else {}
+            )
+            for status in sorted(base_resps):
+                if status in curr_resps:
+                    _check_response_constraints(
+                        curr_resps[status],
+                        f"v1 baseline operation {op_name} response {status}",
+                        is_failure=str(status).startswith(("4", "5")),
+                        base_resp=base_resps[status],
+                    )
+        else:
+            for status in sorted(curr_resps):
+                _check_response_constraints(
                     curr_resps[status],
-                    f"v1 baseline operation {op_name} response {status}",
+                    f"openapi.yaml: added operation {op_name} response {status}",
                     is_failure=str(status).startswith(("4", "5")),
+                    base_resp=None,
                 )
 
     base_comp_resps = (
@@ -396,24 +528,44 @@ def _check_supplemental_v1_rules(
         else {}
     )
     curr_comp_resps = current_snapshot.get("response_components") or {}
-    for resp_name in sorted(base_comp_resps):
-        if resp_name in curr_comp_resps:
+    for resp_name in sorted(curr_comp_resps):
+        if resp_name in base_comp_resps:
             base_content = (
                 base_comp_resps[resp_name].get("content")
                 if isinstance(base_comp_resps[resp_name], dict)
                 else {}
             )
             is_problem_component = (
-                isinstance(base_content, dict) and "application/problem+json" in base_content
+                resp_name in failure_component_refs
+                or (isinstance(base_content, dict) and "application/problem+json" in base_content)
             )
-            _check_added_response_constraints(
-                base_comp_resps[resp_name],
+            _check_response_constraints(
                 curr_comp_resps[resp_name],
                 f"v1 baseline component response {resp_name}",
                 is_failure=is_problem_component,
+                base_resp=base_comp_resps[resp_name],
+            )
+        else:
+            curr_content = (
+                curr_comp_resps[resp_name].get("content")
+                if isinstance(curr_comp_resps[resp_name], dict)
+                else {}
+            )
+            is_problem_component = (
+                resp_name in failure_component_refs
+                or (isinstance(curr_content, dict) and "application/problem+json" in curr_content)
+            )
+            _check_response_constraints(
+                curr_comp_resps[resp_name],
+                f"openapi.yaml: added component response {resp_name}",
+                is_failure=is_problem_component,
+                base_resp=None,
             )
 
-    # 4. Strict anyOf branch-count stability across schemas and events.
+    # 5. Strict anyOf branch-count stability across all baseline schema surfaces:
+    #    component schemas, component parameters/headers/requestBodies/responses,
+    #    inline operation schemas, and all SSE schemas (envelope, payloads,
+    #    heartbeat_data, reset_data).
     base_schemas = baseline.get("schemas") if isinstance(baseline.get("schemas"), dict) else {}
     curr_schemas = current_snapshot.get("schemas") or {}
     for schema_name in sorted(base_schemas):
@@ -425,14 +577,161 @@ def _check_supplemental_v1_rules(
                 errors,
             )
 
+    for param_name in sorted(base_param_components):
+        if param_name in curr_param_components:
+            _check_anyof_branch_counts(
+                base_param_components[param_name].get("schema")
+                if isinstance(base_param_components[param_name], dict)
+                else None,
+                curr_param_components[param_name].get("schema")
+                if isinstance(curr_param_components[param_name], dict)
+                else None,
+                f"v1 baseline component parameter {param_name} schema",
+                errors,
+            )
+
+    for header_name in sorted(base_header_components):
+        if header_name in curr_header_components:
+            _check_anyof_branch_counts(
+                base_header_components[header_name].get("schema")
+                if isinstance(base_header_components[header_name], dict)
+                else None,
+                curr_header_components[header_name].get("schema")
+                if isinstance(curr_header_components[header_name], dict)
+                else None,
+                f"v1 baseline component header {header_name} schema",
+                errors,
+            )
+
+    base_req_bodies = (
+        baseline.get("request_body_components")
+        if isinstance(baseline.get("request_body_components"), dict)
+        else {}
+    )
+    curr_req_bodies = current_snapshot.get("request_body_components") or {}
+    for body_name in sorted(base_req_bodies):
+        if body_name in curr_req_bodies:
+            b_content = (
+                base_req_bodies[body_name].get("content")
+                if isinstance(base_req_bodies[body_name], dict)
+                else None
+            )
+            c_content = (
+                curr_req_bodies[body_name].get("content")
+                if isinstance(curr_req_bodies[body_name], dict)
+                else None
+            )
+            if isinstance(b_content, dict) and isinstance(c_content, dict):
+                for mt in sorted(b_content):
+                    if mt in c_content:
+                        _check_anyof_branch_counts(
+                            b_content[mt],
+                            c_content[mt],
+                            f"v1 baseline component request body {body_name} ({mt}) schema",
+                            errors,
+                        )
+
+    def _check_response_anyof(base_resp: Any, curr_resp: Any, label: str) -> None:
+        if (
+            not isinstance(base_resp, dict)
+            or not isinstance(curr_resp, dict)
+            or "ref" in base_resp
+            or "ref" in curr_resp
+        ):
+            return
+        b_headers = base_resp.get("headers") if isinstance(base_resp.get("headers"), dict) else {}
+        c_headers = curr_resp.get("headers") if isinstance(curr_resp.get("headers"), dict) else {}
+        for h_name in sorted(b_headers):
+            if h_name in c_headers and isinstance(b_headers[h_name], dict) and isinstance(c_headers[h_name], dict):
+                _check_anyof_branch_counts(
+                    b_headers[h_name].get("schema"),
+                    c_headers[h_name].get("schema"),
+                    f"{label} header {h_name} schema",
+                    errors,
+                )
+        b_content = base_resp.get("content") if isinstance(base_resp.get("content"), dict) else {}
+        c_content = curr_resp.get("content") if isinstance(curr_resp.get("content"), dict) else {}
+        for mt in sorted(b_content):
+            if mt in c_content:
+                _check_anyof_branch_counts(
+                    b_content[mt],
+                    c_content[mt],
+                    f"{label} ({mt}) schema",
+                    errors,
+                )
+
+    for resp_name in sorted(base_comp_resps):
+        if resp_name in curr_comp_resps:
+            _check_response_anyof(
+                base_comp_resps[resp_name],
+                curr_comp_resps[resp_name],
+                f"v1 baseline component response {resp_name}",
+            )
+
+    for op_name in sorted(base_ops):
+        base_op = base_ops[op_name]
+        curr_op = curr_ops.get(op_name)
+        if not isinstance(base_op, dict) or not isinstance(curr_op, dict):
+            continue
+        b_params = {
+            (str(p.get("name")), str(p.get("in"))): p
+            for p in (base_op.get("parameters") or [])
+            if isinstance(p, dict) and "ref" not in p
+        }
+        c_params = {
+            (str(p.get("name")), str(p.get("in"))): p
+            for p in (curr_op.get("parameters") or [])
+            if isinstance(p, dict) and "ref" not in p
+        }
+        for p_key in sorted(b_params):
+            if p_key in c_params:
+                _check_anyof_branch_counts(
+                    b_params[p_key].get("schema"),
+                    c_params[p_key].get("schema"),
+                    f"v1 baseline operation {op_name} parameter {p_key} schema",
+                    errors,
+                )
+        b_body = base_op.get("request_body")
+        c_body = curr_op.get("request_body")
+        if (
+            isinstance(b_body, dict)
+            and isinstance(c_body, dict)
+            and "ref" not in b_body
+            and "ref" not in c_body
+        ):
+            b_content = b_body.get("content") if isinstance(b_body.get("content"), dict) else {}
+            c_content = c_body.get("content") if isinstance(c_body.get("content"), dict) else {}
+            for mt in sorted(b_content):
+                if mt in c_content:
+                    _check_anyof_branch_counts(
+                        b_content[mt],
+                        c_content[mt],
+                        f"v1 baseline operation {op_name} ({mt}) schema",
+                        errors,
+                    )
+        b_resps = base_op.get("responses") if isinstance(base_op.get("responses"), dict) else {}
+        c_resps = curr_op.get("responses") if isinstance(curr_op.get("responses"), dict) else {}
+        for status in sorted(b_resps):
+            if status in c_resps:
+                _check_response_anyof(
+                    b_resps[status],
+                    c_resps[status],
+                    f"v1 baseline operation {op_name} response {status}",
+                )
+
     base_events = baseline.get("events") if isinstance(baseline.get("events"), dict) else {}
     curr_events = current_snapshot.get("events") or {}
-    _check_anyof_branch_counts(
-        base_events.get("envelope"),
-        curr_events.get("envelope"),
-        "v1 baseline SSE envelope",
-        errors,
-    )
+    for key, label in (
+        ("envelope", "v1 baseline SSE envelope"),
+        ("heartbeat_data", "v1 baseline SSE heartbeat data"),
+        ("reset_data", "v1 baseline SSE reset data"),
+    ):
+        _check_anyof_branch_counts(
+            base_events.get(key),
+            curr_events.get(key),
+            label,
+            errors,
+        )
     base_payloads = (
         base_events.get("payloads") if isinstance(base_events.get("payloads"), dict) else {}
     )
@@ -556,12 +855,8 @@ def collect_additive_changes(
     curr_header_components = current_snapshot.get("header_components") or {}
 
     def _header_is_optional(header_shape: Any) -> bool:
-        if not isinstance(header_shape, dict):
-            return False
-        if "ref" in header_shape:
-            target = curr_header_components.get(header_shape["ref"])
-            return not bool(target.get("required", False)) if isinstance(target, dict) else True
-        return not bool(header_shape.get("required", False))
+        _, is_required = _resolve_header_chain(header_shape, curr_header_components)
+        return isinstance(header_shape, dict) and not is_required
 
     for op_name in sorted(set(curr_ops) - set(base_ops)):
         op = curr_ops[op_name]
@@ -734,6 +1029,15 @@ def collect_additive_changes(
         base_comp = baseline.get(key) if isinstance(baseline.get(key), dict) else {}
         curr_comp = current_snapshot.get(key) or {}
         for comp_name in sorted(set(curr_comp) - set(base_comp)):
+            entry = curr_comp[comp_name]
+            if key == "header_components" and not _header_is_optional(entry):
+                continue
+            if key == "parameter_components" and (
+                not isinstance(entry, dict)
+                or bool(entry.get("required", False))
+                or entry.get("in") in ("path", "cookie")
+            ):
+                continue
             additions.append(
                 {
                     "category": category,
@@ -873,9 +1177,10 @@ def check_compatibility(root: Path) -> dict[str, Any]:
         events_doc = None
     _add_errors("baseline", load_errors)
 
-    # Load frozen baseline for version inspection and additive-change recording.
-    # Only trust baseline contents for version/diff/additive comparisons when
-    # the interface, self-digest, and pinned validate.BASELINE_DIGEST all match.
+    # Load frozen baseline and verify its containment, JSON validity, interface,
+    # self-digest, and pinned validate.BASELINE_DIGEST up front. Never diff the
+    # candidate against an untrusted/tampered baseline payload, and never drop
+    # baseline integrity errors when either YAML spec fails to load.
     baseline_doc: dict[str, Any] | None = None
     baseline_trusted = False
     baseline_load_errors: list[str] = []
@@ -886,26 +1191,52 @@ def check_compatibility(root: Path) -> dict[str, Any]:
         baseline_load_errors,
     )
     if baseline_source is not None:
+        baseline_state = "invalid"
         try:
             parsed_baseline = validate.strict_json_loads(
                 baseline_source.read_text(encoding="utf-8")
             )
-            if isinstance(parsed_baseline, dict):
+        except (OSError, UnicodeError) as exc:
+            baseline_load_errors.append(
+                f"contracts/{validate.BASELINE_FILE}: cannot read baseline: {exc.__class__.__name__}"
+            )
+            parsed_baseline = None
+        except ValueError as exc:
+            baseline_load_errors.append(
+                f"contracts/{validate.BASELINE_FILE}: invalid or ambiguous JSON: {exc}"
+            )
+            parsed_baseline = None
+        if parsed_baseline is not None:
+            if (
+                not isinstance(parsed_baseline, dict)
+                or parsed_baseline.get("interface") != validate.EXPECTED_BASELINE_INTERFACE
+            ):
+                baseline_load_errors.append(
+                    f"contracts/{validate.BASELINE_FILE}: interface must be "
+                    f"{validate.EXPECTED_BASELINE_INTERFACE}"
+                )
+            else:
+                stored_digest = parsed_baseline.get("digest")
                 computed = validate.baseline_digest(parsed_baseline)
-                if (
-                    parsed_baseline.get("interface") == validate.EXPECTED_BASELINE_INTERFACE
-                    and parsed_baseline.get("digest") == computed
-                    and computed == validate.BASELINE_DIGEST
-                ):
+                if stored_digest != computed:
+                    baseline_load_errors.append(
+                        f"contracts/{validate.BASELINE_FILE}: digest does not match baseline payload "
+                        "(baseline tampered or regenerated without updating the digest)"
+                    )
+                if computed != validate.BASELINE_DIGEST:
+                    baseline_load_errors.append(
+                        f"contracts/{validate.BASELINE_FILE}: baseline digest {computed} is not "
+                        f"the reviewed pinned digest {validate.BASELINE_DIGEST} in validate.py"
+                    )
+                if stored_digest == computed and computed == validate.BASELINE_DIGEST:
                     baseline_doc = parsed_baseline
                     baseline_trusted = True
                     baseline_version = str(parsed_baseline.get("openapi_version", "")) or None
                     baseline_major = str(parsed_baseline.get("major", "1"))
-        except (OSError, UnicodeError, ValueError):
-            # validate.validate_baseline_compatibility reports exact sanitized errors.
-            baseline_doc = None
+    if baseline_load_errors:
+        _add_errors("baseline", baseline_load_errors)
 
-    # Inspect candidate semantic version strictly (no leading zeros).
+    # Inspect candidate semantic version strictly (no leading zeros or trailing newlines).
     effective_major = "1"
     if isinstance(openapi_doc, dict):
         info = openapi_doc.get("info")
@@ -921,7 +1252,7 @@ def check_compatibility(root: Path) -> dict[str, Any]:
                         f"without leading zeros (found {raw_version!r})"
                     ],
                 )
-                if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", raw_version):
+                if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+\Z", raw_version):
                     effective_major = raw_version.split(".", 1)[0]
                     candidate_major = effective_major
             else:
@@ -951,7 +1282,7 @@ def check_compatibility(root: Path) -> dict[str, Any]:
         validate.validate_events_structure(events_doc, event_structure_errors, effective_major)
         _add_errors("structure", event_structure_errors)
 
-    if isinstance(openapi_doc, dict) and isinstance(events_doc, dict):
+    if baseline_trusted and isinstance(openapi_doc, dict) and isinstance(events_doc, dict):
         baseline_errors: list[str] = []
         baseline_summary: dict[str, Any] = {}
         validate.validate_baseline_compatibility(
@@ -964,8 +1295,7 @@ def check_compatibility(root: Path) -> dict[str, Any]:
         # rules and record all backward-compatible additive changes only against
         # a verified, digest-pinned baseline.
         if (
-            baseline_trusted
-            and isinstance(baseline_doc, dict)
+            isinstance(baseline_doc, dict)
             and candidate_major is not None
             and baseline_major is not None
             and candidate_major == baseline_major
@@ -977,8 +1307,6 @@ def check_compatibility(root: Path) -> dict[str, Any]:
             )
             _add_errors("compat_policy", supplemental_errors)
             additive_changes = collect_additive_changes(baseline_doc, current_snapshot)
-    elif baseline_load_errors:
-        _add_errors("baseline", baseline_load_errors)
 
     return _finalize_report(
         root_path=root_path,
@@ -1082,22 +1410,48 @@ def _finalize_report(
 
 
 def _write_record(record_path: Path, report: dict[str, Any]) -> str | None:
-    """Write a JSON compatibility record, refusing symlinked targets."""
+    """Write a JSON compatibility record, refusing symlink traversal and non-regular files."""
     target = Path(os.path.abspath(record_path))
-    if target.is_symlink():
-        return "record path must not be a symbolic link"
-    if target.parent.is_symlink():
-        return "record parent directory must not be a symbolic link"
-    if target.exists() and target.is_dir():
-        return "record path must be a regular file, not a directory"
+    # Reject symlinks on any ancestor component or on the target itself.
+    ancestors = list(reversed(target.parents)) + [target]
+    for component in ancestors:
+        if component.is_symlink():
+            return "record path must not traverse a symbolic link"
+    try:
+        lstat_info = os.lstat(str(target))
+    except FileNotFoundError:
+        lstat_info = None
+    except OSError as exc:
+        return f"cannot inspect compatibility record path: {exc.__class__.__name__}"
+    if lstat_info is not None:
+        if stat.S_ISLNK(lstat_info.st_mode):
+            return "record path must not be a symbolic link"
+        if not stat.S_ISREG(lstat_info.st_mode):
+            return "record path must be a regular file"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.parent.is_symlink() or target.is_symlink():
-            return "record path must not traverse a symbolic link"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        for component in ancestors:
+            if component.is_symlink():
+                return "record path must not traverse a symbolic link"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         fd = os.open(str(target), flags, 0o644)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        try:
+            fstat_info = os.fstat(fd)
+            if not stat.S_ISREG(fstat_info.st_mode):
+                return "record path must be a regular file"
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError as exc:
         return f"cannot write compatibility record: {exc.__class__.__name__}"
     return None
