@@ -5,9 +5,11 @@ use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use axum::Extension;
 use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::extract::Path;
+use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::middleware;
-use axum::response::{Html, IntoResponse};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,6 +28,20 @@ use tokio::net::TcpListener;
 
 const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
 const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
+const WEB_APP_STYLESHEET: &str = include_str!("../assets/web/assets/index.css");
+
+const FONT_ARCHIVO_LATIN: &[u8] = include_bytes!("../assets/web/fonts/archivo-latin.woff2");
+const FONT_AZERET_MONO_LATIN: &[u8] = include_bytes!("../assets/web/fonts/azeret-mono-latin.woff2");
+const FONT_SPECTRAL_400_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-400-latin.woff2");
+const FONT_SPECTRAL_500_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-500-latin.woff2");
+const FONT_SPECTRAL_600_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-600-latin.woff2");
+const FONT_SPECTRAL_400_ITALIC_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-400-italic-latin.woff2");
+const FONT_SPECTRAL_500_ITALIC_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-500-italic-latin.woff2");
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 (() => {
@@ -315,9 +331,49 @@ async fn web_app_javascript() -> impl IntoResponse {
         [
             (CONTENT_TYPE, "application/javascript; charset=utf-8"),
             (CACHE_CONTROL, "no-store"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         WEB_APP_JAVASCRIPT,
     )
+}
+
+async fn web_app_stylesheet() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/css; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        WEB_APP_STYLESHEET,
+    )
+}
+
+fn resolve_embedded_font(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "archivo-latin.woff2" => Some(FONT_ARCHIVO_LATIN),
+        "azeret-mono-latin.woff2" => Some(FONT_AZERET_MONO_LATIN),
+        "spectral-400-latin.woff2" => Some(FONT_SPECTRAL_400_LATIN),
+        "spectral-500-latin.woff2" => Some(FONT_SPECTRAL_500_LATIN),
+        "spectral-600-latin.woff2" => Some(FONT_SPECTRAL_600_LATIN),
+        "spectral-400-italic-latin.woff2" => Some(FONT_SPECTRAL_400_ITALIC_LATIN),
+        "spectral-500-italic-latin.woff2" => Some(FONT_SPECTRAL_500_ITALIC_LATIN),
+        _ => None,
+    }
+}
+
+async fn web_font_asset(Path(name): Path<String>) -> Response {
+    match resolve_embedded_font(name.as_str()) {
+        Some(bytes) => (
+            [
+                (CONTENT_TYPE, "font/woff2"),
+                (CACHE_CONTROL, "no-store"),
+                (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, [(CACHE_CONTROL, "no-store")]).into_response(),
+    }
 }
 
 /// Builds the local router with a fresh fail-closed authentication state.
@@ -517,6 +573,8 @@ fn router_with_components(
     let mut app = Router::new()
         .route("/", get(index))
         .route("/assets/app.js", get(web_app_javascript))
+        .route("/assets/index.css", get(web_app_stylesheet))
+        .route("/fonts/{name}", get(web_font_asset))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
 import type { LastRoomState, RoomSnapshot } from "../hooks/useLastRoom";
@@ -31,6 +31,10 @@ function text(value: unknown): string | null {
 
 function numeric(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : -1;
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function integer(value: unknown): number | null {
@@ -151,10 +155,7 @@ function stateHeading(status: LastRoomState["status"]): string {
   }
 }
 
-function participantDotClass(status: string | null, hasDissent: boolean): string {
-  if (hasDissent) {
-    return "nw-dot nw-dot-dissent";
-  }
+function participantDotClass(status: string | null): string {
   if (status === "active") {
     return "nw-dot nw-dot-ready";
   }
@@ -164,10 +165,7 @@ function participantDotClass(status: string | null, hasDissent: boolean): string
   return "nw-dot nw-dot-watching";
 }
 
-function participantStatusWord(status: string | null, hasDissent: boolean): string {
-  if (hasDissent) {
-    return "dissent";
-  }
+function participantStatusWord(status: string | null): string {
   if (status === "active") {
     return "ready";
   }
@@ -177,18 +175,14 @@ function participantStatusWord(status: string | null, hasDissent: boolean): stri
   return status ?? "watching";
 }
 
-function readDissentPrincipals(verdict: JsonRecord | undefined): ReadonlySet<string> {
-  const principals = new Set<string>();
-  const dissentList = Array.isArray(verdict?.dissent) ? verdict.dissent : [];
-  for (const item of dissentList) {
-    const entry = record(item);
-    const contributor = record(entry?.contributor);
-    const principalId = text(contributor?.principal_id);
-    if (principalId) {
-      principals.add(principalId);
-    }
+function capStatusClass(capStatus: string | null): string {
+  if (capStatus === "within_cap") {
+    return "nw-cap-status nw-cap-status-ok";
   }
-  return principals;
+  if (capStatus === "above_cap") {
+    return "nw-cap-status nw-cap-status-dissent";
+  }
+  return "nw-cap-status";
 }
 
 export interface NightWireShellViewProps {
@@ -221,11 +215,14 @@ export function NightWireShellView({
 
   const briefing = snapshot ? selectCurrentArtifact(snapshot.artifacts, "briefing") : undefined;
   const mandate = snapshot ? selectCurrentArtifact(snapshot.artifacts, "mandate") : undefined;
+  const mandateCap = record(mandate?.cap);
+  const mandateTargets = Array.isArray(mandate?.targets) ? mandate.targets : [];
   const book = snapshot ? selectCurrentArtifact(snapshot.artifacts, "book") : undefined;
+  const bookWarnings = Array.isArray(book?.warnings)
+    ? book.warnings.filter((warning): warning is string => typeof warning === "string")
+    : [];
   const ledger = snapshot ? selectCurrentArtifact(snapshot.artifacts, "ledger") : undefined;
   const verdict = snapshot ? selectCurrentArtifact(snapshot.artifacts, "verdict") : undefined;
-
-  const dissentPrincipals = readDissentPrincipals(verdict);
 
   const briefingId = text(briefing?.artifact_id);
   const briefingEvidenceIds = new Set(
@@ -277,6 +274,7 @@ export function NightWireShellView({
   const participantCount = snapshot ? integer(snapshot.counts.participants) : null;
   const contributionCount = snapshot ? integer(snapshot.counts.contributions) : null;
   const dissentCount = snapshot ? integer(snapshot.counts.dissent_items) : null;
+  const roomEvidenceCount = snapshot ? integer(snapshot.counts.evidence_items) : null;
 
   const firstQuestion = snapshot?.contributions.find(
     (contribution) => text(contribution.kind) === "message",
@@ -316,7 +314,6 @@ export function NightWireShellView({
         <section
           className="nw-asset-notice"
           role="status"
-          aria-live="polite"
           aria-label="Shell asset notice"
           data-asset-status="degraded"
         >
@@ -341,9 +338,7 @@ export function NightWireShellView({
       <div className="nw-grid">
         <aside className="nw-desk-rail" aria-label="The desk" aria-busy={isLoading || undefined}>
           <div className="nw-rail-head">
-            <h2 className="nw-micro" style={{ margin: 0 }}>
-              THE DESK
-            </h2>
+            <h2 className="nw-micro nw-rail-heading">THE DESK</h2>
             {isLoading ? (
               <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
             ) : (
@@ -399,9 +394,8 @@ export function NightWireShellView({
                 const handle = text(participant.handle);
                 const specialty = text(participant.specialty) ?? text(participant.role) ?? "desk";
                 const status = text(participant.status);
-                const hasDissent = dissentPrincipals.has(principalId);
                 const isSelected = activeFilterPrincipalId === principalId;
-                const statusWord = participantStatusWord(status, hasDissent);
+                const statusWord = participantStatusWord(status);
 
                 return (
                   <li key={principalId}>
@@ -421,7 +415,7 @@ export function NightWireShellView({
                         <span className="nw-agent-role">{specialty}</span>
                         <span className="nw-agent-status">
                           <span
-                            className={participantDotClass(status, hasDissent)}
+                            className={participantDotClass(status)}
                             aria-hidden="true"
                           />
                           <span>
@@ -668,9 +662,14 @@ export function NightWireShellView({
                             const dissentId = text(entry?.dissent_id) ?? "dissent";
                             const contributor = record(entry?.contributor);
                             const authorName = text(contributor?.display_name) ?? "Desk";
+                            const serverLabel = text(entry?.label) ?? "dissent";
                             return (
-                              <div key={dissentId} className="nw-dissent-line">
-                                <span className="nw-dissent-tag">DISSENT</span>
+                              <div
+                                key={dissentId}
+                                className="nw-dissent-line"
+                                aria-label="Verdict dissent"
+                              >
+                                <span className="nw-dissent-tag">{serverLabel}</span>
                                 <p className="nw-dissent-text">
                                   {authorName}: {text(entry?.position)} {text(entry?.rationale)}
                                 </p>
@@ -704,11 +703,8 @@ export function NightWireShellView({
                         const author = record(contribution.author);
                         const authorName = text(author?.display_name) ?? "Participant";
                         const authorHandle = text(author?.handle);
-                        const authorPrincipalId = text(author?.principal_id);
                         const stance = text(contribution.stance);
-                        const isDissent =
-                          stance === "challenges" ||
-                          (authorPrincipalId !== null && dissentPrincipals.has(authorPrincipalId));
+                        const isDissent = stance === "challenges";
                         const status = text(contribution.status);
                         const headingId = `dispatch-head-${contributionId}`;
 
@@ -768,7 +764,8 @@ export function NightWireShellView({
                       Evidence
                     </h3>
                     <span className="nw-micro">
-                      {integer(snapshot.counts.evidence_items) ?? briefingEvidence.length} linked
+                      {briefingEvidence.length} cited
+                      {roomEvidenceCount !== null ? ` · ${roomEvidenceCount} room total` : ""}
                     </span>
                   </div>
 
@@ -853,6 +850,9 @@ export function NightWireShellView({
               ) : (
                 <span className="nw-side-meta">
                   {text(mandate?.risk_band) ?? "—"}
+                  {finiteNumber(mandateCap?.max_weight_pct) !== null
+                    ? ` · ${finiteNumber(mandateCap?.max_weight_pct)}% max`
+                    : ""}
                 </span>
               )}
             </div>
@@ -866,10 +866,36 @@ export function NightWireShellView({
             ) : mandate ? (
               <>
                 <p className="nw-side-note">{text(mandate.mandate_text)}</p>
-                {record(mandate.cap) ? (
+                {mandateCap ? (
                   <div className="nw-mandate-summary">
-                    {text(record(mandate.cap)?.cap_label)} · {text(record(mandate.cap)?.cap_detail)}
+                    <div className="nw-mandate-cap-row">
+                      <span>{text(mandateCap.cap_label)}</span>
+                      <span className={capStatusClass(text(mandateCap.cap_status))}>
+                        {text(mandateCap.cap_status)}
+                      </span>
+                    </div>
+                    <p className="nw-mandate-detail">{text(mandateCap.cap_detail)}</p>
                   </div>
+                ) : null}
+                {mandateTargets.length > 0 ? (
+                  <ul className="nw-target-list">
+                    {mandateTargets.map((item) => {
+                      const target = record(item);
+                      const targetId = text(target?.target_id) ?? "target";
+                      return (
+                        <li key={targetId} className="nw-target-row">
+                          <div className="nw-target-head">
+                            <span>{text(target?.label)}</span>
+                            <span>{text(target?.target_display)}</span>
+                          </div>
+                          <div className="nw-target-meta">
+                            <span>{text(target?.status_label)}</span>
+                            <span>{text(target?.detail)}</span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 ) : null}
               </>
             ) : (
@@ -934,8 +960,14 @@ export function NightWireShellView({
                   </tbody>
                 </table>
 
-                {Array.isArray(book.warnings) && book.warnings.length > 0 ? (
-                  <p className="nw-book-flag">{text(book.warnings[0])}</p>
+                {bookWarnings.length > 0 ? (
+                  <ul className="nw-book-warnings">
+                    {bookWarnings.map((warning, index) => (
+                      <li key={`${index}-${warning}`} className="nw-book-flag">
+                        {warning}
+                      </li>
+                    ))}
+                  </ul>
                 ) : null}
               </>
             ) : (
@@ -1015,16 +1047,27 @@ export function NightWireShell({
   const [dismissedAssetKey, setDismissedAssetKey] = useState<string | null>(null);
   const askInputRef = useRef<HTMLInputElement>(null);
 
-  const handleAskInputElement = (element: HTMLInputElement | null) => {
+  const handleAskInputElement = useCallback((element: HTMLInputElement | null) => {
     askInputRef.current = element;
-  };
+  }, []);
 
   const handleShellKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName ?? "";
-    const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    const isTyping =
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(target?.isContentEditable);
 
-    if (event.key === "Escape" && selectedPrincipalId !== null) {
+    const hasActiveFilter =
+      selectedPrincipalId !== null &&
+      state.status === "ready" &&
+      state.snapshot.participants.some(
+        (participant) => text(participant.principal_id) === selectedPrincipalId,
+      );
+
+    if (event.key === "Escape" && hasActiveFilter) {
       event.preventDefault();
       setSelectedPrincipalId(null);
       return;

@@ -1,3 +1,6 @@
+import "./styles/tokens.css";
+import "./styles/global.css";
+
 import { NightWireShell } from "./components/NightWireShell";
 import { useLastRoom } from "./hooks/useLastRoom";
 import type { LastRoomState } from "./hooks/useLastRoom";

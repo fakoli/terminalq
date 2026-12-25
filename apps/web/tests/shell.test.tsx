@@ -192,7 +192,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     expect(screen.getByText("brief_0001")).toBeTruthy();
   });
 
-  it("detects runtime font and stylesheet load errors via useShellAssets without blocking App", async () => {
+  it("detects runtime font loadingerror, rejected fonts.ready, stylesheet, script, and image errors while ignoring non-shell links and unrelated fonts", async () => {
     useLastRoomMock.mockReturnValue({
       status: "ready",
       roomId: "room_night_wire",
@@ -228,34 +228,111 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       expect(notice.textContent).toContain("Azeret Mono");
     });
 
+    act(() => {
+      const fontErrEvent = new Event("loadingerror") as Event & { fontfaces?: readonly FontFace[] };
+      fontErrEvent.fontfaces = [
+        { family: '"Spectral"', status: "error" } as unknown as FontFace,
+        { family: '"Unrelated Font"', status: "error" } as unknown as FontFace,
+      ];
+      for (const listener of listeners.get("loadingerror") ?? []) {
+        listener(fontErrEvent);
+      }
+    });
+
+    await waitFor(() => {
+      const notice = screen.getByRole("status", { name: "Shell asset notice" });
+      expect(notice.textContent).toContain("Spectral");
+      expect(notice.textContent).not.toContain("Unrelated Font");
+    });
+
+    const iconLink = document.createElement("link");
+    iconLink.rel = "icon";
+    iconLink.setAttribute("href", "/favicon.ico");
     const failedLink = document.createElement("link");
     failedLink.rel = "stylesheet";
     failedLink.setAttribute("href", "/assets/night-wire.css?v=1");
-    document.head.appendChild(failedLink);
+    const failedScript = document.createElement("script");
+    failedScript.setAttribute("src", "/assets/extra.js");
+    const failedImg = document.createElement("img");
+    failedImg.setAttribute("src", "/assets/mark.svg");
+    document.head.append(iconLink, failedLink, failedScript, failedImg);
     try {
       act(() => {
+        iconLink.dispatchEvent(new Event("error"));
         failedLink.dispatchEvent(new Event("error"));
+        failedScript.dispatchEvent(new Event("error"));
+        failedImg.dispatchEvent(new Event("error"));
       });
       await waitFor(() => {
         const notice = screen.getByRole("status", { name: "Shell asset notice" });
+        expect(notice.textContent).not.toContain("favicon.ico");
         expect(notice.textContent).toContain("night-wire.css");
+        expect(notice.textContent).toContain("extra.js");
+        expect(notice.textContent).toContain("mark.svg");
       });
     } finally {
+      iconLink.remove();
       failedLink.remove();
+      failedScript.remove();
+      failedImg.remove();
     }
 
     expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
     expect(screen.getByText("brief_0001")).toBeTruthy();
   });
 
-  it("filters contributions by participant as presentation only while keeping server counts and keyboard parity (R014/R015)", () => {
+  it("reports rejected document.fonts.ready without blocking the shell", async () => {
+    useLastRoomMock.mockReturnValue({
+      status: "loading",
+      roomId: null,
+      snapshot: null,
+      notice: null,
+    });
+
+    const rejectedReady = Promise.reject(new Error("font subsystem unavailable"));
+    rejectedReady.catch(() => {});
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: {
+        forEach() {},
+        ready: rejectedReady,
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+
+    render(<App productName="TerminalQ" />);
+
+    await waitFor(() => {
+      const notice = screen.getByRole("status", { name: "Shell asset notice" });
+      expect(notice.textContent).toContain("Spectral, Archivo, Azeret Mono");
+    });
+    expect(screen.getByText("Restoring your saved room…")).toBeTruthy();
+  });
+
+  it("renders server-authoritative stances, participant statuses, dissent labels, mandate fields, all book warnings, and presentation-only filtering (R014/R015)", () => {
+    const multiWarningSnapshot = {
+      ...snapshot,
+      artifacts: snapshot.artifacts.map((artifact) =>
+        artifact.kind === "book"
+          ? {
+              ...artifact,
+              warnings: [
+                "Synthetic fixture values are for demonstration only.",
+                "Second server-provided book warning.",
+              ],
+            }
+          : artifact,
+      ),
+    };
+
     render(
       <NightWireShell
         productName="TerminalQ"
         state={{
           status: "ready",
           roomId: "room_night_wire",
-          snapshot,
+          snapshot: multiWarningSnapshot,
           notice: null,
         }}
       />,
@@ -263,10 +340,31 @@ describe("Night Wire visual shell and first paint (T128)", () => {
 
     expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
     expect(screen.getByText("3 filed · 1 dissent")).toBeTruthy();
+    expect(screen.getByText("1 cited · 1 room total")).toBeTruthy();
     expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
     expect(screen.getByText("Measured watch posture")).toBeTruthy();
 
+    // F03: server participant status and contribution stance are not overridden client-side
     const riskButton = screen.getByRole("button", { name: /Risk Desk/i });
+    expect(riskButton.textContent).toContain("ready");
+    expect(riskButton.textContent).not.toContain("dissent");
+    const ctb3 = document.querySelector('[data-contribution-id="ctb_0003"]');
+    expect(ctb3?.classList.contains("nw-dispatch-card-dissent")).toBe(false);
+
+    // F04: verdict dissent tag renders server DissentItem.label verbatim
+    expect(screen.getByText("challenge")).toBeTruthy();
+
+    // F06: all book warnings render
+    expect(screen.getByText("Synthetic fixture values are for demonstration only.")).toBeTruthy();
+    expect(screen.getByText("Second server-provided book warning.")).toBeTruthy();
+
+    // F07: mandate renders cap_status, max_weight_pct, and targets verbatim
+    expect(screen.getByText("within_cap")).toBeTruthy();
+    expect(screen.getByText(/20% max/)).toBeTruthy();
+    expect(screen.getByText("Synthetic equity allocation")).toBeTruthy();
+    expect(screen.getByText("60.0%")).toBeTruthy();
+    expect(screen.getByText("On target")).toBeTruthy();
+
     fireEvent.click(riskButton);
 
     expect(riskButton.getAttribute("aria-pressed")).toBe("true");
@@ -306,6 +404,42 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       <NightWireShell
         productName="TerminalQ"
         state={{
+          status: "unavailable",
+          roomId: null,
+          snapshot: null,
+          notice: "The saved room is no longer available.",
+        }}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText("ROOM UNAVAILABLE")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("The saved room is no longer available.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
+    expect(onRetry).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "unauthorized",
+          roomId: null,
+          snapshot: null,
+          notice: "Sign in to reopen your saved room.",
+        }}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText("SIGN-IN REQUIRED")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Sign in to reopen your saved room.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
+    expect(onRetry).toHaveBeenCalledTimes(3);
+
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
           status: "error",
           roomId: null,
           snapshot: null,
@@ -318,6 +452,6 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     expect(screen.getByText("DESK INTERRUPTED")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("The saved room could not be restored.");
     fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
-    expect(onRetry).toHaveBeenCalledTimes(2);
+    expect(onRetry).toHaveBeenCalledTimes(4);
   });
 });

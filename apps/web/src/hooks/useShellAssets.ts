@@ -12,6 +12,14 @@ export interface ShellAssetState {
 }
 
 const REQUIRED_FONT_FAMILIES: readonly string[] = ["Spectral", "Archivo", "Azeret Mono"];
+const REQUIRED_FONT_FAMILY_SET: ReadonlySet<string> = new Set(
+  REQUIRED_FONT_FAMILIES.map((family) => family.toLowerCase()),
+);
+const SHELL_LINK_RELS: ReadonlySet<string> = new Set([
+  "stylesheet",
+  "preload",
+  "modulepreload",
+]);
 
 const READY_ASSET_STATE: ShellAssetState = {
   status: "ready",
@@ -20,6 +28,18 @@ const READY_ASSET_STATE: ShellAssetState = {
 
 function cleanFamilyName(raw: string): string {
   return raw.replaceAll(/^['"]+|['"]+$/g, "").trim();
+}
+
+function isRequiredFontFamily(raw: string): boolean {
+  return REQUIRED_FONT_FAMILY_SET.has(cleanFamilyName(raw).toLowerCase());
+}
+
+function isShellLinkRel(rel: string): boolean {
+  return rel
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .some((token) => SHELL_LINK_RELS.has(token));
 }
 
 function safeAssetLabel(raw: string): string {
@@ -50,11 +70,10 @@ function appendFailure(
 
 function collectErroredFontFamilies(fontSet: FontFaceSet): string[] {
   const failed = new Set<string>();
-  const required = new Set(REQUIRED_FONT_FAMILIES.map((family) => family.toLowerCase()));
   if (typeof fontSet.forEach === "function") {
     fontSet.forEach((face) => {
       const normalized = cleanFamilyName(face.family);
-      if (face.status === "error" && required.has(normalized.toLowerCase())) {
+      if (face.status === "error" && isRequiredFontFamily(normalized)) {
         failed.add(normalized);
       }
     });
@@ -78,6 +97,10 @@ export function useShellAssets(): ShellAssetState {
     const handleResourceError = (event: Event) => {
       const target = event.target;
       if (target instanceof HTMLLinkElement) {
+        const rel = target.getAttribute("rel") ?? target.rel ?? "";
+        if (!isShellLinkRel(rel)) {
+          return;
+        }
         const href = target.getAttribute("href") ?? target.href;
         recordFailure({
           kind: "asset",
@@ -101,7 +124,8 @@ export function useShellAssets(): ShellAssetState {
       }
     };
 
-    window.addEventListener("error", handleResourceError, true);
+    const win = typeof window !== "undefined" ? window : undefined;
+    win?.addEventListener("error", handleResourceError, true);
 
     const fontSet = typeof document !== "undefined" ? document.fonts : undefined;
     const handleFontError = (event: Event) => {
@@ -116,7 +140,10 @@ export function useShellAssets(): ShellAssetState {
         return;
       }
       for (const face of faces) {
-        const family = cleanFamilyName(face.family) || "Night Wire typography";
+        const family = cleanFamilyName(face.family);
+        if (!family || !isRequiredFontFamily(family)) {
+          continue;
+        }
         recordFailure({
           kind: "font",
           name: family,
@@ -160,7 +187,7 @@ export function useShellAssets(): ShellAssetState {
 
     return () => {
       active = false;
-      window.removeEventListener("error", handleResourceError, true);
+      win?.removeEventListener("error", handleResourceError, true);
       if (fontSet && typeof fontSet.removeEventListener === "function") {
         fontSet.removeEventListener("loadingerror", handleFontError);
       }
