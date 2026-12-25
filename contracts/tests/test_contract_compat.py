@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 203
+EXPECTED_REPO_ADDITIVE_COUNT = 280
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:
@@ -125,6 +125,18 @@ def test_repository_baseline_is_compatible_and_additive() -> None:
     assert "sse:event:room.archived" in targets
     assert "sse:event:bot.run.updated" in targets
     assert "sse:event:read.state.updated" in targets
+    assert "botsCreate" in targets
+    assert "roomRunsList" in targets
+    assert "roomRunGet" in targets
+    assert "toolsCreate" in targets
+    assert "roomToolCallGet" in targets
+    assert "meApprovalsList" in targets
+    assert "meApprovalDecide" in targets
+    assert "auditEventsList" in targets
+    assert "sse:event:botrun.status" in targets
+    assert "sse:event:toolcall.status" in targets
+    assert "sse:event:approval.requested" in targets
+    assert "sse:event:approval.resolved" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -1069,6 +1081,73 @@ def test_classify_error_edge_cases() -> None:
         )
         == "authorization"
     )
+
+
+def test_runtime_contract_guardrails_fail_closed(tmp_path: Path) -> None:
+    # 1. Missing additionalProperties: false on an additive runtime schema fails closed.
+    root_open = _make_fixture_repo(tmp_path / "open")
+    openapi_doc = _load_openapi(root_open)
+    openapi_doc["components"]["schemas"]["BotSummary"].pop("additionalProperties")
+    _save_openapi(root_open, openapi_doc)
+    errors, _ = validate.validate_contracts(root_open)
+    assert any(
+        "BotSummary" in err and "additionalProperties: false" in err for err in errors
+    ), errors
+
+    # 2. Underscore SSE event name fails closed.
+    root_event = _make_fixture_repo(tmp_path / "underscore-event")
+    events_doc = _load_events(root_event)
+    events_doc["events"].append(
+        {
+            "name": "bot_run.status",
+            "durable": True,
+            "description": "Invalid underscore event name.",
+            "payload_schema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                    }
+                },
+                "additionalProperties": False,
+            },
+        }
+    )
+    _save_events(root_event, events_doc)
+    errors, _ = validate.validate_contracts(root_event)
+    assert any("invalid event name 'bot_run.status'" in err for err in errors), errors
+
+    # 3. Credential-like field name on an additive runtime schema fails closed.
+    root_cred = _make_fixture_repo(tmp_path / "credential-field")
+    openapi_doc = _load_openapi(root_cred)
+    openapi_doc["components"]["schemas"]["WorkerIsolationReceipt"]["properties"]["credential_ref"] = {
+        "type": "string"
+    }
+    _save_openapi(root_cred, openapi_doc)
+    errors, _ = validate.validate_contracts(root_cred)
+    assert any(
+        "WorkerIsolationReceipt" in err and "credential_ref" in err for err in errors
+    ), errors
+
+    # 4. Non-RE2 lookaround pattern on an additive runtime schema fails closed.
+    root_re2 = _make_fixture_repo(tmp_path / "non-re2")
+    openapi_doc = _load_openapi(root_re2)
+    openapi_doc["components"]["schemas"]["RuntimeSlug"]["pattern"] = "^(?!bad)[a-z]+$"
+    _save_openapi(root_re2, openapi_doc)
+    errors, _ = validate.validate_contracts(root_re2)
+    assert any("RuntimeSlug" in err and "non-RE2" in err for err in errors), errors
+
+    # 5. Widening a frozen baseline enum fails closed.
+    root_enum = _make_fixture_repo(tmp_path / "widen-enum")
+    openapi_doc = _load_openapi(root_enum)
+    openapi_doc["components"]["schemas"]["EvidenceItem"]["properties"]["source_kind"]["enum"].append(
+        "runtime_tool"
+    )
+    _save_openapi(root_enum, openapi_doc)
+    errors, _ = validate.validate_contracts(root_enum)
+    assert any("EvidenceItem" in err and "source_kind" in err for err in errors), errors
 
 
 if __name__ == "__main__":

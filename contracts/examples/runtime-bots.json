@@ -1,0 +1,171 @@
+{
+  "items": [
+    {
+      "bot_id": "bot_desk_wire",
+      "principal_id": "prn_wire_bot",
+      "status": "active",
+      "current_version": 2,
+      "revision": 2,
+      "definition": {
+        "bot_id": "bot_desk_wire",
+        "version": 2,
+        "operator_principal_id": "prn_owner_human",
+        "display_name": "Desk Wire",
+        "role": "Filings and market-context specialist comparing structured observations against room mandates.",
+        "instructions_summary": "Summarize retrieved filings and market context with explicit evidence citations and zero ungrounded claims.",
+        "instructions_digest": "3a7bd3e2360a3d29eea436fcfb7e44c735d117c42d1c1835420b6b9942dd4f1b",
+        "harness_id": "synthetic",
+        "model_selection": {
+          "provider_alias": "local_anvil",
+          "model_id": "synthetic-wire-v1"
+        },
+        "declared_capabilities": [
+          "read_room_context",
+          "read_documents",
+          "inspect_portfolio",
+          "delegate_handoff",
+          "publish_contribution"
+        ],
+        "required_tools": [
+          "document_retrieve",
+          "portfolio_inspect"
+        ],
+        "supported_output_types": [
+          "contribution",
+          "evidence_summary",
+          "handoff_request"
+        ],
+        "processing_policy": {
+          "default_destination": {
+            "kind": "local",
+            "endpoint_id": "local_anvil",
+            "destination_id": null,
+            "provider_id": null
+          },
+          "allowed_local_endpoints": [
+            "local_anvil"
+          ],
+          "selected_external_destinations": [],
+          "paid_api_opt_in": false,
+          "paid_api_disabled_in_v1": true
+        },
+        "created_at": "2026-01-10T09:05:00Z"
+      },
+      "effective_permissions": {
+        "room_id": "room_night_wire",
+        "policy_revision": 2,
+        "granted_capabilities": [
+          "read_room_context",
+          "read_documents",
+          "delegate_handoff",
+          "publish_contribution"
+        ],
+        "denied_capabilities": [
+          "inspect_portfolio"
+        ],
+        "allowed_tool_ids": [
+          "document_retrieve"
+        ],
+        "effective_processing_policy": {
+          "default_destination": {
+            "kind": "local",
+            "endpoint_id": "local_anvil",
+            "destination_id": null,
+            "provider_id": null
+          },
+          "allowed_local_endpoints": [
+            "local_anvil"
+          ],
+          "selected_external_destinations": [],
+          "paid_api_opt_in": false,
+          "paid_api_disabled_in_v1": true
+        },
+        "personal_resource_access_granted": false,
+        "private_publish_permission_granted": false
+      },
+      "updated_at": "2026-01-15T14:20:00Z"
+    },
+    {
+      "bot_id": "bot_risk_desk",
+      "principal_id": "prn_risk_bot",
+      "status": "active",
+      "current_version": 1,
+      "revision": 1,
+      "definition": {
+        "bot_id": "bot_risk_desk",
+        "version": 1,
+        "operator_principal_id": "prn_owner_human",
+        "display_name": "Risk Desk",
+        "role": "Mandate concentration and deterministic calculation specialist raising explicit dissent when headroom narrows.",
+        "instructions_summary": "Verify single-name concentration limits using deterministic server calculations and preserve conflicting observations.",
+        "instructions_digest": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        "harness_id": "local_anvil",
+        "model_selection": {
+          "provider_alias": "local_anvil",
+          "model_id": "anvil-local-analyst-v1"
+        },
+        "declared_capabilities": [
+          "read_room_context",
+          "deterministic_calculation",
+          "publish_contribution"
+        ],
+        "required_tools": [
+          "deterministic_calculate"
+        ],
+        "supported_output_types": [
+          "contribution",
+          "dissent",
+          "calculation_report"
+        ],
+        "processing_policy": {
+          "default_destination": {
+            "kind": "local",
+            "endpoint_id": "local_anvil",
+            "destination_id": null,
+            "provider_id": null
+          },
+          "allowed_local_endpoints": [
+            "local_anvil"
+          ],
+          "selected_external_destinations": [],
+          "paid_api_opt_in": false,
+          "paid_api_disabled_in_v1": true
+        },
+        "created_at": "2026-01-10T09:05:00Z"
+      },
+      "effective_permissions": {
+        "room_id": "room_night_wire",
+        "policy_revision": 2,
+        "granted_capabilities": [
+          "read_room_context",
+          "deterministic_calculation",
+          "publish_contribution"
+        ],
+        "denied_capabilities": [],
+        "allowed_tool_ids": [
+          "deterministic_calculate"
+        ],
+        "effective_processing_policy": {
+          "default_destination": {
+            "kind": "local",
+            "endpoint_id": "local_anvil",
+            "destination_id": null,
+            "provider_id": null
+          },
+          "allowed_local_endpoints": [
+            "local_anvil"
+          ],
+          "selected_external_destinations": [],
+          "paid_api_opt_in": false,
+          "paid_api_disabled_in_v1": true
+        },
+        "personal_resource_access_granted": false,
+        "private_publish_permission_granted": false
+      },
+      "updated_at": "2026-01-10T09:05:00Z"
+    }
+  ],
+  "room_id": "room_night_wire",
+  "next_cursor": null,
+  "total": 2
+}

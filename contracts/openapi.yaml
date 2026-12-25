@@ -59,6 +59,16 @@ tags:
   description: Personal user pins and owner-curated shared room pins.
 - name: presence
   description: Per-user read state, drafts, ephemeral human presence and bot availability.
+- name: bots
+  description: Versioned bot definitions, declared capabilities, processing policies and room-narrowed permissions.
+- name: runs
+  description: Room-scoped runtime bot execution inspection, budgets, context receipts and generation fencing.
+- name: tools
+  description: Operator-approved versioned tool manifests and sanitized bounded tool-call receipts.
+- name: approvals
+  description: Personal invocation-bound tool-execution approvals distinct from disclosure approvals.
+- name: audit
+  description: Redacted runtime decision, authorization and execution audit history.
 paths:
   /api/v1/health:
     get:
@@ -2023,6 +2033,753 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/bots:
+    get:
+      operationId: botsList
+      tags: [bots]
+      summary: List registered versioned bots and optional room-narrowed effective permissions.
+      description: |
+        Returns immutable versioned bot definitions visible to the authenticated
+        principal. When `room_id` is supplied, each entry includes the bot's
+        room-narrowed effective permissions alongside its declared capabilities
+        so callers can distinguish declared capabilities from effective room
+        permissions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: room_id
+        in: query
+        required: false
+        description: Optional authorized room identifier for computing room-narrowed effective permissions.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: status
+        in: query
+        required: false
+        description: Optional bot lifecycle status filter.
+        schema:
+          $ref: '#/components/schemas/BotLifecycleStatus'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of bot summaries to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `botsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Registered versioned bot summaries.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: botsCreate
+      tags: [bots]
+      summary: Register a new versioned bot definition owned by a human operator.
+      description: |
+        Creates version 1 of an immutable bot definition declaring operator,
+        role, instructions, harness, model selection, capabilities, required
+        tools, supported output types and local-first processing policy. Bot
+        principals cannot register bots and fail closed with HTTP `403`.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotCreateRequest'
+      responses:
+        '201':
+          description: Registered versioned bot detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/RuntimeConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/bots/{bot_id}:
+    get:
+      operationId: botGet
+      tags: [bots]
+      summary: Inspect one versioned bot definition, its version history and optional room permissions.
+      description: |
+        Returns the current bot definition, immutable version history and, when
+        `room_id` is supplied, the room-narrowed effective permissions for that
+        room. Disabled bots remain inspectable for historical receipts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: bot_id
+        in: path
+        required: true
+        description: Stable bot identifier across all immutable versions.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: room_id
+        in: query
+        required: false
+        description: Optional authorized room identifier for computing room-narrowed effective permissions.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Versioned bot detail and immutable version history.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      operationId: botUpdate
+      tags: [bots]
+      summary: Publish a new immutable bot version or update operator lifecycle status.
+      description: |
+        Publishes the next monotonic bot definition version without mutating
+        historical versions, or disables/enables the bot for new dispatches
+        while retaining historical receipts. Stale `expected_version`,
+        `expected_revision` or conflicting idempotency keys fail closed with
+        HTTP `409` (`RuntimeConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: bot_id
+        in: path
+        required: true
+        description: Stable bot identifier across all immutable versions.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotUpdateRequest'
+      responses:
+        '200':
+          description: Updated versioned bot detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RuntimeConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/runs:
+    get:
+      operationId: roomRunsList
+      tags: [runs]
+      summary: List runtime bot runs for an authorized room.
+      description: |
+        Returns durable runtime `BotRun` records visible within the caller's
+        room authorization and history boundary, including selected vs actual
+        harness/model versions, execution generation and remaining turn budgets.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: turn_id
+        in: query
+        required: false
+        description: Optional parent turn identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: bot_id
+        in: query
+        required: false
+        description: Optional bot identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: status
+        in: query
+        required: false
+        description: Optional runtime bot run status filter.
+        schema:
+          $ref: '#/components/schemas/RuntimeBotRunStatus'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of runtime runs to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `roomRunsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Room runtime bot run list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBotRunList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/runs/{run_id}:
+    get:
+      operationId: roomRunGet
+      tags: [runs]
+      summary: Inspect one runtime bot run, its context truncation receipt, tool receipts and approvals.
+      description: |
+        Returns the authoritative runtime execution record for a single bot run
+        in an authorized room, excluding prompt bodies, hidden instructions,
+        private reasoning and raw process streams. Cancellation remains served
+        by `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` (`roomRunCancel`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: run_id
+        in: path
+        required: true
+        description: Stable runtime bot run identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Authoritative runtime bot run detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeBotRunDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/tools:
+    get:
+      operationId: toolsList
+      tags: [tools]
+      summary: List operator-approved versioned tool manifests.
+      description: |
+        Returns registered tool manifests including effect classification,
+        required scopes, allowed destinations, resource limits and approval
+        requirements. Disabled versions remain inspectable for historical
+        receipts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: Optional tool manifest lifecycle status filter.
+        schema:
+          $ref: '#/components/schemas/ToolManifestStatus'
+      - name: effect_class
+        in: query
+        required: false
+        description: Optional tool effect classification filter.
+        schema:
+          $ref: '#/components/schemas/ToolEffectClass'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of tool manifests to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `toolsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Operator-approved versioned tool manifests.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolManifestList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: toolsCreate
+      tags: [tools]
+      summary: Register an operator-approved versioned tool manifest.
+      description: |
+        Registers an immutable operator-approved tool version declaring input
+        and output schema digests, effect classification, required scopes,
+        service dependencies, allowed destinations, container resource limits
+        and approval requirements. Duplicate `(tool_id, version)` registrations
+        fail closed with HTTP `409` (`RuntimeConflictProblem`).
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolManifestCreateRequest'
+      responses:
+        '201':
+          description: Registered operator-approved tool manifest.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolManifest'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/RuntimeConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/tools/{tool_id}/versions/{version}:
+    get:
+      operationId: toolVersionGet
+      tags: [tools]
+      summary: Inspect one immutable operator-approved tool manifest version.
+      description: |
+        Returns one versioned tool manifest by exact `(tool_id, version)`.
+        Disabled tool versions remain inspectable so historical receipts stay
+        verifiable.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: tool_id
+        in: path
+        required: true
+        description: Stable tool identifier.
+        schema:
+          $ref: '#/components/schemas/RuntimeSlug'
+      - name: version
+        in: path
+        required: true
+        description: Exact tool manifest version string.
+        schema:
+          $ref: '#/components/schemas/ToolVersion'
+      responses:
+        '200':
+          description: Versioned tool manifest.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolManifest'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      operationId: toolVersionUpdate
+      tags: [tools]
+      summary: Enable or disable an existing tool manifest version without losing historical receipts.
+      description: |
+        Operator lifecycle toggle for one versioned tool manifest. Disabling
+        blocks new dispatches immediately while preserving historical manifests
+        and receipts. Stale `expected_revision` or conflicting idempotency keys
+        fail closed with HTTP `409` (`RuntimeConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: tool_id
+        in: path
+        required: true
+        description: Stable tool identifier.
+        schema:
+          $ref: '#/components/schemas/RuntimeSlug'
+      - name: version
+        in: path
+        required: true
+        description: Exact tool manifest version string.
+        schema:
+          $ref: '#/components/schemas/ToolVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolVersionUpdateRequest'
+      responses:
+        '200':
+          description: Updated versioned tool manifest.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolManifest'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RuntimeConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/tool-calls/{tool_call_id}:
+    get:
+      operationId: roomToolCallGet
+      tags: [tools]
+      summary: Inspect one sanitized tool-call receipt in an authorized room.
+      description: |
+        Returns the bounded, sanitized tool-call receipt covering request,
+        approval state, container isolation status, execution outcome, safe
+        input summary, cost/quota metadata and evidence/calculation links.
+        Never exposes raw process streams, credentials, hidden instructions or
+        private reasoning; withholds restricted details after evidence
+        revocation while retaining permitted historical attribution.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: tool_call_id
+        in: path
+        required: true
+        description: Stable tool-call receipt identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Sanitized room tool-call receipt.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolCallReceipt'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/approvals:
+    get:
+      operationId: meApprovalsList
+      tags: [approvals]
+      summary: List personal invocation-bound tool-execution approvals for the authenticated human principal.
+      description: |
+        Returns single-use (`max_uses: 1`) tool-execution approval requests
+        owned by the authenticated human principal (distinct from disclosure
+        approvals owned by memory/services). Includes requester, purpose,
+        action, affected resource, disclosure audience, destination, canonical
+        argument digest and expiry.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: Optional approval lifecycle status filter.
+        schema:
+          $ref: '#/components/schemas/ApprovalStatus'
+      - name: room_id
+        in: query
+        required: false
+        description: Optional room identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of approvals to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `meApprovalsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Personal invocation-bound tool-execution approvals.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/approvals/{approval_id}/decision:
+    post:
+      operationId: meApprovalDecide
+      tags: [approvals]
+      summary: Approve or deny a pending single-use tool-execution approval request.
+      description: |
+        Records an explicit human `approve` or `deny` decision bound to exact
+        tool version, canonical arguments digest, target resource, acting
+        principal, disclosure audience, destination, expiry and policy
+        revision. Bot principals fail closed with HTTP `403`. Expired,
+        cancelled, already decided, exhausted-allowance or stale-policy
+        requests fail closed with HTTP `409` (`RuntimeConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: approval_id
+        in: path
+        required: true
+        description: Stable approval request identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApprovalDecisionRequest'
+      responses:
+        '200':
+          description: Recorded approval decision and updated approval summary.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalDecisionResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RuntimeConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/audit/events:
+    get:
+      operationId: auditEventsList
+      tags: [audit]
+      summary: Query redacted runtime audit history for authorized reviewers.
+      description: |
+        Returns append-only redacted runtime audit records linking principal,
+        bot, bot version, authorizer, policy decision, tool version, run,
+        invocation and outcome. Never returns prompt bodies, private reasoning,
+        raw process streams or credentials.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: room_id
+        in: query
+        required: false
+        description: Optional room identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: run_id
+        in: query
+        required: false
+        description: Optional bot run identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: bot_id
+        in: query
+        required: false
+        description: Optional bot identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: tool_id
+        in: query
+        required: false
+        description: Optional tool identifier filter.
+        schema:
+          $ref: '#/components/schemas/RuntimeSlug'
+      - name: principal_id
+        in: query
+        required: false
+        description: Optional acting principal identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: action_kind
+        in: query
+        required: false
+        description: Optional runtime audit action classification filter.
+        schema:
+          $ref: '#/components/schemas/RuntimeAuditActionKind'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of audit events to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `auditEventsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Redacted runtime audit event list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeAuditEventList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     cookieAuth:
@@ -2099,6 +2856,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/RoomConflictProblem'
+    RuntimeConflict:
+      description: Runtime version, execution generation, approval allowance, isolation or budget conflict (HTTP 409).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/RuntimeConflictProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -2408,6 +3174,41 @@ components:
             const: Conflict
           type:
             const: https://terminalq.local/problems/room-conflict
+        not:
+          required:
+          - errors
+    RuntimeConflictProblem:
+      description: RFC 9457 runtime versioning, execution generation, approval binding/allowance, isolation or budget conflict (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum:
+            - conflicting_idempotency_key
+            - stale_revision
+            - stale_policy_revision
+            - stale_execution_generation
+            - version_already_exists
+            - bot_disabled
+            - tool_disabled
+            - approval_not_pending
+            - approval_expired
+            - approval_cancelled
+            - approval_revoked
+            - allowance_exhausted
+            - binding_mismatch
+            - uncertain_external_effect
+            - budget_exceeded
+            - isolation_unavailable
+          detail:
+            const: The runtime operation could not be completed because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/runtime-conflict
         not:
           required:
           - errors
@@ -2827,6 +3628,12 @@ components:
           $ref: '#/components/schemas/Timestamp'
         retrieved_at:
           $ref: '#/components/schemas/Timestamp'
+        envelope_metadata:
+          $ref: '#/components/schemas/EvidenceEnvelopeMetadata'
+          description: Optional additive structured tool evidence envelope metadata.
+        calculation_lineage:
+          $ref: '#/components/schemas/CalculationLineage'
+          description: Optional additive derived server calculation lineage referencing inputs and calculation version.
       additionalProperties: false
     FilingStep:
       type: object
@@ -3779,6 +4586,21 @@ components:
           description: Immutable room mandate version summaries for non-destructive comparison.
           items:
             $ref: '#/components/schemas/MandateVersionSummary'
+        active_runs:
+          type: array
+          description: Currently active runtime bot runs in this room with harness, budget and generation state.
+          items:
+            $ref: '#/components/schemas/RuntimeBotRun'
+        tool_receipts:
+          type: array
+          description: Sanitized bounded tool-call receipts visible to the caller in this room.
+          items:
+            $ref: '#/components/schemas/ToolCallReceipt'
+        pending_approvals:
+          type: array
+          description: Pending personal invocation-bound tool-execution approvals visible to the caller for this room.
+          items:
+            $ref: '#/components/schemas/ApprovalRequestSummary'
       additionalProperties: false
     StarterPrompt:
       type: object
@@ -5924,3 +6746,1622 @@ components:
           $ref: '#/components/schemas/HumanPresenceStatus'
         typing:
           type: boolean
+    RuntimeSlug:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+      description: Lowercase ASCII runtime slug for harness, tool or local endpoint identifiers.
+    ToolVersion:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+      description: Exact immutable semantic or build version string of an operator-approved tool manifest.
+    Sha256Hex:
+      type: string
+      minLength: 64
+      maxLength: 64
+      pattern: '^[0-9a-f]{64}$'
+      description: Lowercase 64-character hexadecimal SHA-256 digest.
+    BotCapability:
+      type: string
+      enum:
+      - read_room_context
+      - read_memory
+      - read_documents
+      - inspect_portfolio
+      - deterministic_calculation
+      - delegate_handoff
+      - publish_contribution
+      description: Capability declared by a bot version or selectively granted by a room.
+    BotOutputType:
+      type: string
+      enum:
+      - contribution
+      - evidence_summary
+      - dissent
+      - calculation_report
+      - handoff_request
+      description: Structured output type a bot version declares it can produce.
+    BotLifecycleStatus:
+      type: string
+      enum: [active, disabled]
+      description: Operator lifecycle state of a registered bot; disabled bots remain inspectable for history.
+    RuntimeBotRunStatus:
+      type: string
+      enum:
+      - queued
+      - running
+      - awaiting_approval
+      - completed
+      - failed
+      - cancelled
+      - timed_out
+      - interrupted
+      description: Durable runtime BotRun lifecycle state matching terminalq-domain BotRunState.
+    ToolEffectClass:
+      type: string
+      enum: [read_only, derived_calculation]
+      description: Effect classification for v1 operator-approved read-only tools.
+    ToolManifestStatus:
+      type: string
+      enum: [enabled, disabled]
+      description: Operator dispatch status of an immutable tool manifest version.
+    ToolCallStatus:
+      type: string
+      enum:
+      - requested
+      - awaiting_approval
+      - authorized
+      - running
+      - completed
+      - denied
+      - failed
+      - cancelled
+      - timed_out
+      - uncertain
+      description: Lifecycle state of a brokered tool invocation.
+    ApprovalStatus:
+      type: string
+      enum: [pending, approved, denied, cancelled, expired, consumed]
+      description: Lifecycle state of a single-use invocation-bound tool-execution approval.
+    ApprovalDecisionKind:
+      type: string
+      enum: [approve, deny]
+      description: Explicit human decision on a pending approval request.
+    RuntimeCompletionOutcome:
+      type: string
+      enum:
+      - complete
+      - partial
+      - failed_missing_evidence
+      - failed_missing_synthesis
+      - failed_provider
+      - failed_authorization
+      - failed_invalid_output
+      - failed_unavailable_selection
+      - cancelled
+      - timed_out
+      - interrupted_uncertain
+      description: Server-evaluated completion and failure outcome distinguishing provider, authorization, grounding and availability causes.
+    RuntimeAuditActionKind:
+      type: string
+      enum:
+      - bot_registered
+      - bot_version_published
+      - bot_status_changed
+      - run_started
+      - run_transitioned
+      - run_cancelled
+      - run_recovered
+      - tool_manifest_registered
+      - tool_manifest_status_changed
+      - tool_call_requested
+      - tool_call_authorized
+      - tool_call_denied
+      - tool_call_completed
+      - tool_call_failed
+      - approval_requested
+      - approval_decided
+      - approval_consumed
+      - approval_rejected
+      - disclosure_checked
+      - output_validated
+      - output_rejected
+      description: Classification of a redacted runtime audit record.
+    RuntimePolicyDecision:
+      type: string
+      enum: [allow, deny, require_approval, redact, fail_closed]
+      description: Policy enforcement outcome recorded in the redacted runtime audit trail.
+    ModelSelection:
+      type: object
+      additionalProperties: false
+      description: Declared provider alias and model identifier for a versioned bot definition.
+      required: [provider_alias, model_id]
+      properties:
+        provider_alias:
+          type: string
+          minLength: 1
+          maxLength: 128
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    SpendingPolicy:
+      type: object
+      additionalProperties: false
+      description: Enforceable spending cap required if paid API processing is ever opted into beyond v1.
+      required: [max_spend_micros, currency]
+      properties:
+        max_spend_micros:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+    ProcessingDestinationKind:
+      type: string
+      enum: [local, external, paid_api]
+      description: Processing destination boundary classification.
+    ProcessingDestination:
+      type: object
+      additionalProperties: false
+      description: Explicit processing destination; local self-hosted processing is the default in v1.
+      required: [kind]
+      properties:
+        kind:
+          $ref: '#/components/schemas/ProcessingDestinationKind'
+        endpoint_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+        destination_id:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+        provider_id:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: local
+          required: [kind]
+        then:
+          required: [endpoint_id]
+          properties:
+            endpoint_id:
+              type: string
+              pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+            destination_id:
+              type: 'null'
+            provider_id:
+              type: 'null'
+      - if:
+          properties:
+            kind:
+              const: external
+          required: [kind]
+        then:
+          required: [destination_id]
+          properties:
+            destination_id:
+              type: string
+              minLength: 1
+              maxLength: 128
+            endpoint_id:
+              type: 'null'
+            provider_id:
+              type: 'null'
+      - if:
+          properties:
+            kind:
+              const: paid_api
+          required: [kind]
+        then:
+          required: [provider_id, destination_id]
+          properties:
+            provider_id:
+              type: string
+              minLength: 1
+              maxLength: 128
+            destination_id:
+              type: string
+              minLength: 1
+              maxLength: 128
+            endpoint_id:
+              type: 'null'
+    ProcessingPolicy:
+      type: object
+      additionalProperties: false
+      description: Local-first processing policy enforcing explicit external selection and disabled paid APIs in v1.
+      required:
+      - default_destination
+      - allowed_local_endpoints
+      - selected_external_destinations
+      - paid_api_opt_in
+      - paid_api_disabled_in_v1
+      properties:
+        default_destination:
+          $ref: '#/components/schemas/ProcessingDestination'
+        allowed_local_endpoints:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        selected_external_destinations:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        paid_api_opt_in:
+          type: boolean
+        paid_api_disabled_in_v1:
+          type: boolean
+          const: true
+        spending_policy:
+          $ref: '#/components/schemas/SpendingPolicy'
+    EffectiveBotPermissions:
+      type: object
+      additionalProperties: false
+      description: Room-narrowed effective permissions computed by intersecting bot declarations with room policy and grants.
+      required:
+      - room_id
+      - policy_revision
+      - granted_capabilities
+      - denied_capabilities
+      - allowed_tool_ids
+      - effective_processing_policy
+      - personal_resource_access_granted
+      - private_publish_permission_granted
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        policy_revision:
+          type: integer
+          minimum: 0
+        granted_capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotCapability'
+        denied_capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotCapability'
+        allowed_tool_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        effective_processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        personal_resource_access_granted:
+          type: boolean
+        private_publish_permission_granted:
+          type: boolean
+    BotVersionRecord:
+      type: object
+      additionalProperties: false
+      description: Immutable versioned definition of a specialist bot.
+      required:
+      - bot_id
+      - version
+      - operator_principal_id
+      - display_name
+      - role
+      - instructions_summary
+      - instructions_digest
+      - harness_id
+      - model_selection
+      - declared_capabilities
+      - required_tools
+      - supported_output_types
+      - processing_policy
+      - created_at
+      properties:
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        version:
+          type: integer
+          minimum: 1
+        operator_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role:
+          type: string
+          minLength: 1
+          maxLength: 240
+        instructions_summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Safe operator-authored summary of bot instructions; full hidden prompt instructions are never exposed in chat receipts.
+        instructions_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        harness_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        model_selection:
+          $ref: '#/components/schemas/ModelSelection'
+        declared_capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotCapability'
+        required_tools:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        supported_output_types:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotOutputType'
+        processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    BotSummary:
+      type: object
+      additionalProperties: false
+      description: Current versioned bot summary with optional room-narrowed effective permissions.
+      required:
+      - bot_id
+      - principal_id
+      - status
+      - current_version
+      - revision
+      - definition
+      - updated_at
+      properties:
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          $ref: '#/components/schemas/BotLifecycleStatus'
+        current_version:
+          type: integer
+          minimum: 1
+        revision:
+          type: integer
+          minimum: 1
+        definition:
+          $ref: '#/components/schemas/BotVersionRecord'
+        effective_permissions:
+          $ref: '#/components/schemas/EffectiveBotPermissions'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    BotDetail:
+      type: object
+      additionalProperties: false
+      description: Authoritative bot detail including immutable version history.
+      required: [bot, versions]
+      properties:
+        bot:
+          $ref: '#/components/schemas/BotSummary'
+        versions:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/BotVersionRecord'
+    BotList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of registered versioned bots.
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BotSummary'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    BotCreateRequest:
+      type: object
+      additionalProperties: false
+      description: Operator request to register version 1 of a new specialist bot.
+      required:
+      - display_name
+      - role
+      - instructions
+      - instructions_summary
+      - harness_id
+      - model_selection
+      - declared_capabilities
+      - required_tools
+      - supported_output_types
+      - processing_policy
+      - idempotency_key
+      properties:
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role:
+          type: string
+          minLength: 1
+          maxLength: 240
+        instructions:
+          type: string
+          minLength: 1
+          maxLength: 16000
+        instructions_summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+        harness_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        model_selection:
+          $ref: '#/components/schemas/ModelSelection'
+        declared_capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotCapability'
+        required_tools:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        supported_output_types:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotOutputType'
+        processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    BotUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Operator request to publish the next immutable bot version or toggle lifecycle status.
+      required: [expected_version, expected_revision, idempotency_key]
+      minProperties: 4
+      properties:
+        expected_version:
+          type: integer
+          minimum: 1
+        expected_revision:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/BotLifecycleStatus'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        role:
+          type: string
+          minLength: 1
+          maxLength: 240
+        instructions:
+          type: string
+          minLength: 1
+          maxLength: 16000
+        instructions_summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+        harness_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        model_selection:
+          $ref: '#/components/schemas/ModelSelection'
+        declared_capabilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotCapability'
+        required_tools:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        supported_output_types:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/BotOutputType'
+        processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    EvidenceEnvelopeMetadata:
+      type: object
+      additionalProperties: false
+      description: Structured runtime tool evidence envelope metadata attached optionally to EvidenceItem.
+      required:
+      - tool_call_id
+      - tool_id
+      - tool_version
+      - run_id
+      - execution_mode
+      - cache_status
+      - visibility
+      - source_refs
+      - warnings
+      - revoked
+      properties:
+        tool_call_id:
+          $ref: '#/components/schemas/Identifier'
+        tool_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        tool_version:
+          $ref: '#/components/schemas/ToolVersion'
+        run_id:
+          $ref: '#/components/schemas/Identifier'
+        execution_mode:
+          type: string
+          enum: [synthetic, live]
+        cache_status:
+          type: string
+          enum: [live_fetch, cache_hit, stale_cache, not_applicable]
+        visibility:
+          type: string
+          enum: [private_owner, room, redacted_after_revocation]
+        source_refs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        warnings:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 240
+        confidence_label:
+          type: [string, 'null']
+          maxLength: 120
+        confidence_score:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 1
+        revoked:
+          type: boolean
+    CalculationLineage:
+      type: object
+      additionalProperties: false
+      description: Deterministic server calculation lineage linking derived values to authorized input evidence and calculation version.
+      required:
+      - calculation_id
+      - calculation_name
+      - calculation_version
+      - input_evidence_ids
+      - formula_summary
+      - inputs_digest
+      - computed_at
+      properties:
+        calculation_id:
+          $ref: '#/components/schemas/Identifier'
+        calculation_name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        calculation_version:
+          $ref: '#/components/schemas/ToolVersion'
+        input_evidence_ids:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        formula_summary:
+          type: string
+          minLength: 1
+          maxLength: 400
+        inputs_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        computed_at:
+          $ref: '#/components/schemas/Timestamp'
+    TurnBudgetSnapshot:
+      type: object
+      additionalProperties: false
+      description: Parent turn remaining and consumed execution budgets enforced across handoffs.
+      required:
+      - remaining_time_ms
+      - remaining_tokens
+      - remaining_tool_calls
+      - remaining_handoffs
+      - elapsed_ms
+      - tokens_used
+      - tool_calls_used
+      properties:
+        remaining_time_ms:
+          type: integer
+          minimum: 0
+          maximum: 120000
+        remaining_tokens:
+          type: integer
+          minimum: 0
+        remaining_tool_calls:
+          type: integer
+          minimum: 0
+        remaining_handoffs:
+          type: integer
+          minimum: 0
+        elapsed_ms:
+          type: integer
+          minimum: 0
+        tokens_used:
+          type: integer
+          minimum: 0
+        tool_calls_used:
+          type: integer
+          minimum: 0
+    ContextTruncationReceipt:
+      type: object
+      additionalProperties: false
+      description: Durable manifest of authorized inputs, policy versions and deterministic truncation decisions for a bot run.
+      required:
+      - input_cutoff_seq
+      - policy_revision
+      - bot_instructions_version
+      - included_ref_count
+      - omitted_ref_count
+      - included_refs
+      - omitted_refs
+      - truncated
+      - untrusted_evidence_fenced
+      properties:
+        input_cutoff_seq:
+          type: integer
+          minimum: 0
+        policy_revision:
+          type: integer
+          minimum: 0
+        bot_instructions_version:
+          type: integer
+          minimum: 1
+        included_ref_count:
+          type: integer
+          minimum: 0
+        omitted_ref_count:
+          type: integer
+          minimum: 0
+        included_refs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+        omitted_refs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+        truncated:
+          type: boolean
+        untrusted_evidence_fenced:
+          type: boolean
+          const: true
+    RuntimeBotRun:
+      type: object
+      additionalProperties: false
+      description: Authoritative runtime BotRun state with harness/model provenance, budgets, generation fencing and uncertain-effect recovery status.
+      required:
+      - run_id
+      - turn_id
+      - room_id
+      - bot_id
+      - bot_version
+      - bot_principal_id
+      - root_run_id
+      - status
+      - revision
+      - execution_generation
+      - execution_mode
+      - selected_harness_id
+      - selected_model_id
+      - destination
+      - policy_revision
+      - budget
+      - has_uncertain_external_effect
+      - created_at
+      - updated_at
+      properties:
+        run_id:
+          $ref: '#/components/schemas/Identifier'
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_version:
+          type: integer
+          minimum: 1
+        bot_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        parent_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        root_run_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          $ref: '#/components/schemas/RuntimeBotRunStatus'
+        revision:
+          type: integer
+          minimum: 1
+        execution_generation:
+          type: integer
+          minimum: 1
+        execution_mode:
+          type: string
+          enum: [synthetic, live]
+        selected_harness_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        actual_harness_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+        selected_model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        actual_model_id:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 128
+        destination:
+          $ref: '#/components/schemas/ProcessingDestination'
+        policy_revision:
+          type: integer
+          minimum: 0
+        budget:
+          $ref: '#/components/schemas/TurnBudgetSnapshot'
+        has_uncertain_external_effect:
+          type: boolean
+        completion_outcome:
+          type: [string, 'null']
+          enum:
+          - complete
+          - partial
+          - failed_missing_evidence
+          - failed_missing_synthesis
+          - failed_provider
+          - failed_authorization
+          - failed_invalid_output
+          - failed_unavailable_selection
+          - cancelled
+          - timed_out
+          - interrupted_uncertain
+          - null
+        contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        failure_code:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.]*$'
+        failure_detail:
+          type: [string, 'null']
+          maxLength: 240
+        started_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RuntimeBotRunList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of runtime bot runs for one authorized room.
+      required: [room_id, items, total, watermark]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeBotRun'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+    RuntimeBotRunDetail:
+      type: object
+      additionalProperties: false
+      description: Detailed runtime inspection record for one bot run including context receipt, tool receipts and approvals.
+      required: [run, tool_receipts, approvals, watermark]
+      properties:
+        run:
+          $ref: '#/components/schemas/RuntimeBotRun'
+        context_receipt:
+          $ref: '#/components/schemas/ContextTruncationReceipt'
+        tool_receipts:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCallReceipt'
+        approvals:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalRequestSummary'
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+    ToolResourceLimits:
+      type: object
+      additionalProperties: false
+      description: Container-enforced CPU, memory, PID, wall-clock, output and egress ceilings for isolated tool workers.
+      required:
+      - max_cpu_millis
+      - max_memory_mib
+      - max_pids
+      - timeout_ms
+      - max_output_bytes
+      - network_egress
+      - read_only_root_fs
+      properties:
+        max_cpu_millis:
+          type: integer
+          minimum: 100
+          maximum: 16000
+        max_memory_mib:
+          type: integer
+          minimum: 16
+          maximum: 8192
+        max_pids:
+          type: integer
+          minimum: 1
+          maximum: 256
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 120000
+        max_output_bytes:
+          type: integer
+          minimum: 256
+          maximum: 1048576
+        network_egress:
+          type: string
+          enum: [none, brokered_allowlist]
+        read_only_root_fs:
+          type: boolean
+          const: true
+    ToolManifest:
+      type: object
+      additionalProperties: false
+      description: Operator-approved immutable versioned tool manifest.
+      required:
+      - tool_id
+      - version
+      - revision
+      - status
+      - display_name
+      - description
+      - effect_class
+      - required_scopes
+      - service_dependencies
+      - allowed_destinations
+      - approval_required
+      - input_schema_digest
+      - output_schema_digest
+      - input_schema_summary
+      - output_schema_summary
+      - resource_limits
+      - container_isolation_required
+      - approved_by_principal_id
+      - created_at
+      - updated_at
+      properties:
+        tool_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        version:
+          $ref: '#/components/schemas/ToolVersion'
+        revision:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/ToolManifestStatus'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 500
+        effect_class:
+          $ref: '#/components/schemas/ToolEffectClass'
+        required_scopes:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        service_dependencies:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        allowed_destinations:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        approval_required:
+          type: boolean
+        input_schema_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        output_schema_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        input_schema_summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        output_schema_summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        resource_limits:
+          $ref: '#/components/schemas/ToolResourceLimits'
+        container_isolation_required:
+          type: boolean
+          const: true
+        approved_by_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+        disabled_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      allOf:
+      - if:
+          properties:
+            status:
+              const: disabled
+          required: [status]
+        then:
+          required: [disabled_at]
+          properties:
+            disabled_at:
+              type: string
+              format: date-time
+              pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      - if:
+          properties:
+            status:
+              const: enabled
+          required: [status]
+        then:
+          properties:
+            disabled_at:
+              type: 'null'
+    ToolManifestList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of operator-approved versioned tool manifests.
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolManifest'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    ToolManifestCreateRequest:
+      type: object
+      additionalProperties: false
+      description: Operator request to register a reviewed immutable tool manifest version.
+      required:
+      - tool_id
+      - version
+      - display_name
+      - description
+      - effect_class
+      - required_scopes
+      - service_dependencies
+      - allowed_destinations
+      - approval_required
+      - input_schema_digest
+      - output_schema_digest
+      - input_schema_summary
+      - output_schema_summary
+      - resource_limits
+      - idempotency_key
+      properties:
+        tool_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        version:
+          $ref: '#/components/schemas/ToolVersion'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 500
+        effect_class:
+          $ref: '#/components/schemas/ToolEffectClass'
+        required_scopes:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        service_dependencies:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        allowed_destinations:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/RuntimeSlug'
+        approval_required:
+          type: boolean
+        input_schema_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        output_schema_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        input_schema_summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        output_schema_summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        resource_limits:
+          $ref: '#/components/schemas/ToolResourceLimits'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ToolVersionUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Operator request to enable or disable an existing tool manifest version.
+      required: [status, expected_revision, idempotency_key]
+      properties:
+        status:
+          $ref: '#/components/schemas/ToolManifestStatus'
+        expected_revision:
+          type: integer
+          minimum: 1
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    WorkerIsolationReceipt:
+      type: object
+      additionalProperties: false
+      description: Sanitized container worker isolation telemetry for one brokered tool call; never includes reusable credentials.
+      required: [backend, network_egress, read_only_root_fs]
+      properties:
+        backend:
+          type: string
+          enum: [synthetic, docker, podman, apple_container]
+        network_egress:
+          type: string
+          enum: [none, brokered_allowlist]
+        read_only_root_fs:
+          type: boolean
+          const: true
+        limit_exceeded:
+          type: [string, 'null']
+          enum: [cpu, memory, pids, timeout, output_bytes, null]
+        vault_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Opaque non-secret auth-broker handle identifier when brokered service access was mediated.
+    ToolCallCostSummary:
+      type: object
+      additionalProperties: false
+      description: Safe resource, duration and quota metadata for a tool invocation.
+      required: [tokens_used, duration_ms, estimated_cost_micros, currency]
+      properties:
+        tokens_used:
+          type: integer
+          minimum: 0
+        duration_ms:
+          type: integer
+          minimum: 0
+        estimated_cost_micros:
+          type: integer
+          minimum: 0
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        quota_bucket:
+          type: [string, 'null']
+          maxLength: 64
+    ToolCallReceipt:
+      type: object
+      additionalProperties: false
+      description: Bounded, expandable sanitized tool-call receipt excluding raw process streams, credentials, hidden instructions and private reasoning.
+      required:
+      - tool_call_id
+      - run_id
+      - turn_id
+      - room_id
+      - bot_id
+      - bot_version
+      - tool_id
+      - tool_version
+      - status
+      - revision
+      - execution_generation
+      - execution_mode
+      - canonical_args_digest
+      - safe_input_summary
+      - evidence_ids
+      - isolation
+      - cost
+      - post_revocation_redacted
+      - warnings
+      - requested_at
+      properties:
+        tool_call_id:
+          $ref: '#/components/schemas/Identifier'
+        run_id:
+          $ref: '#/components/schemas/Identifier'
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_version:
+          type: integer
+          minimum: 1
+        tool_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        tool_version:
+          $ref: '#/components/schemas/ToolVersion'
+        status:
+          $ref: '#/components/schemas/ToolCallStatus'
+        revision:
+          type: integer
+          minimum: 1
+        execution_generation:
+          type: integer
+          minimum: 1
+        execution_mode:
+          type: string
+          enum: [synthetic, live]
+        canonical_args_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        safe_input_summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+        outcome_summary:
+          type: [string, 'null']
+          maxLength: 500
+        approval_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        approval_status:
+          type: [string, 'null']
+          enum: [pending, approved, denied, cancelled, expired, consumed, null]
+        evidence_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        calculation_lineage:
+          $ref: '#/components/schemas/CalculationLineage'
+        isolation:
+          $ref: '#/components/schemas/WorkerIsolationReceipt'
+        cost:
+          $ref: '#/components/schemas/ToolCallCostSummary'
+        post_revocation_redacted:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 240
+        requested_at:
+          $ref: '#/components/schemas/Timestamp'
+        started_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    DisclosureAudienceKind:
+      type: string
+      enum: [private_owner, room]
+      description: Authorized audience receiving an approved tool execution result.
+    DisclosureAudience:
+      type: object
+      additionalProperties: false
+      description: Explicit disclosure audience bound to an invocation-specific approval.
+      required: [kind]
+      properties:
+        kind:
+          $ref: '#/components/schemas/DisclosureAudienceKind'
+        principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: private_owner
+          required: [kind]
+        then:
+          required: [principal_id]
+          properties:
+            principal_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            room_id:
+              type: 'null'
+      - if:
+          properties:
+            kind:
+              const: room
+          required: [kind]
+        then:
+          required: [room_id]
+          properties:
+            room_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            principal_id:
+              type: 'null'
+    ApprovalBinding:
+      type: object
+      additionalProperties: false
+      description: Immutable single-use (`max_uses = 1`) invocation binding enforced on tool-execution approvals.
+      required:
+      - binding_ref
+      - tool_id
+      - tool_version
+      - canonical_args_digest
+      - target_resource_id
+      - acting_principal_id
+      - disclosure_audience
+      - destination
+      - policy_revision
+      - max_uses
+      - expires_at
+      properties:
+        binding_ref:
+          $ref: '#/components/schemas/Identifier'
+        tool_id:
+          $ref: '#/components/schemas/RuntimeSlug'
+        tool_version:
+          $ref: '#/components/schemas/ToolVersion'
+        canonical_args_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        target_resource_id:
+          $ref: '#/components/schemas/Identifier'
+        acting_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        disclosure_audience:
+          $ref: '#/components/schemas/DisclosureAudience'
+        destination:
+          $ref: '#/components/schemas/ProcessingDestination'
+        policy_revision:
+          type: integer
+          minimum: 0
+        max_uses:
+          type: integer
+          const: 1
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+    ApprovalDecisionRecord:
+      type: object
+      additionalProperties: false
+      description: Recorded human authorization decision on a tool-execution approval request.
+      required:
+      - authorizer_principal_id
+      - decision
+      - policy_revision
+      - decided_at
+      properties:
+        authorizer_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        decision:
+          $ref: '#/components/schemas/ApprovalDecisionKind'
+        policy_revision:
+          type: integer
+          minimum: 0
+        note:
+          type: [string, 'null']
+          maxLength: 240
+        decided_at:
+          $ref: '#/components/schemas/Timestamp'
+    ApprovalRequestSummary:
+      type: object
+      additionalProperties: false
+      description: Personal invocation-bound tool-execution approval request summary.
+      required:
+      - approval_id
+      - room_id
+      - turn_id
+      - run_id
+      - tool_call_id
+      - requester_bot_id
+      - requester_bot_version
+      - requester_display_name
+      - owner_principal_id
+      - purpose
+      - action_summary
+      - affected_resource_summary
+      - safe_input_summary
+      - binding
+      - status
+      - revision
+      - uses_consumed
+      - created_at
+      - updated_at
+      properties:
+        approval_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        run_id:
+          $ref: '#/components/schemas/Identifier'
+        tool_call_id:
+          $ref: '#/components/schemas/Identifier'
+        requester_bot_id:
+          $ref: '#/components/schemas/Identifier'
+        requester_bot_version:
+          type: integer
+          minimum: 1
+        requester_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        purpose:
+          type: string
+          minLength: 1
+          maxLength: 400
+        action_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        affected_resource_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        safe_input_summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+        binding:
+          $ref: '#/components/schemas/ApprovalBinding'
+        status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        revision:
+          type: integer
+          minimum: 1
+        uses_consumed:
+          type: integer
+          minimum: 0
+          maximum: 1
+        decision:
+          $ref: '#/components/schemas/ApprovalDecisionRecord'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+      allOf:
+      - if:
+          properties:
+            status:
+              const: pending
+          required: [status]
+        then:
+          properties:
+            uses_consumed:
+              const: 0
+          not:
+            required: [decision]
+      - if:
+          properties:
+            status:
+              enum: [approved, denied]
+          required: [status]
+        then:
+          required: [decision]
+          properties:
+            uses_consumed:
+              const: 0
+      - if:
+          properties:
+            status:
+              const: consumed
+          required: [status]
+        then:
+          required: [decision]
+          properties:
+            uses_consumed:
+              const: 1
+    ApprovalList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of personal tool-execution approvals owned by the authenticated human principal.
+      required: [principal_id, items, pending_count, total]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApprovalRequestSummary'
+        pending_count:
+          type: integer
+          minimum: 0
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    ApprovalDecisionRequest:
+      type: object
+      additionalProperties: false
+      description: Explicit human decision request bound to policy revision and canonical arguments digest.
+      required:
+      - decision
+      - expected_policy_revision
+      - expected_canonical_args_digest
+      - idempotency_key
+      properties:
+        decision:
+          $ref: '#/components/schemas/ApprovalDecisionKind'
+        expected_policy_revision:
+          type: integer
+          minimum: 0
+        expected_canonical_args_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        note:
+          type: [string, 'null']
+          maxLength: 240
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ApprovalDecisionResult:
+      type: object
+      additionalProperties: false
+      description: Committed result of a human approval decision.
+      required: [approval, idempotent_replay]
+      properties:
+        approval:
+          $ref: '#/components/schemas/ApprovalRequestSummary'
+        idempotent_replay:
+          type: boolean
+    RuntimeAuditEvent:
+      type: object
+      additionalProperties: false
+      description: Append-only redacted runtime audit entry linking principal, bot, authorizer, policy decision, tool version, run and outcome without prompt bodies, private reasoning, raw streams or credentials.
+      required:
+      - audit_event_id
+      - principal_id
+      - action_kind
+      - policy_decision
+      - policy_revision
+      - outcome_code
+      - outcome_summary
+      - redacted
+      - occurred_at
+      properties:
+        audit_event_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        authorizer_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_version:
+          type: [integer, 'null']
+          minimum: 1
+        run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        execution_generation:
+          type: [integer, 'null']
+          minimum: 1
+        tool_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+        tool_version:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+        tool_call_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        approval_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        action_kind:
+          $ref: '#/components/schemas/RuntimeAuditActionKind'
+        policy_decision:
+          $ref: '#/components/schemas/RuntimePolicyDecision'
+        policy_revision:
+          type: integer
+          minimum: 0
+        outcome_code:
+          type: string
+          pattern: '^[a-z][a-z0-9_.]*$'
+        outcome_summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        redacted:
+          type: boolean
+          const: true
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+    RuntimeAuditEventList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of redacted runtime audit events.
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuntimeAuditEvent'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0

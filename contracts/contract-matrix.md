@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 46 OpenAPI operations and all 18 SSE frame types declared in
+All 60 OpenAPI operations and all 22 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
 Operations and additive SSE events without a dedicated golden payload or
 transcript frame yet are explicitly marked as schema-validated only until their
@@ -96,7 +96,22 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomPresenceUpdate` (`PUT /api/v1/rooms/{room_id}/presence`) | Schema-validated in `contracts/openapi.yaml` (`RoomPresenceSnapshot`; no dedicated golden fixture yet) |
 | OpenAPI operation | `preferencesGet` (`GET /api/v1/preferences`) | `contracts/examples/preferences.json` |
 | OpenAPI operation | `preferencesUpdate` (`PUT /api/v1/preferences`) | `contracts/examples/preferences.json` |
+| OpenAPI operation | `botsList` (`GET /api/v1/bots`) | `contracts/examples/runtime-bots.json` (`BotList`) |
+| OpenAPI operation | `botsCreate` (`POST /api/v1/bots`) | Schema-validated in `contracts/openapi.yaml` (`BotDetail`; no dedicated create-response fixture yet) |
+| OpenAPI operation | `botGet` (`GET /api/v1/bots/{bot_id}`) | Schema-validated in `contracts/openapi.yaml` (`BotDetail`; no dedicated single-bot fixture yet) |
+| OpenAPI operation | `botUpdate` (`PATCH /api/v1/bots/{bot_id}`) | Schema-validated in `contracts/openapi.yaml` (`BotDetail`; no dedicated update-response fixture yet) |
+| OpenAPI operation | `roomRunsList` (`GET /api/v1/rooms/{room_id}/runs`) | Schema-validated in `contracts/openapi.yaml` (`RuntimeBotRunList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomRunGet` (`GET /api/v1/rooms/{room_id}/runs/{run_id}`) | Schema-validated in `contracts/openapi.yaml` (`RuntimeBotRunDetail`; no dedicated golden fixture yet) |
+| OpenAPI operation | `toolsList` (`GET /api/v1/tools`) | Schema-validated in `contracts/openapi.yaml` (`ToolManifestList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `toolsCreate` (`POST /api/v1/tools`) | Schema-validated in `contracts/openapi.yaml` (`ToolManifest`; no dedicated golden fixture yet) |
+| OpenAPI operation | `toolVersionGet` (`GET /api/v1/tools/{tool_id}/versions/{version}`) | Schema-validated in `contracts/openapi.yaml` (`ToolManifest`; no dedicated golden fixture yet) |
+| OpenAPI operation | `toolVersionUpdate` (`PATCH /api/v1/tools/{tool_id}/versions/{version}`) | Schema-validated in `contracts/openapi.yaml` (`ToolManifest`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomToolCallGet` (`GET /api/v1/rooms/{room_id}/tool-calls/{tool_call_id}`) | Schema-validated in `contracts/openapi.yaml` (`ToolCallReceipt`; no dedicated golden fixture yet) |
+| OpenAPI operation | `meApprovalsList` (`GET /api/v1/me/approvals`) | `contracts/examples/runtime-approvals.json` (`ApprovalList`) |
+| OpenAPI operation | `meApprovalDecide` (`POST /api/v1/me/approvals/{approval_id}/decision`) | Schema-validated in `contracts/openapi.yaml` (`ApprovalDecisionResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `auditEventsList` (`GET /api/v1/audit/events`) | Schema-validated in `contracts/openapi.yaml` (`RuntimeAuditEventList`; no dedicated golden fixture yet) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
+| OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
@@ -113,5 +128,9 @@ route/parser consumer tasks land:
 | SSE durable event | `handoff.created` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `pin.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `read.state.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (canonical dotted v1 event name; no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `botrun.status` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `toolcall.status` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `approval.requested` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `approval.resolved` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

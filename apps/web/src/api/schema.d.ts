@@ -858,6 +858,269 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/bots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List registered versioned bots and optional room-narrowed effective permissions.
+         * @description Returns immutable versioned bot definitions visible to the authenticated
+         *     principal. When `room_id` is supplied, each entry includes the bot's
+         *     room-narrowed effective permissions alongside its declared capabilities
+         *     so callers can distinguish declared capabilities from effective room
+         *     permissions.
+         */
+        get: operations["botsList"];
+        put?: never;
+        /**
+         * Register a new versioned bot definition owned by a human operator.
+         * @description Creates version 1 of an immutable bot definition declaring operator,
+         *     role, instructions, harness, model selection, capabilities, required
+         *     tools, supported output types and local-first processing policy. Bot
+         *     principals cannot register bots and fail closed with HTTP `403`.
+         */
+        post: operations["botsCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/bots/{bot_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one versioned bot definition, its version history and optional room permissions.
+         * @description Returns the current bot definition, immutable version history and, when
+         *     `room_id` is supplied, the room-narrowed effective permissions for that
+         *     room. Disabled bots remain inspectable for historical receipts.
+         */
+        get: operations["botGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Publish a new immutable bot version or update operator lifecycle status.
+         * @description Publishes the next monotonic bot definition version without mutating
+         *     historical versions, or disables/enables the bot for new dispatches
+         *     while retaining historical receipts. Stale `expected_version`,
+         *     `expected_revision` or conflicting idempotency keys fail closed with
+         *     HTTP `409` (`RuntimeConflictProblem`).
+         */
+        patch: operations["botUpdate"];
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List runtime bot runs for an authorized room.
+         * @description Returns durable runtime `BotRun` records visible within the caller's
+         *     room authorization and history boundary, including selected vs actual
+         *     harness/model versions, execution generation and remaining turn budgets.
+         */
+        get: operations["roomRunsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/runs/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one runtime bot run, its context truncation receipt, tool receipts and approvals.
+         * @description Returns the authoritative runtime execution record for a single bot run
+         *     in an authorized room, excluding prompt bodies, hidden instructions,
+         *     private reasoning and raw process streams. Cancellation remains served
+         *     by `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` (`roomRunCancel`).
+         */
+        get: operations["roomRunGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List operator-approved versioned tool manifests.
+         * @description Returns registered tool manifests including effect classification,
+         *     required scopes, allowed destinations, resource limits and approval
+         *     requirements. Disabled versions remain inspectable for historical
+         *     receipts.
+         */
+        get: operations["toolsList"];
+        put?: never;
+        /**
+         * Register an operator-approved versioned tool manifest.
+         * @description Registers an immutable operator-approved tool version declaring input
+         *     and output schema digests, effect classification, required scopes,
+         *     service dependencies, allowed destinations, container resource limits
+         *     and approval requirements. Duplicate `(tool_id, version)` registrations
+         *     fail closed with HTTP `409` (`RuntimeConflictProblem`).
+         */
+        post: operations["toolsCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tools/{tool_id}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one immutable operator-approved tool manifest version.
+         * @description Returns one versioned tool manifest by exact `(tool_id, version)`.
+         *     Disabled tool versions remain inspectable so historical receipts stay
+         *     verifiable.
+         */
+        get: operations["toolVersionGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Enable or disable an existing tool manifest version without losing historical receipts.
+         * @description Operator lifecycle toggle for one versioned tool manifest. Disabling
+         *     blocks new dispatches immediately while preserving historical manifests
+         *     and receipts. Stale `expected_revision` or conflicting idempotency keys
+         *     fail closed with HTTP `409` (`RuntimeConflictProblem`).
+         */
+        patch: operations["toolVersionUpdate"];
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/tool-calls/{tool_call_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one sanitized tool-call receipt in an authorized room.
+         * @description Returns the bounded, sanitized tool-call receipt covering request,
+         *     approval state, container isolation status, execution outcome, safe
+         *     input summary, cost/quota metadata and evidence/calculation links.
+         *     Never exposes raw process streams, credentials, hidden instructions or
+         *     private reasoning; withholds restricted details after evidence
+         *     revocation while retaining permitted historical attribution.
+         */
+        get: operations["roomToolCallGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/approvals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List personal invocation-bound tool-execution approvals for the authenticated human principal.
+         * @description Returns single-use (`max_uses: 1`) tool-execution approval requests
+         *     owned by the authenticated human principal (distinct from disclosure
+         *     approvals owned by memory/services). Includes requester, purpose,
+         *     action, affected resource, disclosure audience, destination, canonical
+         *     argument digest and expiry.
+         */
+        get: operations["meApprovalsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/approvals/{approval_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or deny a pending single-use tool-execution approval request.
+         * @description Records an explicit human `approve` or `deny` decision bound to exact
+         *     tool version, canonical arguments digest, target resource, acting
+         *     principal, disclosure audience, destination, expiry and policy
+         *     revision. Bot principals fail closed with HTTP `403`. Expired,
+         *     cancelled, already decided, exhausted-allowance or stale-policy
+         *     requests fail closed with HTTP `409` (`RuntimeConflictProblem`).
+         */
+        post: operations["meApprovalDecide"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Query redacted runtime audit history for authorized reviewers.
+         * @description Returns append-only redacted runtime audit records linking principal,
+         *     bot, bot version, authorizer, policy decision, tool version, run,
+         *     invocation and outcome. Never returns prompt bodies, private reasoning,
+         *     raw process streams or credentials.
+         */
+        get: operations["auditEventsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1056,6 +1319,19 @@ export interface components {
             title?: "Conflict";
             /** @constant */
             type?: "https://terminalq.local/problems/room-conflict";
+        };
+        /** @description RFC 9457 runtime versioning, execution generation, approval binding/allowance, isolation or budget conflict (HTTP 409). */
+        RuntimeConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "conflicting_idempotency_key" | "stale_revision" | "stale_policy_revision" | "stale_execution_generation" | "version_already_exists" | "bot_disabled" | "tool_disabled" | "approval_not_pending" | "approval_expired" | "approval_cancelled" | "approval_revoked" | "allowance_exhausted" | "binding_mismatch" | "uncertain_external_effect" | "budget_exceeded" | "isolation_unavailable";
+            /** @constant */
+            detail?: "The runtime operation could not be completed because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/runtime-conflict";
         };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
@@ -1302,6 +1578,10 @@ export interface components {
             excerpt: string;
             observation_time: components["schemas"]["Timestamp"];
             retrieved_at: components["schemas"]["Timestamp"];
+            /** @description Optional additive structured tool evidence envelope metadata. */
+            envelope_metadata?: components["schemas"]["EvidenceEnvelopeMetadata"];
+            /** @description Optional additive derived server calculation lineage referencing inputs and calculation version. */
+            calculation_lineage?: components["schemas"]["CalculationLineage"];
         };
         FilingStep: {
             step_id: components["schemas"]["Identifier"];
@@ -1740,6 +2020,12 @@ export interface components {
             draft?: components["schemas"]["RoomDraft"];
             /** @description Immutable room mandate version summaries for non-destructive comparison. */
             mandate_versions?: components["schemas"]["MandateVersionSummary"][];
+            /** @description Currently active runtime bot runs in this room with harness, budget and generation state. */
+            active_runs?: components["schemas"]["RuntimeBotRun"][];
+            /** @description Sanitized bounded tool-call receipts visible to the caller in this room. */
+            tool_receipts?: components["schemas"]["ToolCallReceipt"][];
+            /** @description Pending personal invocation-bound tool-execution approvals visible to the caller for this room. */
+            pending_approvals?: components["schemas"]["ApprovalRequestSummary"][];
         };
         /** @description Authoritative starter prompt chip for a room profile. */
         StarterPrompt: {
@@ -2488,6 +2774,520 @@ export interface components {
             status: components["schemas"]["HumanPresenceStatus"];
             typing: boolean;
         };
+        /** @description Lowercase ASCII runtime slug for harness, tool or local endpoint identifiers. */
+        RuntimeSlug: string;
+        /** @description Exact immutable semantic or build version string of an operator-approved tool manifest. */
+        ToolVersion: string;
+        /** @description Lowercase 64-character hexadecimal SHA-256 digest. */
+        Sha256Hex: string;
+        /**
+         * @description Capability declared by a bot version or selectively granted by a room.
+         * @enum {string}
+         */
+        BotCapability: "read_room_context" | "read_memory" | "read_documents" | "inspect_portfolio" | "deterministic_calculation" | "delegate_handoff" | "publish_contribution";
+        /**
+         * @description Structured output type a bot version declares it can produce.
+         * @enum {string}
+         */
+        BotOutputType: "contribution" | "evidence_summary" | "dissent" | "calculation_report" | "handoff_request";
+        /**
+         * @description Operator lifecycle state of a registered bot; disabled bots remain inspectable for history.
+         * @enum {string}
+         */
+        BotLifecycleStatus: "active" | "disabled";
+        /**
+         * @description Durable runtime BotRun lifecycle state matching terminalq-domain BotRunState.
+         * @enum {string}
+         */
+        RuntimeBotRunStatus: "queued" | "running" | "awaiting_approval" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted";
+        /**
+         * @description Effect classification for v1 operator-approved read-only tools.
+         * @enum {string}
+         */
+        ToolEffectClass: "read_only" | "derived_calculation";
+        /**
+         * @description Operator dispatch status of an immutable tool manifest version.
+         * @enum {string}
+         */
+        ToolManifestStatus: "enabled" | "disabled";
+        /**
+         * @description Lifecycle state of a brokered tool invocation.
+         * @enum {string}
+         */
+        ToolCallStatus: "requested" | "awaiting_approval" | "authorized" | "running" | "completed" | "denied" | "failed" | "cancelled" | "timed_out" | "uncertain";
+        /**
+         * @description Lifecycle state of a single-use invocation-bound tool-execution approval.
+         * @enum {string}
+         */
+        ApprovalStatus: "pending" | "approved" | "denied" | "cancelled" | "expired" | "consumed";
+        /**
+         * @description Explicit human decision on a pending approval request.
+         * @enum {string}
+         */
+        ApprovalDecisionKind: "approve" | "deny";
+        /**
+         * @description Server-evaluated completion and failure outcome distinguishing provider, authorization, grounding and availability causes.
+         * @enum {string}
+         */
+        RuntimeCompletionOutcome: "complete" | "partial" | "failed_missing_evidence" | "failed_missing_synthesis" | "failed_provider" | "failed_authorization" | "failed_invalid_output" | "failed_unavailable_selection" | "cancelled" | "timed_out" | "interrupted_uncertain";
+        /**
+         * @description Classification of a redacted runtime audit record.
+         * @enum {string}
+         */
+        RuntimeAuditActionKind: "bot_registered" | "bot_version_published" | "bot_status_changed" | "run_started" | "run_transitioned" | "run_cancelled" | "run_recovered" | "tool_manifest_registered" | "tool_manifest_status_changed" | "tool_call_requested" | "tool_call_authorized" | "tool_call_denied" | "tool_call_completed" | "tool_call_failed" | "approval_requested" | "approval_decided" | "approval_consumed" | "approval_rejected" | "disclosure_checked" | "output_validated" | "output_rejected";
+        /**
+         * @description Policy enforcement outcome recorded in the redacted runtime audit trail.
+         * @enum {string}
+         */
+        RuntimePolicyDecision: "allow" | "deny" | "require_approval" | "redact" | "fail_closed";
+        /** @description Declared provider alias and model identifier for a versioned bot definition. */
+        ModelSelection: {
+            provider_alias: string;
+            model_id: string;
+        };
+        /** @description Enforceable spending cap required if paid API processing is ever opted into beyond v1. */
+        SpendingPolicy: {
+            max_spend_micros: number;
+            currency: string;
+        };
+        /**
+         * @description Processing destination boundary classification.
+         * @enum {string}
+         */
+        ProcessingDestinationKind: "local" | "external" | "paid_api";
+        /** @description Explicit processing destination; local self-hosted processing is the default in v1. */
+        ProcessingDestination: {
+            kind: components["schemas"]["ProcessingDestinationKind"];
+            endpoint_id?: string | null;
+            destination_id?: string | null;
+            provider_id?: string | null;
+        } & (unknown & unknown & unknown);
+        /** @description Local-first processing policy enforcing explicit external selection and disabled paid APIs in v1. */
+        ProcessingPolicy: {
+            default_destination: components["schemas"]["ProcessingDestination"];
+            allowed_local_endpoints: components["schemas"]["RuntimeSlug"][];
+            selected_external_destinations: string[];
+            paid_api_opt_in: boolean;
+            /** @constant */
+            paid_api_disabled_in_v1: true;
+            spending_policy?: components["schemas"]["SpendingPolicy"];
+        };
+        /** @description Room-narrowed effective permissions computed by intersecting bot declarations with room policy and grants. */
+        EffectiveBotPermissions: {
+            room_id: components["schemas"]["Identifier"];
+            policy_revision: number;
+            granted_capabilities: components["schemas"]["BotCapability"][];
+            denied_capabilities: components["schemas"]["BotCapability"][];
+            allowed_tool_ids: components["schemas"]["RuntimeSlug"][];
+            effective_processing_policy: components["schemas"]["ProcessingPolicy"];
+            personal_resource_access_granted: boolean;
+            private_publish_permission_granted: boolean;
+        };
+        /** @description Immutable versioned definition of a specialist bot. */
+        BotVersionRecord: {
+            bot_id: components["schemas"]["Identifier"];
+            version: number;
+            operator_principal_id: components["schemas"]["Identifier"];
+            display_name: string;
+            role: string;
+            /** @description Safe operator-authored summary of bot instructions; full hidden prompt instructions are never exposed in chat receipts. */
+            instructions_summary: string;
+            instructions_digest: components["schemas"]["Sha256Hex"];
+            harness_id: components["schemas"]["RuntimeSlug"];
+            model_selection: components["schemas"]["ModelSelection"];
+            declared_capabilities: components["schemas"]["BotCapability"][];
+            required_tools: components["schemas"]["RuntimeSlug"][];
+            supported_output_types: components["schemas"]["BotOutputType"][];
+            processing_policy: components["schemas"]["ProcessingPolicy"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Current versioned bot summary with optional room-narrowed effective permissions. */
+        BotSummary: {
+            bot_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            status: components["schemas"]["BotLifecycleStatus"];
+            current_version: number;
+            revision: number;
+            definition: components["schemas"]["BotVersionRecord"];
+            effective_permissions?: components["schemas"]["EffectiveBotPermissions"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Authoritative bot detail including immutable version history. */
+        BotDetail: {
+            bot: components["schemas"]["BotSummary"];
+            versions: components["schemas"]["BotVersionRecord"][];
+        };
+        /** @description Paginated list of registered versioned bots. */
+        BotList: {
+            items: components["schemas"]["BotSummary"][];
+            room_id?: string | null;
+            next_cursor?: string | null;
+            total: number;
+        };
+        /** @description Operator request to register version 1 of a new specialist bot. */
+        BotCreateRequest: {
+            bot_id?: components["schemas"]["Identifier"];
+            display_name: string;
+            role: string;
+            instructions: string;
+            instructions_summary: string;
+            harness_id: components["schemas"]["RuntimeSlug"];
+            model_selection: components["schemas"]["ModelSelection"];
+            declared_capabilities: components["schemas"]["BotCapability"][];
+            required_tools: components["schemas"]["RuntimeSlug"][];
+            supported_output_types: components["schemas"]["BotOutputType"][];
+            processing_policy: components["schemas"]["ProcessingPolicy"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Operator request to publish the next immutable bot version or toggle lifecycle status. */
+        BotUpdateRequest: {
+            expected_version: number;
+            expected_revision: number;
+            status?: components["schemas"]["BotLifecycleStatus"];
+            display_name?: string;
+            role?: string;
+            instructions?: string;
+            instructions_summary?: string;
+            harness_id?: components["schemas"]["RuntimeSlug"];
+            model_selection?: components["schemas"]["ModelSelection"];
+            declared_capabilities?: components["schemas"]["BotCapability"][];
+            required_tools?: components["schemas"]["RuntimeSlug"][];
+            supported_output_types?: components["schemas"]["BotOutputType"][];
+            processing_policy?: components["schemas"]["ProcessingPolicy"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Structured runtime tool evidence envelope metadata attached optionally to EvidenceItem. */
+        EvidenceEnvelopeMetadata: {
+            tool_call_id: components["schemas"]["Identifier"];
+            tool_id: components["schemas"]["RuntimeSlug"];
+            tool_version: components["schemas"]["ToolVersion"];
+            run_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            execution_mode: "synthetic" | "live";
+            /** @enum {string} */
+            cache_status: "live_fetch" | "cache_hit" | "stale_cache" | "not_applicable";
+            /** @enum {string} */
+            visibility: "private_owner" | "room" | "redacted_after_revocation";
+            source_refs: string[];
+            warnings: string[];
+            confidence_label?: string | null;
+            confidence_score?: number | null;
+            revoked: boolean;
+        };
+        /** @description Deterministic server calculation lineage linking derived values to authorized input evidence and calculation version. */
+        CalculationLineage: {
+            calculation_id: components["schemas"]["Identifier"];
+            calculation_name: string;
+            calculation_version: components["schemas"]["ToolVersion"];
+            input_evidence_ids: components["schemas"]["Identifier"][];
+            formula_summary: string;
+            inputs_digest: components["schemas"]["Sha256Hex"];
+            computed_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Parent turn remaining and consumed execution budgets enforced across handoffs. */
+        TurnBudgetSnapshot: {
+            remaining_time_ms: number;
+            remaining_tokens: number;
+            remaining_tool_calls: number;
+            remaining_handoffs: number;
+            elapsed_ms: number;
+            tokens_used: number;
+            tool_calls_used: number;
+        };
+        /** @description Durable manifest of authorized inputs, policy versions and deterministic truncation decisions for a bot run. */
+        ContextTruncationReceipt: {
+            input_cutoff_seq: number;
+            policy_revision: number;
+            bot_instructions_version: number;
+            included_ref_count: number;
+            omitted_ref_count: number;
+            included_refs: string[];
+            omitted_refs: string[];
+            truncated: boolean;
+            /** @constant */
+            untrusted_evidence_fenced: true;
+        };
+        /** @description Authoritative runtime BotRun state with harness/model provenance, budgets, generation fencing and uncertain-effect recovery status. */
+        RuntimeBotRun: {
+            run_id: components["schemas"]["Identifier"];
+            turn_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            bot_id: components["schemas"]["Identifier"];
+            bot_version: number;
+            bot_principal_id: components["schemas"]["Identifier"];
+            parent_run_id?: string | null;
+            root_run_id: components["schemas"]["Identifier"];
+            status: components["schemas"]["RuntimeBotRunStatus"];
+            revision: number;
+            execution_generation: number;
+            /** @enum {string} */
+            execution_mode: "synthetic" | "live";
+            selected_harness_id: components["schemas"]["RuntimeSlug"];
+            actual_harness_id?: string | null;
+            selected_model_id: string;
+            actual_model_id?: string | null;
+            destination: components["schemas"]["ProcessingDestination"];
+            policy_revision: number;
+            budget: components["schemas"]["TurnBudgetSnapshot"];
+            has_uncertain_external_effect: boolean;
+            /** @enum {string|null} */
+            completion_outcome?: "complete" | "partial" | "failed_missing_evidence" | "failed_missing_synthesis" | "failed_provider" | "failed_authorization" | "failed_invalid_output" | "failed_unavailable_selection" | "cancelled" | "timed_out" | "interrupted_uncertain" | null;
+            contribution_id?: string | null;
+            failure_code?: string | null;
+            failure_detail?: string | null;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            completed_at?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Paginated list of runtime bot runs for one authorized room. */
+        RuntimeBotRunList: {
+            room_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["RuntimeBotRun"][];
+            next_cursor?: string | null;
+            total: number;
+            watermark: components["schemas"]["Watermark"];
+        };
+        /** @description Detailed runtime inspection record for one bot run including context receipt, tool receipts and approvals. */
+        RuntimeBotRunDetail: {
+            run: components["schemas"]["RuntimeBotRun"];
+            context_receipt?: components["schemas"]["ContextTruncationReceipt"];
+            tool_receipts: components["schemas"]["ToolCallReceipt"][];
+            approvals: components["schemas"]["ApprovalRequestSummary"][];
+            watermark: components["schemas"]["Watermark"];
+        };
+        /** @description Container-enforced CPU, memory, PID, wall-clock, output and egress ceilings for isolated tool workers. */
+        ToolResourceLimits: {
+            max_cpu_millis: number;
+            max_memory_mib: number;
+            max_pids: number;
+            timeout_ms: number;
+            max_output_bytes: number;
+            /** @enum {string} */
+            network_egress: "none" | "brokered_allowlist";
+            /** @constant */
+            read_only_root_fs: true;
+        };
+        /** @description Operator-approved immutable versioned tool manifest. */
+        ToolManifest: {
+            tool_id: components["schemas"]["RuntimeSlug"];
+            version: components["schemas"]["ToolVersion"];
+            revision: number;
+            status: components["schemas"]["ToolManifestStatus"];
+            display_name: string;
+            description: string;
+            effect_class: components["schemas"]["ToolEffectClass"];
+            required_scopes: string[];
+            service_dependencies: components["schemas"]["RuntimeSlug"][];
+            allowed_destinations: components["schemas"]["RuntimeSlug"][];
+            approval_required: boolean;
+            input_schema_digest: components["schemas"]["Sha256Hex"];
+            output_schema_digest: components["schemas"]["Sha256Hex"];
+            input_schema_summary: string;
+            output_schema_summary: string;
+            resource_limits: components["schemas"]["ToolResourceLimits"];
+            /** @constant */
+            container_isolation_required: true;
+            approved_by_principal_id: components["schemas"]["Identifier"];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            disabled_at?: string | null;
+        } & (unknown & unknown);
+        /** @description Paginated list of operator-approved versioned tool manifests. */
+        ToolManifestList: {
+            items: components["schemas"]["ToolManifest"][];
+            next_cursor?: string | null;
+            total: number;
+        };
+        /** @description Operator request to register a reviewed immutable tool manifest version. */
+        ToolManifestCreateRequest: {
+            tool_id: components["schemas"]["RuntimeSlug"];
+            version: components["schemas"]["ToolVersion"];
+            display_name: string;
+            description: string;
+            effect_class: components["schemas"]["ToolEffectClass"];
+            required_scopes: string[];
+            service_dependencies: components["schemas"]["RuntimeSlug"][];
+            allowed_destinations: components["schemas"]["RuntimeSlug"][];
+            approval_required: boolean;
+            input_schema_digest: components["schemas"]["Sha256Hex"];
+            output_schema_digest: components["schemas"]["Sha256Hex"];
+            input_schema_summary: string;
+            output_schema_summary: string;
+            resource_limits: components["schemas"]["ToolResourceLimits"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Operator request to enable or disable an existing tool manifest version. */
+        ToolVersionUpdateRequest: {
+            status: components["schemas"]["ToolManifestStatus"];
+            expected_revision: number;
+            reason?: string | null;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Sanitized container worker isolation telemetry for one brokered tool call; never includes reusable credentials. */
+        WorkerIsolationReceipt: {
+            /** @enum {string} */
+            backend: "synthetic" | "docker" | "podman" | "apple_container";
+            /** @enum {string} */
+            network_egress: "none" | "brokered_allowlist";
+            /** @constant */
+            read_only_root_fs: true;
+            /** @enum {string|null} */
+            limit_exceeded?: "cpu" | "memory" | "pids" | "timeout" | "output_bytes" | null;
+            /** @description Opaque non-secret auth-broker handle identifier when brokered service access was mediated. */
+            vault_ref?: string | null;
+        };
+        /** @description Safe resource, duration and quota metadata for a tool invocation. */
+        ToolCallCostSummary: {
+            tokens_used: number;
+            duration_ms: number;
+            estimated_cost_micros: number;
+            currency: string;
+            quota_bucket?: string | null;
+        };
+        /** @description Bounded, expandable sanitized tool-call receipt excluding raw process streams, credentials, hidden instructions and private reasoning. */
+        ToolCallReceipt: {
+            tool_call_id: components["schemas"]["Identifier"];
+            run_id: components["schemas"]["Identifier"];
+            turn_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            bot_id: components["schemas"]["Identifier"];
+            bot_version: number;
+            tool_id: components["schemas"]["RuntimeSlug"];
+            tool_version: components["schemas"]["ToolVersion"];
+            status: components["schemas"]["ToolCallStatus"];
+            revision: number;
+            execution_generation: number;
+            /** @enum {string} */
+            execution_mode: "synthetic" | "live";
+            canonical_args_digest: components["schemas"]["Sha256Hex"];
+            safe_input_summary: string;
+            outcome_summary?: string | null;
+            approval_id?: string | null;
+            /** @enum {string|null} */
+            approval_status?: "pending" | "approved" | "denied" | "cancelled" | "expired" | "consumed" | null;
+            evidence_ids: components["schemas"]["Identifier"][];
+            calculation_lineage?: components["schemas"]["CalculationLineage"];
+            isolation: components["schemas"]["WorkerIsolationReceipt"];
+            cost: components["schemas"]["ToolCallCostSummary"];
+            post_revocation_redacted: boolean;
+            warnings: string[];
+            requested_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            completed_at?: string | null;
+        };
+        /**
+         * @description Authorized audience receiving an approved tool execution result.
+         * @enum {string}
+         */
+        DisclosureAudienceKind: "private_owner" | "room";
+        /** @description Explicit disclosure audience bound to an invocation-specific approval. */
+        DisclosureAudience: {
+            kind: components["schemas"]["DisclosureAudienceKind"];
+            principal_id?: string | null;
+            room_id?: string | null;
+        } & (unknown & unknown);
+        /** @description Immutable single-use (`max_uses = 1`) invocation binding enforced on tool-execution approvals. */
+        ApprovalBinding: {
+            binding_ref: components["schemas"]["Identifier"];
+            tool_id: components["schemas"]["RuntimeSlug"];
+            tool_version: components["schemas"]["ToolVersion"];
+            canonical_args_digest: components["schemas"]["Sha256Hex"];
+            target_resource_id: components["schemas"]["Identifier"];
+            acting_principal_id: components["schemas"]["Identifier"];
+            disclosure_audience: components["schemas"]["DisclosureAudience"];
+            destination: components["schemas"]["ProcessingDestination"];
+            policy_revision: number;
+            /** @constant */
+            max_uses: 1;
+            expires_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Recorded human authorization decision on a tool-execution approval request. */
+        ApprovalDecisionRecord: {
+            authorizer_principal_id: components["schemas"]["Identifier"];
+            decision: components["schemas"]["ApprovalDecisionKind"];
+            policy_revision: number;
+            note?: string | null;
+            decided_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Personal invocation-bound tool-execution approval request summary. */
+        ApprovalRequestSummary: {
+            approval_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            turn_id: components["schemas"]["Identifier"];
+            run_id: components["schemas"]["Identifier"];
+            tool_call_id: components["schemas"]["Identifier"];
+            requester_bot_id: components["schemas"]["Identifier"];
+            requester_bot_version: number;
+            requester_display_name: string;
+            owner_principal_id: components["schemas"]["Identifier"];
+            purpose: string;
+            action_summary: string;
+            affected_resource_summary: string;
+            safe_input_summary: string;
+            binding: components["schemas"]["ApprovalBinding"];
+            status: components["schemas"]["ApprovalStatus"];
+            revision: number;
+            uses_consumed: number;
+            decision?: components["schemas"]["ApprovalDecisionRecord"];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        } & (unknown & unknown & unknown);
+        /** @description Paginated list of personal tool-execution approvals owned by the authenticated human principal. */
+        ApprovalList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["ApprovalRequestSummary"][];
+            pending_count: number;
+            next_cursor?: string | null;
+            total: number;
+        };
+        /** @description Explicit human decision request bound to policy revision and canonical arguments digest. */
+        ApprovalDecisionRequest: {
+            decision: components["schemas"]["ApprovalDecisionKind"];
+            expected_policy_revision: number;
+            expected_canonical_args_digest: components["schemas"]["Sha256Hex"];
+            note?: string | null;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Committed result of a human approval decision. */
+        ApprovalDecisionResult: {
+            approval: components["schemas"]["ApprovalRequestSummary"];
+            idempotent_replay: boolean;
+        };
+        /** @description Append-only redacted runtime audit entry linking principal, bot, authorizer, policy decision, tool version, run and outcome without prompt bodies, private reasoning, raw streams or credentials. */
+        RuntimeAuditEvent: {
+            audit_event_id: components["schemas"]["Identifier"];
+            room_id?: string | null;
+            principal_id: components["schemas"]["Identifier"];
+            authorizer_principal_id?: string | null;
+            bot_id?: string | null;
+            bot_version?: number | null;
+            run_id?: string | null;
+            execution_generation?: number | null;
+            tool_id?: string | null;
+            tool_version?: string | null;
+            tool_call_id?: string | null;
+            approval_id?: string | null;
+            action_kind: components["schemas"]["RuntimeAuditActionKind"];
+            policy_decision: components["schemas"]["RuntimePolicyDecision"];
+            policy_revision: number;
+            outcome_code: string;
+            outcome_summary: string;
+            /** @constant */
+            redacted: true;
+            occurred_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Paginated list of redacted runtime audit events. */
+        RuntimeAuditEventList: {
+            items: components["schemas"]["RuntimeAuditEvent"][];
+            next_cursor?: string | null;
+            total: number;
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -2538,6 +3338,16 @@ export interface components {
             };
             content: {
                 "application/problem+json": components["schemas"]["RoomConflictProblem"];
+            };
+        };
+        /** @description Runtime version, execution generation, approval allowance, isolation or budget conflict (HTTP 409). */
+        RuntimeConflict: {
+            headers: {
+                "Cache-Control": components["headers"]["CacheControlNoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["RuntimeConflictProblem"];
             };
         };
         /** @description Safe internal failure with stable machine-readable code. */
@@ -4132,6 +4942,494 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botsList: {
+        parameters: {
+            query?: {
+                /** @description Optional authorized room identifier for computing room-narrowed effective permissions. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Optional bot lifecycle status filter. */
+                status?: components["schemas"]["BotLifecycleStatus"];
+                /** @description Maximum number of bot summaries to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `botsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registered versioned bot summaries. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botsCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BotCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered versioned bot detail. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["RuntimeConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botGet: {
+        parameters: {
+            query?: {
+                /** @description Optional authorized room identifier for computing room-narrowed effective permissions. */
+                room_id?: components["schemas"]["Identifier"];
+            };
+            header?: never;
+            path: {
+                /** @description Stable bot identifier across all immutable versions. */
+                bot_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versioned bot detail and immutable version history. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable bot identifier across all immutable versions. */
+                bot_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BotUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated versioned bot detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RuntimeConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomRunsList: {
+        parameters: {
+            query?: {
+                /** @description Optional parent turn identifier filter. */
+                turn_id?: components["schemas"]["Identifier"];
+                /** @description Optional bot identifier filter. */
+                bot_id?: components["schemas"]["Identifier"];
+                /** @description Optional runtime bot run status filter. */
+                status?: components["schemas"]["RuntimeBotRunStatus"];
+                /** @description Maximum number of runtime runs to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `roomRunsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room runtime bot run list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeBotRunList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomRunGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable runtime bot run identifier. */
+                run_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authoritative runtime bot run detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeBotRunDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    toolsList: {
+        parameters: {
+            query?: {
+                /** @description Optional tool manifest lifecycle status filter. */
+                status?: components["schemas"]["ToolManifestStatus"];
+                /** @description Optional tool effect classification filter. */
+                effect_class?: components["schemas"]["ToolEffectClass"];
+                /** @description Maximum number of tool manifests to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `toolsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operator-approved versioned tool manifests. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolManifestList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    toolsCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolManifestCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Registered operator-approved tool manifest. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolManifest"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["RuntimeConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    toolVersionGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable tool identifier. */
+                tool_id: components["schemas"]["RuntimeSlug"];
+                /** @description Exact tool manifest version string. */
+                version: components["schemas"]["ToolVersion"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versioned tool manifest. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolManifest"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    toolVersionUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable tool identifier. */
+                tool_id: components["schemas"]["RuntimeSlug"];
+                /** @description Exact tool manifest version string. */
+                version: components["schemas"]["ToolVersion"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ToolVersionUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated versioned tool manifest. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolManifest"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RuntimeConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomToolCallGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable tool-call receipt identifier. */
+                tool_call_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sanitized room tool-call receipt. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolCallReceipt"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    meApprovalsList: {
+        parameters: {
+            query?: {
+                /** @description Optional approval lifecycle status filter. */
+                status?: components["schemas"]["ApprovalStatus"];
+                /** @description Optional room identifier filter. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Maximum number of approvals to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `meApprovalsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal invocation-bound tool-execution approvals. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    meApprovalDecide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable approval request identifier. */
+                approval_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded approval decision and updated approval summary. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalDecisionResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RuntimeConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    auditEventsList: {
+        parameters: {
+            query?: {
+                /** @description Optional room identifier filter. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Optional bot run identifier filter. */
+                run_id?: components["schemas"]["Identifier"];
+                /** @description Optional bot identifier filter. */
+                bot_id?: components["schemas"]["Identifier"];
+                /** @description Optional tool identifier filter. */
+                tool_id?: components["schemas"]["RuntimeSlug"];
+                /** @description Optional acting principal identifier filter. */
+                principal_id?: components["schemas"]["Identifier"];
+                /** @description Optional runtime audit action classification filter. */
+                action_kind?: components["schemas"]["RuntimeAuditActionKind"];
+                /** @description Maximum number of audit events to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `auditEventsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redacted runtime audit event list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeAuditEventList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };
