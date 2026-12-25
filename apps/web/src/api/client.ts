@@ -145,8 +145,9 @@ const AUTHORITATIVE_INTEGER_KEYS = new Set([
 ]);
 const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
 const MAX_JSON_SCAN_DEPTH = 64;
-const MAX_JSON_SCAN_NODES = 10_000;
-const MAX_JSON_PAYLOAD_CODE_UNITS = 1_000_000;
+const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
+const MAX_CONTRACT_INTEGER_DIGITS = 1024;
+const MAX_INTEGER_TOKEN_LENGTH = 4096;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -212,6 +213,9 @@ type RoomAuthoritativeIntegerValues = Record<AuthoritativeIntegerKey, ContractIn
 type AuthoritativeIntegerValues = readonly RoomAuthoritativeIntegerValues[];
 
 function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractInteger | null {
+  if (numberToken.length > MAX_INTEGER_TOKEN_LENGTH) {
+    return null;
+  }
   const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(numberToken);
   if (!match) {
     return null;
@@ -221,12 +225,19 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
   if (!Number.isSafeInteger(exponent)) {
     return null;
   }
-
-  let value = BigInt(`${integerDigits}${fractionDigits}`);
-  const scale = exponent - fractionDigits.length;
-  if (Math.abs(scale) > 100_000) {
-    return value === 0n ? 0 : null;
+  const digits = `${integerDigits}${fractionDigits}`;
+  if (digits.length > MAX_CONTRACT_INTEGER_DIGITS) {
+    return null;
   }
+  if (/^0+$/u.test(digits)) {
+    return 0;
+  }
+
+  const scale = exponent - fractionDigits.length;
+  if (Math.abs(scale) > MAX_CONTRACT_INTEGER_DIGITS || digits.length + scale > MAX_CONTRACT_INTEGER_DIGITS) {
+    return null;
+  }
+  let value = BigInt(digits);
   if (scale > 0) {
     value *= 10n ** BigInt(scale);
   } else if (scale < 0) {
@@ -244,19 +255,10 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
 }
 
 function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
-  if (rawPayload.length > MAX_JSON_PAYLOAD_CODE_UNITS) {
-    return null;
-  }
-
   let cursor = 0;
-  let scannedNodes = 0;
 
   function claimNode(depth: number): boolean {
-    if (depth > MAX_JSON_SCAN_DEPTH || scannedNodes >= MAX_JSON_SCAN_NODES) {
-      return false;
-    }
-    scannedNodes += 1;
-    return true;
+    return depth <= MAX_JSON_SCAN_DEPTH;
   }
 
   function skipWhitespace(): void {
@@ -557,6 +559,40 @@ function apiUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
 }
 
+async function readResponseBodyText(response: Response): Promise<string> {
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_JSON_PAYLOAD_BYTES) {
+        try {
+          void Promise.resolve(reader.cancel()).catch(() => undefined);
+        } catch {
+          // Cancellation failures must not mask the payload error.
+        }
+        throw new ApiPayloadError();
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
+  }
+
+  const rawPayload = await response.text();
+  if (rawPayload.length > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  return rawPayload;
+}
+
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const baseUrl = options.baseUrl ?? "/api/v1";
   const request = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
@@ -573,7 +609,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         throw new ApiResponseError(response.status);
       }
 
-      const rawPayload = await response.text();
+      const rawPayload = await readResponseBodyText(response);
       return parseRoomListText(rawPayload);
     },
   };

@@ -169,6 +169,88 @@ describe("typed component contracts", () => {
     await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
+  it("accepts a schema-valid thousand-room room list without node or size caps rejecting it", async () => {
+    const rooms = Array.from({ length: 1000 }, (_, index) => ({
+      ...roomFixture,
+      room_id: `room_${index}`,
+      title: `Room ${index}`,
+      revision: index + 1,
+      participant_count: index + 2,
+      contribution_count: index + 3,
+      last_selected: index === 0,
+    }));
+    const payload = JSON.stringify({ rooms });
+    expect(payload.length).toBeGreaterThan(190_000);
+    server.use(
+      http.get(
+        "http://terminalq.test/api/v1/rooms",
+        () =>
+          new HttpResponse(payload, {
+            headers: { "Content-Type": "application/json" },
+          }),
+      ),
+    );
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    const response = await client.listRooms();
+    expect(response.rooms).toHaveLength(1000);
+    expect(response.rooms[999]?.room_id).toBe("room_999");
+  });
+
+  it.each([
+    ["1e100000", "large positive exponent"],
+    ["1e-100000", "large negative exponent"],
+    ["9".repeat(2000), "overlong integer digits"],
+    ["1e999999999999999999999999999", "unsafe exponent magnitude"],
+  ])(
+    "rejects hostile integer lexeme %s (%s) with a typed payload error",
+    async (revisionLexeme) => {
+      server.use(
+        http.get(
+          "http://terminalq.test/api/v1/rooms",
+          () =>
+            new HttpResponse(
+              `{"rooms":[{"room_id":"room_night_wire","title":"Night Wire","profile":"night_wire","revision":${revisionLexeme},"role":"owner","participant_count":3,"contribution_count":12,"last_selected":true,"updated_at":"2026-12-24T12:00:00Z"}]}`,
+              { headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+      await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+    },
+  );
+
+  it("enforces the response byte limit while streaming instead of buffering the whole body", async () => {
+    const cancel = vi.fn();
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                read: async () => ({
+                  done: false,
+                  value: new Uint8Array(1_000_001),
+                }),
+                cancel: async () => {
+                  cancel();
+                },
+              };
+            },
+          },
+          text: async () => {
+            throw new Error("buffered text must not be read");
+          },
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+    expect(cancel).toHaveBeenCalled();
+  });
+
   it("preserves a contract-valid exact integer above the safe range", async () => {
     server.use(
       http.get(
