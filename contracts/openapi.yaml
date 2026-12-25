@@ -1125,7 +1125,8 @@ paths:
         authoritative `roster_revision` and `policy_revision` guards, any
         ambiguous `@mentions`, and an explicit bounded Broadcast recipient list
         without mutating room state. Display filtering never changes audience or
-        responders.
+        responders. Fails closed with HTTP `409` (`room_read_only` or
+        `room_expired`) when the room can no longer accept new messages.
       security:
       - cookieAuth: []
       parameters:
@@ -4063,13 +4064,37 @@ components:
         coordinator_principal_id:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
-          description: Optional opted-in coordinator bot principal identifier.
+          description: Required non-null coordinator bot principal identifier when mode is coordinator_opt_in; null or omitted when explicit_only.
         allow_broadcast:
           type: boolean
           description: Whether explicit Broadcast addressing is permitted in this room.
         allow_handoffs:
           type: boolean
           description: Whether explicit policy-permitted bot handoffs are permitted in this room.
+      allOf:
+      - if:
+          properties:
+            mode:
+              const: coordinator_opt_in
+          required:
+          - mode
+        then:
+          required:
+          - coordinator_principal_id
+          properties:
+            coordinator_principal_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      - if:
+          properties:
+            mode:
+              const: explicit_only
+          required:
+          - mode
+        then:
+          properties:
+            coordinator_principal_id:
+              type: 'null'
     RoomExecutionLimits:
       type: object
       additionalProperties: false
@@ -4265,6 +4290,29 @@ components:
           description: Must be true when creating a temporary room after reviewing expiry and retention exceptions.
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            room_kind:
+              const: temporary
+          required:
+          - room_kind
+        then:
+          required:
+          - acknowledge_temporary_exceptions
+          properties:
+            acknowledge_temporary_exceptions:
+              const: true
+      - if:
+          properties:
+            room_kind:
+              const: persistent
+          required:
+          - room_kind
+        then:
+          properties:
+            ttl_hours:
+              type: 'null'
     RoomUpdateRequest:
       type: object
       additionalProperties: false
@@ -4362,8 +4410,6 @@ components:
           $ref: '#/components/schemas/Watermark'
         unread:
           $ref: '#/components/schemas/RoomReadState'
-        temporary_retention:
-          $ref: '#/components/schemas/TemporaryRoomRetention'
         created_at:
           $ref: '#/components/schemas/Timestamp'
         updated_at:
@@ -4705,6 +4751,42 @@ components:
           minimum: 0
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            invitee_kind:
+              const: bot
+          required:
+          - invitee_kind
+        then:
+          required:
+          - confirm_bot_disclosure
+          properties:
+            confirm_bot_disclosure:
+              const: true
+      - if:
+          properties:
+            history_mode:
+              const: explicit_range
+          required:
+          - history_mode
+        then:
+          required:
+          - history_visible_from_seq
+          properties:
+            history_visible_from_seq:
+              type: integer
+              minimum: 0
+      - if:
+          properties:
+            history_mode:
+              const: future_only
+          required:
+          - history_mode
+        then:
+          properties:
+            history_visible_from_seq:
+              type: 'null'
     RoomInvitationRevokeRequest:
       type: object
       additionalProperties: false
@@ -5284,6 +5366,7 @@ components:
     RoomCancelRequest:
       type: object
       additionalProperties: false
+      required: [idempotency_key]
       properties:
         reason:
           type: [string, 'null']

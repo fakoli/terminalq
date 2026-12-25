@@ -515,7 +515,8 @@ export interface paths {
          *     authoritative `roster_revision` and `policy_revision` guards, any
          *     ambiguous `@mentions`, and an explicit bounded Broadcast recipient list
          *     without mutating room state. Display filtering never changes audience or
-         *     responders.
+         *     responders. Fails closed with HTTP `409` (`room_read_only` or
+         *     `room_expired`) when the room can no longer accept new messages.
          */
         post: operations["roomMessagePreview"];
         delete?: never;
@@ -1842,13 +1843,13 @@ export interface components {
         /** @description Server-enforced room reply and addressing policy. */
         RoomReplyPolicy: {
             mode: components["schemas"]["RoomReplyPolicyMode"];
-            /** @description Optional opted-in coordinator bot principal identifier. */
+            /** @description Required non-null coordinator bot principal identifier when mode is coordinator_opt_in; null or omitted when explicit_only. */
             coordinator_principal_id?: string | null;
             /** @description Whether explicit Broadcast addressing is permitted in this room. */
             allow_broadcast: boolean;
             /** @description Whether explicit policy-permitted bot handoffs are permitted in this room. */
             allow_handoffs: boolean;
-        };
+        } & (unknown & unknown);
         /** @description Shared per-room turn execution ceilings; owners may only lower limits below defaults. */
         RoomExecutionLimits: {
             /** @description Serialized per-bot active turn limit per room (fixed at 1 in v1). */
@@ -1935,7 +1936,7 @@ export interface components {
             /** @description Must be true when creating a temporary room after reviewing expiry and retention exceptions. */
             acknowledge_temporary_exceptions?: boolean;
             idempotency_key: components["schemas"]["IdempotencyKey"];
-        };
+        } & (unknown & unknown);
         /** @description Owner-only partial room metadata or policy update guarded by expected_revision. */
         RoomUpdateRequest: {
             title?: string;
@@ -1974,7 +1975,6 @@ export interface components {
             revision: number;
             watermark: components["schemas"]["Watermark"];
             unread: components["schemas"]["RoomReadState"];
-            temporary_retention?: components["schemas"]["TemporaryRoomRetention"];
             created_at: components["schemas"]["Timestamp"];
             updated_at: components["schemas"]["Timestamp"];
         };
@@ -2100,7 +2100,7 @@ export interface components {
             confirm_bot_disclosure?: boolean;
             expected_roster_revision?: number;
             idempotency_key: components["schemas"]["IdempotencyKey"];
-        };
+        } & (unknown & unknown & unknown);
         RoomInvitationRevokeRequest: {
             reason?: string | null;
             expected_roster_revision?: number;
@@ -2298,7 +2298,7 @@ export interface components {
         RoomCancelRequest: {
             reason?: string | null;
             expected_revision?: number;
-            idempotency_key?: components["schemas"]["IdempotencyKey"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
         };
         BotRunCancelResult: {
             turn: components["schemas"]["RoomTurn"];

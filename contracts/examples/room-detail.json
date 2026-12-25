@@ -139,7 +139,7 @@
   "unread": {
     "room_id": "room_night_wire",
     "principal_id": "prn_owner_human",
-    "last_read_seq": 41,
+    "last_read_seq": 40,
     "reading_position_contribution_id": "ctb_0002",
     "unread_counts": {
       "unread_replies": 1,

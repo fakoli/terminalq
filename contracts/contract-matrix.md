@@ -43,54 +43,57 @@ outcome.
 ## Contract Operation and Event Coverage Index
 
 All 46 OpenAPI operations and all 18 SSE frame types declared in
-`contracts/openapi.yaml` and `contracts/events.yaml` are accounted for:
+`contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
+Operations and additive SSE events without a dedicated golden payload or
+transcript frame yet are explicitly marked as schema-validated only until their
+route/parser consumer tasks land:
 
-| Surface | Identifier | Golden fixture |
+| Surface | Identifier | Golden fixture / validation status |
 |---|---|---|
 | OpenAPI operation | `healthGet` (`GET /api/v1/health`) | `contracts/examples/health.json` |
 | OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
 | OpenAPI operation | `sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` |
 | OpenAPI operation | `roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` |
-| OpenAPI operation | `roomsCreate` (`POST /api/v1/rooms`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomGet` (`GET /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomUpdate` (`PATCH /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomArchive` (`POST /api/v1/rooms/{room_id}/archive`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomRenew` (`POST /api/v1/rooms/{room_id}/renew`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomPromote` (`POST /api/v1/rooms/{room_id}/promote`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomTombstoneGet` (`GET /api/v1/rooms/{room_id}/tombstone`) | `contracts/examples/room-detail.json` |
+| OpenAPI operation | `roomsCreate` (`POST /api/v1/rooms`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomGet` (`GET /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomUpdate` (`PATCH /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomArchive` (`POST /api/v1/rooms/{room_id}/archive`) | Schema-validated in `contracts/openapi.yaml` (`RoomLifecycleResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomRenew` (`POST /api/v1/rooms/{room_id}/renew`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomPromote` (`POST /api/v1/rooms/{room_id}/promote`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomTombstoneGet` (`GET /api/v1/rooms/{room_id}/tombstone`) | Schema-validated in `contracts/openapi.yaml` (`RoomTombstone`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json`; `contracts/examples/night-wire-snapshot.json` |
 | OpenAPI operation | `roomMandateUpdate` (`PATCH /api/v1/rooms/{room_id}/mandate`) | `contracts/examples/mandate-update.json` |
 | OpenAPI operation | `roomSubmissionCreate` (`POST /api/v1/rooms/{room_id}/submissions`) | `contracts/examples/submission.json` |
 | OpenAPI operation | `roomEventsStream` (`GET /api/v1/rooms/{room_id}/events`) | `contracts/examples/events.stream.txt` |
-| OpenAPI operation | `roomMembersList` (`GET /api/v1/rooms/{room_id}/members`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomMemberUpdate` (`PATCH /api/v1/rooms/{room_id}/members/{principal_id}`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomMemberRemove` (`DELETE /api/v1/rooms/{room_id}/members/{principal_id}`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomInvitationsList` (`GET /api/v1/rooms/{room_id}/invitations`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomInvitationCreate` (`POST /api/v1/rooms/{room_id}/invitations`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomInvitationRevoke` (`POST /api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `invitationGet` (`GET /api/v1/invitations/{invitation_id}`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `invitationAccept` (`POST /api/v1/invitations/{invitation_id}/accept`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomMessagePreview` (`POST /api/v1/rooms/{room_id}/messages/preview`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomMessagesList` (`GET /api/v1/rooms/{room_id}/messages`) | `contracts/examples/room-snapshot.json` |
-| OpenAPI operation | `roomMessageCreate` (`POST /api/v1/rooms/{room_id}/messages`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomTurnsList` (`GET /api/v1/rooms/{room_id}/turns`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomTurnGet` (`GET /api/v1/rooms/{room_id}/turns/{turn_id}`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomTurnCancel` (`POST /api/v1/rooms/{room_id}/turns/{turn_id}/cancel`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomRunCancel` (`POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomHandoffCreate` (`POST /api/v1/rooms/{room_id}/handoffs`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomMandateVersionsList` (`GET /api/v1/rooms/{room_id}/mandate/versions`) | `contracts/examples/mandate-update.json` |
-| OpenAPI operation | `roomBriefingRebrief` (`POST /api/v1/rooms/{room_id}/briefings/{artifact_id}/rebrief`) | `contracts/examples/room-turn.json` |
-| OpenAPI operation | `roomSearch` (`GET /api/v1/rooms/{room_id}/search`) | `contracts/examples/room-snapshot.json` |
-| OpenAPI operation | `roomPinsList` (`GET /api/v1/rooms/{room_id}/pins`) | `contracts/examples/room-snapshot.json` |
-| OpenAPI operation | `roomPinCreate` (`POST /api/v1/rooms/{room_id}/pins`) | `contracts/examples/room-snapshot.json` |
-| OpenAPI operation | `roomPinDelete` (`DELETE /api/v1/rooms/{room_id}/pins/{pin_id}`) | `contracts/examples/room-snapshot.json` |
-| OpenAPI operation | `roomReadStateGet` (`GET /api/v1/rooms/{room_id}/read-state`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomReadStateUpdate` (`PUT /api/v1/rooms/{room_id}/read-state`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomDraftGet` (`GET /api/v1/rooms/{room_id}/draft`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomDraftUpsert` (`PUT /api/v1/rooms/{room_id}/draft`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomDraftDelete` (`DELETE /api/v1/rooms/{room_id}/draft`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomPresenceGet` (`GET /api/v1/rooms/{room_id}/presence`) | `contracts/examples/room-detail.json` |
-| OpenAPI operation | `roomPresenceUpdate` (`PUT /api/v1/rooms/{room_id}/presence`) | `contracts/examples/room-detail.json` |
+| OpenAPI operation | `roomMembersList` (`GET /api/v1/rooms/{room_id}/members`) | Schema-validated in `contracts/openapi.yaml` (`RoomMemberList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMemberUpdate` (`PATCH /api/v1/rooms/{room_id}/members/{principal_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomMember`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMemberRemove` (`DELETE /api/v1/rooms/{room_id}/members/{principal_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomMemberRemovalResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomInvitationsList` (`GET /api/v1/rooms/{room_id}/invitations`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomInvitationCreate` (`POST /api/v1/rooms/{room_id}/invitations`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitation`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomInvitationRevoke` (`POST /api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitation`; no dedicated golden fixture yet) |
+| OpenAPI operation | `invitationGet` (`GET /api/v1/invitations/{invitation_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationPreview`; no dedicated golden fixture yet) |
+| OpenAPI operation | `invitationAccept` (`POST /api/v1/invitations/{invitation_id}/accept`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationAcceptResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMessagePreview` (`POST /api/v1/rooms/{room_id}/messages/preview`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessagePreviewResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMessagesList` (`GET /api/v1/rooms/{room_id}/messages`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessageList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMessageCreate` (`POST /api/v1/rooms/{room_id}/messages`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessageCreateResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomTurnsList` (`GET /api/v1/rooms/{room_id}/turns`) | Schema-validated in `contracts/openapi.yaml` (`RoomTurnList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomTurnGet` (`GET /api/v1/rooms/{room_id}/turns/{turn_id}`) | `contracts/examples/room-turn.json` (`RoomTurn`) |
+| OpenAPI operation | `roomTurnCancel` (`POST /api/v1/rooms/{room_id}/turns/{turn_id}/cancel`) | `contracts/examples/room-turn.json` (`RoomTurn`) |
+| OpenAPI operation | `roomRunCancel` (`POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel`) | Schema-validated in `contracts/openapi.yaml` (`BotRunCancelResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomHandoffCreate` (`POST /api/v1/rooms/{room_id}/handoffs`) | Schema-validated in `contracts/openapi.yaml` (`RoomHandoffResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMandateVersionsList` (`GET /api/v1/rooms/{room_id}/mandate/versions`) | Schema-validated in `contracts/openapi.yaml` (`MandateVersionList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomBriefingRebrief` (`POST /api/v1/rooms/{room_id}/briefings/{artifact_id}/rebrief`) | Schema-validated in `contracts/openapi.yaml` (`RoomRebriefResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomSearch` (`GET /api/v1/rooms/{room_id}/search`) | Schema-validated in `contracts/openapi.yaml` (`RoomSearchResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomPinsList` (`GET /api/v1/rooms/{room_id}/pins`) | Schema-validated in `contracts/openapi.yaml` (`RoomPinList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomPinCreate` (`POST /api/v1/rooms/{room_id}/pins`) | Schema-validated in `contracts/openapi.yaml` (`RoomPin`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomPinDelete` (`DELETE /api/v1/rooms/{room_id}/pins/{pin_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomPinDeleteResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomReadStateGet` (`GET /api/v1/rooms/{room_id}/read-state`) | Schema-validated in `contracts/openapi.yaml` (`RoomReadState`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomReadStateUpdate` (`PUT /api/v1/rooms/{room_id}/read-state`) | Schema-validated in `contracts/openapi.yaml` (`RoomReadState`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomDraftGet` (`GET /api/v1/rooms/{room_id}/draft`) | Schema-validated in `contracts/openapi.yaml` (`RoomDraftResponse`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomDraftUpsert` (`PUT /api/v1/rooms/{room_id}/draft`) | Schema-validated in `contracts/openapi.yaml` (`RoomDraft`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomDraftDelete` (`DELETE /api/v1/rooms/{room_id}/draft`) | Schema-validated in `contracts/openapi.yaml` (`RoomDraftDeleteResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomPresenceGet` (`GET /api/v1/rooms/{room_id}/presence`) | Schema-validated in `contracts/openapi.yaml` (`RoomPresenceSnapshot`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomPresenceUpdate` (`PUT /api/v1/rooms/{room_id}/presence`) | Schema-validated in `contracts/openapi.yaml` (`RoomPresenceSnapshot`; no dedicated golden fixture yet) |
 | OpenAPI operation | `preferencesGet` (`GET /api/v1/preferences`) | `contracts/examples/preferences.json` |
 | OpenAPI operation | `preferencesUpdate` (`PUT /api/v1/preferences`) | `contracts/examples/preferences.json` |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
@@ -98,17 +101,17 @@ All 46 OpenAPI operations and all 18 SSE frame types declared in
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
 | SSE durable event | `mandate.updated` | `contracts/examples/events.stream.txt` (frame `id: 38`) |
-| SSE durable event | `room.updated` | `contracts/examples/room-detail.json` (room lifecycle state) |
-| SSE durable event | `room.archived` | `contracts/examples/room-detail.json` (room lifecycle state) |
-| SSE durable event | `room.expired` | `contracts/examples/room-detail.json` (room lifecycle state) |
-| SSE durable event | `member.joined` | `contracts/examples/room-detail.json` (member roster) |
-| SSE durable event | `member.removed` | `contracts/examples/room-detail.json` (member roster) |
-| SSE durable event | `invitation.updated` | `contracts/examples/room-detail.json` (membership lifecycle) |
-| SSE durable event | `message.created` | `contracts/examples/room-turn.json` (trigger contribution) |
-| SSE durable event | `turn.updated` | `contracts/examples/room-turn.json` (turn settlement) |
-| SSE durable event | `bot.run.updated` | `contracts/examples/room-turn.json` (bot runs; canonical dotted v1 event name) |
-| SSE durable event | `handoff.created` | `contracts/examples/room-turn.json` (explicit handoff) |
-| SSE durable event | `pin.updated` | `contracts/examples/room-detail.json` (room pins) |
-| SSE durable event | `read.state.updated` | `contracts/examples/room-detail.json` (read state; canonical dotted v1 event name) |
+| SSE durable event | `room.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `room.archived` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `room.expired` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `member.joined` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `member.removed` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `invitation.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `message.created` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `turn.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `bot.run.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (canonical dotted v1 event name; no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `handoff.created` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `pin.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `read.state.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (canonical dotted v1 event name; no `events.stream.txt` transcript frame yet) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

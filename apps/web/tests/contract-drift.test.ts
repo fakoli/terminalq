@@ -493,43 +493,113 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const okClient = createApiClient({
       baseUrl: "http://127.0.0.1:7313/api/v1",
       fetchImplementation: async () =>
-        new Response(JSON.stringify({ rooms: [enrichedRoom] }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({
+            rooms: [
+              {
+                ...enrichedRoom,
+                // 300 astral characters = 600 UTF-16 code units, <= 500 Unicode scalars.
+                purpose: "🔬".repeat(300),
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
     });
     const parsed = await okClient.listRooms();
     expect(parsed.rooms[0]?.room_kind).toBe("persistent");
     expect(parsed.rooms[0]?.unread_counts?.unread_replies).toBe(1);
+    expect(Array.from(parsed.rooms[0]?.purpose ?? "").length).toBe(300);
 
-    const invalidCases = [
+    const invalidCases: Array<{ readonly label: string; readonly body: string }> = [
       {
         label: "invalid room_kind",
-        room: { ...enrichedRoom, room_kind: "ephemeral" },
+        body: JSON.stringify({ rooms: [{ ...enrichedRoom, room_kind: "ephemeral" }] }),
+      },
+      {
+        label: "purpose exceeding 500 Unicode scalars",
+        body: JSON.stringify({ rooms: [{ ...enrichedRoom, purpose: "🔬".repeat(501) }] }),
+      },
+      {
+        label: "coordinator_opt_in without coordinator_principal_id",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              reply_policy: {
+                mode: "coordinator_opt_in",
+                coordinator_principal_id: null,
+                allow_broadcast: true,
+                allow_handoffs: true,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "explicit_only with non-null coordinator_principal_id",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              reply_policy: {
+                mode: "explicit_only",
+                coordinator_principal_id: "prn_wire_bot",
+                allow_broadcast: true,
+                allow_handoffs: true,
+              },
+            },
+          ],
+        }),
       },
       {
         label: "out-of-range execution_limits.max_bot_replies_per_message",
-        room: {
-          ...enrichedRoom,
-          execution_limits: {
-            ...roomDetail.room.execution_limits,
-            max_bot_replies_per_message: 9,
-          },
-        },
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              execution_limits: {
+                ...roomDetail.room.execution_limits,
+                max_bot_replies_per_message: 9,
+              },
+            },
+          ],
+        }),
       },
       {
         label: "unexpected nested key in reply_policy",
-        room: {
-          ...enrichedRoom,
-          reply_policy: { ...roomDetail.room.reply_policy, extra: true },
-        },
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              reply_policy: { ...roomDetail.room.reply_policy, extra: true },
+            },
+          ],
+        }),
+      },
+      {
+        label: "float-syntax integer lexeme in unread_counts",
+        body: JSON.stringify({ rooms: [enrichedRoom] }).replace(
+          '"unread_replies":1',
+          '"unread_replies":1.0',
+        ),
+      },
+      {
+        label: "scientific-notation lexeme in execution_limits",
+        body: JSON.stringify({ rooms: [enrichedRoom] }).replace(
+          '"run_timeout_seconds":60',
+          '"run_timeout_seconds":6e1',
+        ),
       },
     ];
     for (const invalidCase of invalidCases) {
       const badClient = createApiClient({
         baseUrl: "http://127.0.0.1:7313/api/v1",
         fetchImplementation: async () =>
-          new Response(JSON.stringify({ rooms: [invalidCase.room] }), {
+          new Response(invalidCase.body, {
             status: 200,
             headers: { "Content-Type": "application/json" },
           }),
@@ -669,20 +739,34 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(nwVerdict?.kind === "verdict" ? nwVerdict.stance_label : undefined).toBe("HOLD & TRIM");
 
     expect(roomDetail.room.room_id).toBe(snapshot.room.room_id);
-    expect(roomDetail.policy.room_kind).toBe("persistent");
-    expect(roomDetail.policy.reply_policy.mode).toBe("explicit_only");
-    expect(roomDetail.policy.execution_limits.max_active_turns_per_bot).toBe(1);
-    expect(roomDetail.policy.execution_limits.max_bot_replies_per_message).toBe(3);
-    expect(roomDetail.policy.execution_limits.max_handoff_hops).toBe(2);
-    expect(roomDetail.policy.execution_limits.run_timeout_seconds).toBe(60);
-    expect(roomDetail.members.length).toBe(snapshot.participants.length);
-    expect(roomDetail.unread.unread_counts.unread_replies).toBe(1);
+    expect(roomDetail.revision).toBe(roomDetail.room.revision);
+    expect(roomDetail.revision).toBe(snapshot.revision);
+    expect(roomDetail.watermark.event_seq).toBe(snapshot.watermark.event_seq);
+    expect(roomDetail.unread.room_id).toBe(roomDetail.room.room_id);
+    expect(roomDetail.unread.unread_counts).toEqual(roomDetail.room.unread_counts);
+    expect(roomDetail.policy.room_kind).toBe(roomDetail.room.room_kind);
+    expect(roomDetail.policy.room_status).toBe(roomDetail.room.room_status);
+    expect(roomDetail.policy.reply_policy).toEqual(roomDetail.room.reply_policy);
+    expect(roomDetail.policy.execution_limits).toEqual(roomDetail.room.execution_limits);
+    expect(roomDetail.members.map((member) => member.principal_id)).toEqual(
+      snapshot.participants.map((participant) => participant.principal_id),
+    );
 
+    const snapshotMandate = snapshot.artifacts.find((artifact) => artifact.kind === "mandate");
     expect(roomTurn.room_id).toBe(snapshot.room.room_id);
     expect(roomTurn.status).toBe("complete");
-    expect(roomTurn.runs.length).toBe(2);
+    expect(roomTurn.mandate_version_id).toBe(snapshotMandate?.artifact_id);
+    expect(
+      snapshot.contributions.some((ctb) => ctb.contribution_id === roomTurn.trigger_contribution_id),
+    ).toBe(true);
+    expect(roomTurn.budget_usage.runs_used).toBe(roomTurn.runs.length);
+    expect(roomTurn.runs.every((run) => run.turn_id === roomTurn.turn_id)).toBe(true);
+    expect(roomTurn.runs.every((run) => run.input_cutoff_seq === roomTurn.input_cutoff_seq)).toBe(
+      true,
+    );
     expect(roomTurn.handoffs.length).toBe(1);
-    expect(roomTurn.handoffs[0]?.child_run_id).toBe("run_0002");
+    expect(roomTurn.handoffs[0]?.parent_run_id).toBe(roomTurn.runs[0]?.run_id);
+    expect(roomTurn.handoffs[0]?.child_run_id).toBe(roomTurn.runs[1]?.run_id);
     expect(roomTurn.missing_contributions).toEqual([]);
 
     const sseFrames = parseSseTranscript(
@@ -712,6 +796,21 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
       previousSeq = event.room_seq;
     }
     expect(previousSeq).toBe(snapshot.watermark.event_seq);
+
+    // Cross-fixture coherence: roomDetail.unread.last_read_seq aligns with reading_position_contribution_id.
+    const readingPosFrame = durableFrames.find(
+      (frame) =>
+        frame.event === "contribution.created" &&
+        (frame.data as unknown as RoomEvent).entity_id ===
+          roomDetail.unread.reading_position_contribution_id,
+    );
+    expect(readingPosFrame?.id).toBe(String(roomDetail.unread.last_read_seq));
+    const unreadContributionFrames = durableFrames.filter(
+      (frame) =>
+        frame.event === "contribution.created" &&
+        Number(frame.id) > roomDetail.unread.last_read_seq,
+    );
+    expect(unreadContributionFrames.length).toBe(roomDetail.unread.unread_counts.unread_replies);
 
     for (const frame of controlFrames) {
       expect(frame.id).toBeUndefined();

@@ -9,7 +9,7 @@
   "input_cutoff_seq": 39,
   "policy_revision": 2,
   "roster_revision": 3,
-  "mandate_version_id": "mandate_nw_0001",
+  "mandate_version_id": "mandate_0001",
   "rebrief_of_artifact_id": null,
   "planned_bot_principal_ids": [
     "prn_wire_bot",

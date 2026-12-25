@@ -435,16 +435,20 @@ const ROOM_REPLY_POLICY_REQUIRED_KEYS = [
   "mode",
   "allow_broadcast",
   "allow_handoffs",
-] as const;
-const ROOM_REPLY_POLICY_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  ...ROOM_REPLY_POLICY_REQUIRED_KEYS,
+] as const satisfies readonly (keyof ContractSchemas["RoomReplyPolicy"])[];
+const ROOM_REPLY_POLICY_OPTIONAL_KEYS = [
   "coordinator_principal_id",
-]);
+] as const satisfies readonly (keyof ContractSchemas["RoomReplyPolicy"])[];
+const ROOM_REPLY_POLICY_KEYS = [
+  ...ROOM_REPLY_POLICY_REQUIRED_KEYS,
+  ...ROOM_REPLY_POLICY_OPTIONAL_KEYS,
+] as const satisfies readonly (keyof ContractSchemas["RoomReplyPolicy"])[];
 const UNREAD_COUNTS_KEYS = [
   "unread_replies",
   "unread_mentions",
   "unread_approvals",
-] as const;
+] as const satisfies readonly (keyof ContractSchemas["UnreadCounts"])[];
+const UNREAD_COUNTS_KEY_SET: ReadonlySet<string> = new Set(UNREAD_COUNTS_KEYS);
 const ROOM_EXECUTION_LIMITS_KEYS = [
   "max_active_turns_per_bot",
   "max_bot_replies_per_message",
@@ -453,13 +457,23 @@ const ROOM_EXECUTION_LIMITS_KEYS = [
   "max_tool_calls_per_turn",
   "token_budget",
   "run_timeout_seconds",
-] as const;
+] as const satisfies readonly (keyof ContractSchemas["RoomExecutionLimits"])[];
+const ROOM_EXECUTION_LIMITS_KEY_SET: ReadonlySet<string> = new Set(ROOM_EXECUTION_LIMITS_KEYS);
 
 type RoomContractKeysMatchSchema = readonly [
   AssertExactKeys<(typeof ROOM_LIST_KEYS)[number], keyof GeneratedRoomListResponse>,
   AssertExactKeys<(typeof ROOM_SUMMARY_KEYS)[number], keyof GeneratedRoomSummary>,
+  AssertExactKeys<(typeof ROOM_REPLY_POLICY_KEYS)[number], keyof ContractSchemas["RoomReplyPolicy"]>,
+  AssertExactKeys<(typeof UNREAD_COUNTS_KEYS)[number], keyof ContractSchemas["UnreadCounts"]>,
+  AssertExactKeys<(typeof ROOM_EXECUTION_LIMITS_KEYS)[number], keyof ContractSchemas["RoomExecutionLimits"]>,
 ];
-const ROOM_CONTRACT_KEYS_MATCH_SCHEMA: RoomContractKeysMatchSchema = [true, true];
+const ROOM_CONTRACT_KEYS_MATCH_SCHEMA: RoomContractKeysMatchSchema = [
+  true,
+  true,
+  true,
+  true,
+  true,
+];
 void ROOM_CONTRACT_KEYS_MATCH_SCHEMA;
 
 const PROBLEM_BASE_KEYS = [
@@ -584,24 +598,15 @@ export function isUtcTimestamp(value: string): boolean {
   );
 }
 
-function hasRequiredAndAllowedKeys(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  allowed: ReadonlySet<string>,
-): boolean {
-  const keys = Object.keys(value);
-  return (
-    required.every((key) => Object.hasOwn(value, key)) &&
-    keys.every((key) => allowed.has(key))
-  );
-}
-
 function isSafeIntInRange(value: unknown, min: number, max: number): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+  return isSafeIntegerAtLeast(value, min) && value <= max;
 }
 
 function isRoomReplyPolicy(value: unknown): boolean {
-  if (!isRecord(value) || !hasRequiredAndAllowedKeys(value, ROOM_REPLY_POLICY_REQUIRED_KEYS, ROOM_REPLY_POLICY_ALLOWED_KEYS)) {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(value, ROOM_REPLY_POLICY_REQUIRED_KEYS, ROOM_REPLY_POLICY_OPTIONAL_KEYS)
+  ) {
     return false;
   }
   if (value.mode !== "explicit_only" && value.mode !== "coordinator_opt_in") {
@@ -610,14 +615,11 @@ function isRoomReplyPolicy(value: unknown): boolean {
   if (typeof value.allow_broadcast !== "boolean" || typeof value.allow_handoffs !== "boolean") {
     return false;
   }
-  if (
-    Object.hasOwn(value, "coordinator_principal_id") &&
-    value.coordinator_principal_id !== null &&
-    (typeof value.coordinator_principal_id !== "string" || !IDENTIFIER_PATTERN.test(value.coordinator_principal_id))
-  ) {
-    return false;
+  const hasCoordinator = Object.hasOwn(value, "coordinator_principal_id");
+  if (value.mode === "coordinator_opt_in") {
+    return hasCoordinator && isIdentifier(value.coordinator_principal_id);
   }
-  return true;
+  return !hasCoordinator || value.coordinator_principal_id === null;
 }
 
 function isUnreadCounts(value: unknown): boolean {
@@ -625,9 +627,9 @@ function isUnreadCounts(value: unknown): boolean {
     return false;
   }
   return (
-    isSafeIntInRange(value.unread_replies, 0, Number.MAX_SAFE_INTEGER) &&
-    isSafeIntInRange(value.unread_mentions, 0, Number.MAX_SAFE_INTEGER) &&
-    isSafeIntInRange(value.unread_approvals, 0, Number.MAX_SAFE_INTEGER)
+    isSafeIntegerAtLeast(value.unread_replies, 0) &&
+    isSafeIntegerAtLeast(value.unread_mentions, 0) &&
+    isSafeIntegerAtLeast(value.unread_approvals, 0)
   );
 }
 
@@ -649,7 +651,7 @@ function isRoomExecutionLimits(value: unknown): boolean {
 function isRoomSummary(value: unknown): value is RoomSummary {
   if (
     !isRecord(value) ||
-    !hasRequiredAndAllowedKeys(value, ROOM_SUMMARY_REQUIRED_KEYS, ROOM_SUMMARY_ALLOWED_KEY_SET)
+    !hasAllowedKeys(value, ROOM_SUMMARY_REQUIRED_KEYS, ROOM_SUMMARY_OPTIONAL_KEYS)
   ) {
     return false;
   }
@@ -692,7 +694,7 @@ function isRoomSummary(value: unknown): value is RoomSummary {
   if (
     Object.hasOwn(value, "purpose") &&
     value.purpose !== null &&
-    (typeof value.purpose !== "string" || value.purpose.length > 500)
+    (typeof value.purpose !== "string" || unicodeScalarLength(value.purpose) > 500)
   ) {
     return false;
   }
@@ -935,6 +937,43 @@ function createJsonScanner(rawPayload: string): JsonScanner {
 function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
   const scanner = createJsonScanner(rawPayload);
 
+  function scanExactNonNegativeIntegerObject(expectedKeys: ReadonlySet<string>): boolean {
+    if (!scanner.consume("{")) {
+      return false;
+    }
+    const seen = new Set<string>();
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
+      return expectedKeys.size === 0;
+    }
+    while (true) {
+      const field = scanner.parseString();
+      if (field === null || seen.has(field) || !expectedKeys.has(field) || !scanner.consume(":")) {
+        return false;
+      }
+      seen.add(field);
+      const token = scanner.parseNumberToken();
+      if (
+        token === null ||
+        !/^(?:0|[1-9]\d*)$/u.test(token) ||
+        parseExactNonNegativeIntegerLexeme(token) === null
+      ) {
+        return false;
+      }
+      scanner.skipWhitespace();
+      if (scanner.peek() === "}") {
+        scanner.advance();
+        break;
+      }
+      if (scanner.peek() !== ",") {
+        return false;
+      }
+      scanner.advance();
+    }
+    return seen.size === expectedKeys.size;
+  }
+
   function parseRoom(): RoomAuthoritativeIntegerValues | null {
     if (!scanner.consume("{")) {
       return null;
@@ -948,7 +987,12 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     }
     while (true) {
       const key = scanner.parseString();
-      if (key === null || keys.has(key) || !scanner.consume(":")) {
+      if (
+        key === null ||
+        keys.has(key) ||
+        !ROOM_SUMMARY_ALLOWED_KEY_SET.has(key) ||
+        !scanner.consume(":")
+      ) {
         return null;
       }
       keys.add(key);
@@ -959,6 +1003,14 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
           return null;
         }
         integers[key as AuthoritativeIntegerKey] = value;
+      } else if (key === "unread_counts") {
+        if (!scanExactNonNegativeIntegerObject(UNREAD_COUNTS_KEY_SET)) {
+          return null;
+        }
+      } else if (key === "execution_limits") {
+        if (!scanExactNonNegativeIntegerObject(ROOM_EXECUTION_LIMITS_KEY_SET)) {
+          return null;
+        }
       } else if (!scanner.skipValue(3)) {
         return null;
       }
@@ -974,7 +1026,6 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     }
     if (
       !ROOM_SUMMARY_REQUIRED_KEYS.every((key) => keys.has(key)) ||
-      Array.from(keys).some((key) => !ROOM_SUMMARY_ALLOWED_KEY_SET.has(key)) ||
       integers.revision === undefined ||
       integers.participant_count === undefined ||
       integers.contribution_count === undefined

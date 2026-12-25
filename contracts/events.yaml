@@ -118,8 +118,9 @@ entity_bindings:
   handoff.created:
     entity_id_field: handoff_id
     revision_field:
-    rule: entity_id equals payload.handoff_id and entity_revision is the
-      handoff's committed revision.
+    rule: entity_id equals payload.handoff_id and entity_revision is 1 for the
+      immutable handoff creation event (or the monotonically incremented
+      handoff revision if later revised).
   pin.updated:
     entity_id_field: pin_id
     revision_field: revision
