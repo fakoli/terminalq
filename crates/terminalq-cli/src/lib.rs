@@ -5,6 +5,7 @@
 pub mod backup;
 pub mod config;
 pub mod diagnose;
+pub mod portfolio_import;
 pub mod setup;
 pub mod start;
 
