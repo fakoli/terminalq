@@ -1,11 +1,7 @@
 //! Safe bootstrap of the deterministic synthetic Night Wire store.
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
-const CREATED_AT: &str = "2026-01-10T09:00:00Z";
 
 #[derive(Clone, Copy)]
 struct FileIdentity {
@@ -32,6 +28,11 @@ struct ValidatedStoreFile {
 /// The target path is validated under a crash-safe advisory lock before SQLite
 /// opens it. Existing databases are always opened by their real path so SQLite
 /// shares the canonical WAL and SHM files with every other connection.
+///
+/// Schema inspection and migration reuse [`startup::open_local`] semantics, so
+/// foreign, future, partial or tampered stores fail closed before any journal
+/// mode or schema write. A fresh store is initialized transactionally with its
+/// migration ledger and version marker.
 pub async fn provision_night_wire_store(path: &Path) -> Result<(), sqlx::Error> {
     let _provision_lock = acquire_provision_lock(path)
         .await
@@ -184,33 +185,7 @@ fn configure_private_nofollow(options: &mut OpenOptions) {
 }
 
 async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(false)
-                .foreign_keys(true),
-        )
-        .await?;
-    MIGRATOR
-        .run(&pool)
-        .await
-        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
-         VALUES ('prn_owner_human', 'human', 'Demo Owner', ?)",
-    )
-    .bind(CREATED_AT)
-    .execute(&pool)
-    .await?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
-         VALUES ('room_night_wire', 'prn_owner_human', 'Night Wire', ?)",
-    )
-    .bind(CREATED_AT)
-    .execute(&pool)
-    .await?;
+    let pool = crate::startup::open_local(path, true).await?;
     pool.close().await;
     Ok(())
 }

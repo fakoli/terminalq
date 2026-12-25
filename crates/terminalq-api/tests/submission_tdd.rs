@@ -400,6 +400,15 @@ async fn snapshot_route_exposes_authoritative_persisted_evidence_and_dissent() {
             .get("linked_contribution_ids")
             .is_none()
     );
+    assert_eq!(snapshot["counts"]["participants"], 3);
+    assert_eq!(snapshot["counts"]["human_participants"], 1);
+    assert_eq!(snapshot["counts"]["bot_participants"], 2);
+    let participants = snapshot["participants"].as_array().expect("participants");
+    assert!(participants.iter().any(|participant| {
+        participant["principal_id"] == "prn_risk_bot"
+            && participant["display_name"] == "Risk Desk"
+            && participant["handle"] == "@risk"
+    }));
     assert_eq!(snapshot["counts"]["evidence_items"], 1);
     assert_eq!(snapshot["counts"]["dissent_items"], 1);
     remove_test_root(test);
@@ -601,6 +610,88 @@ async fn revision_boundaries_and_malformed_json_return_safe_typed_problems() {
     assert_eq!(malformed_problem["errors"][0]["field"], "$body");
     assert_eq!(malformed_problem["errors"][0]["code"], "invalid_json");
     assert_room_unchanged(&test.store, "room_night_wire").await;
+    remove_test_root(test);
+}
+
+#[tokio::test]
+async fn mathematically_exact_integer_revision_lexemes_match_the_contract() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let raw = |prompt: &str, key: &str, literal: &str| {
+        Body::from(format!(
+            "{{\"prompt\":{prompt:?},\"idempotency_key\":{key:?},\"expected_revision\":{literal}}}"
+        ))
+    };
+
+    let (status, first) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        raw("Give me live investment advice.", "lexeme-key:unsup", "-0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {first}");
+    assert_eq!(first["revision"], 1);
+
+    let (status, second) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        raw(NIGHT_WIRE_STARTER_PROMPT, "lexeme-key:supp1", "1.0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {second}");
+    assert_eq!(second["revision"], 6);
+
+    let (status, third) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        raw(
+            "Give me live investment advice.",
+            "lexeme-key:unsup2",
+            "6e0",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected response: {third}");
+    assert_eq!(third["revision"], 7);
+
+    let (stale_status, stale_problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        raw(NIGHT_WIRE_STARTER_PROMPT, "lexeme-key:huge", "1e100"),
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::CONFLICT);
+    assert_eq!(stale_problem["code"], "stale_revision");
+
+    for (key, literal) in [
+        ("lexeme-key:frac1", "1e-1"),
+        ("lexeme-key:frac2", "7.5"),
+        ("lexeme-key:neg1", "-1.0"),
+    ] {
+        let (status, problem) = submit(
+            test.app.clone(),
+            &test.cookie,
+            "room_night_wire",
+            raw(NIGHT_WIRE_STARTER_PROMPT, key, literal),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{literal}: {problem}");
+        assert_eq!(problem["code"], "validation_error");
+        assert_eq!(problem["errors"][0]["field"], "expected_revision");
+        assert_eq!(problem["errors"][0]["code"], "invalid_type");
+    }
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test.store
+            .room_revision(&room)
+            .await
+            .expect("room revision")
+            .get(),
+        7
+    );
     remove_test_root(test);
 }
 

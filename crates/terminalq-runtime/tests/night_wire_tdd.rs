@@ -2,11 +2,12 @@ use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{
-    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionCommand, SubmissionError,
-    SyntheticSubmissionStore,
+    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, ProgressSchedule, SubmissionCommand,
+    SubmissionError, SyntheticSubmissionStore,
 };
 use terminalq_store::tx::AtomicMutationStore;
 
@@ -214,7 +215,16 @@ async fn supported_submission_matches_the_frozen_result_shape_and_progress_strea
 #[tokio::test]
 async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_completion() {
     let test_store = initialized_store("observable-progress", 0).await;
-    let service = test_store.service();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let capability = SyntheticSubmissionStore::from_isolated_paths(
+        &test_store.store_path,
+        &test_store.live_store_path,
+    )
+    .expect("bind configured synthetic store");
+    let service = NightWireSubmissionService::with_progress_schedule(
+        capability,
+        ProgressSchedule::Gate(Arc::clone(&gate)),
+    );
     let submission_service = service.clone();
     let room = RoomId::parse("room_night_wire").expect("room id");
     let submission = tokio::spawn(async move {
@@ -228,7 +238,7 @@ async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_com
     });
 
     let mut active_snapshot = None;
-    for _ in 0..100 {
+    for _ in 0..1000 {
         let events = test_store
             .store
             .committed_events(&room, 0)
@@ -238,7 +248,7 @@ async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_com
             let payload: Value = serde_json::from_str(event.payload_json()).expect("event payload");
             payload["status"] == "active"
         });
-        if has_active && !submission.is_finished() {
+        if has_active {
             active_snapshot = Some(
                 service
                     .room_snapshot("room_night_wire", "prn_owner_human")
@@ -250,13 +260,18 @@ async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_com
         if submission.is_finished() {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
     }
+    let active_snapshot = active_snapshot.expect("active progress was externally observable");
+    assert!(
+        !submission.is_finished(),
+        "deterministic progress gate must hold finalization until observation completes"
+    );
+    gate.notify_one();
     let result = submission
         .await
         .expect("submission task")
         .expect("submission succeeds");
-    let active_snapshot = active_snapshot.expect("active progress was externally observable");
     let active_filing = active_snapshot
         .filing
         .expect("active progress is represented in the snapshot");
@@ -703,10 +718,19 @@ async fn filed_snapshot_reconstructs_participants_dispatch_and_latest_submission
         .await
         .expect("filed snapshot");
     assert_eq!(snapshot.revision, filed.revision);
-    assert_eq!(snapshot.participants.len(), 2);
-    assert_eq!(snapshot.counts.participants, 2);
+    assert_eq!(snapshot.participants.len(), 3);
+    assert_eq!(snapshot.counts.participants, 3);
     assert_eq!(snapshot.counts.human_participants, 1);
-    assert_eq!(snapshot.counts.bot_participants, 1);
+    assert_eq!(snapshot.counts.bot_participants, 2);
+    let risk_bot = snapshot
+        .participants
+        .iter()
+        .find(|participant| participant["principal_id"] == "prn_risk_bot")
+        .expect("dissent contributor participates in the snapshot");
+    assert_eq!(risk_bot["kind"], "bot");
+    assert_eq!(risk_bot["display_name"], "Risk Desk");
+    assert_eq!(risk_bot["handle"], "@risk");
+    assert_eq!(risk_bot["role"], "bot");
     assert_eq!(snapshot.contributions.len(), 1);
     assert_eq!(snapshot.contributions[0]["kind"], "dispatch");
     assert_eq!(
@@ -819,4 +843,79 @@ async fn revision_above_sqlite_range_is_a_well_formed_stale_guard() {
         }
     ));
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[cfg(unix)]
+fn make_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path).expect("create private directory");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("make directory private");
+}
+
+#[cfg(not(unix))]
+fn make_private_dir(path: &Path) {
+    std::fs::create_dir_all(path).expect("create private directory");
+}
+
+#[tokio::test]
+async fn setup_before_start_and_no_setup_produce_identical_night_wire_snapshots() {
+    let (setup_root, setup_store) = test_root("setup-snapshot", "synthetic");
+    make_private_dir(setup_store.parent().expect("synthetic root"));
+    let setup_live_root = setup_root.join("live");
+    make_private_dir(&setup_live_root);
+    let setup_live_store = setup_live_root.join("store.sqlite3");
+    terminalq_store::provision::provision_night_wire_store(&setup_store)
+        .await
+        .expect("setup provisions deterministic synthetic store");
+    let setup_pool = terminalq_store::startup::open_local(&setup_store, true)
+        .await
+        .expect("startup opens provisioned store");
+    setup_pool.close().await;
+    let setup_service = NightWireSubmissionService::new(
+        SyntheticSubmissionStore::from_isolated_paths(&setup_store, &setup_live_store)
+            .expect("bind provisioned synthetic store"),
+    );
+    let setup_snapshot = setup_service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("setup-before-start snapshot");
+
+    let (no_setup_root, no_setup_store) = test_root("no-setup-snapshot", "synthetic");
+    let no_setup_live_root = no_setup_root.join("live");
+    make_private_dir(&no_setup_live_root);
+    let no_setup_live_store = no_setup_live_root.join("store.sqlite3");
+    let no_setup_pool = terminalq_store::startup::open_local(&no_setup_store, true)
+        .await
+        .expect("startup initializes deterministic synthetic store");
+    no_setup_pool.close().await;
+    let no_setup_service = NightWireSubmissionService::new(
+        SyntheticSubmissionStore::from_isolated_paths(&no_setup_store, &no_setup_live_store)
+            .expect("bind direct-open synthetic store"),
+    );
+    let no_setup_snapshot = no_setup_service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("no-setup snapshot");
+
+    assert_eq!(
+        setup_snapshot, no_setup_snapshot,
+        "setup-before-start and direct startup must produce identical snapshots"
+    );
+    assert_eq!(
+        setup_snapshot.room.created_at,
+        terminalq_store::startup::SEED_CREATED_AT
+    );
+    let owner = setup_snapshot
+        .participants
+        .iter()
+        .find(|participant| participant["principal_id"] == "prn_owner_human")
+        .expect("seeded owner participates");
+    assert_eq!(owner["display_name"], "Demo Owner");
+    assert_eq!(
+        owner["joined_at"],
+        terminalq_store::startup::SEED_CREATED_AT
+    );
+    std::fs::remove_dir_all(setup_root).expect("remove setup scratch directory");
+    std::fs::remove_dir_all(no_setup_root).expect("remove no-setup scratch directory");
 }

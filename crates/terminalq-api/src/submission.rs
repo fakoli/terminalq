@@ -53,15 +53,127 @@ where
     D: Deserializer<'de>,
 {
     let raw = Box::<RawValue>::deserialize(deserializer)?;
-    let literal = raw.get();
-    if literal.is_empty() || !literal.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(serde::de::Error::custom(INVALID_REVISION_MARKER));
+    parse_revision_literal(raw.get())
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(INVALID_REVISION_MARKER))
+}
+
+/// Accepts the mathematically exact non-negative integers of the JSON number
+/// grammar, including `-0`, `1.0` and `1e0`. Fractional or negative non-zero
+/// values are rejected, while exact integers above `u64::MAX` map to
+/// [`ExpectedRevision::AboveU64`] so the runtime reports stale revision without
+/// overflowing during deserialization.
+fn parse_revision_literal(literal: &str) -> Option<ExpectedRevision> {
+    let bytes = literal.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut index = 0;
+    let negative = if bytes[0] == b'-' {
+        index = 1;
+        true
+    } else {
+        false
+    };
+
+    let integer_start = index;
+    if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+        return None;
+    }
+    if bytes[index] == b'0' {
+        index += 1;
+        if index < bytes.len() && bytes[index].is_ascii_digit() {
+            return None;
+        }
+    } else {
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+    }
+    let integer_end = index;
+
+    let mut fraction_start = index;
+    let mut fraction_end = index;
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        fraction_start = index;
+        if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+            return None;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        fraction_end = index;
     }
 
-    Ok(Some(match literal.parse::<u64>() {
+    let mut exponent = 0_i128;
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        let exponent_negative = if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            let negative = bytes[index] == b'-';
+            index += 1;
+            negative
+        } else {
+            false
+        };
+        if index >= bytes.len() || !bytes[index].is_ascii_digit() {
+            return None;
+        }
+        let mut magnitude = 0_i128;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            let digit = i128::from(bytes[index] - b'0');
+            magnitude = magnitude.saturating_mul(10).saturating_add(digit);
+            index += 1;
+        }
+        exponent = if exponent_negative {
+            -magnitude
+        } else {
+            magnitude
+        };
+    }
+    if index != bytes.len() {
+        return None;
+    }
+
+    let mut digits =
+        Vec::with_capacity((integer_end - integer_start) + (fraction_end - fraction_start));
+    digits.extend_from_slice(&bytes[integer_start..integer_end]);
+    if fraction_end > fraction_start {
+        digits.extend_from_slice(&bytes[fraction_start..fraction_end]);
+    }
+    let Some(first_nonzero) = digits.iter().position(|&byte| byte != b'0') else {
+        return Some(ExpectedRevision::FitsU64(0));
+    };
+    if negative {
+        return None;
+    }
+    let last_nonzero = digits
+        .iter()
+        .rposition(|&byte| byte != b'0')
+        .expect("a nonzero digit exists");
+    let integer_length = integer_end - integer_start;
+    let decimal_point = (integer_length as i128).saturating_add(exponent);
+    if (last_nonzero as i128) >= decimal_point {
+        return None;
+    }
+    let integer_digits = decimal_point - (first_nonzero as i128);
+    if integer_digits > 20 {
+        return Some(ExpectedRevision::AboveU64);
+    }
+    let integer_digits = usize::try_from(integer_digits).ok()?;
+    let significant = &digits[first_nonzero..=last_nonzero];
+    let trailing_zeros = integer_digits
+        .checked_sub(significant.len())
+        .expect("integer digit count covers significant digits");
+    let mut representation = String::with_capacity(integer_digits);
+    representation.push_str(std::str::from_utf8(significant).ok()?);
+    for _ in 0..trailing_zeros {
+        representation.push('0');
+    }
+    Some(match representation.parse::<u64>() {
         Ok(value) => ExpectedRevision::FitsU64(value),
         Err(_) => ExpectedRevision::AboveU64,
-    }))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,11 +457,13 @@ mod tests {
 
     #[test]
     fn arbitrary_size_revision_literals_parse_without_overflow() {
-        let fits = serde_json::from_str::<SubmissionRequest>(&format!(
-            r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":18446744073709551615}}"#,
-            prompt = NIGHT_WIRE_STARTER_PROMPT,
-        ))
-        .expect("u64 maximum revision");
+        let parse = |literal: &str| {
+            serde_json::from_str::<SubmissionRequest>(&format!(
+                r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":{literal}}}"#,
+                prompt = NIGHT_WIRE_STARTER_PROMPT,
+            ))
+        };
+        let fits = parse("18446744073709551615").expect("u64 maximum revision");
         assert_eq!(
             fits.expected_revision,
             Some(ExpectedRevision::FitsU64(u64::MAX))
@@ -357,22 +471,48 @@ mod tests {
 
         for literal in [
             "18446744073709551616",
+            "18446744073709551616e0",
+            "1e100",
             "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
         ] {
-            let over = serde_json::from_str::<SubmissionRequest>(&format!(
-                r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":{literal}}}"#,
-                prompt = NIGHT_WIRE_STARTER_PROMPT,
-            ))
-            .expect("arbitrary-size integer literal");
+            let over = parse(literal).expect("arbitrary-size integer literal");
             assert_eq!(over.expected_revision, Some(ExpectedRevision::AboveU64));
         }
 
-        for literal in ["-18446744073709551616", "18446744073709551616.5"] {
-            let rejected = serde_json::from_str::<SubmissionRequest>(&format!(
-                r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":{literal}}}"#,
-                prompt = NIGHT_WIRE_STARTER_PROMPT,
-            ));
-            assert!(rejected.is_err(), "{literal}");
+        for (literal, expected) in [
+            ("-0", 0_u64),
+            ("-0.0", 0),
+            ("0.000", 0),
+            ("0e-100", 0),
+            ("1.0", 1),
+            ("1e0", 1),
+            ("1E+0", 1),
+            ("10e-1", 1),
+            ("100e-2", 1),
+            ("1e2", 100),
+            ("18446744073709551615.0", u64::MAX),
+        ] {
+            let parsed = parse(literal).unwrap_or_else(|error| panic!("{literal}: {error}"));
+            assert_eq!(
+                parsed.expected_revision,
+                Some(ExpectedRevision::FitsU64(expected)),
+                "{literal}"
+            );
+        }
+
+        for literal in [
+            "-1",
+            "-1.0",
+            "-18446744073709551616",
+            "-0.1",
+            "1.5",
+            "1.0001",
+            "1e-1",
+            "1e-100",
+            "1.0e-1",
+            "18446744073709551616.5",
+        ] {
+            assert!(parse(literal).is_err(), "{literal}");
         }
     }
 

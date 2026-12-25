@@ -11,6 +11,16 @@ use std::path::Path;
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
+/// Stable local owner identity and deterministic seed values shared by setup
+/// provisioning and direct startup. The contract room snapshot pins the room
+/// and owner creation timestamp so setup-before-start and no-setup startup
+/// produce identical authoritative snapshots.
+pub const SEED_OWNER_PRINCIPAL_ID: &str = "prn_owner_human";
+pub const SEED_OWNER_DISPLAY_NAME: &str = "Demo Owner";
+pub const SEED_ROOM_ID: &str = "room_night_wire";
+pub const SEED_ROOM_TITLE: &str = "Night Wire";
+pub const SEED_CREATED_AT: &str = "2026-01-10T09:00:00Z";
+
 const MIGRATION_LEDGER_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS _sqlx_migrations (
     version BIGINT PRIMARY KEY,
@@ -190,33 +200,81 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
         .await?;
 
     let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
-    if plan == StoreOpenPlan::LegacyBaseline {
-        baseline_initial_migration(&pool).await?;
+    if plan == StoreOpenPlan::Empty {
+        initialize_fresh_store(&pool).await?;
+    } else {
+        if plan == StoreOpenPlan::LegacyBaseline {
+            baseline_initial_migration(&pool).await?;
+        }
+        MIGRATOR
+            .run(&pool)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(format!("store migration failed: {error}")))?;
+        sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
+            .execute(&pool)
+            .await?;
     }
-    MIGRATOR
-        .run(&pool)
-        .await
-        .map_err(|error| sqlx::Error::Protocol(format!("store migration failed: {error}")))?;
-    sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
-        .execute(&pool)
-        .await?;
     validate_schema(&pool).await?;
 
     sqlx::query(
         "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
-         VALUES ('prn_owner_human', 'human', 'Local Owner', '2026-01-01T00:00:00Z')",
+         VALUES (?, 'human', ?, ?)",
     )
+    .bind(SEED_OWNER_PRINCIPAL_ID)
+    .bind(SEED_OWNER_DISPLAY_NAME)
+    .bind(SEED_CREATED_AT)
     .execute(&pool)
     .await?;
     if seed_night_wire {
         sqlx::query(
             "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
-             VALUES ('room_night_wire', 'prn_owner_human', 'Night Wire', '2026-01-01T00:00:00Z')",
+             VALUES (?, ?, ?, ?)",
         )
+        .bind(SEED_ROOM_ID)
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .bind(SEED_ROOM_TITLE)
+        .bind(SEED_CREATED_AT)
         .execute(&pool)
         .await?;
     }
     Ok(pool)
+}
+
+/// Installs a fresh database schema, migration ledger and compatibility
+/// version marker in one transaction. A crash or failure leaves an empty
+/// database rather than a partially initialized ledger or schema.
+async fn initialize_fresh_store(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
+    let mut script = String::new();
+    script.push_str("BEGIN IMMEDIATE;\n");
+    script.push_str(MIGRATION_LEDGER_SQL);
+    for migration in MIGRATOR
+        .iter()
+        .filter(|migration| migration.version <= expected_version)
+    {
+        script.push_str(migration.sql.as_ref());
+        script.push('\n');
+        let description = migration.description.as_ref().replace('\'', "''");
+        let checksum = migration.checksum.iter().fold(
+            String::with_capacity(migration.checksum.len() * 2),
+            |mut hex, byte| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            },
+        );
+        script.push_str(&format!(
+            "INSERT INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES ({}, '{}', TRUE, X'{}', 0);\n",
+            migration.version, description, checksum
+        ));
+    }
+    script.push_str(&format!(
+        "PRAGMA user_version = {expected_version};\nCOMMIT;\n"
+    ));
+    sqlx::raw_sql(&script).execute(pool).await?;
+    Ok(())
 }
 
 async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, sqlx::Error> {

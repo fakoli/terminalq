@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,8 +28,26 @@ pub const NIGHT_WIRE_STARTER_PROMPT: &str =
     "Review the synthetic book against the mandate and highlight dissent.";
 pub const UNSUPPORTED_SCOPE_EXPLANATION: &str = "The synthetic mode supports only the deterministic Night Wire demonstration prompt. It does not provide live market or trading analysis.";
 const SUBMIT_OPERATION: &str = "night_wire.submit";
-const SYNTHETIC_PROGRESS_OBSERVATION_WINDOW: std::time::Duration =
-    std::time::Duration::from_millis(100);
+/// Schedules the gap between durable staged progress and finalization.
+///
+/// Production uses a bounded observation window so readers can see pending and
+/// active progress before the completed snapshot lands. Tests may inject a
+/// deterministic [`Notify`] gate so the interim observation is synchronized
+/// without wall-clock sleeps.
+#[derive(Debug, Clone)]
+pub enum ProgressSchedule {
+    ObservationWindow(std::time::Duration),
+    Gate(Arc<tokio::sync::Notify>),
+}
+
+impl ProgressSchedule {
+    async fn wait(&self) {
+        match self {
+            Self::ObservationWindow(window) => tokio::time::sleep(*window).await,
+            Self::Gate(gate) => gate.notified().await,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionCommand {
@@ -238,11 +257,30 @@ fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 #[derive(Debug, Clone)]
 pub struct NightWireSubmissionService {
     store: AtomicMutationStore,
+    progress_schedule: ProgressSchedule,
 }
 
 impl NightWireSubmissionService {
     pub fn new(store: SyntheticSubmissionStore) -> Self {
-        Self { store: store.store }
+        Self {
+            store: store.store,
+            progress_schedule: ProgressSchedule::ObservationWindow(
+                std::time::Duration::from_millis(100),
+            ),
+        }
+    }
+
+    /// Overrides the staged-to-final progress pause. Production callers keep
+    /// [`Self::new`]; tests can use [`ProgressSchedule::Gate`] for deterministic
+    /// observation ordering without a fixed sleep window.
+    pub fn with_progress_schedule(
+        store: SyntheticSubmissionStore,
+        progress_schedule: ProgressSchedule,
+    ) -> Self {
+        Self {
+            store: store.store,
+            progress_schedule,
+        }
     }
 
     pub const fn starter_prompt(&self) -> &'static str {
@@ -320,10 +358,10 @@ impl NightWireSubmissionService {
                 }
             }
 
-            // The progress events are durable before finalization begins. Keep a
-            // deterministic synthetic window so R013/SSE readers can observe
+            // The progress events are durable before finalization begins. Wait
+            // on the configured schedule so R013/SSE readers can observe
             // pending/active work in order before the completed snapshot lands.
-            tokio::time::sleep(SYNTHETIC_PROGRESS_OBSERVATION_WINDOW).await;
+            self.progress_schedule.wait().await;
             self.store
                 .finalize_staged_resource_atomically(final_update, linked_creates)
                 .await
@@ -449,6 +487,26 @@ impl NightWireSubmissionService {
                     participant["handle"] = json!(handle);
                 }
                 participants.push(participant);
+            }
+        }
+        for snapshot in &filed_snapshots {
+            for dissent in &snapshot.verdict.dissent {
+                let contributor = &dissent.contributor;
+                if participant_ids.insert(contributor.principal_id.clone()) {
+                    let mut participant = json!({
+                        "principal_id": contributor.principal_id,
+                        "kind": contributor.kind,
+                        "display_name": contributor.display_name,
+                        "role": if contributor.kind == "bot" { "bot" } else { "member" },
+                        "specialty": null,
+                        "status": "active",
+                        "joined_at": snapshot.verdict.created_at,
+                    });
+                    if let Some(handle) = contributor.handle.as_ref() {
+                        participant["handle"] = json!(handle);
+                    }
+                    participants.push(participant);
+                }
             }
         }
         let human_participants = participants

@@ -44,6 +44,16 @@ async fn create_external_store(path: &Path) {
         .await
         .expect("seed external sentinel");
     pool.close().await;
+    make_file_private(path);
+}
+
+fn make_file_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("make file private");
+    }
 }
 
 async fn assert_external_unchanged(path: &Path) {
@@ -265,6 +275,129 @@ async fn fresh_provisioning_is_published_once_and_is_idempotent() {
             .expect("read room");
     assert_eq!(owner_count, 1);
     assert_eq!(room_count, 1);
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&pool)
+        .await
+        .expect("read schema version");
+    assert_eq!(version, i64::from(terminalq_store::STORE_SCHEMA_VERSION));
+    let migrations: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read migration ledger");
+    assert_eq!(migrations, vec![1, 2, 3]);
+    let seed: (String, String) =
+        sqlx::query_as("SELECT display_name, created_at FROM principals WHERE id = ?")
+            .bind(terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID)
+            .fetch_one(&pool)
+            .await
+            .expect("read owner seed");
+    assert_eq!(
+        seed,
+        (
+            terminalq_store::startup::SEED_OWNER_DISPLAY_NAME.to_owned(),
+            terminalq_store::startup::SEED_CREATED_AT.to_owned()
+        )
+    );
+    let room_seed: String = sqlx::query_scalar("SELECT created_at FROM rooms WHERE id = ?")
+        .bind(terminalq_store::startup::SEED_ROOM_ID)
+        .fetch_one(&pool)
+        .await
+        .expect("read room seed");
+    assert_eq!(room_seed, terminalq_store::startup::SEED_CREATED_AT);
     pool.close().await;
     std::fs::remove_dir_all(root).expect("remove scratch root");
+}
+
+#[tokio::test]
+async fn provisioning_rejects_foreign_and_partial_stores_without_mutation() {
+    for (label, fixture) in [
+        (
+            "foreign",
+            "CREATE TABLE external_sentinel (value TEXT NOT NULL); \
+             INSERT INTO external_sentinel (value) VALUES ('unchanged');",
+        ),
+        (
+            "partial-ledger",
+            "CREATE TABLE _sqlx_migrations (\
+                 version BIGINT PRIMARY KEY, \
+                 description TEXT NOT NULL, \
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                 success BOOLEAN NOT NULL, \
+                 checksum BLOB NOT NULL, \
+                 execution_time BIGINT NOT NULL\
+             );",
+        ),
+        (
+            "partial-tables",
+            "CREATE TABLE principals (\
+                 id TEXT NOT NULL PRIMARY KEY, \
+                 kind TEXT NOT NULL, \
+                 display_name TEXT NOT NULL, \
+                 created_at TEXT NOT NULL\
+             );",
+        ),
+    ] {
+        let root = scratch_root(label);
+        let synthetic_root = root.join("synthetic");
+        let store = synthetic_root.join("store.sqlite3");
+        create_private_dir(&synthetic_root);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&store)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create rejected-store fixture");
+        sqlx::raw_sql(fixture)
+            .execute(&pool)
+            .await
+            .expect("apply rejected-store fixture");
+        pool.close().await;
+        make_file_private(&store);
+        let original = std::fs::read(&store).expect("read rejected-store image");
+
+        provision_night_wire_store(&store)
+            .await
+            .expect_err("foreign and partial stores must fail closed");
+
+        assert_eq!(
+            std::fs::read(&store).expect("read preserved rejected-store image"),
+            original,
+            "{label} database must not be mutated"
+        );
+        assert!(
+            !PathBuf::from(format!("{}-wal", store.display())).exists()
+                && !PathBuf::from(format!("{}-shm", store.display())).exists(),
+            "{label} rejection must not create WAL sidecars"
+        );
+        let verify = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&store).read_only(true))
+            .await
+            .expect("inspect rejected-store fixture read-only");
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&verify)
+            .await
+            .expect("read preserved version");
+        assert_eq!(version, 0);
+        let principals_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'principals'",
+        )
+        .fetch_one(&verify)
+        .await
+        .expect("inspect principals presence");
+        if label == "partial-tables" {
+            assert_eq!(principals_table, 1);
+        } else {
+            assert_eq!(
+                principals_table, 0,
+                "{label} must not gain TerminalQ tables"
+            );
+        }
+        verify.close().await;
+        std::fs::remove_dir_all(root).expect("remove scratch root");
+    }
 }

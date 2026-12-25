@@ -26,6 +26,7 @@ use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
     AtomicMutationStore, CommittedEventPublisher, CreateResourceMutation, NewEvent,
+    UpdateResourceMutation,
 };
 use tower::ServiceExt;
 
@@ -1712,6 +1713,104 @@ async fn atomic_create_batch_wakes_live_dispatch_immediately_after_commit() {
         }
     }
     assert_eq!((delivered[0].id(), delivered[1].id()), (Some(1), Some(2)));
+}
+
+#[tokio::test]
+async fn finalize_staged_atomic_batch_wakes_live_dispatch_immediately_after_commit() {
+    let context = context().await;
+    let staged_mutations = AtomicMutationStore::new(context.pool.clone());
+    staged_mutations
+        .create_resource(unguarded_create("submission_staged_wake", 1))
+        .await
+        .expect("staged resource commit");
+    let dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_secs(5),
+    );
+
+    // Wait until the dispatcher has drained the staged event and parked on its
+    // long retry timer, so only an explicit finalize wake can deliver promptly.
+    let parked_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let cursor: Option<i64> = sqlx::query_scalar(
+            "SELECT last_dispatched_sequence FROM event_dispatch_cursors \
+             WHERE room_id = 'room_night_wire'",
+        )
+        .fetch_optional(&context.pool)
+        .await
+        .expect("read dispatch cursor");
+        if cursor.is_some_and(|value| value >= 1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < parked_deadline,
+            "dispatcher did not drain staged event before deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("1"),
+        )
+        .await
+        .expect("live subscription after staged event");
+
+    let update = UpdateResourceMutation {
+        actor_principal_id: principal("prn_owner_human"),
+        room_id: room("room_night_wire"),
+        resource_id: ResourceId::parse("submission_staged_wake").expect("staged resource id"),
+        expected_room_revision: None,
+        final_room_revision_json_pointer: Some("/revision".to_owned()),
+        state_json: r#"{"revision":0}"#.to_owned(),
+        occurred_at: "2026-01-01T00:00:00Z".to_owned(),
+        events: vec![
+            NewEvent::new(
+                EventId::parse("evt_submission_staged_wake.0002").expect("update event id"),
+                "submission.filing",
+                serde_json::json!({
+                    "submission_id": "submission_staged_wake",
+                    "step_id": "step_finalize",
+                    "label": "Finalize staged filing",
+                    "status": "complete",
+                })
+                .to_string(),
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("update event"),
+        ],
+    };
+    let revision = mutations
+        .finalize_staged_resource_atomically(
+            update,
+            vec![unguarded_create("submission_finalize_linked", 2)],
+        )
+        .await
+        .expect("staged finalization commit");
+    assert_eq!(revision.get(), 3);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, stream.next_frame())
+            .await
+            .expect("staged finalization wake must beat the long retry interval")
+            .expect("event frame");
+        if frame.event() != "heartbeat" {
+            delivered.push(frame);
+        }
+    }
+    assert_eq!(
+        (delivered[0].id(), delivered[1].id()),
+        (Some(2), Some(3)),
+        "finalize must wake dispatch for both update and linked create events"
+    );
 }
 
 #[tokio::test]
