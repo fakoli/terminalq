@@ -251,6 +251,7 @@ const V5_TRIGGERS: &[(&str, &str)] = &[
     ("bot_room_grants_no_replace_insert", "bot_room_grants"),
     ("bot_runs_principals_and_bot_match_insert", "bot_runs"),
     ("bot_runs_immutable_and_monotonic_update", "bot_runs"),
+    ("bot_runs_no_delete", "bot_runs"),
     ("bot_runs_no_replace_insert", "bot_runs"),
     ("bot_run_leases_generation_match_insert", "bot_run_leases"),
     (
@@ -264,6 +265,7 @@ const V5_TRIGGERS: &[(&str, &str)] = &[
     ("tool_manifests_no_replace_insert", "tool_manifests"),
     ("tool_calls_bot_matches_run_insert", "tool_calls"),
     ("tool_calls_immutable_and_monotonic_update", "tool_calls"),
+    ("tool_calls_no_delete", "tool_calls"),
     ("tool_calls_no_replace_insert", "tool_calls"),
     ("approvals_human_principals_insert", "approvals"),
     (

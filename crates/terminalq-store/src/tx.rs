@@ -719,10 +719,10 @@ fn parse_event_payload(
                 }
             }
             if let Some(summary) = safe_input_summary.0.as_deref()
-                && (summary.trim().is_empty() || !(1..=500).contains(&summary.chars().count()))
+                && (summary.trim().is_empty() || summary.chars().count() > 500)
             {
                 return Err(MutationError::InvalidMutation(
-                    "toolcall.status safe_input_summary must be non-blank and between 1 and 500 characters",
+                    "toolcall.status safe_input_summary must be non-blank and at most 500 characters",
                 ));
             }
             if let Some(summary) = outcome_summary.as_deref()
@@ -813,10 +813,10 @@ fn parse_event_payload(
                 "approval.requested revision must be at least one",
             )?;
             if let Some(purpose) = purpose.0.as_deref()
-                && (purpose.trim().is_empty() || !(1..=400).contains(&purpose.chars().count()))
+                && (purpose.trim().is_empty() || purpose.chars().count() > 400)
             {
                 return Err(MutationError::InvalidMutation(
-                    "approval.requested purpose must be non-blank and between 1 and 400 characters",
+                    "approval.requested purpose must be non-blank and at most 400 characters",
                 ));
             }
             Ok(EventBinding::EntityRevision(

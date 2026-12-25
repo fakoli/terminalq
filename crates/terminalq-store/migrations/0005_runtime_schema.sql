@@ -1288,30 +1288,7 @@ WHEN NEW.run_id IS NOT OLD.run_id
     OR NEW.remaining_tool_calls > OLD.remaining_tool_calls
     OR NEW.remaining_handoffs > OLD.remaining_handoffs
     OR NEW.has_uncertain_external_effect < OLD.has_uncertain_external_effect
-    OR (
-        OLD.status IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted')
-        AND (
-            NEW.status IS NOT OLD.status
-            OR NEW.completed_at IS NOT OLD.completed_at
-            OR NEW.completion_outcome IS NOT OLD.completion_outcome
-            OR NEW.failure_code IS NOT OLD.failure_code
-            OR NEW.failure_detail IS NOT OLD.failure_detail
-            OR NEW.context_receipt_json IS NOT OLD.context_receipt_json
-            OR NEW.contribution_id IS NOT OLD.contribution_id
-            OR NEW.actual_harness_id IS NOT OLD.actual_harness_id
-            OR NEW.actual_model_id IS NOT OLD.actual_model_id
-            OR NEW.started_at IS NOT OLD.started_at
-            OR NEW.remaining_time_ms IS NOT OLD.remaining_time_ms
-            OR NEW.remaining_tokens IS NOT OLD.remaining_tokens
-            OR NEW.remaining_tool_calls IS NOT OLD.remaining_tool_calls
-            OR NEW.remaining_handoffs IS NOT OLD.remaining_handoffs
-            OR NEW.elapsed_ms IS NOT OLD.elapsed_ms
-            OR NEW.tokens_used IS NOT OLD.tokens_used
-            OR NEW.tool_calls_used IS NOT OLD.tool_calls_used
-            OR NEW.has_uncertain_external_effect IS NOT OLD.has_uncertain_external_effect
-            OR NEW.policy_revision IS NOT OLD.policy_revision
-        )
-    )
+    OR OLD.status IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted')
     OR (
         OLD.status = 'queued'
         AND NEW.status IN ('awaiting_approval', 'completed')
@@ -1331,6 +1308,12 @@ WHEN NEW.run_id IS NOT OLD.run_id
     )
 BEGIN
     SELECT RAISE(ABORT, 'bot run identity and terminal outcomes are immutable, budgets cannot expand and transitions/generations must be monotonic');
+END;
+
+CREATE TRIGGER bot_runs_no_delete
+BEFORE DELETE ON bot_runs
+BEGIN
+    SELECT RAISE(ABORT, 'bot runs cannot be deleted');
 END;
 
 CREATE TRIGGER bot_runs_no_replace_insert
@@ -1487,6 +1470,12 @@ BEGIN
     SELECT RAISE(ABORT, 'tool call binding and terminal receipt fields are immutable and revision/redaction must be monotonic');
 END;
 
+CREATE TRIGGER tool_calls_no_delete
+BEFORE DELETE ON tool_calls
+BEGIN
+    SELECT RAISE(ABORT, 'tool call receipts cannot be deleted');
+END;
+
 CREATE TRIGGER tool_calls_no_replace_insert
 BEFORE INSERT ON tool_calls
 WHEN EXISTS (
@@ -1504,7 +1493,10 @@ WHEN NEW.status = 'consumed'
     OR (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'human'
     OR (
         NEW.authorizer_principal_id IS NOT NULL
-        AND (SELECT kind FROM principals WHERE id = NEW.authorizer_principal_id) IS NOT 'human'
+        AND (
+            (SELECT kind FROM principals WHERE id = NEW.authorizer_principal_id) IS NOT 'human'
+            OR NEW.authorizer_principal_id IS NOT NEW.owner_principal_id
+        )
     )
     OR (
         NEW.disclosure_principal_id IS NOT NULL
@@ -1551,7 +1543,10 @@ CREATE TRIGGER approvals_human_authorizer_and_immutable_binding_update
 BEFORE UPDATE ON approvals
 WHEN (
         NEW.authorizer_principal_id IS NOT NULL
-        AND (SELECT kind FROM principals WHERE id = NEW.authorizer_principal_id) IS NOT 'human'
+        AND (
+            (SELECT kind FROM principals WHERE id = NEW.authorizer_principal_id) IS NOT 'human'
+            OR NEW.authorizer_principal_id IS NOT NEW.owner_principal_id
+        )
     )
     OR NEW.approval_id IS NOT OLD.approval_id
     OR NEW.binding_ref IS NOT OLD.binding_ref
@@ -1589,13 +1584,11 @@ WHEN (
             NEW.authorizer_principal_id IS NOT OLD.authorizer_principal_id
             OR NEW.decision IS NOT OLD.decision
             OR NEW.decision_policy_revision IS NOT OLD.decision_policy_revision
+            OR NEW.decision_note IS NOT OLD.decision_note
             OR NEW.decided_at IS NOT OLD.decided_at
         )
     )
-    OR (
-        OLD.status IN ('denied', 'cancelled', 'expired', 'consumed')
-        AND NEW.status IS NOT OLD.status
-    )
+    OR OLD.status IN ('denied', 'cancelled', 'expired', 'consumed')
     OR (
         OLD.status = 'pending'
         AND NEW.status = 'consumed'
