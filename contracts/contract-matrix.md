@@ -1,6 +1,16 @@
 # Contract Traceability Matrix
 
-This candidate-scoped matrix records the minimal T518 contract-gate evidence for the task-level scope declared in `traceability-scope.yaml`. The broader foundation matrix remains owned by T125 and can be reconciled by the coordinator when that branch lands.
+This document records both the active candidate-scoped gate matrix enforced by
+`./scripts/check-traceability` (against `contracts/traceability-scope.yaml`) and
+the foundation shipping capability matrix for `prds/terminalq-01-foundation.md`.
+Predecessor contract-matrix obligations and their `retained`, `revised`, or
+`retired` dispositions under `/api/v1` are recorded in
+[`docs/contract-decisions.md`](../docs/contract-decisions.md).
+
+## Candidate-Scoped Gate Matrix
+
+The table below is validated directly by `./scripts/check-traceability` against
+`contracts/traceability-scope.yaml`.
 
 | Requirement | PRD | Acceptance criterion | Contract reference | Fixture scenario | Executable test |
 |---|---|---|---|---|---|
@@ -9,3 +19,46 @@ This candidate-scoped matrix records the minimal T518 contract-gate evidence for
 | R004 | terminalq-05-qualification | T518:2 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-traceability | contracts/tests/test_contract_tools.py::test_t518_traceability_primary_scenario; contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference |
 | R004 | terminalq-05-qualification | T518:2 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-traceability-missing-prd | contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_unknown_prd_mapping_by_qualified_id |
 | R004 | terminalq-05-qualification | T518:2 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-traceability-missing-requirement | contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping; contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_missing_requirement_mapping_by_qualified_id |
+
+## Foundation Shipping Capability Matrix (`terminalq-01-foundation`)
+
+Every shipping capability in `prds/terminalq-01-foundation.md` (`R001`–`R016`)
+maps to a versioned `/api/v1` contract operation or `terminalq-sse-v1` event,
+a representative fixture, an automated verification target, and an acceptance
+outcome.
+
+| Capability | Requirements | Contract operation / event | Representative fixture | Automated verification | Acceptance outcome |
+|---|---|---|---|---|---|
+| Clean-checkout local readiness & mode reporting | R001, R002, R003, R005 | `operation:healthGet` (`GET /api/v1/health`) | `contracts/examples/health.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-cli --test cli_tdd`; `cargo test --locked -p terminalq-cli --test mode_isolation_tdd`; `cargo test --locked -p terminalq-api --test health_tdd` | Clean checkout launches on `127.0.0.1` in synthetic mode by default; health, diagnostics, and chrome agree on mode without reading the synthetic store in live mode. |
+| One-time bootstrap session handshake & host/origin guard | R002, R005, R006 | `operation:sessionBootstrap` (`POST /api/v1/session/bootstrap`); `operation:sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test auth_bootstrap_tdd` | One-time bootstrap secret exchanges for an `HttpOnly, SameSite=Strict, Path=/api/v1` `tq_session` cookie; secret reuse, missing cookies, and disallowed host/origin requests fail closed without leaking credentials. |
+| Authorized room discovery & ownership boundaries | R005, R006 | `operation:roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` | `./scripts/validate-contracts`; ownership/authorization boundaries: `cargo test --locked -p terminalq-domain --test authorization_tdd`, `cargo test --locked -p terminalq-api --test submission_tdd`, `cargo test --locked -p terminalq-api --test preferences_tdd`; planned: mount and endpoint tests for `GET /api/v1/rooms` (`roomsList` room summaries and `last_selected` marker) | Authenticated principal sees only authorized room summaries with server-computed counts and `last_selected` marker; other principals' rooms remain inaccessible. |
+| Authoritative room snapshot, structured artifacts & Night Wire profile | R004, R005, R006, R008, R013, R014 | `operation:roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test submission_tdd`; `cargo test --locked -p terminalq-store --test schema_tdd`; `cargo test --locked -p terminalq-runtime --test night_wire_tdd` | Snapshot returns authorized participants, ordered contributions, structured Night Wire artifacts (`briefing`, `mandate`, `book`, `ledger`, `verdict`, `watchlist`), evidence, server-computed counts, and a consistent `watermark.event_seq`; UI renders server values verbatim without client-side domain math. |
+| Scripted demonstration submission, idempotency & revision guards | R004, R005, R008, R009, R013 | `operation:roomSubmissionCreate` (`POST /api/v1/rooms/{room_id}/submissions`) | `contracts/examples/submission.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test submission_tdd`; `cargo test --locked -p terminalq-store --test atomic_mutations_tdd`; `cargo test --locked -p terminalq-runtime --test synthetic_determinism_tdd` | Identical retries with the same principal-scoped `idempotency_key` return the original result; conflicting key reuse or stale `expected_revision` fails with `409`; unsupported synthetic prompts return an honest `scope_explanation`; state, revision, and events commit atomically. |
+| Per-user navigation preferences & authorized reopen | R005, R006, R007, R009 | `operation:preferencesGet` (`GET /api/v1/preferences`); `operation:preferencesUpdate` (`PUT /api/v1/preferences`) | `contracts/examples/preferences.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test preferences_tdd`; `npm --prefix apps/web test` | Reopening after restart restores the user's last authorized room and saved briefing without regenerating it; revoked or unavailable rooms return `last_selected_status: unavailable` with a safe notice and no private content; stale updates fail with `409 stale_revision`. |
+| Room-scoped ordered SSE delivery, heartbeats, replay & reset convergence | R004, R005, R009, R010 | `operation:roomEventsStream` (`GET /api/v1/rooms/{room_id}/events`); `event:submission.filing`; `event:contribution.created`; `event:artifact.published`; `heartbeat`; `reset` | `contracts/examples/events.stream.txt`; `contracts/examples/room-snapshot.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test sse_tdd`; `npm --prefix apps/web test` | Subscribers receive strictly ordered, room-scoped committed events with `id: <room_seq>`, UTC timestamps, `<= 15s` heartbeats, `Last-Event-ID` replay (`>= 24h` / `10,000` events), bounded queues (`64`) that never block writers, and `reset` or polling fallback converging on `roomSnapshotGet` without duplicate visible content. |
+| RFC 9457 safe problem details & non-echoing validation errors | R005, R011 | `ValidationProblem` (`400`), `UnauthorizedProblem` / `BootstrapUnauthorizedProblem` (`401`), `ForbiddenProblem` (`403`), `NotFoundProblem` (`404`), `SubmissionConflictProblem` / `StaleRevisionConflictProblem` (`409`), `InternalProblem` (`500`), `UnavailableProblem` (`503`) | `contracts/examples/problem.json` | `./scripts/validate-contracts`; `cargo test --locked -p terminalq-api --test auth_bootstrap_tdd`; `cargo test --locked -p terminalq-api --test submission_tdd`; planned under `T107`: `cargo test --locked -p terminalq-api --test problem_details_tdd` and browser problem-error tests | Every failed HTTP request returns `application/problem+json` with matching HTTP status, stable machine-readable `code`, safe explanatory text, and field-level `errors` on validation failures without echoing sensitive input; browser preserves pending input on conflict. |
+| Night Wire shell first paint, state recovery, accessibility & responsive reflow | R012, R014, R015 | `operation:healthGet`; `operation:roomSnapshotGet`; `operation:roomEventsStream`; `operation:preferencesGet` | `contracts/examples/room-snapshot.json`; `contracts/examples/problem.json`; `contracts/examples/events.stream.txt` | `npm --prefix apps/web run typecheck`; `npm --prefix apps/web test`; planned qualification checks: Playwright desktop/mobile & WCAG 2.2 AA verification | Editorial shell paints with accessible placeholders independently of data readiness; empty, populated, interrupted, unavailable, and partial-panel states stay distinct; roster filtering is presentation-only; keyboard navigation, focus preservation, reduced motion, and `320px`–`1440px` reflow pass. |
+| Contract validation, additive v1 compatibility, generated types & traceability gate | R005, R016 | `contracts/openapi.yaml`; `contracts/events.yaml`; `contracts/v1-baseline.json`; `contracts/contract-matrix.md`; `docs/contract-decisions.md` | All `contracts/examples/*.json` and `contracts/examples/events.stream.txt` | `./scripts/validate-contracts`; `./scripts/check-traceability`; `./scripts/test-contract-tools`; `npm --prefix apps/web run typecheck`; planned under `T106`: `.github/workflows/ci.yml` contract & generated-type drift gates | Local gates reject invalid OpenAPI/SSE specs, unvalidated or malformed fixtures, breaking v1 baseline changes, and missing traceability links; `T106` wires contract and generated-type drift checks into CI. |
+
+## Contract Operation and Event Coverage Index
+
+All 9 OpenAPI operations and all 5 SSE frame types declared in
+`contracts/openapi.yaml` and `contracts/events.yaml` are accounted for:
+
+| Surface | Identifier | Golden fixture |
+|---|---|---|
+| OpenAPI operation | `healthGet` (`GET /api/v1/health`) | `contracts/examples/health.json` |
+| OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
+| OpenAPI operation | `sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` |
+| OpenAPI operation | `roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` |
+| OpenAPI operation | `roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json` |
+| OpenAPI operation | `roomSubmissionCreate` (`POST /api/v1/rooms/{room_id}/submissions`) | `contracts/examples/submission.json` |
+| OpenAPI operation | `roomEventsStream` (`GET /api/v1/rooms/{room_id}/events`) | `contracts/examples/events.stream.txt` |
+| OpenAPI operation | `preferencesGet` (`GET /api/v1/preferences`) | `contracts/examples/preferences.json` |
+| OpenAPI operation | `preferencesUpdate` (`PUT /api/v1/preferences`) | `contracts/examples/preferences.json` |
+| OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
+| SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
+| SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
+| SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
+| SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
+| SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

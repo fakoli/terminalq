@@ -1,0 +1,40 @@
+: TerminalQ golden SSE transcript for room_night_wire (interface terminalq-sse-v1)
+: Subscribed via GET /api/v1/rooms/room_night_wire/events with Last-Event-ID: 38
+
+id: 39
+event: submission.filing
+data: {"event_id":"evt_night_wire_0039","room_id":"room_night_wire","room_seq":39,"event_type":"submission.filing","entity_id":"sub_demo_001","entity_revision":1,"cause":{"kind":"submission","actor_principal_id":"prn_owner_human","request_id":"req_demo_001"},"occurred_at":"2026-01-15T14:29:10Z","payload":{"submission_id":"sub_demo_001","step_id":"step_route_001","label":"Routing to attributed contributors","status":"complete"}}
+
+event: heartbeat
+data: {"at":"2026-01-15T14:29:15Z","room_id":"room_night_wire"}
+
+id: 40
+event: contribution.created
+data: {"event_id":"evt_night_wire_0040","room_id":"room_night_wire","room_seq":40,"event_type":"contribution.created","entity_id":"ctb_0002","entity_revision":1,"cause":{"kind":"submission","actor_principal_id":"prn_wire_bot","request_id":"req_demo_001"},"occurred_at":"2026-01-15T14:29:20Z","payload":{"contribution_id":"ctb_0002","order":2,"author":{"principal_id":"prn_wire_bot","kind":"bot","display_name":"Desk Wire","handle":"@wire"},"contribution_kind":"dispatch","title":"Synthetic filing pulse","summary":"The demonstration filing shows stable operating momentum in the synthetic dataset.","status":"filed","stance":"supports"}}
+
+event: heartbeat
+data: {"at":"2026-01-15T14:29:30Z","room_id":"room_night_wire"}
+
+event: heartbeat
+data: {"at":"2026-01-15T14:29:45Z","room_id":"room_night_wire"}
+
+id: 41
+event: contribution.created
+data: {"event_id":"evt_night_wire_0041","room_id":"room_night_wire","room_seq":41,"event_type":"contribution.created","entity_id":"ctb_0003","entity_revision":1,"cause":{"kind":"submission","actor_principal_id":"prn_risk_bot","request_id":"req_demo_001"},"occurred_at":"2026-01-15T14:30:00Z","payload":{"contribution_id":"ctb_0003","order":3,"author":{"principal_id":"prn_risk_bot","kind":"bot","display_name":"Risk Desk","handle":"@risk"},"contribution_kind":"synthesis","title":"Measured watch posture","summary":"Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.","status":"filed","stance":"neutral"}}
+
+id: 42
+event: artifact.published
+data: {"event_id":"evt_night_wire_0042","room_id":"room_night_wire","room_seq":42,"event_type":"artifact.published","entity_id":"brief_0001","entity_revision":1,"cause":{"kind":"submission","actor_principal_id":"prn_risk_bot","request_id":"req_demo_001"},"occurred_at":"2026-01-15T14:30:00Z","payload":{"artifact_id":"brief_0001","artifact_kind":"briefing","revision":1,"version":1,"status":"current"}}
+
+event: heartbeat
+data: {"at":"2026-01-15T14:30:00Z","room_id":"room_night_wire"}
+
+: keep-alive
+
+event: heartbeat
+data: {"at":"2026-01-15T14:30:15Z","room_id":"room_night_wire"}
+
+: Replay window expired or lagging subscriber dropped; client fetches authoritative snapshot before resuming
+event: reset
+data: {"required":true,"reason":"replay_expired","snapshot_url":"/api/v1/rooms/room_night_wire/snapshot"}
+
