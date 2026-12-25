@@ -351,10 +351,24 @@ struct OpenedStoreIdentity {
     canonical_path: PathBuf,
     file: fs::File,
     identity: FileIdentity,
+    description: &'static str,
+    strict_requested_path: bool,
 }
 
 impl OpenedStoreIdentity {
     fn open(requested_path: &Path) -> Result<Self, BackupError> {
+        Self::open_inner(requested_path, "application store", false)
+    }
+
+    fn open_strict(requested_path: &Path, description: &'static str) -> Result<Self, BackupError> {
+        Self::open_inner(requested_path, description, true)
+    }
+
+    fn open_inner(
+        requested_path: &Path,
+        description: &'static str,
+        strict_requested_path: bool,
+    ) -> Result<Self, BackupError> {
         require_real_parent(requested_path)?;
         let canonical_path = fs::canonicalize(requested_path)?;
         require_real_parent(&canonical_path)?;
@@ -366,14 +380,25 @@ impl OpenedStoreIdentity {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        let file = options.open(&canonical_path)?;
+        // A strict identity opens the public path itself with O_NOFOLLOW, so a
+        // symlink swap cannot silently redirect validation or descriptor-bound
+        // permission changes to an alias. Alias-tolerant callers open the
+        // canonical path and validate the requested alias below.
+        let opened_path = if strict_requested_path {
+            requested_path
+        } else {
+            &canonical_path
+        };
+        let file = options.open(opened_path)?;
         let metadata = file.metadata()?;
-        validate_regular_metadata(&metadata, &canonical_path, "application store")?;
-        let identity = descriptor_identity(&canonical_path, &metadata)?;
-        if file_identity(&canonical_path)? != identity {
-            return Err(BackupError::UnsafePath(
-                "application store changed while its canonical descriptor was opened".to_owned(),
-            ));
+        validate_regular_metadata(&metadata, opened_path, description)?;
+        let identity = descriptor_identity(opened_path, &metadata)?;
+        if (strict_requested_path && file_identity(requested_path)? != identity)
+            || file_identity(&canonical_path)? != identity
+        {
+            return Err(BackupError::UnsafePath(format!(
+                "{description} changed while its canonical descriptor was opened"
+            )));
         }
 
         let opened = Self {
@@ -381,9 +406,15 @@ impl OpenedStoreIdentity {
             canonical_path,
             file,
             identity,
+            description,
+            strict_requested_path,
         };
         opened.require_alias_unchanged()?;
         Ok(opened)
+    }
+
+    fn requested_path(&self) -> &Path {
+        &self.requested_path
     }
 
     fn canonical_path(&self) -> &Path {
@@ -392,22 +423,45 @@ impl OpenedStoreIdentity {
 
     fn require_alias_unchanged(&self) -> Result<(), BackupError> {
         let descriptor_metadata = self.file.metadata()?;
-        validate_regular_metadata(
-            &descriptor_metadata,
-            &self.canonical_path,
-            "application store",
-        )?;
+        validate_regular_metadata(&descriptor_metadata, &self.canonical_path, self.description)?;
+        if self.strict_requested_path {
+            let requested_metadata = fs::symlink_metadata(&self.requested_path)?;
+            if requested_metadata.file_type().is_symlink()
+                || !requested_metadata.is_file()
+                || file_identity(&self.requested_path)? != self.identity
+            {
+                return Err(BackupError::UnsafePath(format!(
+                    "{} public path changed after its descriptor was validated",
+                    self.description
+                )));
+            }
+        }
         let resolved = fs::canonicalize(&self.requested_path)?;
         if resolved != self.canonical_path
             || descriptor_identity(&self.canonical_path, &descriptor_metadata)? != self.identity
             || file_identity(&resolved)? != self.identity
         {
-            return Err(BackupError::UnsafePath(
-                "application store alias changed while its maintenance identity was established"
-                    .to_owned(),
-            ));
+            return Err(BackupError::UnsafePath(format!(
+                "{} alias changed while its maintenance identity was established",
+                self.description
+            )));
         }
         Ok(())
+    }
+
+    /// Tighten permissions and durability through the validated descriptor. The
+    /// public path is only revalidated; it is never opened or chmodded again.
+    fn make_private_and_durable(&self) -> Result<(), BackupError> {
+        self.require_alias_unchanged()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.file
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        self.file.sync_all()?;
+        sync_parent(&self.canonical_path)?;
+        self.require_alias_unchanged()
     }
 }
 
@@ -638,22 +692,21 @@ async fn initialize_application_store_locked(
     store: &Path,
 ) -> Result<StoreInitializationReceipt, StoreInitializationError> {
     let exists = match fs::symlink_metadata(store) {
-        Ok(_) => {
-            require_regular_file(store, "application store")?;
-            true
-        }
+        Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(BackupError::Io(error).into()),
     };
 
     if !exists {
         create_private_store_file(store)?;
-        let pool = open_store_pool(store, false).await?;
+        let store_identity = OpenedStoreIdentity::open_strict(store, "application store")?;
+        let pool = open_store_pool_bound(&store_identity, false).await?;
         let migration = migrate(&pool)
             .await
             .map_err(BackupError::Schema)
             .map_err(StoreInitializationError::Backup)?;
         pool.close().await;
+        store_identity.require_alias_unchanged()?;
         return Ok(StoreInitializationReceipt {
             migration,
             recovery_backup: None,
@@ -661,12 +714,16 @@ async fn initialize_application_store_locked(
         });
     }
 
-    let inspection_pool = open_read_only_pool(store).await?;
+    // Bind inspection, permission tightening and every later open to one
+    // validated no-follow descriptor instead of reopening the public path.
+    let store_identity = OpenedStoreIdentity::open_strict(store, "application store")?;
+    let inspection_pool = open_read_only_pool_bound(&store_identity).await?;
     let inspection = inspect(&inspection_pool)
         .await
         .map_err(BackupError::Schema)
         .map_err(StoreInitializationError::Backup)?;
     inspection_pool.close().await;
+    store_identity.require_alias_unchanged()?;
 
     if inspection.version == STORE_SCHEMA_VERSION {
         return Ok(StoreInitializationReceipt {
@@ -680,14 +737,16 @@ async fn initialize_application_store_locked(
         });
     }
     if inspection.version == 0 {
-        // Tighten the descriptor before SQLite performs the first schema write.
-        make_private_and_durable(store)?;
-        let pool = open_store_pool(store, false).await?;
+        // Tighten the validated descriptor before SQLite performs the first
+        // schema write; the public path is never chmodded again.
+        store_identity.make_private_and_durable()?;
+        let pool = open_store_pool_bound(&store_identity, false).await?;
         let migration = migrate(&pool)
             .await
             .map_err(BackupError::Schema)
             .map_err(StoreInitializationError::Backup)?;
         pool.close().await;
+        store_identity.require_alias_unchanged()?;
         return Ok(StoreInitializationReceipt {
             migration,
             recovery_backup: None,
@@ -695,20 +754,20 @@ async fn initialize_application_store_locked(
         });
     }
 
-    initialize_upgrade_locked(store, inspection.version).await
+    initialize_upgrade_locked(&store_identity, inspection.version).await
 }
 
 async fn initialize_upgrade_locked(
-    store: &Path,
+    store_identity: &OpenedStoreIdentity,
     expected_version: u32,
 ) -> Result<StoreInitializationReceipt, StoreInitializationError> {
-    require_regular_file(store, "application store")?;
-    let inspection_pool = open_read_only_pool(store).await?;
+    let inspection_pool = open_read_only_pool_bound(store_identity).await?;
     let inspection = inspect(&inspection_pool)
         .await
         .map_err(BackupError::Schema)
         .map_err(StoreInitializationError::Backup)?;
     inspection_pool.close().await;
+    store_identity.require_alias_unchanged()?;
     if inspection.version == STORE_SCHEMA_VERSION {
         return Ok(StoreInitializationReceipt {
             migration: MigrationReport {
@@ -728,8 +787,9 @@ async fn initialize_upgrade_locked(
         .into());
     }
 
-    let recovery_path = pre_upgrade_backup_path(store, inspection.version);
-    let recovery_backup = create_verified_backup_locked(store, &recovery_path).await?;
+    let recovery_path =
+        pre_upgrade_backup_path(store_identity.canonical_path(), inspection.version);
+    let recovery_backup = create_verified_backup_locked(store_identity, &recovery_path).await?;
     if recovery_backup.outcome != BackupOutcome::VerifiedDurable {
         return Err(BackupError::Verification(
             "pre-upgrade recovery backup was published with a durability warning".to_owned(),
@@ -744,9 +804,12 @@ async fn initialize_upgrade_locked(
         .into());
     }
 
-    let pool = open_store_pool(store, false).await?;
+    let pool = open_store_pool_bound(store_identity, false).await?;
     let migration = migrate(&pool).await;
     pool.close().await;
+    if let Err(error) = store_identity.require_alias_unchanged() {
+        return Err(error.into());
+    }
     match migration {
         Ok(migration) => Ok(StoreInitializationReceipt {
             migration,
@@ -757,7 +820,7 @@ async fn initialize_upgrade_locked(
             match restore_verified_backup_locked(
                 &recovery_backup.path,
                 &recovery_backup.sha256,
-                store,
+                store_identity.canonical_path(),
             )
             .await
             {
@@ -800,8 +863,13 @@ pub async fn create_verified_backup(
     destination: &Path,
 ) -> Result<BackupReceipt, BackupError> {
     require_regular_file(source, "source store")?;
-    let source_access = StoreMaintenanceLock::shared(source).await?;
-    let result = create_verified_backup_locked(source, destination).await;
+    let source_identity = OpenedStoreIdentity::open_strict(source, "source store")?;
+    source_identity.require_alias_unchanged()?;
+    // Bind the maintenance lease to the validated canonical identity, never to
+    // a public alias that may have been swapped between validation and open.
+    let maintenance_source = source_identity.canonical_path().to_path_buf();
+    let source_access = StoreMaintenanceLock::shared(&maintenance_source).await?;
+    let result = create_verified_backup_locked(&source_identity, destination).await;
     let release = source_access.release().await;
     match (result, release) {
         (Ok(mut receipt), Err(error)) => {
@@ -816,11 +884,15 @@ pub async fn create_verified_backup(
 }
 
 async fn create_verified_backup_locked(
-    source: &Path,
+    source_identity: &OpenedStoreIdentity,
     destination: &Path,
 ) -> Result<BackupReceipt, BackupError> {
     require_new_destination(destination)?;
-    reject_reserved_sidecar_destination(destination, source, "backup destination")?;
+    reject_reserved_sidecar_destination_for_identity(
+        destination,
+        source_identity,
+        "backup destination",
+    )?;
     reject_sqlite_sidecars(destination, "backup destination")?;
     let workspace = PrivateWorkspace::create(destination, "backup")?;
     let snapshot = workspace.file("snapshot.sqlite3");
@@ -830,13 +902,23 @@ async fn create_verified_backup_locked(
 
     // VACUUM INTO only writes the new snapshot. Keep the source connection
     // read-only so backup cannot alter its journal mode or any source bytes.
-    let pool = open_read_only_pool(source).await?;
-    let source_schema = inspect(&pool).await?;
+    let pool = open_read_only_pool_bound(source_identity).await?;
+    let source_schema = match inspect(&pool).await {
+        Ok(schema) => schema,
+        Err(error) => {
+            pool.close().await;
+            return Err(BackupError::Schema(error));
+        }
+    };
     if source_schema.version == 0 {
         pool.close().await;
         return Err(BackupError::Verification(
             "source store is uninitialized".to_owned(),
         ));
+    }
+    if let Err(error) = source_identity.require_alias_unchanged() {
+        pool.close().await;
+        return Err(error);
     }
     let backup_result = sqlx::query("VACUUM INTO ?")
         .bind(snapshot_text)
@@ -844,6 +926,7 @@ async fn create_verified_backup_locked(
         .await;
     pool.close().await;
     backup_result.map_err(BackupError::Sqlite)?;
+    source_identity.require_alias_unchanged()?;
 
     make_private_and_durable(&snapshot)?;
     let private_receipt = verify_backup(&snapshot).await?;
@@ -1172,7 +1255,7 @@ async fn switch_inspectable_destination(
             let _ = transaction.rollback().await;
             let error = failure.with_recovery_context(&recovery.path);
             let error = if original_restored {
-                restore_wal_after_failure(&pool, changed_from_wal, error).await
+                restore_wal_after_restoring_original(&pool, changed_from_wal, error).await
             } else {
                 pool.close().await;
                 error
@@ -1294,7 +1377,10 @@ impl AtomicReplaceFailure {
 
     fn with_recovery_context(self, recovery: &Path) -> BackupError {
         if self.original_restored {
-            self.error
+            append_error_context(
+                self.error,
+                "the original destination was restored under its public name".to_owned(),
+            )
         } else {
             BackupError::Verification(format!(
                 "{}; the original destination was not restored under its public name and durable recovery was retained at {}",
@@ -1397,12 +1483,24 @@ fn failure_after_displacement(
     displaced: &Path,
     destination: &Path,
 ) -> AtomicReplaceFailure {
-    match restore_displaced_no_replace(displaced, destination) {
-        Ok(true) => AtomicReplaceFailure {
-            error,
+    failure_after_displacement_with(error, displaced, destination, restore_displaced_no_replace)
+}
+
+fn failure_after_displacement_with<T>(
+    error: BackupError,
+    displaced: &Path,
+    destination: &Path,
+    restore: T,
+) -> AtomicReplaceFailure
+where
+    T: FnOnce(&Path, &Path) -> Result<DisplacedRestoreOutcome, BackupError>,
+{
+    match restore(displaced, destination) {
+        Ok(outcome) if outcome.original_restored => AtomicReplaceFailure {
+            error: attach_post_restore_warnings(error, &outcome.warnings),
             original_restored: true,
         },
-        Ok(false) => AtomicReplaceFailure {
+        Ok(_) => AtomicReplaceFailure {
             error,
             original_restored: false,
         },
@@ -1415,14 +1513,69 @@ fn failure_after_displacement(
     }
 }
 
-fn restore_displaced_no_replace(displaced: &Path, destination: &Path) -> Result<bool, BackupError> {
+fn attach_post_restore_warnings(error: BackupError, warnings: &[String]) -> BackupError {
+    let Some(context) =
+        (!warnings.is_empty()).then(|| format!("post-restore warning: {}", warnings.join("; ")))
+    else {
+        return error;
+    };
+    append_error_context(error, context)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DisplacedRestoreOutcome {
+    original_restored: bool,
+    warnings: Vec<String>,
+}
+
+fn restore_displaced_no_replace(
+    displaced: &Path,
+    destination: &Path,
+) -> Result<DisplacedRestoreOutcome, BackupError> {
+    restore_displaced_no_replace_with(
+        displaced,
+        destination,
+        |path| fs::remove_file(path),
+        sync_parent,
+    )
+}
+
+fn restore_displaced_no_replace_with<R, S>(
+    displaced: &Path,
+    destination: &Path,
+    remove_displaced: R,
+    sync_destination_parent: S,
+) -> Result<DisplacedRestoreOutcome, BackupError>
+where
+    R: FnOnce(&Path) -> io::Result<()>,
+    S: FnOnce(&Path) -> Result<(), BackupError>,
+{
     match fs::hard_link(displaced, destination) {
         Ok(()) => {
-            fs::remove_file(displaced)?;
-            sync_parent(destination)?;
-            Ok(true)
+            // The public name already denotes the original inode at this point.
+            // Record restoration immediately so cleanup or durability failures
+            // after the link cannot misclassify it as an unrestored original.
+            let original_restored = true;
+            let mut warnings = Vec::new();
+            if let Err(error) = remove_displaced(displaced) {
+                warnings.push(format!(
+                    "displaced destination cleanup failed after restoring the original: {error}"
+                ));
+            }
+            if let Err(error) = sync_destination_parent(destination) {
+                warnings.push(format!(
+                    "restored original destination parent sync failed: {error}"
+                ));
+            }
+            Ok(DisplacedRestoreOutcome {
+                original_restored,
+                warnings,
+            })
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(DisplacedRestoreOutcome {
+            original_restored: false,
+            warnings: Vec::new(),
+        }),
         Err(error) => Err(BackupError::Io(error)),
     }
 }
@@ -1760,6 +1913,33 @@ async fn open_read_only_pool(path: &Path) -> Result<SqlitePool, BackupError> {
         .await?)
 }
 
+/// Opens a read-only pool only while the canonical path still denotes the
+/// validated descriptor identity, and revalidates immediately after connect.
+async fn open_read_only_pool_bound(
+    identity: &OpenedStoreIdentity,
+) -> Result<SqlitePool, BackupError> {
+    identity.require_alias_unchanged()?;
+    let pool = open_read_only_pool(identity.canonical_path()).await?;
+    if let Err(error) = identity.require_alias_unchanged() {
+        pool.close().await;
+        return Err(error);
+    }
+    Ok(pool)
+}
+
+async fn open_store_pool_bound(
+    identity: &OpenedStoreIdentity,
+    create: bool,
+) -> Result<SqlitePool, BackupError> {
+    identity.require_alias_unchanged()?;
+    let pool = open_store_pool(identity.canonical_path(), create).await?;
+    if let Err(error) = identity.require_alias_unchanged() {
+        pool.close().await;
+        return Err(error);
+    }
+    Ok(pool)
+}
+
 async fn restore_wal_mode_if_changed(
     pool: &SqlitePool,
     changed_from_wal: bool,
@@ -1782,11 +1962,23 @@ async fn restore_wal_after_failure(
     append_wal_revert_failure(error, revert)
 }
 
-fn append_wal_revert_failure(error: BackupError, revert: Result<(), sqlx::Error>) -> BackupError {
-    let Err(revert_error) = revert else {
-        return error;
-    };
-    let context = format!("failed to restore WAL journal mode: {revert_error}");
+async fn restore_wal_after_restoring_original(
+    pool: &SqlitePool,
+    changed_from_wal: bool,
+    error: BackupError,
+) -> BackupError {
+    let revert = restore_wal_mode_if_changed(pool, changed_from_wal).await;
+    pool.close().await;
+    match revert {
+        Ok(()) if changed_from_wal => {
+            append_error_context(error, "WAL journal mode was restored".to_owned())
+        }
+        Ok(()) => error,
+        Err(revert_error) => append_wal_revert_failure(error, Err(revert_error)),
+    }
+}
+
+fn append_error_context(error: BackupError, context: String) -> BackupError {
     match error {
         BackupError::Verification(message) => {
             BackupError::Verification(format!("{message}; {context}"))
@@ -1796,6 +1988,16 @@ fn append_wal_revert_failure(error: BackupError, revert: Result<(), sqlx::Error>
         }
         error => BackupError::Verification(format!("{error}; {context}")),
     }
+}
+
+fn append_wal_revert_failure(error: BackupError, revert: Result<(), sqlx::Error>) -> BackupError {
+    let Err(revert_error) = revert else {
+        return error;
+    };
+    append_error_context(
+        error,
+        format!("failed to restore WAL journal mode: {revert_error}"),
+    )
 }
 
 fn validate_expected_digest(expected_sha256: &str) -> Result<(), BackupError> {
@@ -1901,6 +2103,19 @@ fn reject_sqlite_sidecars(path: &Path, description: &str) -> Result<(), BackupEr
         }
     }
     Ok(())
+}
+
+fn reject_reserved_sidecar_destination_for_identity(
+    destination: &Path,
+    source_identity: &OpenedStoreIdentity,
+    description: &str,
+) -> Result<(), BackupError> {
+    reject_reserved_sidecar_destination(
+        destination,
+        source_identity.requested_path(),
+        description,
+    )?;
+    reject_reserved_sidecar_destination(destination, source_identity.canonical_path(), description)
 }
 
 fn reject_reserved_sidecar_destination(
@@ -2503,5 +2718,163 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(sync_error.contains("injected parent sync failure"));
+    }
+
+    #[test]
+    fn partial_displacement_cleanup_or_sync_failure_still_reports_original_restored() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-restore-partial-displacement-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Cleanup failure after the restoring hard link: the public name is
+        // already the original inode and must be classified as restored.
+        let displaced = root.join("displaced-cleanup.sqlite3");
+        let destination = root.join("destination-cleanup.sqlite3");
+        fs::write(&displaced, b"original store").unwrap();
+        let cleanup_failure = restore_displaced_no_replace_with(
+            &displaced,
+            &destination,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected displaced cleanup failure",
+                ))
+            },
+            |_| Ok(()),
+        )
+        .expect("hard link restored the original before cleanup failed");
+        assert!(cleanup_failure.original_restored);
+        assert_eq!(fs::read(&destination).unwrap(), b"original store");
+        assert_eq!(cleanup_failure.warnings.len(), 1);
+        assert!(cleanup_failure.warnings[0].contains("injected displaced cleanup failure"));
+
+        // Durability sync failure after cleanup: restoration already succeeded.
+        let displaced = root.join("displaced-sync.sqlite3");
+        let destination = root.join("destination-sync.sqlite3");
+        fs::write(&displaced, b"original store").unwrap();
+        let sync_failure = restore_displaced_no_replace_with(
+            &displaced,
+            &destination,
+            |path| fs::remove_file(path),
+            |_| {
+                Err(BackupError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected restored parent sync failure",
+                )))
+            },
+        )
+        .expect("hard link restored the original before parent sync failed");
+        assert!(sync_failure.original_restored);
+        assert_eq!(fs::read(&destination).unwrap(), b"original store");
+        assert!(!displaced.exists());
+        assert_eq!(sync_failure.warnings.len(), 1);
+        assert!(sync_failure.warnings[0].contains("injected restored parent sync failure"));
+
+        let failure = failure_after_displacement_with(
+            BackupError::Verification("restore destination was created concurrently".to_owned()),
+            &displaced,
+            &destination,
+            |_, _| {
+                Ok(DisplacedRestoreOutcome {
+                    original_restored: true,
+                    warnings: vec!["injected post-restore cleanup failure".to_owned()],
+                })
+            },
+        );
+        assert!(failure.original_restored);
+        let error = failure
+            .with_recovery_context(&root.join("recovery.sqlite3"))
+            .to_string();
+        assert!(error.contains("injected post-restore cleanup failure"));
+        assert!(error.contains("the original destination was restored under its public name"));
+        assert!(!error.contains("was not restored"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn original_restoration_classification_reports_and_reverts_wal_mode() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-restore-wal-classification-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination.sqlite3");
+        let pool = open_store_pool(&destination, true).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode = DELETE")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let error = AtomicReplaceFailure::precommit(BackupError::Verification(
+            "injected switch failure".to_owned(),
+        ))
+        .with_recovery_context(&root.join("recovery.sqlite3"));
+        assert!(
+            error
+                .to_string()
+                .contains("the original destination was restored under its public name")
+        );
+
+        let error = restore_wal_after_restoring_original(&pool, true, error).await;
+        let message = error.to_string();
+        assert!(message.contains("the original destination was restored under its public name"));
+        assert!(message.contains("WAL journal mode was restored"));
+
+        let verified = open_read_only_pool(&destination).await.unwrap();
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&verified)
+            .await
+            .unwrap();
+        verified.close().await;
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_bound_permission_tightening_rejects_a_post_validation_path_swap() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-store-chmod-swap-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("store.sqlite3");
+        let saved = root.join("store.saved.sqlite3");
+        let alias = root.join("alias.sqlite3");
+        fs::write(&store, b"validated store").unwrap();
+        fs::write(&alias, b"alias target").unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let identity = OpenedStoreIdentity::open_strict(&store, "application store").unwrap();
+        fs::rename(&store, &saved).unwrap();
+        symlink(&alias, &store).unwrap();
+        let error = identity.make_private_and_durable().unwrap_err().to_string();
+        assert!(
+            error.contains("changed") || error.contains("alias"),
+            "unexpected post-swap error: {error}"
+        );
+        assert_eq!(
+            fs::metadata(&alias).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "descriptor-bound tightening redirected chmod to the swapped alias"
+        );
+        assert_eq!(
+            fs::metadata(&saved).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&alias).unwrap(), b"alias target");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -2371,6 +2371,133 @@ async fn hard_link_store_alias_is_rejected_before_creating_a_lock() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn version_zero_store_path_swap_never_redirects_permission_tightening_to_the_alias() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("version-zero.sqlite3");
+    let saved_path = directory.path().join("version-zero.saved.sqlite3");
+    let alias_path = directory.path().join("alias-target.sqlite3");
+    let lock_path = directory
+        .path()
+        .join(".version-zero.sqlite3.terminalq-maintenance.lock");
+
+    let pool = connect(&store_path, true).await;
+    sqlx::query("VACUUM").execute(&pool).await.unwrap();
+    pool.close().await;
+    let alias_bytes = b"alias target outside the application store";
+    std::fs::write(&alias_path, alias_bytes).unwrap();
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&alias_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let store_for_swap = store_path.clone();
+    let saved_for_swap = saved_path.clone();
+    let alias_for_swap = alias_path.clone();
+    let swapper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::symlink_metadata(&lock_path).is_err() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        std::fs::rename(&store_for_swap, &saved_for_swap).unwrap();
+        symlink(&alias_for_swap, &store_for_swap).unwrap();
+        true
+    });
+
+    let result = initialize_application_store(&store_path).await;
+    assert!(
+        swapper.join().unwrap(),
+        "swap probe never reached initialization"
+    );
+    assert!(
+        result.is_err(),
+        "initialization accepted a store path replaced by a symlink alias"
+    );
+    assert_eq!(
+        std::fs::metadata(&alias_path).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "path swap redirected permission tightening to the alias target"
+    );
+    assert_eq!(std::fs::read(&alias_path).unwrap(), alias_bytes);
+    assert!(
+        std::fs::symlink_metadata(&store_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "swap probe did not leave the alias at the public store path"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_source_concurrent_path_swap_is_rejected_without_backing_up_the_alias() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let saved_path = directory.path().join("source.saved.sqlite3");
+    let alias_path = directory.path().join("alias-target.sqlite3");
+    let backup_path = directory.path().join("race.backup.sqlite3");
+    let lock_path = directory
+        .path()
+        .join(".source.sqlite3.terminalq-maintenance.lock");
+
+    let source = seed_v1(&source_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(8 * 1024 * 1024));
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    source.close().await;
+    let source_digest = sha256(&source_path);
+
+    let alias = seed_v1(&alias_path).await;
+    alias.close().await;
+    let alias_digest = sha256(&alias_path);
+
+    let source_for_swap = source_path.clone();
+    let saved_for_swap = saved_path.clone();
+    let alias_for_swap = alias_path.clone();
+    let swapper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::symlink_metadata(&lock_path).is_err() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        std::fs::rename(&source_for_swap, &saved_for_swap).unwrap();
+        symlink(&alias_for_swap, &source_for_swap).unwrap();
+        true
+    });
+
+    let result = create_verified_backup(&source_path, &backup_path).await;
+    assert!(swapper.join().unwrap(), "swap probe never reached backup");
+    assert!(
+        result.is_err(),
+        "backup accepted a source path swapped to a symlink alias"
+    );
+    assert!(
+        !backup_path.exists(),
+        "backup published an artifact after the source path was swapped"
+    );
+    assert_eq!(
+        sha256(&alias_path),
+        alias_digest,
+        "backup read or modified the swapped alias target"
+    );
+    assert_eq!(
+        sha256(&saved_path),
+        source_digest,
+        "backup modified the validated original source"
+    );
+}
+
 #[tokio::test]
 async fn initialization_is_exclusive_for_current_and_version_zero_stores() {
     let directory = TestDirectory::new();
