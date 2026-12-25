@@ -17,6 +17,7 @@ use terminalq_qualification::fixtures::{
 };
 use terminalq_qualification::harness::{
     HarnessConfig, HarnessError, SyntheticQualificationHarness, execute_qualification_run,
+    parse_sse_frame,
 };
 use terminalq_runtime::clock::ScriptedClock;
 use terminalq_runtime::ids::ScriptedIdentifiers;
@@ -432,13 +433,17 @@ async fn injected_clock_ids_scheduler_and_adapters_govern_deterministic_output()
                 }),
             )
             .expect("replace scripted tool response");
+        fixture.heartbeat_timestamp = FixedUtcClock::parse_rfc3339("2030-05-06T07:09:00Z")
+            .expect("custom heartbeat timestamp")
+            .timestamp();
         fixture
     };
 
-    let custom_first = execute_qualification_run(build_custom_fixture(), HarnessConfig::default())
+    let custom_config = HarnessConfig::default().with_heartbeat_interval(Duration::from_millis(15));
+    let custom_first = execute_qualification_run(build_custom_fixture(), custom_config.clone())
         .await
         .expect("first custom run");
-    let custom_second = execute_qualification_run(build_custom_fixture(), HarnessConfig::default())
+    let custom_second = execute_qualification_run(build_custom_fixture(), custom_config)
         .await
         .expect("second custom run");
 
@@ -452,6 +457,16 @@ async fn injected_clock_ids_scheduler_and_adapters_govern_deterministic_output()
     assert_ne!(
         custom_first.canonical_sha256().expect("custom digest"),
         baseline.canonical_sha256().expect("baseline digest")
+    );
+    assert_eq!(custom_first.night_wire_heartbeat.event, "heartbeat");
+    assert_eq!(custom_first.night_wire_heartbeat.id, None);
+    assert_eq!(
+        custom_first.night_wire_heartbeat.data["at"],
+        "2030-05-06T07:09:00Z"
+    );
+    assert_eq!(
+        baseline.night_wire_heartbeat.data["at"],
+        DEFAULT_HEARTBEAT_TIMESTAMP
     );
     assert_eq!(
         custom_first.scripted_room_sse_events[0].event,
@@ -577,7 +592,12 @@ async fn offline_fixture_guards_reject_credentials_and_external_urls() {
         json!({"api_key": "synthetic-leak"}),
         json!({"BearerToken": "synthetic-leak"}),
         json!({"endpoint": "https://api.example.test/v1"}),
-        json!({"endpoint": "http://127.0.0.1:8080/v1"}),
+        json!({"endpoint": "HTTPS://api.example.test/v1"}),
+        json!({"endpoint": "HTTP://127.0.0.1:8080/v1"}),
+        json!({"endpoint": "wss://stream.example.test/events"}),
+        json!({"endpoint": "ws://127.0.0.1:8080/socket"}),
+        json!({"endpoint": "ftp://files.example.test/archive"}),
+        json!({"note": "Fetch data from https://api.example.test/v1 before filing"}),
     ] {
         assert!(
             validate_offline_value(&forbidden).is_err(),
@@ -593,6 +613,83 @@ async fn offline_fixture_guards_reject_credentials_and_external_urls() {
             "scripted tool broker must reject {forbidden}"
         );
     }
+}
+
+#[tokio::test]
+async fn strict_sse_frame_parser_enforces_events_contract_rules() {
+    let valid_durable = "id: 1\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}";
+    let parsed = parse_sse_frame(valid_durable)
+        .expect("valid durable frame parses")
+        .expect("non-empty frame");
+    assert_eq!(parsed.id, Some(1));
+    assert_eq!(parsed.event, "submission.filing");
+
+    let valid_heartbeat =
+        "event: heartbeat\ndata: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"room_night_wire\"}";
+    let parsed_hb = parse_sse_frame(valid_heartbeat)
+        .expect("valid heartbeat parses")
+        .expect("non-empty heartbeat");
+    assert_eq!(parsed_hb.id, None);
+    assert_eq!(parsed_hb.event, "heartbeat");
+
+    // Comment-only keepalive blocks return Ok(None).
+    assert_eq!(
+        parse_sse_frame(": keep-alive").expect("comment block"),
+        None
+    );
+
+    for invalid in [
+        // Negative, zero, or signed id values.
+        "id: -1\nevent: submission.filing\ndata: {\"room_seq\":-1,\"event_type\":\"submission.filing\"}",
+        "id: 0\nevent: submission.filing\ndata: {\"room_seq\":0,\"event_type\":\"submission.filing\"}",
+        "id: +1\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
+        // Empty event name.
+        "id: 1\nevent: \ndata: {\"room_seq\":1,\"event_type\":\"\"}",
+        // Control frames with forbidden id.
+        "id: 1\nevent: heartbeat\ndata: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"room_night_wire\"}",
+        "id: 1\nevent: reset\ndata: {\"required\":true,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\"}",
+        // Durable frame missing id.
+        "event: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
+        // Unknown SSE field.
+        "id: 1\nevent: submission.filing\nretry: 1000\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
+        // Out-of-order fields (`event` before `id`, `data` before `event`).
+        "event: submission.filing\nid: 1\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
+        "data: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"room_night_wire\"}\nevent: heartbeat",
+        // Multi-line data violates single-line minified JSON contract.
+        "id: 1\nevent: submission.filing\ndata: {\"room_seq\":1,\ndata: \"event_type\":\"submission.filing\"}",
+        // Non-object JSON data.
+        "event: heartbeat\ndata: [1,2,3]",
+        // Mismatched envelope room_seq or event_type.
+        "id: 2\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
+        "id: 1\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"artifact.published\"}",
+    ] {
+        assert!(
+            parse_sse_frame(invalid).is_err(),
+            "strict SSE parser must reject invalid frame: {invalid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_rejects_zero_heartbeat_interval_and_unconsumed_tool_scripts() {
+    let fixture = QualificationFixture::night_wire_default().expect("default fixture");
+    let zero_interval_err = SyntheticQualificationHarness::boot(
+        &fixture,
+        HarnessConfig::default().with_heartbeat_interval(Duration::ZERO),
+    )
+    .await
+    .err()
+    .expect("zero heartbeat interval must fail closed");
+    assert!(matches!(zero_interval_err, HarnessError::Fixture(_)));
+
+    // Dropping one tool request leaves unused scripted invocation ID/timestamp -> must fail.
+    let mut unconsumed_fixture =
+        QualificationFixture::night_wire_default().expect("default fixture");
+    unconsumed_fixture.tool_requests.pop();
+    let unconsumed_err = execute_qualification_run(unconsumed_fixture, HarnessConfig::default())
+        .await
+        .expect_err("unconsumed scripted tool ids/timestamps must fail qualification run");
+    assert!(matches!(unconsumed_err, HarnessError::ToolBroker(_)));
 }
 
 #[tokio::test]

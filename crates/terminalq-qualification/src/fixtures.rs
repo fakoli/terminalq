@@ -187,10 +187,7 @@ impl FixedUtcClock {
     }
 
     pub fn parse_rfc3339(value: &str) -> Result<Self, FixtureError> {
-        validate_canonical_utc_timestamp(value)?;
-        let parsed = DateTime::parse_from_rfc3339(value)
-            .map_err(|error| FixtureError::InvalidFixture(error.to_string()))?
-            .with_timezone(&Utc);
+        let parsed = validate_canonical_utc_timestamp(value)?;
         Ok(Self { now: parsed })
     }
 
@@ -653,6 +650,8 @@ impl QualificationFixture {
     }
 }
 
+const FORBIDDEN_URL_SCHEMES: &[&str] = &["http://", "https://", "ws://", "wss://", "ftp://"];
+
 /// Validates that a JSON value carries no credential keys or external URLs.
 pub fn validate_offline_value(value: &Value) -> Result<(), FixtureError> {
     match value {
@@ -677,8 +676,11 @@ pub fn validate_offline_value(value: &Value) -> Result<(), FixtureError> {
             }
         }
         Value::String(text) => {
-            let trimmed = text.trim_start();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let lowered = text.to_ascii_lowercase();
+            if FORBIDDEN_URL_SCHEMES
+                .iter()
+                .any(|scheme| lowered.contains(scheme))
+            {
                 return Err(FixtureError::ForbiddenContent(
                     "fixture contains an external network locator".to_owned(),
                 ));
@@ -689,8 +691,9 @@ pub fn validate_offline_value(value: &Value) -> Result<(), FixtureError> {
     Ok(())
 }
 
-/// Validates canonical RFC 3339 UTC timestamp format (`YYYY-MM-DDTHH:MM:SS(.fff)?Z`).
-pub fn validate_canonical_utc_timestamp(value: &str) -> Result<(), FixtureError> {
+/// Validates canonical RFC 3339 UTC timestamp format (`YYYY-MM-DDTHH:MM:SS(.fff)?Z`)
+/// and returns its parsed UTC [`DateTime`].
+pub fn validate_canonical_utc_timestamp(value: &str) -> Result<DateTime<Utc>, FixtureError> {
     let bytes = value.as_bytes();
     let valid_shape = bytes.len() >= 20
         && bytes[4] == b'-'
@@ -716,12 +719,7 @@ pub fn validate_canonical_utc_timestamp(value: &str) -> Result<(), FixtureError>
             "timestamps must be canonical RFC 3339 UTC values ending in Z".to_owned(),
         )
     })?;
-    if parsed.offset().local_minus_utc() != 0 {
-        return Err(FixtureError::InvalidFixture(
-            "timestamps must be canonical RFC 3339 UTC values ending in Z".to_owned(),
-        ));
-    }
-    Ok(())
+    Ok(parsed.with_timezone(&Utc))
 }
 
 /// Rebuilds a JSON value with recursively lexicographically sorted object keys

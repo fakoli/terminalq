@@ -3,7 +3,7 @@
 //! event persistence, REST and SSE paths.
 
 use crate::fixtures::{
-    FixtureError, QualificationFixture, SYNTHETIC_BOOTSTRAP_VALUE, SYNTHETIC_HOST,
+    FixedUtcClock, FixtureError, QualificationFixture, SYNTHETIC_BOOTSTRAP_VALUE, SYNTHETIC_HOST,
     SYNTHETIC_ORIGIN, ScriptedToolBroker, SyntheticPrincipal, SyntheticRoomSeed, ToolBrokerError,
     ToolCallRequest, ToolInvocationRecord, canonical_json_bytes, canonical_sha256,
     canonicalize_json, validate_canonical_utc_timestamp,
@@ -12,6 +12,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -310,7 +311,7 @@ impl SseStreamHandle {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if let Some(raw_frame) = take_next_sse_block(&mut self.buffer) {
-                if let Some(parsed) = parse_sse_block(&raw_frame)? {
+                if let Some(parsed) = parse_sse_frame(&raw_frame)? {
                     return Ok(parsed);
                 }
                 continue;
@@ -440,15 +441,6 @@ impl PrincipalClient {
                         "bootstrap succeeded without returning a Set-Cookie header".to_owned(),
                     )
                 })?;
-            if !set_cookie.starts_with("tq_session=")
-                || !set_cookie.contains("HttpOnly")
-                || !set_cookie.contains("SameSite=Strict")
-                || !set_cookie.contains("Path=/api/v1")
-            {
-                return Err(HarnessError::Http(format!(
-                    "tq_session cookie missing required security attributes: {set_cookie}"
-                )));
-            }
             let cache_control = response
                 .headers
                 .get(CACHE_CONTROL)
@@ -458,19 +450,8 @@ impl PrincipalClient {
                     "bootstrap response missing Cache-Control: no-store".to_owned(),
                 ));
             }
-            let cookie_pair = set_cookie
-                .split(';')
-                .next()
-                .ok_or_else(|| HarnessError::Http("malformed Set-Cookie header".to_owned()))?
-                .to_owned();
-            // Verify opaque cookie credential never appears in session JSON.
-            if let Some(credential) = cookie_pair.strip_prefix("tq_session=") {
-                if response.body.to_string().contains(credential) {
-                    return Err(HarnessError::Isolation(
-                        "session JSON leaked the tq_session cookie credential".to_owned(),
-                    ));
-                }
-            }
+            let cookie_pair =
+                validate_bootstrap_set_cookie(set_cookie, &response.body.to_string())?;
             self.cookie = Some(cookie_pair);
             self.session = Some(response.body.clone());
         }
@@ -762,7 +743,7 @@ pub struct SyntheticQualificationHarness {
     pool: SqlitePool,
     progress_gate: Option<Arc<Notify>>,
     principals: BTreeMap<String, SyntheticPrincipal>,
-    rooms: BTreeMap<String, Room>,
+    heartbeat_timestamp: DateTime<Utc>,
     schema_version: u32,
     config: HarnessConfig,
     home: IsolatedDemoHome,
@@ -776,6 +757,11 @@ impl SyntheticQualificationHarness {
         fixture: &QualificationFixture,
         config: HarnessConfig,
     ) -> Result<Self, HarnessError> {
+        if config.heartbeat_interval.is_zero() {
+            return Err(HarnessError::Fixture(FixtureError::InvalidFixture(
+                "heartbeat_interval must be positive".to_owned(),
+            )));
+        }
         let home = IsolatedDemoHome::create()?;
         let store_path = home.store_path();
         let ownership = acquire_local_ownership(&store_path)
@@ -826,21 +812,20 @@ impl SyntheticQualificationHarness {
                 domain_principals.insert(principal.principal_id.to_owned(), domain_principal);
             }
 
-            let mut rooms = BTreeMap::new();
+            let mut seeded_rooms = BTreeSet::new();
             for room_seed in &fixture.rooms {
-                if rooms.contains_key(&room_seed.room_id) {
+                if !seeded_rooms.insert(room_seed.room_id.clone()) {
                     return Err(HarnessError::Fixture(FixtureError::InvalidFixture(
                         format!("duplicate synthetic room {:?}", room_seed.room_id),
                     )));
                 }
-                let domain_room = seed_room(&pool, room_seed, &domain_principals).await?;
-                rooms.insert(room_seed.room_id.clone(), domain_room);
+                let _validated_room = seed_room(&pool, room_seed, &domain_principals).await?;
             }
-            Ok((principals, rooms))
+            Ok(principals)
         }
         .await;
-        let (principals, rooms) = match seeded {
-            Ok(seeded) => seeded,
+        let principals = match seeded {
+            Ok(principals) => principals,
             Err(error) => {
                 drop(prepared);
                 drop(preferences);
@@ -890,7 +875,7 @@ impl SyntheticQualificationHarness {
             pool,
             progress_gate,
             principals,
-            rooms,
+            heartbeat_timestamp: fixture.heartbeat_timestamp,
             schema_version: inspection.version,
             config,
             home,
@@ -1023,6 +1008,16 @@ impl SyntheticQualificationHarness {
     }
 
     /// Creates a production `SseService` over the same isolated migrated SQLite
+    /// `EventStore` using this harness's configured deterministic heartbeat
+    /// clock and cadence (`fixture.heartbeat_timestamp` and `config.heartbeat_interval`).
+    pub fn configured_deterministic_sse_service(&self) -> SseService {
+        self.deterministic_sse_service(
+            Arc::new(FixedUtcClock::new(self.heartbeat_timestamp)),
+            self.config.heartbeat_interval,
+        )
+    }
+
+    /// Creates a production `SseService` over the same isolated migrated SQLite
     /// `EventStore` with an injected deterministic [`UtcClock`] and cadence.
     pub fn deterministic_sse_service(
         &self,
@@ -1098,11 +1093,6 @@ impl SyntheticQualificationHarness {
             .collect()
     }
 
-    /// Returns the seeded domain [`Room`] if present.
-    pub fn seeded_room(&self, room_id: &str) -> Option<&Room> {
-        self.rooms.get(room_id)
-    }
-
     /// Stops background dispatch, closes the coordinated SQLite pool, and
     /// releases exclusive ownership before cleaning up the isolated temp home.
     pub async fn shutdown(self) -> Result<(), HarnessError> {
@@ -1176,6 +1166,7 @@ pub struct CanonicalQualificationOutcome {
     pub night_wire_submission: SubmissionResult,
     pub night_wire_snapshot: Value,
     pub night_wire_sse_events: Vec<ParsedSseFrame>,
+    pub night_wire_heartbeat: ParsedSseFrame,
     pub night_wire_durable_events: Vec<Value>,
     pub tool_invocations: Vec<ToolInvocationRecord>,
 }
@@ -1275,7 +1266,7 @@ pub async fn execute_qualification_run(
         .collect::<Vec<_>>();
     drop(live_scripted_sse);
 
-    // 5. Authorized scripted tool brokerage.
+    // 5. Authorized scripted tool brokerage (enforce full consumption of scripted IDs & timestamps).
     let mut tool_invocations = Vec::with_capacity(fixture.tool_requests.len());
     for request in fixture.tool_requests {
         let record = harness
@@ -1283,6 +1274,7 @@ pub async fn execute_qualification_run(
             .await?;
         tool_invocations.push(record);
     }
+    fixture.tool_broker.ensure_consumed()?;
 
     // 6. Night Wire REST submission, authoritative snapshot, SSE replay and durable event check.
     let submission_resp = owner
@@ -1327,6 +1319,33 @@ pub async fn execute_qualification_run(
         .collect::<Vec<_>>();
     drop(night_wire_sse);
 
+    // 7. Deterministic SSE heartbeat frame via configured clock and cadence.
+    let head_cursor = night_wire_durable_events.len().to_string();
+    let deterministic_sse = harness.configured_deterministic_sse_service();
+    let owner_id = owner_principal.principal_id()?;
+    let night_wire_room_id = RoomId::parse(&fixture.submission.room_id)
+        .map_err(|error| HarnessError::Store(error.to_string()))?;
+    let mut heartbeat_stream = deterministic_sse
+        .subscribe(&owner_id, &night_wire_room_id, Some(&head_cursor))
+        .await
+        .map_err(|error| HarnessError::Sse(error.to_string()))?;
+    let raw_heartbeat = tokio::time::timeout(sse_timeout, heartbeat_stream.next_frame())
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout("timed out waiting for deterministic heartbeat".to_owned())
+        })?
+        .ok_or_else(|| {
+            HarnessError::Sse("deterministic heartbeat stream closed unexpectedly".to_owned())
+        })?;
+    drop(heartbeat_stream);
+    let encoded_heartbeat = raw_heartbeat.encode();
+    let trimmed_heartbeat = encoded_heartbeat
+        .strip_suffix("\n\n")
+        .unwrap_or(&encoded_heartbeat);
+    let night_wire_heartbeat = parse_sse_frame(trimmed_heartbeat)?
+        .map(canonicalize_sse_frame)
+        .ok_or_else(|| HarnessError::Sse("deterministic heartbeat frame was empty".to_owned()))?;
+
     let schema_version = harness.schema_version();
     let synthetic_runtime = canonicalize_json(
         &serde_json::to_value(&synthetic_run)
@@ -1346,6 +1365,7 @@ pub async fn execute_qualification_run(
         night_wire_submission,
         night_wire_snapshot,
         night_wire_sse_events,
+        night_wire_heartbeat,
         night_wire_durable_events,
         tool_invocations,
     })
@@ -1380,6 +1400,40 @@ fn canonical_health_report(value: &Value) -> Result<Value, HarnessError> {
     })))
 }
 
+fn validate_bootstrap_set_cookie(
+    set_cookie: &str,
+    response_body_json: &str,
+) -> Result<String, HarnessError> {
+    let mut parts = set_cookie.split(';').map(str::trim);
+    let cookie_pair = parts
+        .next()
+        .ok_or_else(|| HarnessError::Http("malformed Set-Cookie header".to_owned()))?;
+    let Some(credential) = cookie_pair.strip_prefix("tq_session=") else {
+        return Err(HarnessError::Http(
+            "bootstrap Set-Cookie header must set the tq_session cookie".to_owned(),
+        ));
+    };
+    if credential.is_empty() || credential.chars().any(char::is_whitespace) {
+        return Err(HarnessError::Http(
+            "tq_session cookie must carry a non-empty opaque credential".to_owned(),
+        ));
+    }
+    let attributes: BTreeSet<&str> = parts.filter(|segment| !segment.is_empty()).collect();
+    for required in ["HttpOnly", "SameSite=Strict", "Path=/api/v1"] {
+        if !attributes.contains(required) {
+            return Err(HarnessError::Http(format!(
+                "tq_session cookie missing required security attribute: {required}"
+            )));
+        }
+    }
+    if response_body_json.contains(credential) {
+        return Err(HarnessError::Isolation(
+            "session JSON leaked the tq_session cookie credential".to_owned(),
+        ));
+    }
+    Ok(cookie_pair.to_owned())
+}
+
 fn canonical_session_identity(value: &Value) -> Result<Value, HarnessError> {
     let session_id = value["session_id"]
         .as_str()
@@ -1395,8 +1449,8 @@ fn canonical_session_identity(value: &Value) -> Result<Value, HarnessError> {
     let expires_at = value["expires_at"]
         .as_str()
         .ok_or_else(|| HarnessError::Http("session response missing expires_at".to_owned()))?;
-    validate_canonical_utc_timestamp(issued_at)?;
-    validate_canonical_utc_timestamp(expires_at)?;
+    let issued_at = validate_canonical_utc_timestamp(issued_at)?;
+    let expires_at = validate_canonical_utc_timestamp(expires_at)?;
     if expires_at <= issued_at {
         return Err(HarnessError::Http(
             "session expires_at must be strictly after issued_at".to_owned(),
@@ -1538,10 +1592,21 @@ fn take_next_sse_block(buffer: &mut String) -> Option<String> {
     Some(block)
 }
 
-fn parse_sse_block(block: &str) -> Result<Option<ParsedSseFrame>, HarnessError> {
+/// Parses and strictly validates one blank-line-delimited SSE frame block
+/// against `contracts/events.yaml` framing, field-order, id, and envelope rules.
+pub fn parse_sse_frame(block: &str) -> Result<Option<ParsedSseFrame>, HarnessError> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum FieldStage {
+        Start,
+        Id,
+        Event,
+        Data,
+    }
+
+    let mut stage = FieldStage::Start;
     let mut id: Option<i64> = None;
     let mut event: Option<String> = None;
-    let mut data_lines: Vec<&str> = Vec::new();
+    let mut data_line: Option<&str> = None;
 
     for raw_line in block.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -1556,42 +1621,103 @@ fn parse_sse_block(block: &str) -> Result<Option<ParsedSseFrame>, HarnessError> 
         let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
         match field {
             "id" => {
-                if id.is_some() {
+                if stage != FieldStage::Start {
                     return Err(HarnessError::Sse(
-                        "SSE frame has duplicate id field".to_owned(),
+                        "SSE id field must appear first and at most once".to_owned(),
                     ));
+                }
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(HarnessError::Sse(format!(
+                        "SSE id must be non-empty ASCII decimal digits: {value:?}"
+                    )));
                 }
                 let parsed = value.parse::<i64>().map_err(|error| {
                     HarnessError::Sse(format!("invalid SSE id {value:?}: {error}"))
                 })?;
+                if parsed < 1 {
+                    return Err(HarnessError::Sse(format!(
+                        "SSE id must represent room_seq >= 1, got {parsed}"
+                    )));
+                }
                 id = Some(parsed);
+                stage = FieldStage::Id;
             }
             "event" => {
-                if event.is_some() {
+                if stage >= FieldStage::Event {
                     return Err(HarnessError::Sse(
-                        "SSE frame has duplicate event field".to_owned(),
+                        "SSE event field must appear once before data".to_owned(),
                     ));
                 }
+                if value.is_empty() || value.chars().any(char::is_whitespace) {
+                    return Err(HarnessError::Sse(format!(
+                        "SSE event name must be non-empty without whitespace: {value:?}"
+                    )));
+                }
                 event = Some(value.to_owned());
+                stage = FieldStage::Event;
             }
             "data" => {
-                data_lines.push(value);
+                if stage != FieldStage::Event {
+                    return Err(HarnessError::Sse(
+                        "SSE data field must appear exactly once after event".to_owned(),
+                    ));
+                }
+                data_line = Some(value);
+                stage = FieldStage::Data;
             }
-            _ => {}
+            other => {
+                return Err(HarnessError::Sse(format!(
+                    "unexpected SSE field {other:?} outside [id, event, data]"
+                )));
+            }
         }
     }
 
-    if event.is_none() && data_lines.is_empty() && id.is_none() {
+    if stage == FieldStage::Start {
         return Ok(None);
     }
     let event = event
         .ok_or_else(|| HarnessError::Sse(format!("SSE frame missing event name: {block:?}")))?;
-    let data_text = data_lines.join("\n");
-    let data: Value = serde_json::from_str(&data_text).map_err(|error| {
+    let data_text = data_line
+        .ok_or_else(|| HarnessError::Sse(format!("SSE frame missing data field: {block:?}")))?;
+    let data: Value = serde_json::from_str(data_text).map_err(|error| {
         HarnessError::Sse(format!(
             "SSE frame data is not valid JSON ({data_text:?}): {error}"
         ))
     })?;
+    if !data.is_object() {
+        return Err(HarnessError::Sse(
+            "SSE frame data must be a JSON object".to_owned(),
+        ));
+    }
+
+    let is_control = matches!(event.as_str(), "heartbeat" | "reset");
+    if is_control {
+        if id.is_some() {
+            return Err(HarnessError::Sse(format!(
+                "SSE control frame {event:?} must not include an id field"
+            )));
+        }
+    } else {
+        let Some(frame_id) = id else {
+            return Err(HarnessError::Sse(format!(
+                "SSE durable event frame {event:?} must include an id field"
+            )));
+        };
+        if data["room_seq"].as_i64() != Some(frame_id) {
+            return Err(HarnessError::Sse(format!(
+                "SSE frame id {frame_id} does not match envelope room_seq {:?}",
+                data["room_seq"]
+            )));
+        }
+        if data["event_type"].as_str() != Some(event.as_str()) {
+            return Err(HarnessError::Sse(format!(
+                "SSE event name {event:?} does not match envelope event_type {:?}",
+                data["event_type"]
+            )));
+        }
+    }
+
     Ok(Some(ParsedSseFrame { id, event, data }))
 }
 
@@ -1689,4 +1815,77 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), HarnessError> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_cookie_validation_enforces_exact_attributes_without_leaking_credential() {
+        let credential = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        let valid = format!("tq_session={credential}; HttpOnly; SameSite=Strict; Path=/api/v1");
+        let parsed = validate_bootstrap_set_cookie(&valid, r#"{"session_id":"ses_1234"}"#)
+            .expect("valid cookie passes");
+        assert_eq!(parsed, format!("tq_session={credential}"));
+
+        // Overbroad Path prefix and missing attributes must fail WITHOUT leaking credential.
+        for bad_cookie in [
+            format!("tq_session={credential}; HttpOnly; SameSite=Strict; Path=/api/v10"),
+            format!("tq_session={credential}; HttpOnly; SameSite=Strict; Path=/api/v1/extra"),
+            format!("tq_session={credential}; SameSite=Strict; Path=/api/v1"),
+            format!("tq_session={credential}; HttpOnly; Path=/api/v1"),
+            "tq_session=; HttpOnly; SameSite=Strict; Path=/api/v1".to_owned(),
+            "other_cookie=abc; HttpOnly; SameSite=Strict; Path=/api/v1".to_owned(),
+        ] {
+            let err = validate_bootstrap_set_cookie(&bad_cookie, "{}")
+                .expect_err("malformed cookie must be rejected");
+            assert!(
+                !err.to_string().contains(credential),
+                "cookie validation error leaked raw credential: {err}"
+            );
+        }
+
+        // Empty credential must never falsely match via substring "".
+        let empty_err = validate_bootstrap_set_cookie(
+            "tq_session=; HttpOnly; SameSite=Strict; Path=/api/v1",
+            "{}",
+        )
+        .expect_err("empty credential must fail");
+        assert!(matches!(empty_err, HarnessError::Http(_)));
+
+        // Credential leaked inside response JSON body must fail with Isolation error.
+        let leak_err =
+            validate_bootstrap_set_cookie(&valid, &format!(r#"{{"leaked":"{credential}"}}"#))
+                .expect_err("leaked credential in session JSON must fail");
+        assert!(matches!(leak_err, HarnessError::Isolation(_)));
+        assert!(!leak_err.to_string().contains(credential));
+    }
+
+    #[test]
+    fn canonical_session_identity_compares_fractional_rfc3339_timestamps_chronologically() {
+        let valid = json!({
+            "session_id": "ses_1234",
+            "principal": {"principal_id": "prn_owner_human"},
+            "mode": "synthetic",
+            "issued_at": "2026-01-15T14:30:00Z",
+            "expires_at": "2026-01-15T14:30:00.5Z"
+        });
+        assert!(
+            canonical_session_identity(&valid).is_ok(),
+            "fractional expires_at later than whole-second issued_at must be accepted"
+        );
+
+        let inverted = json!({
+            "session_id": "ses_1234",
+            "principal": {"principal_id": "prn_owner_human"},
+            "mode": "synthetic",
+            "issued_at": "2026-01-15T14:30:00.5Z",
+            "expires_at": "2026-01-15T14:30:00Z"
+        });
+        assert!(
+            canonical_session_identity(&inverted).is_err(),
+            "whole-second expires_at earlier than fractional issued_at must be rejected"
+        );
+    }
 }
