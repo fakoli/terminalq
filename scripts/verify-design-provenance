@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../docs/provenance"
+if [[ ! -f MANIFEST.sha256 ]]; then
+  echo "missing docs/provenance/MANIFEST.sha256" >&2
+  exit 2
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c MANIFEST.sha256
+elif command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 -c MANIFEST.sha256
+else
+  echo "need sha256sum or shasum to verify design provenance" >&2
+  exit 2
+fi
+echo "design provenance verified"

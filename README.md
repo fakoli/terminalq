@@ -6,9 +6,17 @@ memory, and services tied to their users.
 
 This repository is the new project. No implementation from the former TerminalQ
 Claude Code plugin repository is retained or imported. The approved Night Wire
-mockup, its REST/SSE contract, and its backend design documents are **design
-provenance** only; the PRDs below record what is deliberately carried forward,
-what is rebuilt, and what is dropped.
+mockup, its design documents, research, product/design guidance, legacy contract
+design docs, and design tickets are preserved read-only as **design provenance**
+under `docs/provenance/` with a checksum manifest; verify them with
+`./scripts/verify-design-provenance`. The PRDs below and the fresh root
+`contracts/` take precedence where provenance and the new project differ: the
+PRDs record what is deliberately carried forward, what is rebuilt, and what is
+dropped.
+
+Coding agents: read `AGENTS.md` for repository navigation, environment shims,
+verification commands, contract rules, Anvil State workflow, review/landing
+gate, provenance boundaries, and the current stop-point snapshot.
 
 ## Product direction
 
