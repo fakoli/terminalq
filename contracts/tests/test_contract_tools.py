@@ -879,12 +879,100 @@ fn health_contract() {
         )
         return reference
 
+    def install_typescript_runner(
+        self, app: Path, module: str, *, status: str = "passed"
+    ) -> None:
+        package_name = {"vitest": "vitest", "@jest/globals": "jest"}[module]
+        installed = app / "node_modules" / package_name
+        installed.mkdir(parents=True, exist_ok=True)
+        (installed / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": package_name,
+                    "version": "0.0.0",
+                    "bin": {package_name: f"{package_name}.mjs"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (installed / f"{package_name}.mjs").write_text(
+            f"""import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+let outputFile = null;
+let pattern = null;
+let fileArg = null;
+for (let index = 0; index < args.length; index += 1) {{
+  const arg = args[index];
+  if (arg.startsWith("--outputFile=")) {{
+    outputFile = arg.slice("--outputFile=".length);
+  }} else if (arg === "--outputFile" && index + 1 < args.length) {{
+    outputFile = args[++index];
+  }} else if (
+    (arg === "-t" || arg === "--testNamePattern" || arg === "--test-name-pattern") &&
+    index + 1 < args.length
+  ) {{
+    pattern = args[++index];
+  }} else if (!arg.startsWith("-")) {{
+    if (arg === "run" || arg === "--run") continue;
+    if (!fileArg) fileArg = arg;
+  }}
+}}
+if (!outputFile || !fileArg) {{
+  process.stderr.write("controlled runner arguments invalid\\n");
+  process.exit(2);
+}}
+const prefix = "(?:^| )";
+let title = pattern || "";
+if (title.startsWith(prefix)) title = title.slice(prefix.length);
+if (title.endsWith("$")) title = title.slice(0, -1);
+title = title.replace(/\\\\(.)/g, "$1");
+const source = path.resolve(process.cwd(), fileArg);
+const status = {json.dumps(status)};
+const passed = status === "passed";
+const report = {{
+  success: passed,
+  numTotalTests: 1,
+  numPassedTests: passed ? 1 : 0,
+  numFailedTests: passed ? 0 : 1,
+  numPendingTests: 0,
+  testResults: [
+    {{
+      name: source,
+      status,
+      message: passed ? "" : "controlled failure",
+      assertionResults: [
+        {{
+          title,
+          fullName: title,
+          status,
+          failureMessages: passed ? [] : ["controlled failure"],
+        }},
+      ],
+    }},
+  ],
+}};
+fs.writeFileSync(outputFile, JSON.stringify(report));
+process.exitCode = passed ? 0 : 1;
+""",
+            encoding="utf-8",
+        )
+
     def write_typescript_test_target(self) -> None:
         app = self.root / "apps" / "web"
         (app / "tests").mkdir(parents=True)
         (app / "package.json").write_text(
-            json.dumps({"scripts": {"test": "vitest run"}}) + "\n", encoding="utf-8"
+            json.dumps(
+                {
+                    "scripts": {"test": "vitest run"},
+                    "devDependencies": {"vitest": "0.0.0"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
         )
+        self.install_typescript_runner(app, "vitest")
         (app / "tests" / "health.test.ts").write_text(
             'import { test } from "vitest";\n\n'
             'test("health contract", () => {\n  // acceptance evidence\n});\n',
@@ -2164,6 +2252,28 @@ def pytest_collection_modifyitems(items):
 
         self.assertEqual(0, result, stderr)
 
+    def test_rejects_failing_rust_selector_and_exact_cargo_target(self) -> None:
+        self.write_rust_test_target()
+        reference = "crates/demo/tests/health_tdd.rs::health_contract"
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            "#[test]\nfn health_contract() {\n    assert!(false);\n}\n",
+            encoding="utf-8",
+        )
+        command = "cargo test --locked -p demo --test health_tdd"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference}; {command} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("Rust test did not pass under libtest runner", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+        self.assertIn(f"unresolved executable test {command}", stderr)
+
     def test_accepts_rust_runner_consuming_fixture_evidence(self) -> None:
         reference = self.write_rust_fixture_evidence_target()
         self.write_matrix(
@@ -2630,6 +2740,111 @@ fn main() {
 
         self.assertEqual(0, result, stderr)
 
+    def test_rejects_failing_vitest_test_without_vitest_dependency(self) -> None:
+        self.write_typescript_test_target()
+        app = self.root / "apps" / "web"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (app / "package.json").write_text(
+            json.dumps({"scripts": {"test": "vitest run"}}) + "\n", encoding="utf-8"
+        )
+        shutil.rmtree(app / "node_modules")
+        (app / "tests" / "health.test.ts").write_text(
+            'import { expect, test } from "vitest";\n\n'
+            'test("health contract", () => {\n  expect(false).toBe(true);\n});\n',
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript runner vitest is not declared", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_failing_vitest_test_under_installed_runner(self) -> None:
+        self.write_typescript_test_target()
+        app = self.root / "apps" / "web"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (app / "tests" / "health.test.ts").write_text(
+            'import { expect, test } from "vitest";\n\n'
+            'test("health contract", () => {\n  expect(false).toBe(true);\n});\n',
+            encoding="utf-8",
+        )
+        self.install_typescript_runner(app, "vitest", status="failed")
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript test did not pass under package runner", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_accepts_jest_test_under_installed_runner(self) -> None:
+        app = self.root / "apps" / "web"
+        (app / "tests").mkdir(parents=True)
+        (app / "package.json").write_text(
+            json.dumps(
+                {
+                    "scripts": {"test": "jest"},
+                    "devDependencies": {"jest": "0.0.0"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.install_typescript_runner(app, "@jest/globals")
+        (app / "tests" / "health.test.ts").write_text(
+            'import { test } from "@jest/globals";\n\n'
+            'test("health contract", () => {});\n',
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                "apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rejects_failing_jest_test_without_jest_dependency(self) -> None:
+        app = self.root / "apps" / "web"
+        (app / "tests").mkdir(parents=True)
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (app / "package.json").write_text(
+            json.dumps({"scripts": {"test": "jest"}}) + "\n", encoding="utf-8"
+        )
+        (app / "tests" / "health.test.ts").write_text(
+            'import { expect, test } from "@jest/globals";\n\n'
+            'test("health contract", () => {\n  expect(false).toBe(true);\n});\n',
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript runner jest is not declared", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
     def test_accepts_typescript_runner_consuming_fixture_evidence(self) -> None:
         self.write_typescript_test_target()
         reference = "apps/web/tests/health.test.ts::health contract"
@@ -2878,7 +3093,7 @@ test("health contract", () => {});
         (source.parent / "health.test.tsx").write_text(
             """import { test } from "vitest";
 
-const element = <App />;
+const element = <div />;
 void element;
 test("health contract", () => {});
 """,
@@ -3342,7 +3557,7 @@ const unfinished = {
         (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
             'import { test } from "vitest";\n'
             'test("health contract", () => {\n'
-            '  if (Date.now() > 0) { throw new Error("runtime branch"); }\n'
+            '  if (Date.now() < 0) { throw new Error("runtime branch"); }\n'
             '});\n',
             encoding="utf-8",
         )

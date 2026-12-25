@@ -2057,6 +2057,7 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
 
 
 TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
+TYPESCRIPT_RUNNER_PACKAGES = {"vitest": "vitest", "@jest/globals": "jest"}
 
 _TYPESCRIPT_NODE_PARSER = """import { stripTypeScriptTypes } from "node:module";
 let source = "";
@@ -2916,9 +2917,13 @@ def _typescript_test_selector_resolution(
     if not runner_matches:
         return False, runner_error
     package_runner = _typescript_package_runner(root, path)
-    if package_runner is not None and package_runner[0] == "node:test":
-        if not _typescript_exact_test_passes(root, path, selector, "node:test"):
-            return False, f"TypeScript test did not pass under package runner for {path.name}"
+    if package_runner is None:
+        return False, f"TypeScript test package has no supported test runner for {path.name}"
+    resolved, execution_error = _typescript_exact_test_result(
+        root, path, selector, package_runner[0]
+    )
+    if not resolved:
+        return False, execution_error
     return True, None
 
 
@@ -3208,7 +3213,11 @@ def _rust_test_selector_resolution(
     active_tests, error = _cargo_active_tests(root, package, target_name)
     if active_tests is None:
         return False, error
-    return selector in active_tests, None
+    if selector not in active_tests:
+        return False, None
+    if not _rust_exact_test_passes(root, source, selector):
+        return False, f"Rust test did not pass under libtest runner for {source.name}"
+    return True, None
 
 
 def _rust_test_selector_exists(root: Path, source: Path, selector: str) -> bool:
@@ -3391,9 +3400,18 @@ def _rust_exact_test_passes(root: Path, source: Path, selector: str) -> bool:
             except (OSError, subprocess.SubprocessError):
                 return False
         output = completed.stdout + "\n" + completed.stderr
-        return completed.returncode == 0 and re.search(
-            r"test result: ok\.\s+1 passed;\s+0 failed;\s+0 ignored", output
-        ) is not None
+        return (
+            completed.returncode == 0
+            and re.search(r"(?m)^running 1 test$", output) is not None
+            and re.search(
+                rf"(?m)^test {re.escape(selector)} \.\.\. ok$", output
+            )
+            is not None
+            and re.search(
+                r"test result: ok\.\s+1 passed;\s+0 failed;\s+0 ignored", output
+            )
+            is not None
+        )
 
     return _cached_runner_execution("rust", f"{source}:{selector}", execute)
 
@@ -3427,7 +3445,9 @@ def _test_script_runner_module(script: str) -> str | None:
     return None
 
 
-def _typescript_package_runner(root: Path, source: Path) -> tuple[str, Path] | None:
+def _typescript_package_runner_details(
+    root: Path, source: Path
+) -> tuple[str, Path, list[str]] | None:
     for directory in (source.parent, *source.parents):
         try:
             directory.relative_to(root)
@@ -3449,8 +3469,22 @@ def _typescript_package_runner(root: Path, source: Path) -> tuple[str, Path] | N
         scripts = document.get("scripts") if isinstance(document, dict) else None
         script = scripts.get("test") if isinstance(scripts, dict) else None
         module = _test_script_runner_module(script) if isinstance(script, str) else None
-        return (module, package_json) if module is not None else None
+        if module is None:
+            return None
+        try:
+            script_tokens = shlex.split(script)
+        except ValueError:
+            return None
+        return module, package_json, script_tokens[1:]
     return None
+
+
+def _typescript_package_runner(root: Path, source: Path) -> tuple[str, Path] | None:
+    details = _typescript_package_runner_details(root, source)
+    if details is None:
+        return None
+    module, package_json, _ = details
+    return module, package_json
 
 
 def _typescript_package_runner_matches_source(
@@ -3533,10 +3567,188 @@ def _typescript_selected_test_body(
     return candidates[0], next(iter(modules))
 
 
-def _typescript_exact_test_passes(root: Path, source: Path, selector: str, module: str) -> bool:
-    package_runner = _typescript_package_runner(root, source)
-    if package_runner is None or package_runner[0] != module or module != "node:test":
+def _typescript_runner_timeout_seconds() -> int:
+    value = os.environ.get("TERMINALQ_TYPESCRIPT_RUNNER_TIMEOUT_SECONDS", "120")
+    try:
+        timeout = int(value)
+    except ValueError:
+        return 120
+    return timeout if 1 <= timeout <= 600 else 120
+
+
+def _typescript_selector_pattern(selector: str) -> str:
+    return f"(?:^| ){re.escape(selector)}$"
+
+
+def _typescript_installed_runner(
+    root: Path, package_json: Path, module: str
+) -> tuple[bool, Path | None, str | None]:
+    package_name = TYPESCRIPT_RUNNER_PACKAGES.get(module)
+    if package_name is None:
+        return True, None, None
+    package_label = package_json.parent.name
+    try:
+        package_document = json.loads(
+            package_json.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeError, ValueError):
+        return False, None, f"TypeScript package manifest is invalid for {package_label}"
+    if not isinstance(package_document, dict):
+        return False, None, f"TypeScript package manifest is invalid for {package_label}"
+    declared = False
+    for field in ("dependencies", "devDependencies"):
+        table = package_document.get(field)
+        if (
+            isinstance(table, dict)
+            and isinstance(table.get(package_name), str)
+            and table[package_name].strip()
+        ):
+            declared = True
+            break
+    if not declared:
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} is not declared for {package_label}",
+        )
+    installed_dir = package_json.parent / "node_modules" / package_name
+    installed_manifest = _contained_regular_file(
+        root, installed_dir / "package.json", f"installed {package_name} manifest"
+    )
+    if installed_manifest is None:
+        for directory in package_json.parent.parents:
+            try:
+                directory.relative_to(root)
+            except ValueError:
+                break
+            candidate_dir = directory / "node_modules" / package_name
+            candidate_manifest = _contained_regular_file(
+                root,
+                candidate_dir / "package.json",
+                f"installed {package_name} manifest",
+            )
+            if candidate_manifest is not None:
+                installed_dir = candidate_dir
+                installed_manifest = candidate_manifest
+                break
+    if installed_manifest is None:
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} is not installed for {package_label}",
+        )
+    try:
+        installed_document = json.loads(
+            installed_manifest.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeError, ValueError):
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} manifest is invalid for {package_label}",
+        )
+    if (
+        not isinstance(installed_document, dict)
+        or installed_document.get("name") != package_name
+    ):
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} manifest is invalid for {package_label}",
+        )
+    bin_value = installed_document.get("bin")
+    bin_path: str | None = None
+    if isinstance(bin_value, str):
+        bin_path = bin_value
+    elif isinstance(bin_value, dict):
+        candidate = bin_value.get(package_name)
+        if isinstance(candidate, str):
+            bin_path = candidate
+    if not bin_path:
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} has no executable entry for {package_label}",
+        )
+    bin_file = _safe_file(root, installed_dir, bin_path)
+    if bin_file is None:
+        return (
+            False,
+            None,
+            f"TypeScript runner {package_name} executable is unsafe for {package_label}",
+        )
+    return True, bin_file, None
+
+
+def _typescript_runner_report_passes(
+    report_path: Path, source: Path, package_dir: Path, selector: str
+) -> bool:
+    try:
+        metadata = os.lstat(report_path)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return False
+        report = json.loads(
+            report_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeError, ValueError):
         return False
+    if not isinstance(report, dict) or report.get("success") is not True:
+        return False
+    if report.get("numFailedTests") != 0 or report.get("numPassedTests") != 1:
+        return False
+    suites = report.get("testResults")
+    if not isinstance(suites, list) or not suites:
+        return False
+    source_real = os.path.realpath(source)
+    matched_source = False
+    passed_assertions: list[tuple[Any, Any]] = []
+    for suite in suites:
+        if not isinstance(suite, dict) or suite.get("status") == "failed":
+            return False
+        name = suite.get("name")
+        if isinstance(name, str):
+            candidate = Path(name)
+            if not candidate.is_absolute():
+                candidate = package_dir / candidate
+            try:
+                if os.path.realpath(candidate) == source_real:
+                    matched_source = True
+            except OSError:
+                pass
+        assertions = suite.get("assertionResults")
+        if not isinstance(assertions, list) or not assertions:
+            return False
+        for assertion in assertions:
+            if not isinstance(assertion, dict):
+                return False
+            status = assertion.get("status")
+            if status == "failed":
+                return False
+            if status == "passed":
+                passed_assertions.append(
+                    (assertion.get("title"), assertion.get("fullName"))
+                )
+            elif status not in {"skipped", "pending", "todo", "disabled"}:
+                return False
+    if not matched_source or len(passed_assertions) != 1:
+        return False
+    title, full_name = passed_assertions[0]
+    if title != selector or not isinstance(full_name, str):
+        return False
+    if full_name != selector and re.search(
+        rf"(?:^| ){re.escape(selector)}$", full_name
+    ) is None:
+        return False
+    return True
+
+
+def _typescript_node_test_passes(root: Path, source: Path, selector: str) -> bool:
     node = shutil.which("node")
     if node is None:
         return False
@@ -3555,7 +3767,7 @@ def _typescript_exact_test_passes(root: Path, source: Path, selector: str, modul
                 env=_controlled_runner_environment(root),
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=_typescript_runner_timeout_seconds(),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
@@ -3568,7 +3780,108 @@ def _typescript_exact_test_passes(root: Path, source: Path, selector: str, modul
             and re.search(r"(?m)^# skipped 0$", output) is not None
         )
 
-    return _cached_runner_execution("typescript", f"{source}:{selector}", execute)
+    return execute()
+
+
+def _typescript_exact_test_result(
+    root: Path, source: Path, selector: str, module: str
+) -> tuple[bool, str | None]:
+    details = _typescript_package_runner_details(root, source)
+    if details is None or details[0] != module:
+        return False, f"TypeScript test did not pass under package runner for {source.name}"
+    _, package_json, script_args = details
+    if module == "node:test":
+        def execute() -> bool:
+            return _typescript_node_test_passes(root, source, selector)
+
+        passed = _cached_runner_execution(
+            "typescript", f"{module}:{package_json}:{source}:{selector}", execute
+        )
+        if not passed:
+            return False, f"TypeScript test did not pass under package runner for {source.name}"
+        return True, None
+
+    installed, bin_file, install_error = _typescript_installed_runner(
+        root, package_json, module
+    )
+    if not installed or bin_file is None:
+        return False, install_error or (
+            f"TypeScript runner {module} is not installed for {package_json.parent.name}"
+        )
+    node = shutil.which("node")
+    if node is None:
+        return False, f"TypeScript runner node executable is unavailable for {source.name}"
+    package_dir = package_json.parent
+    try:
+        relative_source = source.resolve().relative_to(package_dir.resolve()).as_posix()
+    except (OSError, ValueError):
+        return False, f"TypeScript test source is outside package for {source.name}"
+    pattern = _typescript_selector_pattern(selector)
+
+    def execute() -> bool:
+        if module == "vitest":
+            runner_args = list(script_args) or ["run"]
+        elif module == "@jest/globals":
+            runner_args = list(script_args)
+        else:
+            return False
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix=".terminalq-typescript-runner-"
+            ) as directory:
+                report = Path(directory) / "report.json"
+                if module == "vitest":
+                    command = [
+                        node,
+                        str(bin_file),
+                        *runner_args,
+                        relative_source,
+                        "-t",
+                        pattern,
+                        "--reporter=json",
+                        f"--outputFile={report}",
+                    ]
+                else:
+                    command = [
+                        node,
+                        str(bin_file),
+                        *runner_args,
+                        "--runTestsByPath",
+                        relative_source,
+                        "-t",
+                        pattern,
+                        "--runInBand",
+                        "--json",
+                        f"--outputFile={report}",
+                    ]
+                completed = subprocess.run(
+                    command,
+                    cwd=package_dir,
+                    env=_controlled_runner_environment(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=_typescript_runner_timeout_seconds(),
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    return False
+                return _typescript_runner_report_passes(
+                    report, source, package_dir, selector
+                )
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    passed = _cached_runner_execution(
+        "typescript", f"{module}:{package_json}:{source}:{selector}", execute
+    )
+    if not passed:
+        return False, f"TypeScript test did not pass under package runner for {source.name}"
+    return True, None
+
+
+def _typescript_exact_test_passes(root: Path, source: Path, selector: str, module: str) -> bool:
+    passed, _ = _typescript_exact_test_result(root, source, selector, module)
+    return passed
 
 
 def _fixture_proof_values(fixture_reference: str, required_fields: set[str]) -> set[str]:
@@ -3934,12 +4247,24 @@ def _cargo_command_resolution(root: Path, reference: str) -> tuple[bool, str | N
         index += 1
     if package is None or target is None or (runner_tokens == ["--exact"] and not selectors):
         return False, None
-    if _cargo_test_source(root, package, target) is None:
+    source = _cargo_test_source(root, package, target)
+    if source is None:
         return False, None
     active_tests, error = _cargo_active_tests(root, package, target)
     if active_tests is None:
         return False, error
-    return (selectors[0] in active_tests if selectors else bool(active_tests)), None
+    if selectors:
+        if selectors[0] not in active_tests:
+            return False, None
+        selected = [selectors[0]]
+    else:
+        if not active_tests:
+            return False, None
+        selected = sorted(active_tests)
+    for selector in selected:
+        if not _rust_exact_test_passes(root, source, selector):
+            return False, f"Rust test did not pass under libtest runner for {source.name}"
+    return True, None
 
 
 def _cargo_command_resolves(root: Path, reference: str) -> bool:
@@ -4010,15 +4335,19 @@ def _npm_command_resolution(root: Path, reference: str) -> tuple[bool, str | Non
     ):
         return False, source_parser_error
     resolved = selector in test_names if selector is not None else bool(test_names)
-    if resolved and expected_runner == "node:test":
+    if resolved and expected_runner is not None:
         selected_names = [selector] if selector is not None else sorted(test_names)
-        resolved = all(
-            isinstance(name, str)
-            and _typescript_exact_test_passes(root, source, name, "node:test")
-            for name in selected_names
-        )
-        if not resolved:
-            return False, f"TypeScript test did not pass under package runner for {source.name}"
+        for name in selected_names:
+            if not isinstance(name, str):
+                resolved = False
+                break
+            passed, runner_error = _typescript_exact_test_result(
+                root, source, name, expected_runner
+            )
+            if not passed:
+                return False, runner_error or (
+                    f"TypeScript test did not pass under package runner for {source.name}"
+                )
     return resolved, parser_error
 
 
