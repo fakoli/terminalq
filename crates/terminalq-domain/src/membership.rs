@@ -409,7 +409,9 @@ impl fmt::Display for MembershipError {
 
 impl std::error::Error for MembershipError {}
 
-/// Validates a mention handle without leading `@`, matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`.
+/// Validates a mention handle without leading `@`, matching
+/// `^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9_])?$` so handles never end
+/// in sentence punctuation (`.` or `-`) that mention extraction strips.
 pub(crate) fn validate_handle(raw: &str) -> Result<String, MembershipError> {
     let trimmed = raw.strip_prefix('@').unwrap_or(raw);
     let bytes = trimmed.as_bytes();
@@ -423,6 +425,9 @@ pub(crate) fn validate_handle(raw: &str) -> Result<String, MembershipError> {
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
+        return Err(MembershipError::InvalidHandle);
+    }
+    if matches!(bytes.last(), Some(b'.' | b'-')) {
         return Err(MembershipError::InvalidHandle);
     }
     Ok(trimmed.to_owned())
@@ -936,7 +941,10 @@ impl RoomInvitation {
         if invitee_kind == PrincipalKind::Human && !shared_human_rooms_enabled {
             return Err(MembershipError::SharedHumanRoomsDisabled);
         }
-        if expires_at_epoch_secs <= created_at_epoch_secs {
+        if created_at_epoch_secs > i64::MAX as u64
+            || expires_at_epoch_secs > i64::MAX as u64
+            || expires_at_epoch_secs <= created_at_epoch_secs
+        {
             return Err(MembershipError::InvalidInvitationExpiry {
                 created_at_epoch_secs,
                 expires_at_epoch_secs,
@@ -1047,11 +1055,13 @@ impl RoomInvitation {
     }
 
     /// Accepts an invitation after verifying identity binding, expiry, room
-    /// status, and explicit confirmation of role and history boundary (R004).
+    /// status, D001 shared-human-room gate, and explicit confirmation of role
+    /// and history boundary (R004, D001).
     pub fn accept(
         &self,
         acceptor: &Principal,
         room_status: RoomStatus,
+        shared_human_rooms_enabled: bool,
         confirmed_role: RoomMembershipRole,
         confirmed_history_boundary: &HistoryBoundary,
         now_epoch_secs: u64,
@@ -1060,6 +1070,9 @@ impl RoomInvitation {
             RoomStatus::Expired => return Err(MembershipError::RoomExpired),
             RoomStatus::Archived => return Err(MembershipError::RoomReadOnly),
             RoomStatus::Active => {}
+        }
+        if self.invitee_kind == PrincipalKind::Human && !shared_human_rooms_enabled {
+            return Err(MembershipError::SharedHumanRoomsDisabled);
         }
         if self.status != RoomInvitationStatus::Pending {
             return Err(MembershipError::InvitationNotPending {

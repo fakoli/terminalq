@@ -182,6 +182,9 @@ pub enum AddressingError {
     SenderNotInRoster {
         principal_id: PrincipalId,
     },
+    DuplicateRosterPrincipal {
+        principal_id: PrincipalId,
+    },
     SenderUnauthorized(MembershipError),
     UnknownOrInactiveRecipient {
         principal_id: PrincipalId,
@@ -240,6 +243,12 @@ impl fmt::Display for AddressingError {
             }
             Self::SenderNotInRoster { principal_id } => {
                 write!(f, "sender {principal_id} is not in the room roster")
+            }
+            Self::DuplicateRosterPrincipal { principal_id } => {
+                write!(
+                    f,
+                    "duplicate principal {principal_id} in room roster fails closed"
+                )
             }
             Self::SenderUnauthorized(err) => write!(f, "sender unauthorized: {err}"),
             Self::UnknownOrInactiveRecipient { principal_id } => {
@@ -397,26 +406,40 @@ pub fn resolve_addressing_preview(
             status: effective_status,
         });
     }
-    if let Some(expected) = request.expected_roster_revision
-        && expected != policy.roster_revision()
-    {
-        return Err(AddressingError::StaleRosterRevision {
-            expected,
-            actual: policy.roster_revision(),
-        });
+    if let Some(expected) = request.expected_roster_revision {
+        if expected != policy.roster_revision() {
+            return Err(AddressingError::StaleRosterRevision {
+                expected,
+                actual: policy.roster_revision(),
+            });
+        }
     }
-    if let Some(expected) = request.expected_policy_revision
-        && expected != policy.policy_revision()
-    {
-        return Err(AddressingError::StalePolicyRevision {
-            expected,
-            actual: policy.policy_revision(),
-        });
+    if let Some(expected) = request.expected_policy_revision {
+        if expected != policy.policy_revision() {
+            return Err(AddressingError::StalePolicyRevision {
+                expected,
+                actual: policy.policy_revision(),
+            });
+        }
     }
 
-    let sender = roster
-        .iter()
-        .find(|m| m.principal_id() == &request.sender_principal_id)
+    // Build authoritative deduplicated roster map first so sender authorization
+    // and recipient resolution always consult the exact same member records.
+    let mut roster_by_id: BTreeMap<PrincipalId, &RoomMember> = BTreeMap::new();
+    for member in roster {
+        if roster_by_id
+            .insert(member.principal_id().clone(), member)
+            .is_some()
+        {
+            return Err(AddressingError::DuplicateRosterPrincipal {
+                principal_id: member.principal_id().clone(),
+            });
+        }
+    }
+
+    let sender = roster_by_id
+        .get(&request.sender_principal_id)
+        .copied()
         .ok_or_else(|| AddressingError::SenderNotInRoster {
             principal_id: request.sender_principal_id.clone(),
         })?;
@@ -426,8 +449,10 @@ pub fn resolve_addressing_preview(
 
     // Build deterministic map of active roster members.
     let mut active_by_id: BTreeMap<PrincipalId, &RoomMember> = BTreeMap::new();
-    for member in roster.iter().filter(|m| m.is_active()) {
-        active_by_id.insert(member.principal_id().clone(), member);
+    for (id, member) in &roster_by_id {
+        if member.is_active() {
+            active_by_id.insert(id.clone(), *member);
+        }
     }
 
     // Validate explicit selections against active roster.
@@ -445,10 +470,10 @@ pub fn resolve_addressing_preview(
     let mut combined_mentions = Vec::new();
     let mut seen_mentions = BTreeSet::new();
     for handle in &request.addressing.mention_handles {
-        if let Some(tok) = normalize_mention_token(handle)
-            && seen_mentions.insert(tok.to_ascii_lowercase())
-        {
-            combined_mentions.push(tok);
+        if let Some(tok) = normalize_mention_token(handle) {
+            if seen_mentions.insert(tok.to_ascii_lowercase()) {
+                combined_mentions.push(tok);
+            }
         }
     }
     for tok in extract_body_mentions(&request.body) {
@@ -500,7 +525,7 @@ pub fn resolve_addressing_preview(
                         .insert(member.principal_id().clone(), RecipientReason::Broadcast);
                 }
             }
-            let eligible_count = responder_reasons.len() as u32;
+            let eligible_count = u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX);
             if eligible_count > max_bot_replies {
                 return Err(AddressingError::BroadcastBoundExceeded {
                     eligible_responders: eligible_count,
@@ -516,22 +541,18 @@ pub fn resolve_addressing_preview(
             if has_explicit {
                 // Explicit selections and resolved @mentions override default policy (D002).
                 for id in &explicit_selected {
-                    if let Some(member) = active_by_id.get(id)
-                        && member.is_eligible_bot_responder()
-                    {
+                    if active_by_id[id].is_eligible_bot_responder() {
                         responder_reasons.insert(id.clone(), RecipientReason::Selected);
                     }
                 }
                 for id in &mentioned_ids {
-                    if let Some(member) = active_by_id.get(id)
-                        && member.is_eligible_bot_responder()
-                    {
+                    if active_by_id[id].is_eligible_bot_responder() {
                         responder_reasons
                             .entry(id.clone())
                             .or_insert(RecipientReason::Mention);
                     }
                 }
-                let requested = responder_reasons.len() as u32;
+                let requested = u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX);
                 if requested > max_bot_replies {
                     return Err(AddressingError::ResponderLimitExceeded {
                         requested_responders: requested,
@@ -590,7 +611,7 @@ pub fn resolve_addressing_preview(
         audience.push(recipient);
     }
 
-    let estimated_bot_runs = responders.len() as u32;
+    let estimated_bot_runs = u32::try_from(responders.len()).unwrap_or(u32::MAX);
 
     Ok(AddressingPreview {
         room_id: request.room_id.clone(),

@@ -711,6 +711,13 @@ pub struct TemporaryRoomTombstone {
     policy_reason: String,
 }
 
+fn validate_epoch_secs(ts: u64) -> Result<u64, RoomPolicyError> {
+    if ts > i64::MAX as u64 {
+        return Err(RoomPolicyError::TimestampOverflow);
+    }
+    Ok(ts)
+}
+
 impl TemporaryRoomTombstone {
     pub fn new(
         room_id: RoomId,
@@ -718,13 +725,15 @@ impl TemporaryRoomTombstone {
         purged_at_epoch_secs: Option<u64>,
         policy_reason: impl Into<String>,
     ) -> Result<Self, RoomPolicyError> {
-        if let Some(purged_at) = purged_at_epoch_secs
-            && purged_at < expired_at_epoch_secs
-        {
-            return Err(RoomPolicyError::PurgedBeforeExpiry {
-                expired_at_epoch_secs,
-                purged_at_epoch_secs: purged_at,
-            });
+        validate_epoch_secs(expired_at_epoch_secs)?;
+        if let Some(purged_at) = purged_at_epoch_secs {
+            validate_epoch_secs(purged_at)?;
+            if purged_at < expired_at_epoch_secs {
+                return Err(RoomPolicyError::PurgedBeforeExpiry {
+                    expired_at_epoch_secs,
+                    purged_at_epoch_secs: purged_at,
+                });
+            }
         }
         let reason = policy_reason.into();
         let trimmed = reason.trim();
@@ -813,12 +822,14 @@ impl RoomPolicy {
         now_epoch_secs: u64,
         retention: TemporaryRoomRetention,
     ) -> Result<Self, RoomPolicyError> {
+        validate_epoch_secs(now_epoch_secs)?;
         let ttl_secs = u64::from(retention.ttl_hours())
             .checked_mul(SECONDS_PER_HOUR)
             .ok_or(RoomPolicyError::TimestampOverflow)?;
         let expires_at_epoch_secs = now_epoch_secs
             .checked_add(ttl_secs)
             .ok_or(RoomPolicyError::TimestampOverflow)?;
+        validate_epoch_secs(expires_at_epoch_secs)?;
         Ok(Self {
             room_kind: RoomKind::Temporary,
             room_status: RoomStatus::Active,
@@ -921,13 +932,13 @@ impl RoomPolicy {
                 status: self.room_status,
             });
         }
-        if let Some(expires_at) = self.expires_at_epoch_secs
-            && now_epoch_secs >= expires_at
-        {
-            return Err(RoomPolicyError::TemporaryRoomAlreadyExpired {
-                expires_at_epoch_secs: expires_at,
-                now_epoch_secs,
-            });
+        if let Some(expires_at) = self.expires_at_epoch_secs {
+            if now_epoch_secs >= expires_at {
+                return Err(RoomPolicyError::TemporaryRoomAlreadyExpired {
+                    expires_at_epoch_secs: expires_at,
+                    now_epoch_secs,
+                });
+            }
         }
         Ok(())
     }
@@ -978,25 +989,30 @@ impl RoomPolicy {
         Ok(next)
     }
 
-    /// Renews an active temporary room before its expiry deadline (D006).
-    pub fn renew(&self, now_epoch_secs: u64, ttl_hours: u32) -> Result<Self, RoomPolicyError> {
+    /// Extends an active temporary room's expiry deadline before expiry (D006).
+    pub fn renew(&self, now_epoch_secs: u64, extend_hours: u32) -> Result<Self, RoomPolicyError> {
         if self.room_kind != RoomKind::Temporary {
             return Err(RoomPolicyError::OperationRequiresTemporaryRoom);
         }
+        validate_epoch_secs(now_epoch_secs)?;
         self.ensure_active_unexpired(now_epoch_secs)?;
-        if !(MIN_TEMPORARY_TTL_HOURS..=MAX_TEMPORARY_TTL_HOURS).contains(&ttl_hours) {
+        if !(MIN_TEMPORARY_TTL_HOURS..=MAX_TEMPORARY_TTL_HOURS).contains(&extend_hours) {
             return Err(RoomPolicyError::InvalidTemporaryTtlHours {
-                requested: ttl_hours,
+                requested: extend_hours,
                 min: MIN_TEMPORARY_TTL_HOURS,
                 max: MAX_TEMPORARY_TTL_HOURS,
             });
         }
-        let ttl_secs = u64::from(ttl_hours)
+        let extend_secs = u64::from(extend_hours)
             .checked_mul(SECONDS_PER_HOUR)
             .ok_or(RoomPolicyError::TimestampOverflow)?;
-        let new_expires_at = now_epoch_secs
-            .checked_add(ttl_secs)
+        let current_expires_at = self
+            .expires_at_epoch_secs
+            .ok_or(RoomPolicyError::OperationRequiresTemporaryRoom)?;
+        let new_expires_at = current_expires_at
+            .checked_add(extend_secs)
             .ok_or(RoomPolicyError::TimestampOverflow)?;
+        validate_epoch_secs(new_expires_at)?;
 
         let mut next = self.clone();
         next.expires_at_epoch_secs = Some(new_expires_at);
@@ -1026,6 +1042,7 @@ impl RoomPolicy {
 
     /// Archives an active room into authorized read-only history (R006).
     pub fn archive(&self, now_epoch_secs: u64) -> Result<Self, RoomPolicyError> {
+        validate_epoch_secs(now_epoch_secs)?;
         self.ensure_active_unexpired(now_epoch_secs)?;
         let mut next = self.clone();
         next.room_status = RoomStatus::Archived;
@@ -1034,7 +1051,7 @@ impl RoomPolicy {
         Ok(next)
     }
 
-    /// Expires a temporary room and produces its minimal non-content tombstone (D006).
+    /// Expires an active temporary room and produces its minimal non-content tombstone (D006).
     pub fn expire(
         &self,
         room_id: RoomId,
@@ -1044,7 +1061,7 @@ impl RoomPolicy {
         if self.room_kind != RoomKind::Temporary {
             return Err(RoomPolicyError::OperationRequiresTemporaryRoom);
         }
-        if self.room_status == RoomStatus::Archived {
+        if self.room_status != RoomStatus::Active {
             return Err(RoomPolicyError::RoomNotActive {
                 status: self.room_status,
             });
@@ -1056,8 +1073,9 @@ impl RoomPolicy {
         Ok((next, tombstone))
     }
 
-    /// Increments the room's roster revision when membership changes.
-    pub fn bump_roster_revision(&self) -> Result<Self, RoomPolicyError> {
+    /// Increments the room's roster revision when membership changes on an active room.
+    pub fn bump_roster_revision(&self, now_epoch_secs: u64) -> Result<Self, RoomPolicyError> {
+        self.ensure_active_unexpired(now_epoch_secs)?;
         let mut next = self.clone();
         next.roster_revision = self
             .roster_revision

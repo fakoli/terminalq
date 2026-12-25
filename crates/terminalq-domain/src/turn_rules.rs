@@ -348,7 +348,7 @@ impl TurnBudgetTracker {
             max_bot_replies: self.limits.max_bot_replies_per_message(),
             max_hop_depth_used: self.max_hop_depth_used,
             max_handoff_hops: self.limits.max_handoff_hops(),
-            runs_used: self.runs.len() as u32,
+            runs_used: u32::try_from(self.runs.len()).unwrap_or(u32::MAX),
             max_runs: self.limits.max_runs_per_turn(),
             tool_calls_used: self.tool_calls_used,
             max_tool_calls: self.limits.max_tool_calls_per_turn(),
@@ -457,11 +457,9 @@ impl TurnBudgetTracker {
         let from_bot = parent.bot_principal_id.clone();
         let to_bot = request.target_bot.clone();
 
-        // 1. Cycle checks: self, ancestor chain, and directed handoff graph reachability.
-        if from_bot == to_bot
-            || self.is_bot_in_ancestor_chain(&request.parent_run_id, &to_bot)
-            || self.is_reachable_in_bot_graph(&to_bot, &from_bot)
-        {
+        // 1. Cycle checks: self and directed handoff graph reachability (which
+        // strictly subsumes ancestor-chain walks since bot_edges is append-only).
+        if from_bot == to_bot || self.is_reachable_in_bot_graph(&to_bot, &from_bot) {
             return Err(TurnRuleError::CycleDetected { from_bot, to_bot });
         }
 
@@ -487,6 +485,9 @@ impl TurnBudgetTracker {
         }
 
         // 4. Shared turn budgets (runs, tool calls, tokens, elapsed time).
+        // Estimated tool calls and tokens are validated as admission pre-checks
+        // without mutating used counters, so subsequent `record_usage` calls
+        // never double-count actual execution consumption.
         let attempted_runs = u32::try_from(self.runs.len())
             .unwrap_or(u32::MAX)
             .saturating_add(1);
@@ -496,30 +497,11 @@ impl TurnBudgetTracker {
                 max_runs: self.limits.max_runs_per_turn(),
             });
         }
-        let attempted_tool_calls = self
-            .tool_calls_used
-            .saturating_add(request.estimated_tool_calls);
-        if attempted_tool_calls > self.limits.max_tool_calls_per_turn() {
-            return Err(TurnRuleError::ToolCallCapExceeded {
-                attempted: attempted_tool_calls,
-                max_tool_calls: self.limits.max_tool_calls_per_turn(),
-            });
-        }
-        let attempted_tokens = self.tokens_used.saturating_add(request.estimated_tokens);
-        if attempted_tokens > self.limits.token_budget() {
-            return Err(TurnRuleError::TokenBudgetExceeded {
-                attempted: attempted_tokens,
-                token_budget: self.limits.token_budget(),
-            });
-        }
-        let max_elapsed_ms = self.limits.run_timeout_ms();
-        let next_elapsed_ms = self.elapsed_ms.max(request.elapsed_ms);
-        if next_elapsed_ms > max_elapsed_ms {
-            return Err(TurnRuleError::ElapsedTimeExceeded {
-                elapsed_ms: next_elapsed_ms,
-                max_elapsed_ms,
-            });
-        }
+        let (_, _, next_elapsed_ms) = self.check_budget_deltas(
+            request.estimated_tool_calls,
+            request.estimated_tokens,
+            request.elapsed_ms,
+        )?;
 
         // Commit state updates only after all checks pass.
         let child_node = TurnRunNode {
@@ -544,8 +526,6 @@ impl TurnBudgetTracker {
         self.bot_edges.entry(from_bot).or_default().insert(to_bot);
         self.handoffs.push(edge.clone());
         self.max_hop_depth_used = self.max_hop_depth_used.max(next_depth);
-        self.tool_calls_used = attempted_tool_calls;
-        self.tokens_used = attempted_tokens;
         self.elapsed_ms = next_elapsed_ms;
 
         Ok(edge)
@@ -565,6 +545,21 @@ impl TurnBudgetTracker {
                 run_id: run_id.clone(),
             });
         }
+        let (attempted_tool_calls, attempted_tokens, next_elapsed_ms) =
+            self.check_budget_deltas(tool_calls_delta, tokens_delta, elapsed_ms)?;
+
+        self.tool_calls_used = attempted_tool_calls;
+        self.tokens_used = attempted_tokens;
+        self.elapsed_ms = next_elapsed_ms;
+        Ok(self.usage())
+    }
+
+    fn check_budget_deltas(
+        &self,
+        tool_calls_delta: u32,
+        tokens_delta: u64,
+        elapsed_ms: u64,
+    ) -> Result<(u32, u64, u64), TurnRuleError> {
         let attempted_tool_calls = self.tool_calls_used.saturating_add(tool_calls_delta);
         if attempted_tool_calls > self.limits.max_tool_calls_per_turn() {
             return Err(TurnRuleError::ToolCallCapExceeded {
@@ -587,29 +582,7 @@ impl TurnBudgetTracker {
                 max_elapsed_ms,
             });
         }
-
-        self.tool_calls_used = attempted_tool_calls;
-        self.tokens_used = attempted_tokens;
-        self.elapsed_ms = next_elapsed_ms;
-        Ok(self.usage())
-    }
-
-    fn is_bot_in_ancestor_chain(&self, start_run_id: &BotRunId, target_bot: &PrincipalId) -> bool {
-        let mut current = Some(start_run_id);
-        let mut visited_runs = BTreeSet::new();
-        while let Some(run_id) = current {
-            if !visited_runs.insert(run_id) {
-                break;
-            }
-            let Some(node) = self.runs.get(run_id) else {
-                break;
-            };
-            if &node.bot_principal_id == target_bot {
-                return true;
-            }
-            current = node.parent_run_id.as_ref();
-        }
-        false
+        Ok((attempted_tool_calls, attempted_tokens, next_elapsed_ms))
     }
 
     fn is_reachable_in_bot_graph(&self, start: &PrincipalId, goal: &PrincipalId) -> bool {

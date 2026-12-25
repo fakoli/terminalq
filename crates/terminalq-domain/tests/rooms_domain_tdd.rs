@@ -199,12 +199,13 @@ fn temporary_room_enforces_24h_renewable_ttl_durable_memory_off_and_tombstone() 
         Err(RoomPolicyError::TombstoneMustBeRetained)
     );
 
-    // Renewal before expiry succeeds and advances policy_revision.
-    let renewed = temp.renew(now + 3_600, 24).unwrap();
+    // Renewal before expiry extends the existing deadline (never shortens) and advances policy_revision.
+    let original_deadline = temp.expires_at_epoch_secs().unwrap();
+    let renewed = temp.renew(now + 3_600, 1).unwrap();
     assert_eq!(renewed.policy_revision(), Revision::new(1).unwrap());
     assert_eq!(
         renewed.expires_at_epoch_secs(),
-        Some(now + 3_600 + 24 * 3_600)
+        Some(original_deadline + 3_600)
     );
 
     // Effective status fails closed to Expired at the deadline.
@@ -227,7 +228,7 @@ fn temporary_room_enforces_24h_renewable_ttl_durable_memory_off_and_tombstone() 
     assert!(!promoted.backup_excluded());
     assert!(promoted.durable_memory_enabled());
 
-    // Expiry emits minimal non-content tombstone and validates <=60m purge SLA.
+    // Expiry emits minimal non-content tombstone, rejects re-expiry, and validates <=60m purge SLA.
     let room_id = RoomId::parse("rm_temp_research").unwrap();
     let (expired, tombstone) = temp
         .expire(room_id.clone(), deadline, "temporary_ttl_elapsed")
@@ -237,6 +238,35 @@ fn temporary_room_enforces_24h_renewable_ttl_durable_memory_off_and_tombstone() 
     assert!(!expired.room_status().allows_writes());
     assert_eq!(tombstone.room_id(), &room_id);
     assert!(!tombstone.is_within_purge_sla(60));
+    assert_eq!(
+        expired.expire(room_id.clone(), deadline + 60, "double_expire"),
+        Err(RoomPolicyError::RoomNotActive {
+            status: RoomStatus::Expired
+        })
+    );
+    assert_eq!(
+        expired.bump_roster_revision(deadline),
+        Err(RoomPolicyError::RoomNotActive {
+            status: RoomStatus::Expired
+        })
+    );
+    let archived = temp.archive(now + 100).unwrap();
+    assert_eq!(
+        archived.bump_roster_revision(now + 200),
+        Err(RoomPolicyError::RoomNotActive {
+            status: RoomStatus::Archived
+        })
+    );
+
+    // Timestamps beyond SQLite i64::MAX fail closed.
+    assert_eq!(
+        RoomPolicy::new_temporary_default(i64::MAX as u64),
+        Err(RoomPolicyError::TimestampOverflow)
+    );
+    assert_eq!(
+        TemporaryRoomTombstone::new(room_id.clone(), (i64::MAX as u64) + 1, None, "overflow"),
+        Err(RoomPolicyError::TimestampOverflow)
+    );
 
     let purged_on_time =
         TemporaryRoomTombstone::new(room_id.clone(), deadline, Some(deadline + 1_800), "ttl")
@@ -310,6 +340,21 @@ fn membership_roles_and_history_boundaries_enforce_r003_r005_r006_d005() {
             principal_id: owner_p.id().clone(),
         })
     );
+
+    // Handles ending in '.' or '-' fail closed so @mentions in body text always match.
+    for bad_handle in ["ops.", "bot-"] {
+        assert_eq!(
+            RoomMember::new(
+                &bot_member_p,
+                bad_handle,
+                RoomMembershipRole::Member,
+                RoomMemberStatus::Active,
+                HistoryBoundary::future_only(10).unwrap(),
+                Some(bot_disclosure()),
+            ),
+            Err(MembershipError::InvalidHandle)
+        );
+    }
 
     let owner = RoomMember::new(
         &owner_p,
@@ -562,6 +607,7 @@ fn invitations_enforce_identity_binding_expiry_confirmation_and_d001_flag() {
         inv.accept(
             &wrong_p,
             RoomStatus::Active,
+            true,
             RoomMembershipRole::Viewer,
             &future_boundary,
             1_500
@@ -569,11 +615,25 @@ fn invitations_enforce_identity_binding_expiry_confirmation_and_d001_flag() {
         Err(MembershipError::InvitationIdentityMismatch { .. })
     ));
 
+    // D001 kill-switch re-checked at accept time.
+    assert_eq!(
+        inv.accept(
+            &reviewer_p,
+            RoomStatus::Active,
+            false,
+            RoomMembershipRole::Viewer,
+            &future_boundary,
+            1_500
+        ),
+        Err(MembershipError::SharedHumanRoomsDisabled)
+    );
+
     // Unconfirmed role or history boundary fails closed.
     assert_eq!(
         inv.accept(
             &reviewer_p,
             RoomStatus::Active,
+            true,
             RoomMembershipRole::Member,
             &future_boundary,
             1_500
@@ -586,6 +646,7 @@ fn invitations_enforce_identity_binding_expiry_confirmation_and_d001_flag() {
         inv.accept(
             &reviewer_p,
             RoomStatus::Active,
+            true,
             RoomMembershipRole::Viewer,
             &future_boundary,
             2_000
@@ -600,6 +661,7 @@ fn invitations_enforce_identity_binding_expiry_confirmation_and_d001_flag() {
         revoked.accept(
             &reviewer_p,
             RoomStatus::Active,
+            true,
             RoomMembershipRole::Viewer,
             &future_boundary,
             1_500
@@ -614,6 +676,7 @@ fn invitations_enforce_identity_binding_expiry_confirmation_and_d001_flag() {
         .accept(
             &reviewer_p,
             RoomStatus::Active,
+            true,
             RoomMembershipRole::Viewer,
             &future_boundary,
             1_500,
@@ -913,7 +976,7 @@ fn addressing_broadcast_is_explicitly_bounded_and_ambiguous_or_stale_revisions_f
     );
 
     // Changed roster revision fails closed without broadening recipients.
-    let bumped_policy = policy.bump_roster_revision().unwrap();
+    let bumped_policy = policy.bump_roster_revision(1_000).unwrap();
     assert_eq!(
         resolve_addressing_preview(
             &bumped_policy,
@@ -932,6 +995,29 @@ fn addressing_broadcast_is_explicitly_bounded_and_ambiguous_or_stale_revisions_f
         Err(AddressingError::StaleRosterRevision {
             expected: Revision::zero(),
             actual: Revision::new(1).unwrap(),
+        })
+    );
+
+    // Duplicate PrincipalId entries in roster fail closed instead of desynchronizing auth.
+    let mut duplicate_roster = roster.clone();
+    duplicate_roster.push(roster[0].clone());
+    assert_eq!(
+        resolve_addressing_preview(
+            &policy,
+            &duplicate_roster,
+            1_000,
+            &AddressingPreviewRequest {
+                room_id: room_id.clone(),
+                sender_principal_id: owner_p.id().clone(),
+                body: "Ask @quill".to_owned(),
+                addressing: AddressingSelection::default(),
+                expected_roster_revision: Some(policy.roster_revision()),
+                expected_policy_revision: Some(policy.policy_revision()),
+                active_display_filter_principal_ids: vec![],
+            },
+        ),
+        Err(AddressingError::DuplicateRosterPrincipal {
+            principal_id: owner_p.id().clone(),
         })
     );
 
@@ -1281,7 +1367,8 @@ fn shared_turn_budgets_enforce_caps_across_branches_without_authority_expansion_
         })
     );
 
-    // Valid handoff B -> C fits within shared caps (run 3/3, calls 3/4, tokens 900/1000).
+    // Valid handoff B -> C fits within shared caps (run 3/3).
+    // Admission pre-check validates estimates without double-counting into used counters.
     tracker
         .request_handoff(HandoffRequest {
             handoff_id: HandoffId::parse("hof_bc").unwrap(),
@@ -1296,6 +1383,8 @@ fn shared_turn_budgets_enforce_caps_across_branches_without_authority_expansion_
             elapsed_ms: 6_000,
         })
         .unwrap();
+    assert_eq!(tracker.usage().tool_calls_used, 2);
+    assert_eq!(tracker.usage().tokens_used, 600);
 
     // 4th run exceeds max_runs_per_turn (3).
     assert_eq!(
@@ -1317,9 +1406,9 @@ fn shared_turn_budgets_enforce_caps_across_branches_without_authority_expansion_
         })
     );
 
-    // Tool-call cap across branches (3 + 2 = 5 > 4).
+    // Tool-call cap across branches (2 + 3 = 5 > 4).
     assert_eq!(
-        tracker.record_usage(&BotRunId::parse("run_c").unwrap(), 2, 0, 7_000),
+        tracker.record_usage(&BotRunId::parse("run_c").unwrap(), 3, 0, 7_000),
         Err(TurnRuleError::ToolCallCapExceeded {
             attempted: 5,
             max_tool_calls: 4,
@@ -1335,9 +1424,9 @@ fn shared_turn_budgets_enforce_caps_across_branches_without_authority_expansion_
         })
     );
 
-    // Final within-budget usage succeeds cleanly.
+    // Final within-budget usage records actual branch C consumption without double-counting estimates.
     let final_usage = tracker
-        .record_usage(&BotRunId::parse("run_c").unwrap(), 1, 100, 10_000)
+        .record_usage(&BotRunId::parse("run_c").unwrap(), 2, 400, 10_000)
         .unwrap();
     assert_eq!(final_usage.runs_used, 3);
     assert_eq!(final_usage.tool_calls_used, 4);
