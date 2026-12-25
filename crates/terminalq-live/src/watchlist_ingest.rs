@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::portfolio_ingest::{
-    IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidationIssue, hex_lower,
-    parse_rfc4180_csv, read_bounded_utf8_file, reject_duplicate_json_keys, update_len_prefixed,
-    validate_symbol,
+    IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidationIssue, csv_cell,
+    hex_lower, parse_rfc4180_csv, read_bounded_utf8_file, reject_duplicate_json_keys,
+    update_len_prefixed, validate_symbol,
 };
 
 /// Maximum UTF-8 byte length permitted for optional watchlist text fields.
@@ -226,10 +226,6 @@ fn finalize_watchlist(rows: Vec<RawWatchlistRow<'_>>) -> Result<ValidatedWatchli
         entries,
         content_sha256,
     })
-}
-
-fn csv_cell<'a>(col_map: &BTreeMap<&str, usize>, row: &'a [String], name: &str) -> Option<&'a str> {
-    col_map.get(name).map(|&idx| row[idx].as_str())
 }
 
 /// Parses and validates a watchlist CSV payload using pure-Rust RFC 4180 parsing.

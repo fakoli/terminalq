@@ -309,6 +309,66 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
     assert_eq!(after_conflict.import_id, receipt.import_id);
     assert_eq!(after_conflict.book.content_sha256, book.content_sha256);
 
+    // Mutating watchlist entries and importing under a NEW idempotency key must
+    // persist a refreshed nested `watchlist.content_sha256` (F-003).
+    let mut refreshed_wl_book = book.clone();
+    refreshed_wl_book
+        .watchlist
+        .as_mut()
+        .expect("watchlist")
+        .entries[0]
+        .priority = Some(WatchlistPriority::Low);
+    let refreshed_receipt = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: IdempotencyKey::parse("imp_csv_book_0001b").unwrap(),
+            source_format: PortfolioIngestFormat::Csv,
+            book: refreshed_wl_book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 8, 0).unwrap(),
+            vault_ref: Some("vault://local-owner/live-book".to_string()),
+        })
+        .await
+        .expect("import with updated watchlist under fresh key");
+    let persisted_wl = refreshed_receipt
+        .record
+        .book
+        .watchlist
+        .as_ref()
+        .expect("persisted watchlist");
+    assert_eq!(
+        persisted_wl.content_sha256,
+        persisted_wl.recompute_content_sha256()
+    );
+    assert_ne!(
+        persisted_wl.content_sha256,
+        book.watchlist.as_ref().unwrap().content_sha256
+    );
+
+    // Invalid vault_ref values must fail closed with InvalidIdentifier (F-004).
+    for bad_vault_ref in [
+        "",
+        "   ",
+        "not-a-vault-uri",
+        "vault://owner/../escape",
+        "vault://owner/book?token=secret",
+    ] {
+        let err = store
+            .import_book(ImportPortfolioRequest {
+                owner_principal_id: owner.clone(),
+                idempotency_key: IdempotencyKey::parse("imp_bad_vault_0001").unwrap(),
+                source_format: PortfolioIngestFormat::Csv,
+                book: book.clone(),
+                imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 9, 0).unwrap(),
+                vault_ref: Some(bad_vault_ref.to_string()),
+            })
+            .await
+            .expect_err("invalid vault_ref must fail closed");
+        assert!(
+            matches!(err, LivePortfolioStoreError::InvalidIdentifier(_)),
+            "expected InvalidIdentifier for {bad_vault_ref:?}, got {err:?}"
+        );
+    }
+
     // Commit-order test (F-001): a second import in the SAME second AND a third
     // import with a BACKDATED `imported_at` must always win `latest_import` by
     // monotonic committed `room_revision`.
@@ -328,10 +388,10 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         })
         .await
         .expect("second import");
-    assert_eq!(receipt2.room_revision, 2);
+    assert_eq!(receipt2.room_revision, 3);
     let latest2 = store.require_latest_import(&owner).await.expect("latest 2");
     assert_eq!(latest2.import_id, receipt2.import_id);
-    assert_eq!(latest2.room_revision, 2);
+    assert_eq!(latest2.room_revision, 3);
 
     let third_book = parse_portfolio_csv(
         "symbol,name,asset_class,market_value,currency,as_of\nNVDA,NVIDIA,single_name_equity,75000.00,USD,2026-12-24\n",
@@ -349,10 +409,10 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         })
         .await
         .expect("third import");
-    assert_eq!(receipt3.room_revision, 3);
+    assert_eq!(receipt3.room_revision, 4);
     let latest3 = store.require_latest_import(&owner).await.expect("latest 3");
     assert_eq!(latest3.import_id, receipt3.import_id);
-    assert_eq!(latest3.room_revision, 3);
+    assert_eq!(latest3.room_revision, 4);
 
     store.close().await;
 }
@@ -372,11 +432,17 @@ fn valid_json_book_and_watchlist_ingest_and_target_mix_tolerance_bounds() {
     let tm_high = ValidatedTargetMix::new(60.1, 30.0, 10.0).expect("100.1 within tolerance");
     assert_eq!(tm_high.to_finance_target_mix().equity_pct, 60);
 
-    // Deserializing an invalid ValidatedTargetMix fails closed (F-006).
-    let bad_deser: Result<ValidatedTargetMix, _> = serde_json::from_str(
+    // Deserializing an invalid ValidatedTargetMix fails closed (F-006 / F-010).
+    let bad_deser = serde_json::from_str::<ValidatedTargetMix>(
         r#"{"equity_pct":0.0,"fixed_income_pct":0.0,"cash_pct":0.0,"sum_pct":0.0}"#,
+    )
+    .expect_err("invalid ValidatedTargetMix must fail deserialization");
+    assert!(
+        bad_deser
+            .to_string()
+            .contains("portfolio validation failed"),
+        "unexpected error: {bad_deser}"
     );
-    assert!(bad_deser.is_err());
 
     let err_low = parse_target_mix_json(
         r#"{"equity_pct": 59.8, "fixed_income_pct": 30.0, "cash_pct": 10.0}"#,
@@ -466,23 +532,29 @@ async fn fail_closed_on_malformed_invalid_oversized_and_symlink_escape_leaves_li
         ),
         Err(IngestError::MalformedJson { .. })
     ));
+    let dup_port_err = parse_portfolio_json(
+        r#"{"as_of":"2026-12-24","as_of":"2026-12-23","currency":"USD","holdings":[{"symbol":"AAPL","asset_class":"single_name_equity","market_value":1000}]}"#,
+        &opts,
+    )
+    .expect_err("duplicate key in portfolio JSON must fail");
     assert!(matches!(
-        parse_portfolio_json(
-            r#"{"as_of":"2026-12-24","as_of":"2026-12-23","currency":"USD","holdings":[{"symbol":"AAPL","asset_class":"single_name_equity","market_value":1000}]}"#,
-            &opts
-        ),
-        Err(IngestError::MalformedJson { .. })
+        dup_port_err,
+        IngestError::MalformedJson { ref message } if message.contains("duplicate JSON object key")
     ));
+    let dup_tm_err = parse_target_mix_json(
+        r#"{"equity_pct":60.0,"equity_pct":70.0,"fixed_income_pct":20.0,"cash_pct":10.0}"#,
+        4096,
+    )
+    .expect_err("duplicate key in target_mix JSON must fail");
     assert!(matches!(
-        parse_target_mix_json(
-            r#"{"equity_pct":60.0,"equity_pct":70.0,"fixed_income_pct":20.0,"cash_pct":10.0}"#,
-            4096
-        ),
-        Err(IngestError::MalformedJson { .. })
+        dup_tm_err,
+        IngestError::MalformedJson { ref message } if message.contains("duplicate JSON object key")
     ));
+    let dup_wl_err = parse_watchlist_json(r#"{"symbols":["AAPL"],"symbols":["MSFT"]}"#, 4096)
+        .expect_err("duplicate key in watchlist JSON must fail");
     assert!(matches!(
-        parse_watchlist_json(r#"{"symbols":["AAPL"],"symbols":["MSFT"]}"#, 4096),
-        Err(IngestError::MalformedJson { .. })
+        dup_wl_err,
+        IngestError::MalformedJson { ref message } if message.contains("duplicate JSON object key")
     ));
 
     // 3. Top-level JSON as_of and currency must be validated even when holdings override them (F-004).

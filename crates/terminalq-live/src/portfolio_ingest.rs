@@ -401,9 +401,9 @@ pub(crate) fn reject_duplicate_json_keys(json_text: &str) -> Result<(), IngestEr
         {
             let mut seen = HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                if !seen.insert(key.clone()) {
+                if let Some(dup) = seen.replace(key) {
                     return Err(serde::de::Error::custom(format!(
-                        "duplicate JSON object key: {key:?}"
+                        "duplicate JSON object key: {dup:?}"
                     )));
                 }
                 map.next_value_seed(NoDupValue)?;
@@ -570,17 +570,6 @@ fn validate_path_no_symlink_escape(
     })?;
     validate_regular_single_link(path, &meta)?;
 
-    let abs_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| IngestError::Io {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
-            })?
-            .join(path)
-    };
-
     if let Some(root) = allowed_root {
         let root_meta = std::fs::symlink_metadata(root).map_err(|error| IngestError::Io {
             path: root.to_path_buf(),
@@ -596,6 +585,25 @@ fn validate_path_no_symlink_escape(
             path: root.to_path_buf(),
             reason: error.to_string(),
         })?;
+
+        let cwd = if !path.is_absolute() || !root.is_absolute() {
+            Some(std::env::current_dir().map_err(|error| IngestError::Io {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?)
+        } else {
+            None
+        };
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.as_ref().expect("cwd loaded").join(path)
+        };
+        let abs_root = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            cwd.as_ref().expect("cwd loaded").join(root)
+        };
 
         let canonical_file = std::fs::canonicalize(&abs_path).map_err(|error| IngestError::Io {
             path: path.to_path_buf(),
@@ -614,16 +622,6 @@ fn validate_path_no_symlink_escape(
         // Walk every component of the relative path inside allowed_root using
         // the non-canonicalized prefix so symlinked subdirectories cannot slip
         // past mismatched lexical forms (e.g. relative vs absolute paths).
-        let abs_root = if root.is_absolute() {
-            root.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|error| IngestError::Io {
-                    path: root.to_path_buf(),
-                    reason: error.to_string(),
-                })?
-                .join(root)
-        };
         let rel_under_root = abs_path
             .strip_prefix(&abs_root)
             .or_else(|_| abs_path.strip_prefix(&canonical_root))
@@ -1094,8 +1092,8 @@ struct NormalizedHoldingRow {
     market_value: Option<f64>,
     last_price: Option<f64>,
     change_bps: Option<i64>,
-    currency: String,
-    as_of: String,
+    currency: Option<String>,
+    as_of: Option<String>,
     row_index: usize,
 }
 
@@ -1143,44 +1141,48 @@ fn finalize_portfolio_book(
             continue;
         }
 
-        match validate_currency(&row.currency, r, "currency") {
-            Ok(curr) => {
-                if let Some(ref existing) = book_currency {
-                    if existing != &curr {
-                        issues.push(ValidationIssue {
-                            field: "currency".to_string(),
-                            row: r,
-                            code: "mixed_currency".to_string(),
-                            message: format!(
-                                "mixed currencies in portfolio: expected {existing}, found {curr}"
-                            ),
-                        });
+        if let Some(ref row_currency) = row.currency {
+            match validate_currency(row_currency, r, "currency") {
+                Ok(curr) => {
+                    if let Some(ref existing) = book_currency {
+                        if existing != &curr {
+                            issues.push(ValidationIssue {
+                                field: "currency".to_string(),
+                                row: r,
+                                code: "mixed_currency".to_string(),
+                                message: format!(
+                                    "mixed currencies in portfolio: expected {existing}, found {curr}"
+                                ),
+                            });
+                        }
+                    } else {
+                        book_currency = Some(curr);
                     }
-                } else {
-                    book_currency = Some(curr);
                 }
+                Err(issue) => issues.push(issue),
             }
-            Err(issue) => issues.push(issue),
         }
 
-        match validate_as_of(&row.as_of, options.reference_now, r, "as_of") {
-            Ok(normalized_as_of) => {
-                if let Some(ref existing) = book_as_of {
-                    if existing != &normalized_as_of {
-                        issues.push(ValidationIssue {
-                            field: "as_of".to_string(),
-                            row: r,
-                            code: "mixed_as_of".to_string(),
-                            message: format!(
-                                "inconsistent as_of across holdings: expected {existing}, found {normalized_as_of}"
-                            ),
-                        });
+        if let Some(ref row_as_of) = row.as_of {
+            match validate_as_of(row_as_of, options.reference_now, r, "as_of") {
+                Ok(normalized_as_of) => {
+                    if let Some(ref existing) = book_as_of {
+                        if existing != &normalized_as_of {
+                            issues.push(ValidationIssue {
+                                field: "as_of".to_string(),
+                                row: r,
+                                code: "mixed_as_of".to_string(),
+                                message: format!(
+                                    "inconsistent as_of across holdings: expected {existing}, found {normalized_as_of}"
+                                ),
+                            });
+                        }
+                    } else {
+                        book_as_of = Some(normalized_as_of);
                     }
-                } else {
-                    book_as_of = Some(normalized_as_of);
                 }
+                Err(issue) => issues.push(issue),
             }
-            Err(issue) => issues.push(issue),
         }
 
         let mut row_numeric_error = false;
@@ -1293,7 +1295,11 @@ fn finalize_portfolio_book(
     })
 }
 
-fn csv_cell<'a>(col_map: &BTreeMap<&str, usize>, row: &'a [String], name: &str) -> Option<&'a str> {
+pub(crate) fn csv_cell<'a>(
+    col_map: &BTreeMap<&str, usize>,
+    row: &'a [String],
+    name: &str,
+) -> Option<&'a str> {
     col_map.get(name).map(|&idx| row[idx].as_str())
 }
 
@@ -1372,15 +1378,8 @@ pub fn parse_portfolio_csv(
 
     for (idx, row) in rows.iter().enumerate() {
         let row_num = idx + 2; // 1-based line number including header
-        let symbol = csv_cell(&col_map, row, "symbol").unwrap_or("").to_string();
-        let name = csv_cell(&col_map, row, "name").unwrap_or("").to_string();
-        let currency = csv_cell(&col_map, row, "currency")
-            .unwrap_or("")
-            .to_string();
-        let as_of = csv_cell(&col_map, row, "as_of").unwrap_or("").to_string();
-
         let asset_class = match parse_asset_class(
-            csv_cell(&col_map, row, "asset_class").unwrap_or(""),
+            csv_cell(&col_map, row, "asset_class").expect("verified required column"),
             Some(row_num),
             "asset_class",
         ) {
@@ -1390,6 +1389,17 @@ pub fn parse_portfolio_csv(
                 continue;
             }
         };
+
+        let symbol = csv_cell(&col_map, row, "symbol")
+            .expect("verified required column")
+            .to_string();
+        let name = csv_cell(&col_map, row, "name").unwrap_or("").to_string();
+        let currency = csv_cell(&col_map, row, "currency")
+            .expect("verified required column")
+            .to_string();
+        let as_of = csv_cell(&col_map, row, "as_of")
+            .expect("verified required column")
+            .to_string();
 
         let qty_raw =
             csv_cell(&col_map, row, "quantity").or_else(|| csv_cell(&col_map, row, "shares"));
@@ -1452,8 +1462,8 @@ pub fn parse_portfolio_csv(
             market_value,
             last_price,
             change_bps,
-            currency,
-            as_of,
+            currency: Some(currency),
+            as_of: Some(as_of),
             row_index: row_num,
         });
     }
@@ -1572,8 +1582,8 @@ pub fn parse_portfolio_json(
             market_value: item.market_value,
             last_price: item.last_price,
             change_bps: item.change_bps,
-            currency: item.currency.unwrap_or_else(|| raw.currency.clone()),
-            as_of: item.as_of.unwrap_or_else(|| raw.as_of.clone()),
+            currency: item.currency,
+            as_of: item.as_of,
             row_index: row_num,
         });
     }
