@@ -6,7 +6,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TerminalQApp, TerminalQAppView } from "../../src/TerminalQApp";
-import { useLastRoom } from "../../src/hooks/useLastRoom";
 import type { LastRoomState } from "../../src/hooks/useLastRoom";
 import {
   NightWireWorkspace,
@@ -20,21 +19,18 @@ import {
   type Contribution,
   type MandateUpdateResult,
   type RoomSnapshot,
+  type Session,
   type SubmissionResult,
   type VerdictArtifact,
 } from "../../src/nightwire/api";
-
-vi.mock("../../src/hooks/useLastRoom", () => ({
-  useLastRoom: vi.fn(),
-}));
-
-const useLastRoomMock = vi.mocked(useLastRoom);
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const REPO_ROOT = resolve(WEB_ROOT, "../..");
 const NIGHT_WIRE_SNAPSHOT_PATH = resolve(REPO_ROOT, "contracts/examples/night-wire-snapshot.json");
 const BASELINE_SNAPSHOT_PATH = resolve(REPO_ROOT, "contracts/examples/room-snapshot.json");
 const MANDATE_UPDATE_PATH = resolve(REPO_ROOT, "contracts/examples/mandate-update.json");
+const SESSION_PATH = resolve(REPO_ROOT, "contracts/examples/session.json");
+const PREFERENCES_PATH = resolve(REPO_ROOT, "contracts/examples/preferences.json");
 
 function loadGoldenSnapshot(): RoomSnapshot {
   const raw = readFileSync(NIGHT_WIRE_SNAPSHOT_PATH, "utf8");
@@ -49,6 +45,14 @@ function loadBaselineSnapshot(): NonNullable<LastRoomState["snapshot"]> {
 
 function loadGoldenMandateUpdate(): MandateUpdateResult {
   return JSON.parse(readFileSync(MANDATE_UPDATE_PATH, "utf8")) as MandateUpdateResult;
+}
+
+function loadGoldenSession(): Session {
+  return JSON.parse(readFileSync(SESSION_PATH, "utf8")) as Session;
+}
+
+function loadGoldenPreferences(): Record<string, unknown> {
+  return JSON.parse(readFileSync(PREFERENCES_PATH, "utf8")) as Record<string, unknown>;
 }
 
 function jsonResponse(body: unknown, status = 200, contentType = "application/json"): Response {
@@ -103,6 +107,7 @@ function createConservativeRebriefSnapshot(base: RoomSnapshot): RoomSnapshot {
   const v1Book = next.artifacts.find((artifact) => artifact.kind === "book")!;
 
   v1Briefing.status = "superseded";
+  v1Briefing.evidence_ids = [...v1Briefing.evidence_ids, "evd_missing_hist_001"];
   v1Verdict.status = "superseded";
   v1Mandate.status = "superseded";
   v1Book.status = "superseded";
@@ -243,6 +248,7 @@ function createConservativeRebriefSnapshot(base: RoomSnapshot): RoomSnapshot {
 function makeFiledSubmissionResult(
   submissionId: string,
   golden: RoomSnapshot,
+  revision = golden.revision,
 ): SubmissionResult {
   const firstDispatch = golden.contributions.find(
     (contribution) => contribution.kind === "dispatch",
@@ -252,7 +258,7 @@ function makeFiledSubmissionResult(
     room_id: golden.room.room_id,
     status: "filed",
     scope_explanation: null,
-    revision: golden.revision,
+    revision,
     filing: {
       ...golden.filing!,
       submission_id: submissionId,
@@ -308,7 +314,6 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  useLastRoomMock.mockReset();
 });
 
 describe("Night Wire workspace integration, version history, and recovery states (T611)", () => {
@@ -324,13 +329,21 @@ describe("Night Wire workspace integration, version history, and recovery states
     }
   });
 
-  it("mounts NightWireWorkspace in TerminalQApp for night_wire rooms with book prefill, scenario chips, @agent addressing, and presentation-only roster filtering (AC 1)", async () => {
+  it("mounts NightWireWorkspace via unmocked useLastRoom in TerminalQApp with session handle, book prefill, scenario chips, @agent addressing, and presentation-only roster filtering (AC 1, F1, F2)", async () => {
     const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
+    const goldenPreferences = loadGoldenPreferences();
     const sse = createControlledSseResponse();
     const submittedBodies: Array<Record<string, unknown>> = [];
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/preferences")) {
+        return jsonResponse(goldenPreferences, 200);
+      }
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
       if (url.endsWith("/events")) {
         return sse.response;
       }
@@ -347,19 +360,20 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    useLastRoomMock.mockReturnValue({
-      status: "ready",
-      roomId: "room_night_wire",
-      snapshot: golden as unknown as LastRoomState["snapshot"] & object,
-      notice: null,
-    });
-
+    // Unmocked production path: TerminalQApp -> useLastRoom -> NightWireWorkspace -> useNightWireDesk
     render(<TerminalQApp productName="TerminalQ" />);
 
-    // Masthead
+    // Wait for unmocked useLastRoom + /api/v1/session hydration to mount NightWireWorkspace
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+      expect(screen.getByText(`SESS ${goldenSession.session_id}`)).toBeTruthy();
+    });
+
+    // Masthead & WireTopBar & DeskRail display the authoritative session_id (F2)
     expect(screen.getByRole("heading", { level: 1, name: "TerminalQ" })).toBeTruthy();
     expect(screen.getByText("PRIVATE WIRE")).toBeTruthy();
     expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
+    expect(screen.getByText(`THREAD ${goldenSession.session_id}`)).toBeTruthy();
 
     // DeskRail
     const deskRail = screen.getByRole("complementary", { name: "The desk" });
@@ -367,12 +381,12 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(within(deskRail).getByText("ALL DISPATCHES")).toBeTruthy();
     expect(within(deskRail).getByText("VIGIL")).toBeTruthy();
     expect(within(deskRail).getByText("MARA")).toBeTruthy();
+    expect(deskRail.textContent).toContain(goldenSession.session_id);
 
     // Center Wire: Question, LedeCard + Verdict Strip + Dissent, DispatchStack, AskZone
     const wire = screen.getByRole("main", { name: "The wire" });
     expect(wire.getAttribute("data-workspace-state")).toBe("ready");
     expect(within(wire).getByText("How exposed am I to AAPL into the earnings print?")).toBeTruthy();
-    expect(within(wire).getByText("HOLD & TRIM")).toBeTruthy();
     expect(
       within(wire).getByText("−7.1 pts to 15% · ≈\u00A0$8,650", {
         normalizer: (value) => value,
@@ -456,15 +470,19 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
   });
 
-  it("transitions cleanly through live SSE mandate re-briefing into v2 and exposes preserved v1 history and comparison in BriefingHistoryBar (AC 2)", async () => {
+  it("transitions cleanly through live SSE mandate re-briefing into v2 and exposes preserved v1 history, comparison, and missing provenance links in BriefingHistoryBar (AC 2, F7)", async () => {
     const v1Snapshot = loadGoldenSnapshot();
     const v2Snapshot = createConservativeRebriefSnapshot(v1Snapshot);
+    const goldenSession = loadGoldenSession();
     const sse = createControlledSseResponse();
     let currentServerSnapshot = v1Snapshot;
     const mandateRequests: Array<Record<string, unknown>> = [];
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
       if (url.endsWith("/events")) {
         return sse.response;
       }
@@ -501,6 +519,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       <NightWireWorkspace
         roomId="room_night_wire"
         initialSnapshot={v1Snapshot}
+        initialSession={goldenSession}
         pollingIntervalMs={60_000}
       />,
     );
@@ -589,7 +608,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.getByText("Conservative 10% cap puts both AAPL and MSFT over limit.")).toBeTruthy();
     expect(screen.getByText("AAPL 22.1% — 12.1 pts over the 10% single-name cap")).toBeTruthy();
 
-    // BriefingHistoryBar lets reader compare preserved v1 alongside active v2
+    // BriefingHistoryBar lets reader compare preserved v1 alongside active v2 and surfaces missing provenance IDs (F7)
     const historyBar = screen.getByRole("region", { name: "Briefing version history" });
     const compareButton = within(historyBar).getByRole("button", { name: "Compare v1" });
     fireEvent.click(compareButton);
@@ -600,6 +619,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(compareRegion.textContent).toContain("HOLD & TRIM");
     expect(compareRegion.textContent).toContain("5 preserved");
     expect(compareRegion.textContent).toContain("LOCAL · POSITIONS");
+    expect(compareRegion.textContent).toContain("Missing source · evd_missing_hist_001");
 
     // Switching to preserved v1 restores historical v1 lede, verdict, dispatches, and evidence
     fireEvent.click(within(historyBar).getByRole("button", { name: "v1 · prior" }));
@@ -798,23 +818,37 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(onRetryPanel).toHaveBeenCalledWith("book");
   });
 
-  it("reuses idempotency_key when retrying a failed submission and keeps 400 validation errors inline in AskZone", async () => {
+  it("reuses idempotency_key on 503 retry, refreshes revision on 409 retry, keeps 400 validation errors inline, preserves askDraft on unsupported scope, and returns to activeBriefing when dismissing ThreadErrorCard (F3, F5)", async () => {
     const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
     const sse = createControlledSseResponse();
-    const receivedKeys: string[] = [];
+    const receivedRequests: Array<{
+      idempotency_key: string;
+      prompt: string;
+      expected_revision?: number;
+    }> = [];
     let attempt = 0;
+    let currentServerSnapshot = golden;
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
       if (url.endsWith("/events")) {
         return sse.response;
       }
       if (url.endsWith("/submissions") && init?.method === "POST") {
         attempt += 1;
-        const parsed = JSON.parse(String(init.body)) as { idempotency_key: string; prompt: string };
-        receivedKeys.push(parsed.idempotency_key);
+        const parsed = JSON.parse(String(init.body)) as {
+          idempotency_key: string;
+          prompt: string;
+          expected_revision?: number;
+        };
+        receivedRequests.push(parsed);
 
         if (attempt === 1) {
+          // 1. 400 validation error
           return jsonResponse(
             {
               type: "https://terminalq.local/problems/validation-error",
@@ -837,6 +871,35 @@ describe("Night Wire workspace integration, version history, and recovery states
           );
         }
         if (attempt === 2) {
+          // 2. Unsupported scope sheet
+          return jsonResponse(
+            {
+              submission_id: "sub_unsupported_001",
+              room_id: "room_night_wire",
+              status: "unsupported",
+              scope_explanation:
+                "Outside synthetic demo scenarios; pick AAPL · earnings, Portfolio drift, or NVDA · the print.",
+              revision: golden.revision,
+              filing: {
+                submission_id: "sub_unsupported_001",
+                room_id: "room_night_wire",
+                status: "unsupported",
+                steps: [],
+                started_at: "2026-12-22T22:43:00Z",
+                completed_at: "2026-12-22T22:43:00Z",
+                scope_explanation:
+                  "Outside synthetic demo scenarios; pick AAPL · earnings, Portfolio drift, or NVDA · the print.",
+              },
+              lede: null,
+              dispatches: [],
+              artifact_ids: [],
+              generated_at: "2026-12-22T22:43:00Z",
+            } satisfies SubmissionResult,
+            200,
+          );
+        }
+        if (attempt === 3) {
+          // 3. 503 transient failure after unsupported
           return jsonResponse(
             {
               type: "https://terminalq.local/problems/unavailable",
@@ -850,16 +913,46 @@ describe("Night Wire workspace integration, version history, and recovery states
             "application/problem+json",
           );
         }
-        return jsonResponse(makeFiledSubmissionResult("sub_retry_ok", golden), 200);
+        if (attempt === 4) {
+          // 4. Retry succeeds with same idempotency_key
+          return jsonResponse(makeFiledSubmissionResult("sub_retry_ok", golden), 200);
+        }
+        if (attempt === 5) {
+          // 5. 409 stale revision conflict -> advances server snapshot revision to 9
+          const advanced = structuredClone(golden);
+          advanced.revision = 9;
+          advanced.room.revision = 9;
+          advanced.watermark.event_seq = 49;
+          currentServerSnapshot = advanced;
+          return jsonResponse(
+            {
+              type: "https://terminalq.local/problems/submission-conflict",
+              title: "Conflict",
+              status: 409,
+              detail: "The submission could not be accepted because of a conflict.",
+              code: "stale_revision",
+              instance: "/api/v1/rooms/room_night_wire/submissions",
+            },
+            409,
+            "application/problem+json",
+          );
+        }
+        return jsonResponse(makeFiledSubmissionResult("sub_409_recovered", currentServerSnapshot, 9), 200);
       }
       if (url.endsWith("/snapshot")) {
-        return jsonResponse(golden, 200);
+        return jsonResponse(currentServerSnapshot, 200);
       }
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<NightWireWorkspace roomId="room_night_wire" initialSnapshot={golden} />);
+    render(
+      <NightWireWorkspace
+        roomId="room_night_wire"
+        initialSnapshot={golden}
+        initialSession={goldenSession}
+      />,
+    );
 
     const askInput = screen.getByLabelText("Ask the desk") as HTMLInputElement;
 
@@ -873,29 +966,166 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(askInput.value).toBe("invalid prompt draft");
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
 
-    // 2. 503 failure surfaces ThreadErrorCard and Retry filing reuses exact same idempotency_key
+    // 2. Unsupported scope sheet preserves the reader's askDraft so they can refine it (F5)
+    fireEvent.change(askInput, { target: { value: "What about Bitcoin?" } });
+    fireEvent.submit(askInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Outside synthetic demo scenarios/)).toBeTruthy();
+    });
+    expect(askInput.value).toBe("What about Bitcoin?");
+
+    // 3. 503 failure surfaces ThreadErrorCard; dismissing returns to activeBriefing (NOT stale ScopeSheetCard!) (F3)
     fireEvent.change(askInput, { target: { value: "Check AAPL cap" } });
     fireEvent.submit(askInput.closest("form")!);
 
     await waitFor(() => {
       expect(screen.getByText("The store is temporarily unavailable.")).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
 
-    await waitFor(() => expect(receivedKeys).toHaveLength(3));
-    expect(receivedKeys[2]).toBe(receivedKeys[1]);
+    // Retry filing reuses exact same idempotency_key (attempt 4)
+    fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
+    await waitFor(() => expect(receivedRequests).toHaveLength(4));
+    expect(receivedRequests[3]?.idempotency_key).toBe(receivedRequests[2]?.idempotency_key);
+    await waitFor(() => expect(screen.getByText("HOLD & TRIM")).toBeTruthy());
+
+    // 5. 409 stale revision conflict refreshes revision and uses a fresh key + new expected_revision on retry (F5)
+    fireEvent.change(askInput, { target: { value: "Re-check AAPL cap" } });
+    fireEvent.submit(askInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("The submission could not be accepted because of a conflict."),
+      ).toBeTruthy();
+    });
+
+    // Dismissing ThreadErrorCard when a prior unsupported result existed must NOT bounce back to ScopeSheetCard (F3)
+    fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
+    await waitFor(() => expect(receivedRequests).toHaveLength(6));
+    expect(receivedRequests[5]?.idempotency_key).not.toBe(receivedRequests[4]?.idempotency_key);
+    expect(receivedRequests[5]?.expected_revision).toBe(9);
     await waitFor(() => expect(screen.getByText("HOLD & TRIM")).toBeTruthy());
 
     sse.close();
   });
 
+  it("suppresses stale ScopeSheetCard when dismissing ThreadErrorCard after an unsupported submission (F3) and drops stale async settlements on room switch (F4)", async () => {
+    const golden = loadGoldenSnapshot();
+    const clearSubmissionProblem = vi.fn();
+
+    let resolveRoomAPanelRetry!: () => void;
+    const onRetryPanel = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRoomAPanelRetry = resolve;
+        }),
+    );
+
+    const unsupportedResult: SubmissionResult = {
+      submission_id: "sub_old_unsupported",
+      room_id: "room_night_wire",
+      status: "unsupported",
+      scope_explanation: "Stale unsupported explanation.",
+      revision: golden.revision,
+      filing: {
+        submission_id: "sub_old_unsupported",
+        room_id: "room_night_wire",
+        status: "unsupported",
+        steps: [],
+        started_at: "2026-12-22T22:43:00Z",
+        completed_at: "2026-12-22T22:43:00Z",
+        scope_explanation: "Stale unsupported explanation.",
+      },
+      lede: null,
+      dispatches: [],
+      artifact_ids: [],
+      generated_at: "2026-12-22T22:43:00Z",
+    };
+
+    const deskWithErrorAndPriorUnsupported = makeDeskState({
+      status: "ready",
+      snapshot: golden,
+      revision: golden.revision,
+      currentBriefing: golden.artifacts.find((a) => a.kind === "briefing") ?? null,
+      briefingVersions: golden.artifacts.filter((a) => a.kind === "briefing"),
+      currentMandate: golden.artifacts.find((a) => a.kind === "mandate") ?? null,
+      currentBook: golden.artifacts.find((a) => a.kind === "book") ?? null,
+      currentLedger: golden.artifacts.find((a) => a.kind === "ledger") ?? null,
+      currentVerdict: golden.artifacts.find((a) => a.kind === "verdict") ?? null,
+      lastSubmissionResult: unsupportedResult,
+      submissionProblem: {
+        type: "https://terminalq.local/problems/unavailable",
+        title: "Service unavailable",
+        status: 503,
+        detail: "Temporary failure.",
+        code: "store_unavailable",
+        instance: "/api/v1/rooms/room_night_wire/submissions",
+      },
+      clearSubmissionProblem,
+    });
+
+    const { rerender } = render(
+      <NightWireWorkspaceView
+        productName="TerminalQ"
+        desk={deskWithErrorAndPriorUnsupported}
+        panelErrors={{
+          book: {
+            type: "about:blank",
+            title: "Book unavailable",
+            status: 503,
+            detail: "Book failed.",
+            code: "book_unavailable",
+            instance: "",
+          },
+        }}
+        onRetryPanel={onRetryPanel}
+      />,
+    );
+
+    // Dismissing ThreadErrorCard suppresses stale ScopeSheetCard and returns to activeBriefing (F3)
+    expect(screen.getByText("Temporary failure.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(clearSubmissionProblem).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+    expect(screen.queryByText("Stale unsupported explanation.")).toBeNull();
+
+    // Start an in-flight panel retry in room A, then switch to room B before it settles (F4)
+    fireEvent.click(screen.getByRole("button", { name: "Retry The book" }));
+    expect(onRetryPanel).toHaveBeenCalledWith("book");
+
+    const roomBSnapshot = structuredClone(golden);
+    roomBSnapshot.room.room_id = "room_other_wire";
+    roomBSnapshot.room.title = "Other Wire";
+    const roomBDesk = makeDeskState({
+      ...deskWithErrorAndPriorUnsupported,
+      snapshot: roomBSnapshot,
+      lastSubmissionResult: null,
+      submissionProblem: null,
+    });
+
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={roomBDesk} />);
+
+    await act(async () => {
+      resolveRoomAPanelRetry();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+
+    // Stale room A retry settlement must not announce inside room B
+    const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
+    expect(liveRegion?.textContent).toBe("");
+  });
+
   it("handles no-op mandate saves without re-briefing and reverts selects on 409 MandateConflictProblem while preserving focus", async () => {
     const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
     const sse = createControlledSseResponse();
     let patchCount = 0;
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
       if (url.endsWith("/events")) {
         return sse.response;
       }
@@ -936,7 +1166,13 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<NightWireWorkspace roomId="room_night_wire" initialSnapshot={golden} />);
+    render(
+      <NightWireWorkspace
+        roomId="room_night_wire"
+        initialSnapshot={golden}
+        initialSession={goldenSession}
+      />,
+    );
 
     // 1. No-op mandate save: stays ready, no re-briefing notice, no BriefingHistoryBar
     const horizonSelect = screen.getByLabelText("Horizon") as HTMLSelectElement;
@@ -968,7 +1204,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     sse.close();
   });
 
-  it("renders distinct room-level unauthorized/unavailable/error recovery states and dismissible degraded asset notice", () => {
+  it("renders distinct room-level unauthorized/unavailable/error recovery states and dismissible degraded asset notice (F10)", async () => {
     const unauthorizedDesk = makeDeskState({
       status: "unauthorized",
       snapshot: null,
@@ -998,6 +1234,20 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(assetNotice.textContent).toContain("Spectral");
     fireEvent.click(within(assetNotice).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByRole("status", { name: "Shell asset notice" })).toBeNull();
+
+    const unavailableDesk = makeDeskState({
+      status: "unavailable",
+      snapshot: null,
+      error: "The Night Wire room was archived.",
+    });
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={unavailableDesk} />);
+    expect(document.querySelector('[data-nightwire-state="unavailable"]')).not.toBeNull();
+    expect(screen.getByText("The Night Wire room was archived.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry desk" }));
+    expect(unavailableDesk.refresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Retry desk" })).toBeTruthy();
+    });
 
     const errorDesk = makeDeskState({
       status: "error",

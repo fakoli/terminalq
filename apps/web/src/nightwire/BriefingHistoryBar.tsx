@@ -40,6 +40,7 @@ export interface BriefingHistoryBarViewProps {
   readonly compareTargetVerdict: WireVerdictArtifact | null;
   readonly compareDispatchCount: number;
   readonly compareEvidenceNames: readonly string[];
+  readonly compareMissingEvidenceIds: readonly string[];
   readonly comparing: boolean;
   readonly comparePanelId: string;
   readonly onSelectBriefing: (artifactId: string) => void;
@@ -119,6 +120,7 @@ export function BriefingHistoryBarView({
   compareTargetVerdict,
   compareDispatchCount,
   compareEvidenceNames,
+  compareMissingEvidenceIds,
   comparing,
   comparePanelId,
   onSelectBriefing,
@@ -216,12 +218,19 @@ export function BriefingHistoryBarView({
           ) : null}
 
           <div className="nightwire-version-compare-verdict">
-            <span>
-              DISPATCHES: {compareDispatchCount} preserved
-            </span>
+            <span>DISPATCHES: {compareDispatchCount} preserved</span>
             {compareEvidenceNames.length > 0 ? (
               <span>EVIDENCE: {compareEvidenceNames.join(" · ")}</span>
             ) : null}
+            {compareMissingEvidenceIds.map((missingId) => (
+              <span
+                key={`missing-${missingId}`}
+                className="nightwire-src-missing"
+                data-missing-evidence-id={missingId}
+              >
+                Missing source · {missingId}
+              </span>
+            ))}
           </div>
         </div>
       ) : null}
@@ -272,11 +281,11 @@ export function BriefingHistoryBar({
   const compareDispatchCount = compareTarget
     ? countPreservedDispatches(compareTarget, contributions)
     : 0;
-  const compareEvidenceNames = compareTarget
-    ? resolveEvidenceForIds(compareTarget.evidence_ids, evidence).items.map(
-        (item) => item.source_name,
-      )
-    : [];
+  const resolvedCompareEvidence = compareTarget
+    ? resolveEvidenceForIds(compareTarget.evidence_ids, evidence)
+    : { items: [], missingIds: [] };
+  const compareEvidenceNames = resolvedCompareEvidence.items.map((item) => item.source_name);
+  const compareMissingEvidenceIds = resolvedCompareEvidence.missingIds;
 
   return (
     <BriefingHistoryBarView
@@ -286,6 +295,7 @@ export function BriefingHistoryBar({
       compareTargetVerdict={compareTargetVerdict}
       compareDispatchCount={compareDispatchCount}
       compareEvidenceNames={compareEvidenceNames}
+      compareMissingEvidenceIds={compareMissingEvidenceIds}
       comparing={comparing}
       comparePanelId={`${idPrefix}-history-compare-${activeBriefing.artifact_id}`}
       onSelectBriefing={onSelectBriefing}

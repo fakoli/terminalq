@@ -37,14 +37,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Identify snapshots carrying enriched Night Wire desk profile fields
- * (starters, specialist callsigns/marks, interactive mandate options, book cap
- * status, conflict-first provenance ledger, or 3-column verdict strip) so
- * `TerminalQApp` mounts `NightWireWorkspace` while preserving compatibility
- * with minimal foundation snapshots and general-profile rooms.
+ * Narrow validated `night_wire` room snapshots that carry enriched Night Wire
+ * desk profile fields (starters, specialist callsigns/marks, interactive
+ * mandate options, book cap status, conflict-first provenance ledger, or
+ * 3-column verdict strip) so `TerminalQApp` mounts `NightWireWorkspace`
+ * without unchecked casts while keeping minimal foundation snapshots and
+ * general-profile rooms on `NightWireShell`.
  */
-function isNightWireWorkspaceSnapshot(snapshot: LastRoomState["snapshot"]): boolean {
+function isNightWireWorkspaceSnapshot(
+  snapshot: LastRoomState["snapshot"],
+): snapshot is NonNullable<LastRoomState["snapshot"]> & NightWireWorkspaceSnapshot {
   if (!snapshot || snapshot.room.profile !== "night_wire") {
+    return false;
+  }
+
+  if (
+    (snapshot.mode !== "synthetic" && snapshot.mode !== "live") ||
+    typeof snapshot.synthetic !== "boolean" ||
+    typeof snapshot.revision !== "number" ||
+    !isRecord(snapshot.watermark) ||
+    typeof snapshot.watermark.event_seq !== "number" ||
+    typeof snapshot.watermark.captured_at !== "string" ||
+    !Array.isArray(snapshot.participants) ||
+    !Array.isArray(snapshot.contributions) ||
+    !Array.isArray(snapshot.artifacts) ||
+    !Array.isArray(snapshot.evidence) ||
+    !isRecord(snapshot.counts) ||
+    typeof snapshot.generated_at !== "string"
+  ) {
     return false;
   }
 
@@ -104,16 +124,15 @@ export function TerminalQAppView({
   nightWireOptions,
 }: TerminalQAppViewProps) {
   if (state.status === "ready" && isNightWireWorkspaceSnapshot(state.snapshot)) {
-    const seededSnapshot = state.snapshot as unknown as NightWireWorkspaceSnapshot;
     return (
       <NightWireWorkspace
         productName={productName}
         roomId={state.roomId}
-        initialSnapshot={seededSnapshot}
+        initialSnapshot={state.snapshot}
         assetState={assetState}
         baseUrl={nightWireOptions?.baseUrl}
         initialSession={nightWireOptions?.initialSession}
-        loadSession={nightWireOptions?.loadSession}
+        loadSession={nightWireOptions?.loadSession ?? true}
         pollingIntervalMs={nightWireOptions?.pollingIntervalMs}
         reconnectDelaysMs={nightWireOptions?.reconnectDelaysMs}
         panelErrors={nightWireOptions?.panelErrors}
