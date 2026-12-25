@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod authorization;
+pub mod bot;
+pub mod bot_run;
 pub mod identity;
 pub mod ids;
 pub mod room;
