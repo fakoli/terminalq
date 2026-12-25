@@ -9,6 +9,19 @@ permissions:
   contents: read
 
 jobs:
+  contracts:
+    name: Contract validation and traceability
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Validate OpenAPI, SSE contracts, baseline, and fixtures
+        run: ./scripts/validate-contracts
+      - name: Check contract traceability matrix
+        run: ./scripts/check-traceability
+      - name: Test contract validation and traceability gates
+        run: ./scripts/test-contract-tools
+
   rust:
     name: Rust workspace
     runs-on: ubuntu-latest
@@ -28,7 +41,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
-      - name: Install and typecheck browser package
+      - name: Check generated browser types for contract drift
+        run: npm --prefix apps/web run check:types
+      - name: Typecheck browser package
         run: npm --prefix apps/web run typecheck
       - name: Test browser package
         run: npm --prefix apps/web test
