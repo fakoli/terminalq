@@ -31,20 +31,19 @@ fn scope_set(items: &[&str]) -> BTreeSet<ServiceScope> {
 }
 
 #[test]
-fn resolve_caller_requires_authenticated_session_never_trusting_loopback_or_client_headers() {
+fn resolve_caller_requires_authenticated_session_never_trusting_client_headers() {
     for mode in [PolicyMode::Synthetic, PolicyMode::Live] {
         let policy = PolicyService::new(mode);
         let denial = policy
             .resolve_caller(CallerResolutionInput {
                 authenticated_session: None,
-                is_loopback: true,
-                client_supplied_principal_id: Some("prn_owner_human"),
+                client_supplied_principal_ids: &["prn_owner_human"],
                 surface: ProtectedSurface::Rest,
                 operation: OperationKind::Read,
                 policy_revision: Revision::new(1).unwrap(),
                 timestamp_epoch_ms: 1_700_000_000_000,
             })
-            .expect_err("unauthenticated loopback request with client user id must fail closed");
+            .expect_err("unauthenticated request with client user id must fail closed");
 
         assert_eq!(denial.reason, PolicyDenialReason::Unauthenticated);
         assert_eq!(denial.audit.outcome, PolicyOutcome::Deny);
@@ -54,23 +53,23 @@ fn resolve_caller_requires_authenticated_session_never_trusting_loopback_or_clie
 }
 
 #[test]
-fn resolve_caller_rejects_client_principal_spoofing_mismatch() {
+fn resolve_caller_checks_all_client_supplied_principal_assertions() {
     let policy = PolicyService::new(PolicyMode::Synthetic);
     let alice = human("prn_alice", "Alice");
     let identity =
         CallerIdentity::authenticated_human(alice, "ses_alice_001", PrincipalRole::Owner).unwrap();
 
+    // First assertion matches, second disagrees -> must still fail closed.
     let denial = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(identity),
-            is_loopback: true,
-            client_supplied_principal_id: Some("prn_bob"),
+            client_supplied_principal_ids: &["prn_alice", "prn_bob"],
             surface: ProtectedSurface::Rest,
             operation: OperationKind::Read,
             policy_revision: Revision::new(2).unwrap(),
             timestamp_epoch_ms: 1_700_000_000_001,
         })
-        .expect_err("spoofed client principal header must fail closed");
+        .expect_err("any conflicting client principal assertion must fail closed");
 
     assert_eq!(denial.reason, PolicyDenialReason::PrincipalSpoofingRejected);
     assert_eq!(
@@ -84,7 +83,7 @@ fn bot_action_records_full_attribution_and_rejects_invalid_principals() {
     let alice = human("prn_alice", "Alice");
     let wire_bot = bot("prn_bot_wire", "Wire Bot");
     let bot_id = BotId::parse("bot_wire").unwrap();
-    let room_id = RoomId::parse("rm_desk_alpha").unwrap();
+    let room_id = RoomId::parse("rm_desk-alpha").unwrap();
     let run_id = BotRunId::parse("run_0001").unwrap();
 
     assert_eq!(
@@ -139,8 +138,7 @@ fn bot_action_records_full_attribution_and_rejects_invalid_principals() {
     let (resolved, audit) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(CallerIdentity::bot_action(attribution)),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::ToolResult,
             operation: OperationKind::ExecuteService,
             policy_revision: Revision::new(3).unwrap(),
@@ -154,6 +152,7 @@ fn bot_action_records_full_attribution_and_rejects_invalid_principals() {
     assert_eq!(audit.room_id.as_ref(), Some(&room_id));
     assert_eq!(audit.originating_execution.as_ref(), Some(&run_id));
     assert_eq!(audit.outcome, PolicyOutcome::Allow);
+    assert!(audit.is_free_of_sensitive_markers());
 }
 
 #[test]
@@ -172,8 +171,7 @@ fn cross_principal_access_is_denied_across_all_ten_surfaces_without_leaking_prev
                 )
                 .unwrap(),
             ),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::Rest,
             operation: OperationKind::Read,
             policy_revision: Revision::new(1).unwrap(),
@@ -184,11 +182,9 @@ fn cross_principal_access_is_denied_across_all_ten_surfaces_without_leaking_prev
     let (bob_caller, _) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(
-                CallerIdentity::authenticated_human(bob.clone(), "ses_bob", PrincipalRole::Owner)
-                    .unwrap(),
+                CallerIdentity::authenticated_human(bob, "ses_bob", PrincipalRole::Owner).unwrap(),
             ),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::Rest,
             operation: OperationKind::Read,
             policy_revision: Revision::new(1).unwrap(),
@@ -241,7 +237,170 @@ fn cross_principal_access_is_denied_across_all_ten_surfaces_without_leaking_prev
 }
 
 #[test]
-fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
+fn private_and_shared_grant_objects_require_explicit_bot_grants_and_roles() {
+    let policy = PolicyService::new(PolicyMode::Synthetic);
+    let alice = human("prn_alice", "Alice");
+    let bob = human("prn_bob", "Bob");
+    let wire_bot = bot("prn_bot_wire", "Wire Bot");
+    let bot_id = BotId::parse("bot_wire").unwrap();
+    let other_bot_id = BotId::parse("bot_other").unwrap();
+
+    let bot_attr = BotActionAttribution::new(
+        wire_bot,
+        bot_id.clone(),
+        alice.clone(),
+        "ses_alice",
+        PrincipalRole::Owner,
+        RoomId::parse("rm_alpha").unwrap(),
+        BotRunId::parse("run_priv_1").unwrap(),
+    )
+    .unwrap();
+    let (bot_caller, _) = policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(CallerIdentity::bot_action(bot_attr)),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Memory,
+            operation: OperationKind::Read,
+            policy_revision: Revision::new(1).unwrap(),
+            timestamp_epoch_ms: 100,
+        })
+        .unwrap();
+
+    // Private object without bot grant denies bot read.
+    let private_no_grant = ProtectedObject::private(
+        ResourceId::parse("mem_priv_1").unwrap(),
+        ProtectedSurface::Memory,
+        alice.id().clone(),
+    );
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &private_no_grant,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                101,
+            )
+            .expect_err("private object must require explicit bot grant")
+            .reason,
+        PolicyDenialReason::BotGrantRequired
+    );
+
+    // Private object with a different bot granted still denies wire_bot.
+    let private_other_bot = private_no_grant.clone().with_allowed_bot(other_bot_id);
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &private_other_bot,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                102,
+            )
+            .expect_err("unlisted bot must be denied")
+            .reason,
+        PolicyDenialReason::BotGrantRequired
+    );
+
+    // Private object with explicit grant allows read but still denies mutation.
+    let private_with_grant = private_no_grant.with_allowed_bot(bot_id.clone());
+    assert!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &private_with_grant,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                103,
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &private_with_grant,
+                None,
+                OperationKind::Write,
+                Revision::new(1).unwrap(),
+                104,
+            )
+            .expect_err("bot cannot mutate private object even with read grant")
+            .reason,
+        PolicyDenialReason::BotMutationDenied
+    );
+
+    // SharedGrant enforces both explicit bot grants and required_read_role.
+    let mut shared = ProtectedObject::shared_grant(
+        ResourceId::parse("doc_shared_1").unwrap(),
+        ProtectedSurface::Artifact,
+        alice.id().clone(),
+        BTreeSet::from([bob.id().clone()]),
+    );
+    shared.required_read_role = PrincipalRole::Member;
+
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &shared,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                105,
+            )
+            .expect_err("shared grant must require explicit bot grant")
+            .reason,
+        PolicyDenialReason::BotGrantRequired
+    );
+    let shared_with_bot = shared.clone().with_allowed_bot(bot_id);
+    assert!(
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &shared_with_bot,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                106,
+            )
+            .is_ok()
+    );
+
+    // Allowlisted Reader on a SharedGrant requiring Member is denied with InsufficientRole.
+    let (bob_reader, _) = policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(
+                CallerIdentity::authenticated_human(bob, "ses_bob", PrincipalRole::Reader).unwrap(),
+            ),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Artifact,
+            operation: OperationKind::Read,
+            policy_revision: Revision::new(1).unwrap(),
+            timestamp_epoch_ms: 107,
+        })
+        .unwrap();
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &bob_reader,
+                &shared,
+                None,
+                OperationKind::Read,
+                Revision::new(1).unwrap(),
+                108,
+            )
+            .expect_err("Reader must be denied on SharedGrant requiring Member")
+            .reason,
+        PolicyDenialReason::InsufficientRole
+    );
+}
+
+#[test]
+fn room_visibility_enforces_revision_downgraded_owner_role_and_bot_isolation() {
     let policy = PolicyService::new(PolicyMode::Synthetic);
     let alice = human("prn_alice", "Alice");
     let bob = human("prn_bob", "Bob");
@@ -254,8 +413,8 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
         vec![alice.id().clone()],
     )
     .unwrap();
-    let room_a_ctx =
-        RoomPolicyContext::new(room_a, Revision::new(1).unwrap()).with_allowed_bot(bot_id.clone());
+    let room_a_ctx = RoomPolicyContext::new(room_a.clone(), Revision::new(2).unwrap())
+        .with_allowed_bot(bot_id.clone());
 
     let room_b = Room::new(
         RoomId::parse("rm_beta").unwrap(),
@@ -264,7 +423,7 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
     )
     .unwrap();
     let room_b_ctx =
-        RoomPolicyContext::new(room_b, Revision::new(1).unwrap()).with_allowed_bot(bot_id.clone());
+        RoomPolicyContext::new(room_b, Revision::new(2).unwrap()).with_allowed_bot(bot_id.clone());
 
     let bot_in_room_a = BotActionAttribution::new(
         wire_bot,
@@ -279,11 +438,10 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
     let (bot_caller, _) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(CallerIdentity::bot_action(bot_in_room_a)),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::Memory,
             operation: OperationKind::Read,
-            policy_revision: Revision::new(1).unwrap(),
+            policy_revision: Revision::new(2).unwrap(),
             timestamp_epoch_ms: 100,
         })
         .unwrap();
@@ -301,6 +459,33 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
         alice.id().clone(),
     );
 
+    // Stale room policy context (rev 2 vs active rev 3) fails closed in both direct & batch paths.
+    let stale_err = policy
+        .authorize_object_access(
+            &bot_caller,
+            &room_a_obj,
+            Some(&room_a_ctx),
+            OperationKind::Read,
+            Revision::new(3).unwrap(),
+            200,
+        )
+        .expect_err("stale room context must fail closed");
+    assert_eq!(stale_err.reason, PolicyDenialReason::PolicyRevisionMismatch);
+
+    let stale_batch = policy.filter_authorized(
+        &bot_caller,
+        vec![("alpha", room_a_obj.clone())],
+        PolicyEvalContext {
+            room_context: Some(&room_a_ctx),
+            operation: OperationKind::Read,
+            policy_revision: Revision::new(3).unwrap(),
+            timestamp_epoch_ms: 200,
+        },
+        |(_, obj)| obj.clone(),
+    );
+    assert!(stale_batch.is_empty());
+
+    // Current revision succeeds for bot in room A, denied for room B.
     assert!(
         policy
             .authorize_object_access(
@@ -308,50 +493,72 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
                 &room_a_obj,
                 Some(&room_a_ctx),
                 OperationKind::Read,
-                Revision::new(1).unwrap(),
+                Revision::new(2).unwrap(),
                 200,
             )
             .is_ok()
     );
-
-    let cross_room = policy
-        .authorize_object_access(
-            &bot_caller,
-            &room_b_obj,
-            Some(&room_b_ctx),
-            OperationKind::Read,
-            Revision::new(1).unwrap(),
-            200,
-        )
-        .expect_err("bot scoped to rm_alpha must not read rm_beta");
     assert_eq!(
-        cross_room.reason,
+        policy
+            .authorize_object_access(
+                &bot_caller,
+                &room_b_obj,
+                Some(&room_b_ctx),
+                OperationKind::Read,
+                Revision::new(2).unwrap(),
+                200,
+            )
+            .expect_err("bot scoped to rm_alpha must not read rm_beta")
+            .reason,
         PolicyDenialReason::BotCrossRoomAccessDenied
     );
 
-    let bot_delete = policy
-        .authorize_object_access(
-            &bot_caller,
-            &room_a_obj,
-            Some(&room_a_ctx),
-            OperationKind::Delete,
-            Revision::new(1).unwrap(),
-            200,
-        )
-        .expect_err("bot cannot delete room resource");
-    assert_eq!(bot_delete.reason, PolicyDenialReason::BotMutationDenied);
+    // Owner whose room role was reduced to Reader cannot perform Member-only Write.
+    let (alice_caller, _) = policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(
+                CallerIdentity::authenticated_human(
+                    alice.clone(),
+                    "ses_alice",
+                    PrincipalRole::Owner,
+                )
+                .unwrap(),
+            ),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Rest,
+            operation: OperationKind::Write,
+            policy_revision: Revision::new(2).unwrap(),
+            timestamp_epoch_ms: 201,
+        })
+        .unwrap();
+    let downgraded_ctx = RoomPolicyContext::new(room_a, Revision::new(2).unwrap())
+        .with_member_role(alice.id().clone(), PrincipalRole::Reader);
+    assert_eq!(
+        policy
+            .authorize_object_access(
+                &alice_caller,
+                &room_a_obj,
+                Some(&downgraded_ctx),
+                OperationKind::Write,
+                Revision::new(2).unwrap(),
+                202,
+            )
+            .expect_err("owner downgraded to Reader in room must not write Member-only object")
+            .reason,
+        PolicyDenialReason::InsufficientRole
+    );
 
+    // Batch filter omits cross-principal and deleted items.
     let (bob_caller, _) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(
                 CallerIdentity::authenticated_human(bob.clone(), "ses_bob", PrincipalRole::Member)
                     .unwrap(),
             ),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::Search,
             operation: OperationKind::Read,
-            policy_revision: Revision::new(1).unwrap(),
+            policy_revision: Revision::new(2).unwrap(),
             timestamp_epoch_ms: 200,
         })
         .unwrap();
@@ -391,7 +598,7 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
         PolicyEvalContext {
             room_context: None,
             operation: OperationKind::Read,
-            policy_revision: Revision::new(1).unwrap(),
+            policy_revision: Revision::new(2).unwrap(),
             timestamp_epoch_ms: 250,
         },
         |(_, obj)| obj.clone(),
@@ -401,7 +608,7 @@ fn room_visibility_bot_isolation_and_filter_authorized_enforce_boundaries() {
 }
 
 #[test]
-fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
+fn intersectional_service_authorization_strictly_intersects_approved_read_only_scopes() {
     let policy = PolicyService::new(PolicyMode::Synthetic);
     let alice = human("prn_alice", "Alice");
     let wire_bot = bot("prn_bot_wire", "Wire Bot");
@@ -418,8 +625,7 @@ fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
     let (caller, _) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(CallerIdentity::bot_action(attribution)),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::ToolResult,
             operation: OperationKind::ExecuteService,
             policy_revision: Revision::new(4).unwrap(),
@@ -428,12 +634,16 @@ fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
         .unwrap();
 
     let base_request = ServiceAuthorizationRequest {
-        caller: caller.clone(),
+        caller,
         binding_owner: alice.id().clone(),
         binding_revoked: false,
-        initiating_user_scopes: scope_set(&["portfolio.read", "watchlist.read", "market.read"]),
+        initiating_user_scopes: scope_set(&[
+            "portfolio.read",
+            "watchlist.read",
+            "market_data.read",
+        ]),
         room_policy_scopes: scope_set(&["portfolio.read", "watchlist.read"]),
-        bot_grant_scopes: scope_set(&["portfolio.read", "market.read"]),
+        bot_grant_scopes: scope_set(&["portfolio.read", "market_data.read"]),
         binding_scopes: scope_set(&["portfolio.read", "watchlist.read"]),
         approval_scopes: scope_set(&["portfolio.read"]),
         requested_scopes: scope_set(&["portfolio.read"]),
@@ -451,6 +661,25 @@ fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
         .expect("strict 5-way intersection must succeed");
     assert_eq!(grant.effective_scopes, scope_set(&["portfolio.read"]));
     assert_eq!(grant.granted_scopes, scope_set(&["portfolio.read"]));
+    assert_eq!(
+        grant.audit.room_id.as_ref().map(RoomId::as_str),
+        Some("rm_alpha")
+    );
+
+    // Conflicting bot execution room fails closed and preserves bot room in audit.
+    let mut conflicting_room = base_request.clone();
+    conflicting_room.room_id = Some(RoomId::parse("rm_beta").unwrap());
+    let room_err = policy
+        .evaluate_service_authorization(&conflicting_room)
+        .expect_err("conflicting bot room must fail closed");
+    assert_eq!(
+        room_err.reason,
+        PolicyDenialReason::BotCrossRoomAccessDenied
+    );
+    assert_eq!(
+        room_err.audit.room_id.as_ref().map(RoomId::as_str),
+        Some("rm_alpha")
+    );
 
     // Requesting a scope missing from even one factor (e.g. approval) must fail closed.
     let mut expanded = base_request.clone();
@@ -461,6 +690,22 @@ fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
             .expect_err("delegation expansion must fail closed")
             .reason,
         PolicyDenialReason::ScopeIntersectionDenied
+    );
+
+    // Unknown/unapproved non-D003 capability fails closed even if present in all 5 sets.
+    let mut unsupported = base_request.clone();
+    unsupported.requested_scopes = scope_set(&["broker.export"]);
+    unsupported.initiating_user_scopes = scope_set(&["broker.export"]);
+    unsupported.room_policy_scopes = scope_set(&["broker.export"]);
+    unsupported.bot_grant_scopes = scope_set(&["broker.export"]);
+    unsupported.binding_scopes = scope_set(&["broker.export"]);
+    unsupported.approval_scopes = scope_set(&["broker.export"]);
+    assert_eq!(
+        policy
+            .evaluate_service_authorization(&unsupported)
+            .expect_err("unapproved capability outside D003 allowlist must fail closed")
+            .reason,
+        PolicyDenialReason::UnsupportedServiceScope
     );
 
     // Model output / non-human approval must fail closed.
@@ -514,10 +759,11 @@ fn intersectional_service_authorization_strictly_intersects_all_five_factors() {
 }
 
 #[test]
-fn processing_destination_permits_local_anvil_and_blocks_paid_and_unapproved_external() {
+fn processing_destination_delegates_policy_and_preserves_bot_room() {
     let policy = PolicyService::new(PolicyMode::Live);
     let alice = human("prn_alice", "Alice");
     let bob = human("prn_bob", "Bob");
+    let wire_bot = bot("prn_bot_wire", "Wire Bot");
     let (caller, _) = policy
         .resolve_caller(CallerResolutionInput {
             authenticated_session: Some(
@@ -528,8 +774,7 @@ fn processing_destination_permits_local_anvil_and_blocks_paid_and_unapproved_ext
                 )
                 .unwrap(),
             ),
-            is_loopback: true,
-            client_supplied_principal_id: None,
+            client_supplied_principal_ids: &[],
             surface: ProtectedSurface::Rest,
             operation: OperationKind::ProcessDestination,
             policy_revision: Revision::new(7).unwrap(),
@@ -642,7 +887,7 @@ fn processing_destination_permits_local_anvil_and_blocks_paid_and_unapproved_ext
         PolicyDenialReason::DisclosureAuthorizerMismatch
     );
 
-    // 6. Explicitly selected destination + owner disclosure authorization for exact scope & revision succeeds.
+    // 6. Explicitly selected destination + owner disclosure authorization succeeds.
     let alice_auth = DisclosureAuthorization::grant(
         &alice,
         "partner_relay",
@@ -664,10 +909,53 @@ fn processing_destination_permits_local_anvil_and_blocks_paid_and_unapproved_ext
         })
         .expect("explicitly selected and owner-authorized external destination succeeds");
     assert_eq!(ext_ok.audit.destination_kind, Some("external"));
+
+    // 7. Bot destination check rejects conflicting room_id and preserves bot room in audit.
+    let bot_attr = BotActionAttribution::new(
+        wire_bot,
+        BotId::parse("bot_wire").unwrap(),
+        alice,
+        "ses_alice",
+        PrincipalRole::Owner,
+        RoomId::parse("rm_alpha").unwrap(),
+        BotRunId::parse("run_dst_1").unwrap(),
+    )
+    .unwrap();
+    let (bot_caller, _) = policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(CallerIdentity::bot_action(bot_attr)),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Rest,
+            operation: OperationKind::ProcessDestination,
+            policy_revision: Revision::new(7).unwrap(),
+            timestamp_epoch_ms: 407,
+        })
+        .unwrap();
+    let dst_room_err = policy
+        .evaluate_destination(&DestinationCheckRequest {
+            caller: bot_caller,
+            destination: PolicyService::default_local_destination(),
+            policy: ProcessingPolicy::local_default(),
+            requested_data_scope: "room_summary".to_owned(),
+            disclosure_authorization: None,
+            active_policy_revision: Revision::new(7).unwrap(),
+            room_id: Some(RoomId::parse("rm_beta").unwrap()),
+            object_id: None,
+            timestamp_epoch_ms: 408,
+        })
+        .expect_err("conflicting bot room on destination check must fail closed");
+    assert_eq!(
+        dst_room_err.reason,
+        PolicyDenialReason::BotCrossRoomAccessDenied
+    );
+    assert_eq!(
+        dst_room_err.audit.room_id.as_ref().map(RoomId::as_str),
+        Some("rm_alpha")
+    );
 }
 
 #[test]
-fn diagnostic_redaction_strips_credential_markers() {
+fn diagnostic_redaction_strips_credentials_without_false_positives_on_identifiers() {
     assert_eq!(
         redact_diagnostic_text("Authorization: Bearer sk-1234567890"),
         "[redacted]"
@@ -677,7 +965,7 @@ fn diagnostic_redaction_strips_credential_markers() {
         "[redacted]"
     );
     assert_eq!(
-        redact_diagnostic_text("policy_revision=4 outcome=allow"),
-        "policy_revision=4 outcome=allow"
+        redact_diagnostic_text("room=rm_desk-alpha object=obj_task-1 outcome=allow"),
+        "room=rm_desk-alpha object=obj_task-1 outcome=allow"
     );
 }

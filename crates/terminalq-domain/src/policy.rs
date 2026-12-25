@@ -7,8 +7,7 @@
 //! keychain dependencies).
 
 use crate::bot::{
-    BotId, DEFAULT_LOCAL_ENDPOINT_ID, DisclosureAuthorization, ProcessingDestination,
-    ProcessingPolicy,
+    BotId, DisclosureAuthorization, ProcessingDestination, ProcessingPolicy, ProcessingPolicyError,
 };
 use crate::bot_run::BotRunId;
 use crate::identity::{Principal, PrincipalId, PrincipalKind};
@@ -18,9 +17,13 @@ use crate::validate_lowercase_identifier;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// Forbidden credential/secret markers that must never appear unredacted in
-/// audit or diagnostic serialization.
-pub const SENSITIVE_DIAGNOSTIC_MARKERS: &[&str] = &[
+/// Initial v1 read-only service capabilities permitted by D003.
+/// Any capability outside this explicit allowlist fails closed.
+pub const SUPPORTED_READ_ONLY_SERVICE_SCOPES: &[&str] =
+    &["portfolio.read", "watchlist.read", "market_data.read"];
+
+/// Plain keyword markers that must never appear unredacted in diagnostic text.
+const SENSITIVE_KEYWORD_MARKERS: &[&str] = &[
     "secret",
     "token",
     "password",
@@ -32,10 +35,12 @@ pub const SENSITIVE_DIAGNOSTIC_MARKERS: &[&str] = &[
     "authorization=",
     "jwt",
     "tq_session",
-    "sk-",
-    "ghp_",
-    "xoxb-",
 ];
+
+/// Prefixed credential formats checked with token-boundary awareness so
+/// ordinary hyphenated identifiers (`rm_desk-alpha`, `obj_task-1`) or CSS/JS
+/// identifiers (`mask-image`, `task-list`) are not misclassified.
+const SENSITIVE_TOKEN_PREFIXES: &[(&str, usize)] = &[("sk-", 6), ("ghp_", 6), ("xoxb-", 6)];
 
 /// Operating mode observed by [`PolicyService`].
 ///
@@ -326,13 +331,12 @@ impl CallerIdentity {
     }
 }
 
-/// Raw caller resolution input proving that neither loopback origin nor a
-/// client-supplied user identifier establishes identity (R001).
+/// Caller resolution input proving that identity comes strictly from the
+/// authenticated session and never from client-supplied user identifiers (R001).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerResolutionInput<'a> {
     pub authenticated_session: Option<CallerIdentity>,
-    pub is_loopback: bool,
-    pub client_supplied_principal_id: Option<&'a str>,
+    pub client_supplied_principal_ids: &'a [&'a str],
     pub surface: ProtectedSurface,
     pub operation: OperationKind,
     pub policy_revision: Revision,
@@ -371,15 +375,21 @@ impl ResolvedCaller {
 /// Visibility policy attached to a protected object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectVisibility {
-    /// Restricted to the owning human principal (and explicitly authorized bots
-    /// acting on behalf of that exact owner).
-    Private { owner: PrincipalId },
+    /// Restricted to the owning human principal and explicitly granted bots
+    /// acting on behalf of that exact owner.
+    Private {
+        owner: PrincipalId,
+        allowed_bots: BTreeSet<BotId>,
+    },
     /// Restricted to authenticated members of the specified room.
     Room { room_id: RoomId, owner: PrincipalId },
-    /// Restricted to the owner and an explicit non-wildcard allowlist of principals.
+    /// Restricted to the owner, an explicit non-wildcard allowlist of human
+    /// principals, and explicitly granted bots acting on behalf of an allowed
+    /// principal.
     SharedGrant {
         owner: PrincipalId,
         allowed_principals: BTreeSet<PrincipalId>,
+        allowed_bots: BTreeSet<BotId>,
     },
     /// Deleted, forgotten or revoked object; always fails closed.
     DeletedOrRevoked,
@@ -403,7 +413,10 @@ impl ProtectedObject {
         Self {
             object_id,
             surface,
-            visibility: ObjectVisibility::Private { owner },
+            visibility: ObjectVisibility::Private {
+                owner,
+                allowed_bots: BTreeSet::new(),
+            },
             required_read_role: PrincipalRole::Reader,
             required_write_role: PrincipalRole::Owner,
         }
@@ -422,6 +435,38 @@ impl ProtectedObject {
             required_read_role: PrincipalRole::Reader,
             required_write_role: PrincipalRole::Member,
         }
+    }
+
+    pub fn shared_grant(
+        object_id: ResourceId,
+        surface: ProtectedSurface,
+        owner: PrincipalId,
+        allowed_principals: BTreeSet<PrincipalId>,
+    ) -> Self {
+        Self {
+            object_id,
+            surface,
+            visibility: ObjectVisibility::SharedGrant {
+                owner,
+                allowed_principals,
+                allowed_bots: BTreeSet::new(),
+            },
+            required_read_role: PrincipalRole::Reader,
+            required_write_role: PrincipalRole::Owner,
+        }
+    }
+
+    /// Explicitly grants a named bot read access on a private or shared-grant
+    /// object. Room-scoped objects govern bot access through [`RoomPolicyContext`].
+    pub fn with_allowed_bot(mut self, bot_id: BotId) -> Self {
+        match &mut self.visibility {
+            ObjectVisibility::Private { allowed_bots, .. }
+            | ObjectVisibility::SharedGrant { allowed_bots, .. } => {
+                allowed_bots.insert(bot_id);
+            }
+            ObjectVisibility::Room { .. } | ObjectVisibility::DeletedOrRevoked => {}
+        }
+        self
     }
 }
 
@@ -527,6 +572,12 @@ impl ServiceScope {
             || s.ends_with(".modify")
             || s.ends_with(".execute_order")
     }
+
+    /// Returns true only for explicitly approved v1 read-only service
+    /// capabilities (`portfolio.read`, `watchlist.read`, `market_data.read`).
+    pub fn is_supported_read_only(&self) -> bool {
+        SUPPORTED_READ_ONLY_SERVICE_SCOPES.contains(&self.0.as_str())
+    }
 }
 
 impl fmt::Display for ServiceScope {
@@ -560,6 +611,7 @@ pub enum PolicyDenialReason {
     CrossPrincipalAccessDenied,
     RoomMembershipDenied,
     InsufficientRole,
+    BotGrantRequired,
     BotNotAuthorizedInRoom,
     BotCrossRoomAccessDenied,
     BotMutationDenied,
@@ -570,6 +622,7 @@ pub enum PolicyDenialReason {
     PolicyRevisionMismatch,
     EmptyScopeRequest,
     ForbiddenWriteScope,
+    UnsupportedServiceScope,
     ScopeIntersectionDenied,
     PaidAiDisabled,
     LocalEndpointNotAllowed,
@@ -588,6 +641,7 @@ impl PolicyDenialReason {
             Self::CrossPrincipalAccessDenied => "cross_principal_access_denied",
             Self::RoomMembershipDenied => "room_membership_denied",
             Self::InsufficientRole => "insufficient_role",
+            Self::BotGrantRequired => "bot_grant_required",
             Self::BotNotAuthorizedInRoom => "bot_not_authorized_in_room",
             Self::BotCrossRoomAccessDenied => "bot_cross_room_access_denied",
             Self::BotMutationDenied => "bot_mutation_denied",
@@ -598,6 +652,7 @@ impl PolicyDenialReason {
             Self::PolicyRevisionMismatch => "policy_revision_mismatch",
             Self::EmptyScopeRequest => "empty_scope_request",
             Self::ForbiddenWriteScope => "forbidden_write_scope",
+            Self::UnsupportedServiceScope => "unsupported_service_scope",
             Self::ScopeIntersectionDenied => "scope_intersection_denied",
             Self::PaidAiDisabled => "paid_ai_disabled",
             Self::LocalEndpointNotAllowed => "local_endpoint_not_allowed",
@@ -638,8 +693,7 @@ pub struct PolicyAuditRecord {
 }
 
 impl PolicyAuditRecord {
-    /// Serializes the audit record as a compact, deterministic, redacted JSON
-    /// object without external crate dependencies.
+    /// Canonical redacted JSON serializer shared across domain and API layers.
     pub fn to_redacted_json(&self) -> String {
         let mut out = String::with_capacity(256);
         out.push('{');
@@ -685,6 +739,21 @@ impl PolicyAuditRecord {
         out.push('}');
         out
     }
+
+    /// Returns true if every optional identifier field is free of credential markers.
+    pub fn is_free_of_sensitive_markers(&self) -> bool {
+        let fields = [
+            self.principal_id.as_ref().map(PrincipalId::as_str),
+            self.acting_bot_id.as_ref().map(BotId::as_str),
+            self.room_id.as_ref().map(RoomId::as_str),
+            self.originating_execution.as_ref().map(BotRunId::as_str),
+            self.object_id.as_ref().map(ResourceId::as_str),
+        ];
+        fields
+            .into_iter()
+            .flatten()
+            .all(|value| !contains_sensitive_marker(value))
+    }
 }
 
 /// Denial returned by [`PolicyService`]; carries only a safe reason and
@@ -704,15 +773,6 @@ impl PolicyDenial {
     }
 }
 
-/// Evaluation context shared across object authorization and batch filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PolicyEvalContext<'a> {
-    pub room_context: Option<&'a RoomPolicyContext>,
-    pub operation: OperationKind,
-    pub policy_revision: Revision,
-    pub timestamp_epoch_ms: u64,
-}
-
 impl fmt::Display for PolicyDenial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -726,6 +786,15 @@ impl fmt::Display for PolicyDenial {
 }
 
 impl std::error::Error for PolicyDenial {}
+
+/// Evaluation context shared across object authorization and batch filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyEvalContext<'a> {
+    pub room_context: Option<&'a RoomPolicyContext>,
+    pub operation: OperationKind,
+    pub policy_revision: Revision,
+    pub timestamp_epoch_ms: u64,
+}
 
 /// Request for intersectional service authorization:
 /// `initiating user ∩ room policy ∩ bot grants ∩ binding scopes ∩ approval`.
@@ -797,9 +866,9 @@ impl PolicyService {
 
     /// Resolves an authenticated caller (R001).
     ///
-    /// Neither `is_loopback` nor `client_supplied_principal_id` ever establishes
-    /// identity. If a client-supplied principal identifier disagrees with the
-    /// authenticated principal, the request is rejected fail-closed.
+    /// Client-supplied principal identifiers never establish identity. Every
+    /// supplied assertion is verified for consistency with the authenticated
+    /// session; any mismatch fails closed.
     pub fn resolve_caller(
         &self,
         input: CallerResolutionInput<'_>,
@@ -836,7 +905,7 @@ impl PolicyService {
             ),
         };
 
-        if let Some(supplied) = input.client_supplied_principal_id {
+        for supplied in input.client_supplied_principal_ids {
             if supplied.trim() != authenticated_user_id.as_str() {
                 let audit = PolicyAuditRecord {
                     outcome: PolicyOutcome::Deny,
@@ -925,23 +994,31 @@ impl PolicyService {
             operation,
             OperationKind::Write | OperationKind::Delete | OperationKind::Publish
         );
+        let required_role = if is_mutating {
+            object.required_write_role
+        } else {
+            object.required_read_role
+        };
 
         match &object.visibility {
             ObjectVisibility::DeletedOrRevoked => {
                 return deny(PolicyDenialReason::ResourceRevokedOrDeleted);
             }
-            ObjectVisibility::Private { owner } => {
+            ObjectVisibility::Private {
+                owner,
+                allowed_bots,
+            } => {
                 if owner != user_id {
                     return deny(PolicyDenialReason::CrossPrincipalAccessDenied);
                 }
-                if bot_attr.is_some() && is_mutating {
-                    return deny(PolicyDenialReason::BotMutationDenied);
+                if let Some(attr) = bot_attr {
+                    if !allowed_bots.contains(&attr.acting_bot_id) {
+                        return deny(PolicyDenialReason::BotGrantRequired);
+                    }
+                    if is_mutating {
+                        return deny(PolicyDenialReason::BotMutationDenied);
+                    }
                 }
-                let required_role = if is_mutating {
-                    object.required_write_role
-                } else {
-                    object.required_read_role
-                };
                 if !caller.role().satisfies(required_role) {
                     return deny(PolicyDenialReason::InsufficientRole);
                 }
@@ -949,25 +1026,37 @@ impl PolicyService {
             ObjectVisibility::SharedGrant {
                 owner,
                 allowed_principals,
+                allowed_bots,
             } => {
                 let is_owner = owner == user_id;
                 let is_grantee = allowed_principals.contains(user_id);
                 if !is_owner && !is_grantee {
                     return deny(PolicyDenialReason::CrossPrincipalAccessDenied);
                 }
+                if let Some(attr) = bot_attr {
+                    if !allowed_bots.contains(&attr.acting_bot_id) {
+                        return deny(PolicyDenialReason::BotGrantRequired);
+                    }
+                    if is_mutating {
+                        return deny(PolicyDenialReason::BotMutationDenied);
+                    }
+                }
                 if is_mutating && !is_owner {
                     return deny(PolicyDenialReason::InsufficientRole);
                 }
-                if bot_attr.is_some() && is_mutating {
-                    return deny(PolicyDenialReason::BotMutationDenied);
+                if !caller.role().satisfies(required_role) {
+                    return deny(PolicyDenialReason::InsufficientRole);
                 }
             }
-            ObjectVisibility::Room { room_id, owner } => {
+            ObjectVisibility::Room { room_id, .. } => {
                 let Some(ctx) = room_context else {
                     return deny(PolicyDenialReason::RoomMembershipDenied);
                 };
                 if ctx.room.id() != room_id {
                     return deny(PolicyDenialReason::RoomMembershipDenied);
+                }
+                if ctx.policy_revision() != policy_revision {
+                    return deny(PolicyDenialReason::PolicyRevisionMismatch);
                 }
                 let Some(effective_role) = ctx.role_for(user_id) else {
                     return deny(PolicyDenialReason::RoomMembershipDenied);
@@ -983,13 +1072,7 @@ impl PolicyService {
                         return deny(PolicyDenialReason::BotMutationDenied);
                     }
                 }
-                let required_role = if is_mutating {
-                    object.required_write_role
-                } else {
-                    object.required_read_role
-                };
-                let is_owner = owner == user_id;
-                if !is_owner && !effective_role.satisfies(required_role) {
+                if !effective_role.satisfies(required_role) {
                     return deny(PolicyDenialReason::InsufficientRole);
                 }
             }
@@ -1031,19 +1114,20 @@ impl PolicyService {
     /// Evaluates intersectional service authorization strictly as:
     /// `initiating user ∩ room policy ∩ bot grants ∩ binding scopes ∩ approval`.
     ///
-    /// Delegation never expands authority beyond any single factor, and model
-    /// output / bot self-approval is rejected (`approval_granted_by_human` must
-    /// be true).
+    /// Delegation never expands authority beyond any single factor, only
+    /// approved v1 read-only capabilities are eligible, and model output / bot
+    /// self-approval is rejected (`approval_granted_by_human` must be true).
     pub fn evaluate_service_authorization(
         &self,
         req: &ServiceAuthorizationRequest,
     ) -> Result<ServiceAuthorizationGrant, PolicyDenial> {
         let user_id = req.caller.initiating_user_id();
         let bot_attr = req.caller.bot_attribution();
-        let audit_room_id = req
-            .room_id
-            .clone()
-            .or_else(|| bot_attr.map(|attr| attr.room_id.clone()));
+        let resolved_room = resolve_execution_room(bot_attr, req.room_id.as_ref());
+        let audit_room_id = match &resolved_room {
+            Ok(room) => room.clone(),
+            Err(_) => bot_attr.map(|attr| attr.room_id.clone()),
+        };
 
         let make_audit =
             |outcome: PolicyOutcome, reason: Option<PolicyDenialReason>| PolicyAuditRecord {
@@ -1069,6 +1153,9 @@ impl PolicyService {
             ))
         };
 
+        if let Err(reason) = resolved_room {
+            return deny(reason);
+        }
         if req.binding_revoked {
             return deny(PolicyDenialReason::BindingRevoked);
         }
@@ -1094,12 +1181,19 @@ impl PolicyService {
         {
             return deny(PolicyDenialReason::ForbiddenWriteScope);
         }
+        if req
+            .requested_scopes
+            .iter()
+            .any(|scope| !scope.is_supported_read_only())
+        {
+            return deny(PolicyDenialReason::UnsupportedServiceScope);
+        }
 
         let effective_scopes: BTreeSet<ServiceScope> = req
             .initiating_user_scopes
             .iter()
             .filter(|scope| {
-                !scope.is_forbidden_write_scope()
+                scope.is_supported_read_only()
                     && req.room_policy_scopes.contains(*scope)
                     && req.bot_grant_scopes.contains(*scope)
                     && req.binding_scopes.contains(*scope)
@@ -1119,22 +1213,21 @@ impl PolicyService {
         })
     }
 
-    /// Evaluates whether a processing destination is permitted (R019, D007).
-    ///
-    /// Paid AI services are disabled by default; local Anvil router endpoints
-    /// are permitted when allowlisted; external destinations fail closed unless
-    /// explicitly selected in policy and authorized by the initiating owner for
-    /// the exact destination, data scope and policy revision.
+    /// Evaluates whether a processing destination is permitted (R019, D007) by
+    /// delegating destination policy checks to [`ProcessingPolicy::authorize_destination`]
+    /// and additionally verifying execution-room consistency and caller-authorizer
+    /// alignment.
     pub fn evaluate_destination(
         &self,
         req: &DestinationCheckRequest,
     ) -> Result<DestinationGrant, PolicyDenial> {
         let user_id = req.caller.initiating_user_id();
         let bot_attr = req.caller.bot_attribution();
-        let audit_room_id = req
-            .room_id
-            .clone()
-            .or_else(|| bot_attr.map(|attr| attr.room_id.clone()));
+        let resolved_room = resolve_execution_room(bot_attr, req.room_id.as_ref());
+        let audit_room_id = match &resolved_room {
+            Ok(room) => room.clone(),
+            Err(_) => bot_attr.map(|attr| attr.room_id.clone()),
+        };
 
         let destination_kind = match &req.destination {
             ProcessingDestination::Local { .. } => "local",
@@ -1166,64 +1259,126 @@ impl PolicyService {
             ))
         };
 
-        match &req.destination {
-            ProcessingDestination::Local { endpoint_id } => {
-                if !req.policy.allowed_local_endpoints().contains(endpoint_id) {
-                    return deny(PolicyDenialReason::LocalEndpointNotAllowed);
-                }
-            }
-            ProcessingDestination::PaidApi { .. } => {
-                return deny(PolicyDenialReason::PaidAiDisabled);
-            }
-            ProcessingDestination::External { destination_id } => {
-                if !req
-                    .policy
-                    .selected_external_destinations()
-                    .contains(destination_id)
-                {
-                    return deny(PolicyDenialReason::ExternalDestinationNotSelected);
-                }
-                let Some(auth) = req.disclosure_authorization.as_ref() else {
-                    return deny(PolicyDenialReason::DisclosureAuthorizationRequired);
-                };
-                if auth.authorizer() != user_id {
-                    return deny(PolicyDenialReason::DisclosureAuthorizerMismatch);
-                }
-                if auth.destination_id() != destination_id {
-                    return deny(PolicyDenialReason::DisclosureDestinationMismatch);
-                }
-                if req.requested_data_scope.trim().is_empty()
-                    || auth.data_scope() != req.requested_data_scope
-                {
-                    return deny(PolicyDenialReason::DisclosureScopeMismatch);
-                }
-                if auth.policy_revision() != req.active_policy_revision {
-                    return deny(PolicyDenialReason::PolicyRevisionMismatch);
-                }
+        if let Err(reason) = resolved_room {
+            return deny(reason);
+        }
+
+        let destination = match req.policy.authorize_destination(
+            Some(&req.destination),
+            req.disclosure_authorization.as_ref(),
+            Some(req.requested_data_scope.as_str()),
+            req.active_policy_revision,
+        ) {
+            Ok(destination) => destination,
+            Err(error) => return deny(map_processing_policy_error(error)),
+        };
+
+        if matches!(destination, ProcessingDestination::External { .. }) {
+            let Some(auth) = req.disclosure_authorization.as_ref() else {
+                return deny(PolicyDenialReason::DisclosureAuthorizationRequired);
+            };
+            if auth.authorizer() != user_id {
+                return deny(PolicyDenialReason::DisclosureAuthorizerMismatch);
             }
         }
 
         Ok(DestinationGrant {
-            destination: req.destination.clone(),
+            destination,
             audit: make_audit(PolicyOutcome::Allow, None),
         })
     }
 
-    /// Convenience helper returning the default local Anvil router destination.
+    /// Convenience helper delegating to [`ProcessingDestination::local_default`].
     pub fn default_local_destination() -> ProcessingDestination {
-        ProcessingDestination::Local {
-            endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+        ProcessingDestination::local_default()
+    }
+}
+
+fn resolve_execution_room(
+    bot_attr: Option<&BotActionAttribution>,
+    requested_room_id: Option<&RoomId>,
+) -> Result<Option<RoomId>, PolicyDenialReason> {
+    match (bot_attr, requested_room_id) {
+        (Some(attr), Some(req_room)) if req_room != &attr.room_id => {
+            Err(PolicyDenialReason::BotCrossRoomAccessDenied)
         }
+        (Some(attr), _) => Ok(Some(attr.room_id.clone())),
+        (None, requested) => Ok(requested.cloned()),
+    }
+}
+
+fn map_processing_policy_error(error: ProcessingPolicyError) -> PolicyDenialReason {
+    match error {
+        ProcessingPolicyError::PaidApiDisabledInV1 { .. } => PolicyDenialReason::PaidAiDisabled,
+        ProcessingPolicyError::InvalidLocalEndpointIdentifier { .. }
+        | ProcessingPolicyError::LocalEndpointNotAllowed { .. } => {
+            PolicyDenialReason::LocalEndpointNotAllowed
+        }
+        ProcessingPolicyError::EmptyDestinationIdentifier
+        | ProcessingPolicyError::ExternalProcessingNotAuthorized { .. }
+        | ProcessingPolicyError::ExternalDestinationNotSelected { .. } => {
+            PolicyDenialReason::ExternalDestinationNotSelected
+        }
+        ProcessingPolicyError::DisclosureAuthorizationRequired { .. }
+        | ProcessingPolicyError::BotDisclosureAuthorizationForbidden { .. } => {
+            PolicyDenialReason::DisclosureAuthorizationRequired
+        }
+        ProcessingPolicyError::DisclosureDestinationMismatch { .. } => {
+            PolicyDenialReason::DisclosureDestinationMismatch
+        }
+        ProcessingPolicyError::EmptyDisclosureScope
+        | ProcessingPolicyError::DisclosureScopeMismatch { .. } => {
+            PolicyDenialReason::DisclosureScopeMismatch
+        }
+        ProcessingPolicyError::PolicyRevisionMismatch { .. } => {
+            PolicyDenialReason::PolicyRevisionMismatch
+        }
+        ProcessingPolicyError::InvalidSpendingCap => PolicyDenialReason::PaidAiDisabled,
     }
 }
 
 /// Returns true if `text` contains any forbidden credential/secret marker
-/// (case-insensitive).
+/// (case-insensitive, with token-boundary checks for prefixed tokens like `sk-`
+/// so ordinary hyphenated identifiers such as `rm_desk-alpha` or `mask-image`
+/// do not trigger false positives).
 pub fn contains_sensitive_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    SENSITIVE_DIAGNOSTIC_MARKERS
+    if SENSITIVE_KEYWORD_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    SENSITIVE_TOKEN_PREFIXES
+        .iter()
+        .any(|&(prefix, min_payload_len)| {
+            contains_prefixed_credential_token(&lower, prefix, min_payload_len)
+        })
+}
+
+/// Returns true when `lower` contains `prefix` at a non-alphanumeric left
+/// boundary followed by at least `min_payload_len` token characters.
+pub fn contains_prefixed_credential_token(
+    lower: &str,
+    prefix: &str,
+    min_payload_len: usize,
+) -> bool {
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(prefix) {
+        let start = offset + pos;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let payload_start = start + prefix.len();
+        let payload_len = bytes[payload_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        if left_ok && payload_len >= min_payload_len {
+            return true;
+        }
+        offset = start + prefix.len();
+    }
+    false
 }
 
 /// Redacts diagnostic text so credential markers and attached values never leak.

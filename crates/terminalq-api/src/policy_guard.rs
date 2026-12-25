@@ -11,20 +11,20 @@ use axum::http::header::{CACHE_CONTROL, HOST, ORIGIN, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::{Component, Path};
+use std::time::{SystemTime, UNIX_EPOCH};
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::ids::Revision;
 use terminalq_domain::policy::{
     CallerIdentity, CallerResolutionInput, OperationKind, PolicyAuditRecord, PolicyDenial,
     PolicyMode, PolicyService, PrincipalRole, ProtectedSurface, ResolvedCaller,
-    contains_sensitive_marker,
+    contains_prefixed_credential_token, contains_sensitive_marker,
 };
 
 /// Client-supplied headers that must never establish principal identity and
-/// trigger fail-closed spoofing rejection when they disagree with the session
-/// or are sent without an authenticated session.
+/// trigger fail-closed spoofing rejection when any value disagrees with the
+/// authenticated session or is sent without an authenticated session.
 pub const CLIENT_IDENTITY_SPOOF_HEADERS: &[&str] = &[
     "x-user-id",
     "x-principal-id",
@@ -68,6 +68,8 @@ pub struct AuthenticatedCaller {
 pub struct PolicyGuardState {
     auth: AuthState,
     policy: PolicyService,
+    policy_revision: Revision,
+    fixed_timestamp_epoch_ms: Option<u64>,
 }
 
 impl PolicyGuardState {
@@ -79,7 +81,21 @@ impl PolicyGuardState {
         Self {
             auth,
             policy: PolicyService::new(policy_mode),
+            policy_revision: Revision::zero(),
+            fixed_timestamp_epoch_ms: None,
         }
+    }
+
+    /// Sets the active policy revision recorded on middleware audit records.
+    pub const fn with_policy_revision(mut self, revision: Revision) -> Self {
+        self.policy_revision = revision;
+        self
+    }
+
+    /// Overrides the decision clock for deterministic synthetic tests.
+    pub const fn with_fixed_timestamp_epoch_ms(mut self, timestamp_epoch_ms: u64) -> Self {
+        self.fixed_timestamp_epoch_ms = Some(timestamp_epoch_ms);
+        self
     }
 
     pub fn auth(&self) -> &AuthState {
@@ -88,6 +104,20 @@ impl PolicyGuardState {
 
     pub const fn policy(&self) -> &PolicyService {
         &self.policy
+    }
+
+    pub const fn policy_revision(&self) -> Revision {
+        self.policy_revision
+    }
+
+    fn current_timestamp_epoch_ms(&self) -> u64 {
+        if let Some(fixed) = self.fixed_timestamp_epoch_ms {
+            return fixed;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
     }
 }
 
@@ -105,9 +135,10 @@ pub fn validate_loopback_bind_addr(addr: SocketAddr) -> Result<(), ForbiddenCode
 
 /// Validates loopback `Host` and browser `Origin` headers (R018).
 ///
-/// Rejects missing, duplicate or non-loopback `Host` headers, cross-origin or
-/// non-`http://` `Origin` headers, and missing `Origin` on state-changing
-/// methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.).
+/// Accepts `127.0.0.1[:port]`, `localhost[:port]` and bracketed IPv6 loopback
+/// `[::1][:port]`. Rejects missing, duplicate or non-loopback `Host` headers,
+/// cross-origin or non-`http://` `Origin` headers, and missing `Origin` on
+/// state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.).
 pub fn validate_loopback_host_and_origin(
     headers: &HeaderMap,
     method: &Method,
@@ -148,14 +179,16 @@ pub fn validate_loopback_host_and_origin(
     Ok(())
 }
 
-/// Extracts any client-supplied principal spoofing header value, if present.
-pub fn extract_client_supplied_principal(headers: &HeaderMap) -> Option<&str> {
+/// Collects every client-supplied principal assertion header value across all
+/// recognized spoofing headers and duplicate header occurrences.
+pub fn extract_client_supplied_principals(headers: &HeaderMap) -> Vec<&str> {
+    let mut supplied = Vec::new();
     for &name in CLIENT_IDENTITY_SPOOF_HEADERS {
-        if let Some(value) = headers.get(name) {
-            return Some(value.to_str().unwrap_or("<invalid-header>"));
+        for value in headers.get_all(name) {
+            supplied.push(value.to_str().unwrap_or("<invalid-header>"));
         }
     }
-    None
+    supplied
 }
 
 /// Axum middleware enforcing loopback Host/Origin checks and `Cache-Control: no-store`
@@ -163,7 +196,7 @@ pub fn extract_client_supplied_principal(headers: &HeaderMap) -> Option<&str> {
 pub async fn enforce_request_safety(request: Request, next: Next) -> Response {
     let instance = safe_known_instance(request.uri().path());
     if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
-        return ProblemDetails::forbidden(code, instance).into_response();
+        return finalized_forbidden(code, instance);
     }
     let mut response = next.run(request).await;
     apply_no_store_headers(&mut response);
@@ -172,8 +205,8 @@ pub async fn enforce_request_safety(request: Request, next: Next) -> Response {
 
 /// Axum middleware enforcing loopback Host/Origin checks, server-side
 /// `tq_session` authentication via [`PolicyService::resolve_caller`] (never
-/// trusting loopback origin or client-supplied user headers), and
-/// `Cache-Control: no-store` on every response (R001, R002, R018).
+/// trusting client-supplied user headers), and `Cache-Control: no-store` plus
+/// `X-Content-Type-Options: nosniff` on every response (R001, R002, R018).
 pub async fn enforce_authenticated_policy_guard(
     State(state): State<PolicyGuardState>,
     mut request: Request,
@@ -181,10 +214,10 @@ pub async fn enforce_authenticated_policy_guard(
 ) -> Response {
     let instance = safe_known_instance(request.uri().path());
     if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
-        return ProblemDetails::forbidden(code, instance).into_response();
+        return finalized_forbidden(code, instance);
     }
 
-    let supplied_principal = extract_client_supplied_principal(request.headers());
+    let supplied_principals = extract_client_supplied_principals(request.headers());
     let session = authenticated_session(&state.auth, request.headers());
     let caller_identity = session.as_ref().and_then(session_to_caller_identity);
 
@@ -196,18 +229,19 @@ pub async fn enforce_authenticated_policy_guard(
 
     let resolution = state.policy.resolve_caller(CallerResolutionInput {
         authenticated_session: caller_identity,
-        is_loopback: true,
-        client_supplied_principal_id: supplied_principal,
+        client_supplied_principal_ids: &supplied_principals,
         surface: ProtectedSurface::Rest,
         operation,
-        policy_revision: Revision::zero(),
-        timestamp_epoch_ms: 0,
+        policy_revision: state.policy_revision,
+        timestamp_epoch_ms: state.current_timestamp_epoch_ms(),
     });
 
     match resolution {
         Ok((caller, audit)) => {
             let Some(session) = session else {
-                return ProblemDetails::unauthorized(instance).into_response();
+                let mut response = ProblemDetails::unauthorized(instance).into_response();
+                apply_no_store_headers(&mut response);
+                return response;
             };
             request.extensions_mut().insert(AuthenticatedCaller {
                 session,
@@ -223,7 +257,8 @@ pub async fn enforce_authenticated_policy_guard(
 }
 
 /// Converts a domain [`PolicyDenial`] into a safe RFC 9457 Problem response
-/// with `Cache-Control: no-store` and zero restricted content or previews.
+/// with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and zero
+/// restricted content or previews.
 pub fn policy_denial_to_response(denial: &PolicyDenial, instance: &str) -> Response {
     let safe_instance = safe_known_instance(instance);
     let mut response = match denial.reason {
@@ -232,6 +267,12 @@ pub fn policy_denial_to_response(denial: &PolicyDenial, instance: &str) -> Respo
         }
         _ => ProblemDetails::forbidden(ForbiddenCode::Forbidden, safe_instance).into_response(),
     };
+    apply_no_store_headers(&mut response);
+    response
+}
+
+fn finalized_forbidden(code: ForbiddenCode, instance: &str) -> Response {
+    let mut response = ProblemDetails::forbidden(code, instance).into_response();
     apply_no_store_headers(&mut response);
     response
 }
@@ -369,83 +410,31 @@ pub fn reject_global_env_path(path: &Path) -> Result<(), EnvironmentHygieneError
 
 /// Verifies that distributed static asset text does not embed authentication
 /// tokens, session cookies or provider API secrets (R018).
+///
+/// Uses credential-format-aware matching so ordinary CSS/JS identifiers such as
+/// `mask-image` or `task-list` are not misclassified.
 pub fn verify_asset_free_of_auth_tokens(asset_text: &str) -> Result<(), EnvironmentHygieneError> {
     let lower = asset_text.to_ascii_lowercase();
-    for marker in [
-        "tq_session=",
-        "bearer ",
-        "sk-",
-        "ghp_",
-        "xoxb-",
-        "api_key=",
-        "apikey=",
-    ] {
+    for marker in ["tq_session=", "bearer ", "api_key=", "apikey="] {
         if lower.contains(marker) {
+            return Err(EnvironmentHygieneError::EmbeddedAuthMaterialDetected);
+        }
+    }
+    for &(prefix, min_len) in &[("sk-", 6), ("ghp_", 6), ("xoxb-", 6)] {
+        if contains_prefixed_credential_token(&lower, prefix, min_len) {
             return Err(EnvironmentHygieneError::EmbeddedAuthMaterialDetected);
         }
     }
     Ok(())
 }
 
-/// Redacted serializable envelope for a [`PolicyAuditRecord`].
-///
-/// Guarantees zero conversation text, holdings or credential markers in
-/// serialized output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RedactedAuditEnvelope {
-    pub outcome: &'static str,
-    pub reason: Option<&'static str>,
-    pub mode: &'static str,
-    pub surface: &'static str,
-    pub operation: &'static str,
-    pub principal_id: Option<String>,
-    pub acting_bot_id: Option<String>,
-    pub room_id: Option<String>,
-    pub originating_execution: Option<String>,
-    pub object_id: Option<String>,
-    pub destination_kind: Option<&'static str>,
-    pub policy_revision: u64,
-    pub timestamp_epoch_ms: u64,
-}
-
-impl From<&PolicyAuditRecord> for RedactedAuditEnvelope {
-    fn from(record: &PolicyAuditRecord) -> Self {
-        Self {
-            outcome: record.outcome.as_str(),
-            reason: record.reason.map(|r| r.as_str()),
-            mode: record.mode.as_str(),
-            surface: record.surface.as_str(),
-            operation: record.operation.as_str(),
-            principal_id: record
-                .principal_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            acting_bot_id: record
-                .acting_bot_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            room_id: record.room_id.as_ref().map(|id| id.as_str().to_owned()),
-            originating_execution: record
-                .originating_execution
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            object_id: record.object_id.as_ref().map(|id| id.as_str().to_owned()),
-            destination_kind: record.destination_kind,
-            policy_revision: record.policy_revision.get(),
-            timestamp_epoch_ms: record.timestamp_epoch_ms,
-        }
-    }
-}
-
-/// Serializes a [`PolicyAuditRecord`] to redacted JSON and verifies that no
-/// sensitive credential markers appear in the output.
+/// Serializes a [`PolicyAuditRecord`] using the single canonical domain
+/// serializer and verifies field-level credential hygiene.
 pub fn serialize_redacted_audit(record: &PolicyAuditRecord) -> Result<String, StatusCode> {
-    let envelope = RedactedAuditEnvelope::from(record);
-    let json = serde_json::to_string(&envelope).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if contains_sensitive_marker(&json) {
+    if !record.is_free_of_sensitive_markers() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    Ok(json)
+    Ok(record.to_redacted_json())
 }
 
 /// Recursively redacts any JSON diagnostic payload by replacing values under
@@ -512,14 +501,21 @@ fn normalize_loopback_authority(value: &str) -> Option<String> {
     {
         return None;
     }
+    if let Some(rest) = value.strip_prefix('[') {
+        let (addr, remainder) = rest.split_once(']')?;
+        if addr != "::1" {
+            return None;
+        }
+        if remainder.is_empty() {
+            return Some("[::1]".to_owned());
+        }
+        let port = remainder.strip_prefix(':')?;
+        validate_port(port)?;
+        return Some(format!("[::1]:{port}"));
+    }
     let (host, port) = match value.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') => {
-            if port.is_empty()
-                || !port.bytes().all(|byte| byte.is_ascii_digit())
-                || port.parse::<u16>().ok()? == 0
-            {
-                return None;
-            }
+            validate_port(port)?;
             (host, Some(port))
         }
         Some(_) => return None,
@@ -533,4 +529,12 @@ fn normalize_loopback_authority(value: &str) -> Option<String> {
         Some(port) => format!("{host}:{port}"),
         None => host,
     })
+}
+
+fn validate_port(port: &str) -> Option<u16> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = port.parse::<u16>().ok()?;
+    (parsed != 0).then_some(parsed)
 }

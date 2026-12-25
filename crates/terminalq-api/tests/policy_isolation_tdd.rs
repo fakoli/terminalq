@@ -26,7 +26,7 @@ use terminalq_domain::policy::{
     OperationKind, PolicyAuditRecord, PolicyDenial, PolicyDenialReason, PolicyMode, PolicyOutcome,
     ProtectedSurface, contains_sensitive_marker,
 };
-use terminalq_domain::room::ResourceId;
+use terminalq_domain::room::{ResourceId, RoomId};
 use tower::ServiceExt;
 
 async fn protected_read_handler(
@@ -35,6 +35,8 @@ async fn protected_read_handler(
     Json(json!({
         "principal_id": caller.caller.initiating_user_id().as_str(),
         "session_id": caller.session.session_id,
+        "policy_revision": caller.audit.policy_revision.get(),
+        "timestamp_epoch_ms": caller.audit.timestamp_epoch_ms,
     }))
 }
 
@@ -45,12 +47,13 @@ async fn protected_write_handler(
         StatusCode::CREATED,
         Json(json!({
             "principal_id": caller.caller.initiating_user_id().as_str(),
+            "policy_revision": caller.audit.policy_revision.get(),
+            "timestamp_epoch_ms": caller.audit.timestamp_epoch_ms,
         })),
     )
 }
 
-fn build_protected_app(auth: AuthState, mode: Mode) -> Router {
-    let guard_state = PolicyGuardState::new(auth, mode);
+fn build_protected_app(guard_state: PolicyGuardState) -> Router {
     Router::new()
         .route("/api/v1/protected", get(protected_read_handler))
         .route("/api/v1/protected", post(protected_write_handler))
@@ -88,13 +91,29 @@ async fn bootstrap_cookie(auth: &AuthState, secret: &str) -> String {
         .to_owned()
 }
 
+fn assert_no_store_and_nosniff(headers: &axum::http::HeaderMap) {
+    assert_eq!(
+        headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get(X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+}
+
 #[tokio::test]
-async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
+async fn policy_guard_enforces_loopback_host_origin_ipv6_and_security_headers() {
     let auth = AuthState::from_bootstrap_secret("bootstrap-secret-01", Mode::Synthetic);
     let cookie = bootstrap_cookie(&auth, "bootstrap-secret-01").await;
-    let app = build_protected_app(auth, Mode::Synthetic);
+    let guard_state = PolicyGuardState::new(auth, Mode::Synthetic)
+        .with_policy_revision(Revision::new(9).unwrap())
+        .with_fixed_timestamp_epoch_ms(1_700_000_009_000);
+    let app = build_protected_app(guard_state);
 
-    // 1. Non-loopback Host is rejected with 403 forbidden_host + no-store.
+    // 1. Non-loopback Host is rejected with 403 forbidden_host + no-store + nosniff.
     let bad_host_resp = app
         .clone()
         .oneshot(
@@ -109,13 +128,7 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
         .await
         .unwrap();
     assert_eq!(bad_host_resp.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        bad_host_resp
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
+    assert_no_store_and_nosniff(bad_host_resp.headers());
     let bad_host_body = bad_host_resp
         .into_body()
         .collect()
@@ -125,7 +138,24 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
     let bad_host_json: serde_json::Value = serde_json::from_slice(&bad_host_body).unwrap();
     assert_eq!(bad_host_json["code"], "forbidden_host");
 
-    // 2. Cross-origin Origin is rejected with 403 forbidden_origin + no-store.
+    // 2. Wildcard IPv6 Host [::]:7313 is rejected with 403 forbidden_host + no-store + nosniff.
+    let bad_ipv6_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/protected")
+                .header(HOST, "[::]:7313")
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ipv6_resp.status(), StatusCode::FORBIDDEN);
+    assert_no_store_and_nosniff(bad_ipv6_resp.headers());
+
+    // 3. Cross-origin Origin is rejected with 403 forbidden_origin + no-store + nosniff.
     let bad_origin_resp = app
         .clone()
         .oneshot(
@@ -141,6 +171,7 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
         .await
         .unwrap();
     assert_eq!(bad_origin_resp.status(), StatusCode::FORBIDDEN);
+    assert_no_store_and_nosniff(bad_origin_resp.headers());
     let bad_origin_body = bad_origin_resp
         .into_body()
         .collect()
@@ -150,7 +181,7 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
     let bad_origin_json: serde_json::Value = serde_json::from_slice(&bad_origin_body).unwrap();
     assert_eq!(bad_origin_json["code"], "forbidden_origin");
 
-    // 3. Missing Origin on state-changing POST is rejected with 403 forbidden_origin.
+    // 4. Missing Origin on state-changing POST is rejected with 403 forbidden_origin + nosniff.
     let missing_origin_resp = app
         .clone()
         .oneshot(
@@ -165,9 +196,11 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
         .await
         .unwrap();
     assert_eq!(missing_origin_resp.status(), StatusCode::FORBIDDEN);
+    assert_no_store_and_nosniff(missing_origin_resp.headers());
 
-    // 4. Valid loopback Host + matching Origin + session succeeds with no-store & nosniff.
+    // 5. Valid IPv4 loopback Host + matching Origin succeeds and records revision/timestamp.
     let ok_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -181,31 +214,39 @@ async fn policy_guard_enforces_loopback_host_origin_and_no_store_headers() {
         .await
         .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::CREATED);
-    assert_eq!(
-        ok_resp
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
-    assert_eq!(
-        ok_resp
-            .headers()
-            .get(X_CONTENT_TYPE_OPTIONS)
-            .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
-    );
+    assert_no_store_and_nosniff(ok_resp.headers());
     let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
     let ok_json: serde_json::Value = serde_json::from_slice(&ok_body).unwrap();
     assert_eq!(ok_json["principal_id"], LOCAL_OWNER_PRINCIPAL_ID);
+    assert_eq!(ok_json["policy_revision"], 9);
+    assert_eq!(ok_json["timestamp_epoch_ms"], 1_700_000_009_000_u64);
+
+    // 6. Bracketed IPv6 loopback Host [::1]:7313 + matching Origin succeeds.
+    let ipv6_ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/protected")
+                .header(HOST, "[::1]:7313")
+                .header(ORIGIN, "http://[::1]:7313")
+                .header(COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ipv6_ok_resp.status(), StatusCode::CREATED);
+    assert_no_store_and_nosniff(ipv6_ok_resp.headers());
 }
 
 #[tokio::test]
-async fn policy_guard_rejects_unauthenticated_loopback_and_principal_spoofing_in_both_modes() {
+async fn policy_guard_rejects_unauthenticated_and_multi_header_spoofing_in_both_modes() {
     for mode in [Mode::Synthetic, Mode::Live] {
         let auth = AuthState::from_bootstrap_secret("bootstrap-secret-02", mode);
         let cookie = bootstrap_cookie(&auth, "bootstrap-secret-02").await;
-        let app = build_protected_app(auth, mode);
+        let guard_state =
+            PolicyGuardState::new(auth, mode).with_policy_revision(Revision::new(4).unwrap());
+        let app = build_protected_app(guard_state);
 
         // Unauthenticated loopback request with client-supplied X-User-Id must return 401.
         let unauth_resp = app
@@ -222,22 +263,18 @@ async fn policy_guard_rejects_unauthenticated_loopback_and_principal_spoofing_in
             .await
             .unwrap();
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            unauth_resp
-                .headers()
-                .get(CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-store")
-        );
+        assert_no_store_and_nosniff(unauth_resp.headers());
 
-        // Authenticated request attempting to spoof another principal via X-Principal-Id returns 403.
+        // Matching x-user-id combined with conflicting x-principal-id must still return 403.
         let spoof_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri("/api/v1/protected")
                     .header(HOST, "127.0.0.1:7313")
                     .header(COOKIE, &cookie)
+                    .header("x-user-id", LOCAL_OWNER_PRINCIPAL_ID)
                     .header("x-principal-id", "prn_other_user")
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -245,13 +282,26 @@ async fn policy_guard_rejects_unauthenticated_loopback_and_principal_spoofing_in
             .await
             .unwrap();
         assert_eq!(spoof_resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            spoof_resp
-                .headers()
-                .get(CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-store")
-        );
+        assert_no_store_and_nosniff(spoof_resp.headers());
+
+        // Valid authenticated request populates live non-zero wall-clock timestamp and revision.
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/protected")
+                    .header(HOST, "127.0.0.1:7313")
+                    .header(COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["policy_revision"], 4);
+        assert!(parsed["timestamp_epoch_ms"].as_u64().unwrap_or(0) > 0);
     }
 }
 
@@ -278,13 +328,7 @@ async fn policy_denial_response_never_leaks_restricted_content_or_previews() {
 
     let response = policy_denial_to_response(&denial, "/api/v1/memories");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        response
-            .headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
+    assert_no_store_and_nosniff(response.headers());
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(body.to_vec()).unwrap();
     assert!(!text.contains("mem_alice_private"));
@@ -379,7 +423,7 @@ fn private_file_and_dir_permission_guards_enforce_0700_and_0600() {
 }
 
 #[test]
-fn global_env_loading_and_embedded_asset_tokens_are_rejected() {
+fn global_env_loading_and_embedded_asset_tokens_are_rejected_without_css_false_positives() {
     assert_eq!(
         reject_global_env_path(Path::new("/home/example/.env")),
         Err(EnvironmentHygieneError::GlobalEnvFileForbidden)
@@ -391,18 +435,29 @@ fn global_env_loading_and_embedded_asset_tokens_are_rejected() {
     assert!(reject_global_env_path(Path::new("/var/lib/terminalq/synthetic/config.toml")).is_ok());
 
     assert_eq!(
-        verify_asset_free_of_auth_tokens("const h = 'Bearer sk-live-12345';"),
+        verify_asset_free_of_auth_tokens("const h = 'Bearer sk-live-12345678';"),
+        Err(EnvironmentHygieneError::EmbeddedAuthMaterialDetected)
+    );
+    assert_eq!(
+        verify_asset_free_of_auth_tokens("const k = 'sk-proj123456';"),
         Err(EnvironmentHygieneError::EmbeddedAuthMaterialDetected)
     );
     assert_eq!(
         verify_asset_free_of_auth_tokens("document.cookie = 'tq_session=abc';"),
         Err(EnvironmentHygieneError::EmbeddedAuthMaterialDetected)
     );
-    assert!(verify_asset_free_of_auth_tokens("export const MODE = 'synthetic';").is_ok());
+
+    // Ordinary CSS and JS identifiers containing "sk-" must pass cleanly.
+    assert!(
+        verify_asset_free_of_auth_tokens(
+            ".panel { mask-image: linear-gradient(black, transparent); } const cls = 'task-list';"
+        )
+        .is_ok()
+    );
 }
 
 #[test]
-fn redacted_audit_and_diagnostic_serialization_strip_sensitive_fields() {
+fn redacted_audit_and_diagnostic_serialization_preserve_hyphenated_ids_and_strip_secrets() {
     let record = PolicyAuditRecord {
         outcome: PolicyOutcome::Allow,
         reason: None,
@@ -411,19 +466,21 @@ fn redacted_audit_and_diagnostic_serialization_strip_sensitive_fields() {
         operation: OperationKind::Read,
         principal_id: Some(PrincipalId::parse("prn_owner_human").unwrap()),
         acting_bot_id: None,
-        room_id: None,
+        room_id: Some(RoomId::parse("rm_desk-alpha").unwrap()),
         originating_execution: None,
-        object_id: Some(ResourceId::parse("obj_1").unwrap()),
+        object_id: Some(ResourceId::parse("obj_task-1").unwrap()),
         destination_kind: Some("local"),
         policy_revision: Revision::new(3).unwrap(),
         timestamp_epoch_ms: 1_700_000_001_000,
     };
 
-    let audit_json = serialize_redacted_audit(&record).expect("redacted audit JSON");
+    let audit_json = serialize_redacted_audit(&record).expect("hyphenated IDs must serialize");
+    assert_eq!(audit_json, record.to_redacted_json());
     assert!(!contains_sensitive_marker(&audit_json));
     let parsed: serde_json::Value = serde_json::from_str(&audit_json).unwrap();
     assert_eq!(parsed["outcome"], "allow");
-    assert_eq!(parsed["destination_kind"], "local");
+    assert_eq!(parsed["room_id"], "rm_desk-alpha");
+    assert_eq!(parsed["object_id"], "obj_task-1");
 
     let disclosure_denial_record = PolicyAuditRecord {
         outcome: PolicyOutcome::Deny,
