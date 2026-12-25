@@ -247,7 +247,11 @@ export function useRoomStream({
       transitionCount: departedAuthenticatedPrincipal
         ? principalSession.transitionCount + 1
         : principalSession.transitionCount,
-      suppressSeedForRoomId: departedAuthenticatedPrincipal ? roomId : null,
+      suppressSeedForRoomId: departedAuthenticatedPrincipal
+        ? roomId
+        : principalSession.suppressSeedForRoomId === roomId
+          ? roomId
+          : null,
     };
     setPrincipalSession(currentPrincipalSession);
   } else if (

@@ -1356,10 +1356,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     unmount();
   });
 
-  it("does not fire onAuthorizationLost on initial sign-in or async principal hydration and restores initialSnapshot seeding after room switches", async () => {
-    const firstStream = createControlledSseStream();
-    const secondStream = createControlledSseStream();
-    const thirdStream = createControlledSseStream();
+  it("preserves initialSnapshot seeding on initial sign-in and async hydration, blocks stale seeds across two-step sign-out/sign-in, and restores seeding after room switches", async () => {
     const generalSnapshot = structuredClone(GOLDEN_SNAPSHOT);
     generalSnapshot.room.room_id = "room_general";
     generalSnapshot.watermark.event_seq = 12;
@@ -1386,17 +1383,11 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
       const url = String(input);
       if (url.endsWith("/snapshot")) {
         snapshotCalls += 1;
-        return jsonResponse(snapshotAt(60, 12));
+        return jsonResponse(snapshotAt(snapshotCalls === 1 ? 60 : 75, 12 + snapshotCalls));
       }
       if (url.endsWith("/events")) {
         streamRequests.push({ url, lastEventId: headerValue(init, "Last-Event-ID") });
-        if (streamRequests.length === 1) {
-          return firstStream.response;
-        }
-        if (streamRequests.length === 2) {
-          return secondStream.response;
-        }
-        return thirdStream.response;
+        return createControlledSseStream().response;
       }
       throw new Error(`Unexpected request: ${url}`);
     };
@@ -1405,7 +1396,32 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
     const onAuthorizationLost = vi.fn();
 
-    // Start signed out (null), then sign in (null -> prn_owner_human) with an initialSnapshot.
+    // 1) Async auth hydration (undefined -> prn_owner_human) must NOT fire identity_changed and MUST seed initialSnapshot.
+    const hydrationHook = renderHook(
+      ({ principalId }: { principalId: string | undefined }) =>
+        useRoomStream({
+          roomId: "room_night_wire",
+          principalId,
+          apiClient,
+          transport,
+          initialSnapshot: snapshotAt(42, 7),
+          onAuthorizationLost,
+        }),
+      { initialProps: { principalId: undefined as string | undefined } },
+    );
+
+    await waitFor(() => expect(hydrationHook.result.current.status).toBe("open"));
+    hydrationHook.rerender({ principalId: "prn_owner_human" });
+    await waitFor(() => expect(hydrationHook.result.current.status).toBe("open"));
+    expect(hydrationHook.result.current.watermark).toBe(42);
+    expect(snapshotCalls).toBe(0);
+    expect(onAuthorizationLost).not.toHaveBeenCalled();
+    hydrationHook.unmount();
+
+    streamRequests.length = 0;
+
+    // 2) Initial sign-in (null -> prn_owner_human), two-step sign-out/sign-in (prn_owner_human -> null -> prn_other_human),
+    //    and subsequent room switch under prn_other_human.
     const { result, rerender, unmount } = renderHook(
       ({
         roomId,
@@ -1413,7 +1429,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
         initialSnapshot,
       }: {
         roomId: string;
-        principalId: string | null | undefined;
+        principalId: string | null;
         initialSnapshot: RoomSnapshot | null;
       }) =>
         useRoomStream({
@@ -1427,7 +1443,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
       {
         initialProps: {
           roomId: "room_night_wire",
-          principalId: null as string | null | undefined,
+          principalId: null as string | null,
           initialSnapshot: snapshotAt(42, 7) as RoomSnapshot | null,
         },
       },
@@ -1452,17 +1468,33 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
       lastEventId: "42",
     });
 
-    // Switch directly to prn_other_human -> fires identity_changed once and fetches fresh snapshot (60).
+    // Two-step sign-out (prn_owner_human -> null) then sign-in (null -> prn_other_human) on the same roomId
+    // with stale initialSnapshot props still passed: MUST NOT leak watermark 42 and MUST fetch a fresh snapshot (60).
+    rerender({
+      roomId: "room_night_wire",
+      principalId: null,
+      initialSnapshot: snapshotAt(42, 7),
+    });
+    expect(result.current.status).toBe("unauthorized");
+    expect(result.current.snapshot).toBeNull();
+    expect(onAuthorizationLost).toHaveBeenCalledTimes(1);
+    expect(onAuthorizationLost).toHaveBeenCalledWith("identity_changed");
+
     rerender({
       roomId: "room_night_wire",
       principalId: "prn_other_human",
       initialSnapshot: snapshotAt(42, 7),
     });
+    expect(result.current.snapshot).toBeNull();
+    expect(result.current.watermark).toBeNull();
 
     await waitFor(() => expect(result.current.watermark).toBe(60));
     expect(snapshotCalls).toBe(1);
     expect(onAuthorizationLost).toHaveBeenCalledTimes(1);
-    expect(onAuthorizationLost).toHaveBeenCalledWith("identity_changed");
+    expect(streamRequests.at(-1)).toEqual({
+      url: "/api/v1/rooms/room_night_wire/events",
+      lastEventId: "60",
+    });
 
     // Later switching to a new room under prn_other_human can seed its fresh initialSnapshot cleanly.
     rerender({
@@ -1489,7 +1521,6 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     let snapshotCalls = 0;
     let streamCalls = 0;
     let secondSnapshotSignal: AbortSignal | undefined;
-    const secondSnapshotReject: { fn: ((reason?: unknown) => void) | null } = { fn: null };
 
     const fetchImpl: FetchImplementation = async (input, init) => {
       const url = String(input);
@@ -1500,7 +1531,6 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
         }
         secondSnapshotSignal = init?.signal ?? undefined;
         return await new Promise<Response>((_resolve, reject) => {
-          secondSnapshotReject.fn = reject;
           init?.signal?.addEventListener("abort", () => {
             reject(new DOMException("Aborted", "AbortError"));
           });
@@ -1545,10 +1575,6 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
 
     // In-flight refresh MUST be aborted and hook must remain in reconnect backoff (not prematurely in polling).
     expect(secondSnapshotSignal?.aborted).toBe(true);
-    secondSnapshotReject.fn?.(new Error("late failure must be ignored"));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
     expect(result.current.status).toBe("connecting");
     expect(result.current.transportMode).toBe("sse");
 
