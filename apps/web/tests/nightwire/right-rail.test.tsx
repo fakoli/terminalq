@@ -1,0 +1,685 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { components } from "../../src/api/schema";
+import { AskZone } from "../../src/nightwire/AskZone";
+import {
+  BookPanel,
+  buildBookPrefillPrompt,
+  formatBookAsOfUtc,
+} from "../../src/nightwire/BookPanel";
+import {
+  LedgerPanel,
+  formatLedgerHeaderCounts,
+  orderLedgerConflictFirst,
+} from "../../src/nightwire/LedgerPanel";
+import { MandatePanel, type MandateUpdatePatch } from "../../src/nightwire/MandatePanel";
+
+type RoomSnapshot = components["schemas"]["RoomSnapshot"];
+type MandateArtifact = components["schemas"]["MandateArtifact"];
+type MandateUpdateResult = components["schemas"]["MandateUpdateResult"];
+type BookArtifact = components["schemas"]["BookArtifact"];
+type LedgerArtifact = components["schemas"]["LedgerArtifact"];
+type Problem = components["schemas"]["Problem"];
+
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const REPO_ROOT = resolve(WEB_ROOT, "../..");
+const SIDE_RAIL_CSS_PATH = resolve(WEB_ROOT, "src/nightwire/side-rail.css");
+const SNAPSHOT_FIXTURE_PATH = resolve(REPO_ROOT, "contracts/examples/night-wire-snapshot.json");
+const MANDATE_UPDATE_FIXTURE_PATH = resolve(REPO_ROOT, "contracts/examples/mandate-update.json");
+
+const SNAPSHOT_FIXTURE = JSON.parse(readFileSync(SNAPSHOT_FIXTURE_PATH, "utf8")) as RoomSnapshot;
+const MANDATE_UPDATE_FIXTURE = JSON.parse(
+  readFileSync(MANDATE_UPDATE_FIXTURE_PATH, "utf8"),
+) as MandateUpdateResult;
+
+const BASE_MANDATE = SNAPSHOT_FIXTURE.artifacts.find(
+  (artifact): artifact is MandateArtifact => artifact.kind === "mandate",
+)!;
+
+const BASE_BOOK = SNAPSHOT_FIXTURE.artifacts.find(
+  (artifact): artifact is BookArtifact => artifact.kind === "book",
+)!;
+
+const BASE_LEDGER = SNAPSHOT_FIXTURE.artifacts.find(
+  (artifact): artifact is LedgerArtifact => artifact.kind === "ledger",
+)!;
+
+const VALIDATION_PROBLEM: Problem = {
+  type: "https://terminalq.local/problems/validation-error",
+  title: "Validation failed",
+  status: 400,
+  detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+  code: "validation_error",
+  instance: "/api/v1/rooms/room_night_wire/mandate",
+  errors: [
+    {
+      field: "risk_band",
+      code: "invalid_option",
+      message: "risk_band must be a server-declared option",
+    },
+  ],
+};
+
+const CONFLICT_PROBLEM: Problem = {
+  type: "https://terminalq.local/problems/mandate-conflict",
+  title: "Conflict",
+  status: 409,
+  detail: "The mandate update could not be accepted because of a conflict.",
+  code: "stale_revision",
+  instance: "/api/v1/rooms/room_night_wire/mandate",
+};
+
+function mockReducedMotion(reduced: boolean) {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)" ? reduced : false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  delete (window as { matchMedia?: unknown }).matchMedia;
+});
+
+describe("Night Wire Right Rail CSS & architectural invariants (R011 / R015 / D009)", () => {
+  it("enforces flat carbon geometry, 0px corners, zero shadows/gradients/glass, tabular nums, semantic borders, and reduced-motion suppression", () => {
+    const css = readFileSync(SIDE_RAIL_CSS_PATH, "utf8");
+
+    expect(css).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
+    expect(css).not.toMatch(/(?:linear|radial|conic)-gradient\s*\(/i);
+    expect(css).not.toMatch(/backdrop-filter/i);
+    expect(css).not.toMatch(/https?:\/\//i);
+
+    expect(css).toContain("border-radius: 0;");
+    expect(css).toContain("font-variant-numeric: tabular-nums;");
+    expect(css).toContain("animation: nightwire-flash 0.7s cubic-bezier(0.16, 1, 0.3, 1);");
+    expect(css).toContain(".nightwire-book-flag.is-warn");
+    expect(css).toContain("color: var(--nw-amber);");
+    expect(css).toContain(".nightwire-book-flag.is-ok");
+    expect(css).toContain("color: var(--nw-positive-green);");
+    expect(css).toContain(".nightwire-ledger-tag.is-ok");
+    expect(css).toContain("border-color: var(--nw-positive-border);");
+    expect(css).toContain(".nightwire-ledger-tag.is-flag");
+    expect(css).toContain("border-color: var(--nw-dissent-flag-border);");
+    expect(css).toContain(".nightwire-ledger-tag.is-warn");
+    expect(css).toContain("border-color: var(--nw-hairline-amber);");
+    expect(css).toContain("@media (prefers-reduced-motion: reduce)");
+  });
+
+  it("never calls fetch or EventSource from any Right Rail component", () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const eventSourceSpy = vi.fn();
+    vi.stubGlobal("EventSource", eventSourceSpy);
+
+    for (const relPath of [
+      "src/nightwire/MandatePanel.tsx",
+      "src/nightwire/BookPanel.tsx",
+      "src/nightwire/LedgerPanel.tsx",
+    ]) {
+      const source = readFileSync(resolve(WEB_ROOT, relPath), "utf8");
+      expect(source).not.toMatch(/\bfetch\s*\(|\bnew\s+EventSource\b/);
+    }
+
+    render(
+      <aside className="nightwire-side" aria-label="Mandate, book and ledger">
+        <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={vi.fn()} />
+        <BookPanel book={BASE_BOOK} onSelectSymbol={vi.fn()} />
+        <LedgerPanel ledger={BASE_LEDGER} />
+      </aside>,
+    );
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(eventSourceSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("MandatePanel (R015 / AC 1)", () => {
+  it("renders RISK BAND, HORIZON, and COVERAGE options exclusively from MandateArtifact.options with verbatim summary", () => {
+    const customMandate: MandateArtifact = {
+      ...BASE_MANDATE,
+      risk_band: "custom_core",
+      horizon: "7y",
+      coverage: "eu_only",
+      summary: "Custom Core · 12.5% cap · 7Y · EU",
+      options: {
+        risk_bands: [
+          { value: "custom_core", label: "Custom Core", short: "CC", cap_pct: 12.5 },
+          { value: "custom_growth", label: "Custom Growth", short: "CG", cap_pct: 18 },
+        ],
+        horizons: [
+          { value: "3y", label: "3 years", short: "3Y" },
+          { value: "7y", label: "7 years", short: "7Y" },
+        ],
+        coverages: [
+          { value: "eu_only", label: "Europe only", short: "EU" },
+          { value: "apac", label: "APAC", short: "APAC" },
+        ],
+      },
+    };
+
+    render(<MandatePanel mandate={customMandate} onUpdateMandate={vi.fn()} />);
+
+    expect(screen.getByRole("heading", { level: 2, name: "Mandate" })).toBeTruthy();
+    expect(screen.getByText("Custom Core · 12.5%")).toBeTruthy();
+    expect(screen.getByText("Changing it re-briefs the whole desk.")).toBeTruthy();
+    expect(screen.getByText("Custom Core · 12.5% cap · 7Y · EU")).toBeTruthy();
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    const horizonSelect = screen.getByLabelText("Horizon") as HTMLSelectElement;
+    const coverageSelect = screen.getByLabelText("Coverage") as HTMLSelectElement;
+
+    expect(Array.from(riskSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["custom_core", "Custom Core"],
+      ["custom_growth", "Custom Growth"],
+    ]);
+    expect(Array.from(horizonSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["3y", "3 years"],
+      ["7y", "7 years"],
+    ]);
+    expect(Array.from(coverageSelect.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["eu_only", "Europe only"],
+      ["apac", "APAC"],
+    ]);
+
+    expect(riskSelect.value).toBe("custom_core");
+    expect(horizonSelect.value).toBe("7y");
+    expect(coverageSelect.value).toBe("eu_only");
+  });
+
+  it("disables selects during in-flight PATCH, invokes onUpdateMandate with changed field only, flashes summary amber on success, and restores focus", async () => {
+    vi.useFakeTimers();
+    mockReducedMotion(false);
+
+    let resolvePatch!: () => void;
+    const patches: MandateUpdatePatch[] = [];
+
+    function Harness() {
+      const [mandate, setMandate] = useState<MandateArtifact>(BASE_MANDATE);
+      const handleUpdate = (patch: MandateUpdatePatch) => {
+        patches.push(patch);
+        return new Promise<void>((resolve) => {
+          resolvePatch = () => {
+            setMandate(MANDATE_UPDATE_FIXTURE.mandate);
+            resolve();
+          };
+        });
+      };
+      return <MandatePanel mandate={mandate} onUpdateMandate={handleUpdate} />;
+    }
+
+    const { container } = render(<Harness />);
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    const horizonSelect = screen.getByLabelText("Horizon") as HTMLSelectElement;
+    const coverageSelect = screen.getByLabelText("Coverage") as HTMLSelectElement;
+
+    // No flash on initial mount.
+    expect(container.querySelector(".nightwire-mandate-status.is-flash")).toBeNull();
+
+    riskSelect.focus();
+    fireEvent.change(riskSelect, { target: { value: "conservative" } });
+
+    expect(patches).toEqual([{ risk_band: "conservative" }]);
+    expect(riskSelect.disabled).toBe(true);
+    expect(horizonSelect.disabled).toBe(true);
+    expect(coverageSelect.disabled).toBe(true);
+    expect(riskSelect.getAttribute("aria-busy")).toBe("true");
+    expect(screen.getByText("Updating mandate…")).toBeTruthy();
+
+    await act(async () => {
+      resolvePatch();
+      await Promise.resolve();
+    });
+
+    expect(riskSelect.disabled).toBe(false);
+    expect(riskSelect.value).toBe("conservative");
+    expect(document.activeElement).toBe(riskSelect);
+    expect(screen.getByText("Conservative · 10%")).toBeTruthy();
+    expect(screen.getByText("Conservative · 10% cap · 10Y · US+DM")).toBeTruthy();
+
+    const statusEl = container.querySelector(".nightwire-mandate-status");
+    expect(statusEl?.classList.contains("is-flash")).toBe(true);
+
+    // Flash clears after 700ms.
+    act(() => {
+      vi.advanceTimersByTime(700);
+    });
+    expect(container.querySelector(".nightwire-mandate-status")?.classList.contains("is-flash")).toBe(
+      false,
+    );
+  });
+
+  it("suppresses the summary amber flash when prefers-reduced-motion is active", () => {
+    mockReducedMotion(true);
+
+    const { container, rerender } = render(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={vi.fn()} />,
+    );
+
+    rerender(
+      <MandatePanel mandate={MANDATE_UPDATE_FIXTURE.mandate} onUpdateMandate={vi.fn()} />,
+    );
+
+    const statusEl = container.querySelector(".nightwire-mandate-status");
+    expect(statusEl?.textContent).toBe("Conservative · 10% cap · 10Y · US+DM");
+    expect(statusEl?.classList.contains("is-flash")).toBe(false);
+  });
+
+  it("reverts the select, renders the inline RFC 9457 Problem, and preserves keyboard focus on PATCH error", async () => {
+    let rejectPatch!: (err: unknown) => void;
+    const onUpdateMandate = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectPatch = reject;
+        }),
+    );
+
+    const { container } = render(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} />,
+    );
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    riskSelect.focus();
+    expect(document.activeElement).toBe(riskSelect);
+
+    fireEvent.change(riskSelect, { target: { value: "active" } });
+
+    expect(riskSelect.disabled).toBe(true);
+    expect(riskSelect.value).toBe("active");
+
+    await act(async () => {
+      rejectPatch({ problem: VALIDATION_PROBLEM });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(riskSelect.disabled).toBe(false);
+    });
+
+    // Reverted to server-authoritative value.
+    expect(riskSelect.value).toBe("balanced");
+    // Keyboard focus preserved on the select.
+    expect(document.activeElement).toBe(riskSelect);
+    // Inline RFC 9457 Problem displayed with role="alert" and field errors.
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain(VALIDATION_PROBLEM.title);
+    expect(alert.textContent).toContain(VALIDATION_PROBLEM.detail);
+    expect(alert.textContent).toContain("risk_band: risk_band must be a server-declared option");
+    expect(riskSelect.getAttribute("aria-invalid")).toBe("true");
+    expect(riskSelect.getAttribute("aria-describedby")).toBe(alert.id);
+    // No amber flash on error.
+    expect(container.querySelector(".nightwire-mandate-status.is-flash")).toBeNull();
+  });
+
+  it("also reverts and preserves focus on HTTP 409 MandateConflictProblem and renders loading/empty states", async () => {
+    const onUpdateMandate = vi.fn(() => Promise.reject(CONFLICT_PROBLEM));
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} />,
+    );
+
+    const horizonSelect = screen.getByLabelText("Horizon") as HTMLSelectElement;
+    horizonSelect.focus();
+    fireEvent.change(horizonSelect, { target: { value: "5y" } });
+
+    await waitFor(() => {
+      expect(horizonSelect.disabled).toBe(false);
+      expect(screen.getByRole("alert").textContent).toContain(CONFLICT_PROBLEM.detail);
+    });
+
+    expect(horizonSelect.value).toBe("10y");
+    expect(document.activeElement).toBe(horizonSelect);
+
+    rerender(<MandatePanel mandate={null} isLoading />);
+    expect(document.querySelector(".nightwire-side-skeleton")).not.toBeNull();
+
+    rerender(<MandatePanel mandate={null} error={CONFLICT_PROBLEM} onRetry={onRetry} />);
+    expect(screen.getByRole("status").textContent).toContain(CONFLICT_PROBLEM.detail);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(<MandatePanel mandate={null} />);
+    expect(screen.getByText("Mandate not configured.")).toBeTruthy();
+  });
+});
+
+describe("BookPanel (R015 / AC 2)", () => {
+  it("renders THE BOOK header, verbatim tabular mono SYMBOL/WEIGHT/LAST/CHG rows, green positive, red negative, em-dash nulls, amber/green cap flag, and verbatim target_mix_display", () => {
+    const { rerender } = render(<BookPanel book={BASE_BOOK} onSelectSymbol={vi.fn()} />);
+
+    expect(screen.getByRole("heading", { level: 2, name: "The book" })).toBeTruthy();
+    const asOfTime = screen.getByText("22 Dec");
+    expect(asOfTime.tagName).toBe("TIME");
+    expect(asOfTime.parentElement?.textContent).toBe("22 Dec · $121,890.05");
+
+    const table = screen.getByRole("table", { name: "Holdings" });
+    const headers = within(table).getAllByRole("columnheader");
+    expect(headers.map((h) => h.textContent)).toEqual(["Symbol", "Weight", "Last", "Chg"]);
+
+    // AAPL: positive green change
+    const aaplRow = screen.getByRole("button", { name: "Brief the desk on AAPL" });
+    expect(aaplRow.getAttribute("tabindex")).toBe("0");
+    const aaplCells = within(aaplRow).getAllByRole("cell");
+    expect(aaplCells.map((c) => c.textContent)).toEqual(["AAPL", "22.1%", "224.18", "+0.84"]);
+    expect(aaplCells[3]?.classList.contains("nightwire-book-up")).toBe(true);
+
+    // MSFT: negative red change
+    const msftRow = screen.getByRole("button", { name: "Brief the desk on MSFT" });
+    const msftCells = within(msftRow).getAllByRole("cell");
+    expect(msftCells.map((c) => c.textContent)).toEqual(["MSFT", "14.9%", "412.55", "−0.42"]);
+    expect(msftCells[3]?.classList.contains("nightwire-book-down")).toBe(true);
+
+    // CASH: null last_price & change_pct -> em-dash with neutral tone
+    const cashRow = screen.getByRole("button", { name: "Brief the desk on CASH" });
+    const cashCells = within(cashRow).getAllByRole("cell");
+    expect(cashCells.map((c) => c.textContent)).toEqual(["CASH", "1.6%", "—", "—"]);
+    expect(cashCells[3]?.classList.contains("nightwire-book-up")).toBe(false);
+    expect(cashCells[3]?.classList.contains("nightwire-book-down")).toBe(false);
+
+    // Cap flag: amber warn for status="over"
+    const overFlag = screen.getByText("AAPL 22.1% — 7.1 pts over the 15% single-name cap");
+    expect(overFlag.classList.contains("nightwire-book-flag")).toBe(true);
+    expect(overFlag.classList.contains("is-warn")).toBe(true);
+    expect(overFlag.getAttribute("data-cap-status")).toBe("over");
+
+    // Verbatim target mix
+    expect(screen.getByText("Target 84% eq · 15% FI · 1% cash")).toBeTruthy();
+
+    // Missing-quote equity with undefined last_display/change_display + status="inside" green cap flag
+    const insideBook: BookArtifact = {
+      ...BASE_BOOK,
+      positions: [
+        {
+          ...BASE_BOOK.positions[0]!,
+          position_id: "pos_missing_quote",
+          symbol: "ACME",
+          last_price: null,
+          last_display: undefined,
+          change_pct: null,
+          change_display: undefined,
+        },
+        {
+          ...BASE_BOOK.positions[1]!,
+          position_id: "pos_flat",
+          symbol: "FLAT",
+          change_pct: 0,
+          change_display: "0.00%",
+        },
+      ],
+      cap_status: {
+        status: "inside",
+        text: "AAPL 22.1% — inside the 22% single-name cap",
+        symbol: "AAPL",
+        weight_pct: 22.1,
+        cap_pct: 22.0,
+        over_pts: 0,
+      },
+      warnings: ["ACME quote unavailable at close."],
+    };
+
+    rerender(<BookPanel book={insideBook} onSelectSymbol={vi.fn()} />);
+
+    const acmeRow = screen.getByRole("button", { name: "Brief the desk on ACME" });
+    const acmeCells = within(acmeRow).getAllByRole("cell");
+    expect(acmeCells.map((c) => c.textContent)).toEqual(["ACME", "22.1%", "—", "—"]);
+
+    const flatRow = screen.getByRole("button", { name: "Brief the desk on FLAT" });
+    const flatCells = within(flatRow).getAllByRole("cell");
+    expect(flatCells[3]?.textContent).toBe("0.00%");
+    expect(flatCells[3]?.classList.contains("nightwire-book-up")).toBe(false);
+    expect(flatCells[3]?.classList.contains("nightwire-book-down")).toBe(false);
+
+    const insideFlag = screen.getByText("AAPL 22.1% — inside the 22% single-name cap");
+    expect(insideFlag.classList.contains("is-ok")).toBe(true);
+    expect(insideFlag.getAttribute("data-cap-status")).toBe("inside");
+    expect(screen.getByText("ACME quote unavailable at close.")).toBeTruthy();
+  });
+
+  it("populates AskZone input with 'Brief the desk on {SYMBOL}.' and focuses it on click, Enter, and Space without auto-submitting", () => {
+    const onSubmit = vi.fn();
+    const onSelectSpy = vi.fn();
+
+    function BookAskHarness() {
+      const [draft, setDraft] = useState("");
+      const askInputRef = useRef<HTMLInputElement | null>(null);
+
+      const handleSelectSymbol = (prompt: string, symbol: string) => {
+        onSelectSpy(prompt, symbol);
+        setDraft(prompt);
+        askInputRef.current?.focus();
+      };
+
+      return (
+        <>
+          <BookPanel book={BASE_BOOK} onSelectSymbol={handleSelectSymbol} />
+          <AskZone
+            value={draft}
+            onValueChange={setDraft}
+            inputRef={askInputRef}
+            onSubmit={onSubmit}
+          />
+        </>
+      );
+    }
+
+    render(<BookAskHarness />);
+
+    const askInput = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
+    const aaplRow = screen.getByRole("button", { name: "Brief the desk on AAPL" });
+    const nvdaRow = screen.getByRole("button", { name: "Brief the desk on NVDA" });
+    const msftRow = screen.getByRole("button", { name: "Brief the desk on MSFT" });
+
+    // Click activation
+    fireEvent.click(aaplRow);
+    expect(askInput.value).toBe("Brief the desk on AAPL.");
+    expect(document.activeElement).toBe(askInput);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Enter activation
+    nvdaRow.focus();
+    fireEvent.keyDown(nvdaRow, { key: "Enter" });
+    expect(askInput.value).toBe("Brief the desk on NVDA.");
+    expect(document.activeElement).toBe(askInput);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Space activation
+    msftRow.focus();
+    fireEvent.keyDown(msftRow, { key: " " });
+    expect(askInput.value).toBe("Brief the desk on MSFT.");
+    expect(document.activeElement).toBe(askInput);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    expect(onSelectSpy).toHaveBeenCalledTimes(3);
+    expect(buildBookPrefillPrompt("VTI")).toBe("Brief the desk on VTI.");
+  });
+
+  it("validates UTC as_of dates strictly and renders loading, error, and empty states cleanly", () => {
+    expect(formatBookAsOfUtc("2026-12-22T21:59:00Z")).toBe("22 Dec");
+    expect(formatBookAsOfUtc("2026-12-22T23:30:00-02:00")).toBe("23 Dec");
+    expect(formatBookAsOfUtc("2026-02-30T12:00:00Z")).toBeNull();
+    expect(formatBookAsOfUtc("not-a-date")).toBeNull();
+
+    const onRetry = vi.fn();
+    const { rerender } = render(<BookPanel book={null} isLoading />);
+    expect(document.querySelector(".nightwire-side-skeleton")).not.toBeNull();
+
+    rerender(<BookPanel book={null} error={CONFLICT_PROBLEM} onRetry={onRetry} />);
+    expect(screen.getByText("Book unavailable")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(<BookPanel book={null} />);
+    expect(screen.getByText("No holdings recorded.")).toBeTruthy();
+  });
+});
+
+describe("LedgerPanel (R015 / AC 3 / D005)", () => {
+  it("renders pluralized header counts, conflict-first top 3 rows with ok/flag/warn tags, expandable toggle with aria-expanded, and verbatim note footer", () => {
+    expect(formatLedgerHeaderCounts(12, 1)).toBe("12 sources · 1 conflict");
+    expect(formatLedgerHeaderCounts(12, 0)).toBe("12 sources · 0 conflicts");
+    expect(formatLedgerHeaderCounts(1, 2)).toBe("1 source · 2 conflicts");
+    expect(formatLedgerHeaderCounts(1, 1)).toBe("1 source · 1 conflict");
+
+    const ledgerWithWarn: LedgerArtifact = {
+      ...BASE_LEDGER,
+      source_count: 12,
+      conflict_count: 1,
+      provenance_entries: [
+        BASE_LEDGER.provenance_entries![0]!,
+        BASE_LEDGER.provenance_entries![1]!,
+        {
+          entry_id: "prov_fred_warn",
+          tag: "FRED",
+          text: "DGS10 · 2 estimates >30d",
+          status: "warn",
+        },
+        BASE_LEDGER.provenance_entries![3]!,
+      ],
+    };
+
+    render(<LedgerPanel ledger={ledgerWithWarn} />);
+
+    expect(screen.getByRole("heading", { level: 2, name: "Ledger" })).toBeTruthy();
+    expect(screen.getByText("12 sources · 1 conflict")).toBeTruthy();
+
+    const list = screen.getByRole("list");
+    const initialRows = within(list).getAllByRole("listitem");
+    expect(initialRows).toHaveLength(3);
+
+    // Top 3 rows contain ok (green), flag (red), warn (amber)
+    const okTag = within(initialRows[0]!).getByText("LOCAL");
+    expect(okTag.classList.contains("is-ok")).toBe(true);
+    expect(within(initialRows[0]!).getByText("positions · 22 Dec close")).toBeTruthy();
+
+    const flagTag = within(initialRows[1]!).getByText("FINNHUB");
+    expect(flagTag.classList.contains("is-flag")).toBe(true);
+    expect(within(initialRows[1]!).getByText("EPS differs $0.04")).toBeTruthy();
+
+    const warnTag = within(initialRows[2]!).getByText("FRED");
+    expect(warnTag.classList.contains("is-warn")).toBe(true);
+    expect(within(initialRows[2]!).getByText("DGS10 · 2 estimates >30d")).toBeTruthy();
+
+    // 4th row hidden until toggled
+    expect(screen.queryByText("10-K FY2025 · filing 0000320193")).toBeNull();
+
+    const toggle = screen.getByRole("button", { name: "Show full ledger" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBe(list.id);
+
+    // Expand
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toBe("Collapse ledger");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(4);
+    expect(screen.getByText("10-K FY2025 · filing 0000320193")).toBeTruthy();
+
+    // Collapse
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe("Show full ledger");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(3);
+    expect(screen.queryByText("10-K FY2025 · filing 0000320193")).toBeNull();
+
+    // Verbatim note closes the rail
+    expect(screen.getByText("Synthetic demo · not advice.")).toBeTruthy();
+  });
+
+  it("defensively promotes late status='flag' conflict entries into the first 3 visible rows and resets expansion on thread switch", () => {
+    const outOfOrderLedger: LedgerArtifact = {
+      ...BASE_LEDGER,
+      artifact_id: "ledger_thread_a",
+      source_count: 5,
+      conflict_count: 2,
+      provenance_entries: [
+        { entry_id: "p1", tag: "LOCAL", text: "positions", status: "ok" },
+        { entry_id: "p2", tag: "SEC", text: "10-K FY2025", status: "ok" },
+        { entry_id: "p3", tag: "FRED", text: "DGS10", status: "ok" },
+        { entry_id: "p4", tag: "FINNHUB", text: "EPS conflict #1", status: "flag" },
+        { entry_id: "p5", tag: "YAHOO", text: "Quote conflict #2", status: "flag" },
+      ],
+    };
+
+    const ordered = orderLedgerConflictFirst(outOfOrderLedger.provenance_entries!);
+    expect(ordered.slice(0, 3).filter((e) => e.status === "flag")).toHaveLength(2);
+
+    const { rerender } = render(<LedgerPanel ledger={outOfOrderLedger} />);
+    expect(screen.getByText("5 sources · 2 conflicts")).toBeTruthy();
+
+    const rows = within(screen.getByRole("list")).getAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    expect(screen.getByText("EPS conflict #1")).toBeTruthy();
+    expect(screen.getByText("Quote conflict #2")).toBeTruthy();
+
+    // Expand then switch artifact_id -> resets to collapsed
+    fireEvent.click(screen.getByRole("button", { name: "Show full ledger" }));
+    expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(5);
+
+    rerender(
+      <LedgerPanel
+        ledger={{
+          ...outOfOrderLedger,
+          artifact_id: "ledger_thread_b",
+        }}
+      />,
+    );
+    expect(within(screen.getByRole("list")).getAllByRole("listitem")).toHaveLength(3);
+    expect(
+      screen.getByRole("button", { name: "Show full ledger" }).getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("omits toggle when <= 3 rows and handles pending, loading, error, and empty states", () => {
+    const shortLedger: LedgerArtifact = {
+      ...BASE_LEDGER,
+      source_count: 3,
+      conflict_count: 0,
+      provenance_entries: BASE_LEDGER.provenance_entries!.slice(0, 2),
+    };
+
+    const onRetry = vi.fn();
+    const { rerender } = render(<LedgerPanel ledger={shortLedger} />);
+    expect(screen.getByText("3 sources · 0 conflicts")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /ledger/i })).toBeNull();
+
+    rerender(<LedgerPanel ledger={null} isPending />);
+    expect(screen.getByText("Ledger pending…")).toBeTruthy();
+
+    rerender(<LedgerPanel ledger={null} isLoading />);
+    expect(document.querySelector(".nightwire-side-skeleton")).not.toBeNull();
+
+    rerender(<LedgerPanel ledger={null} error={CONFLICT_PROBLEM} onRetry={onRetry} />);
+    expect(screen.getByRole("status").textContent).toContain(CONFLICT_PROBLEM.detail);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <LedgerPanel
+        ledger={{
+          ...BASE_LEDGER,
+          provenance_entries: [],
+        }}
+      />,
+    );
+    expect(screen.getByText("No sources recorded.")).toBeTruthy();
+  });
+});

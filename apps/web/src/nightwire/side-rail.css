@@ -1,0 +1,491 @@
+/* TerminalQ Night Wire — Right Rail styles: Mandate, The Book, and Provenance & Conflict Ledger.
+ * Source of truth: docs/provenance/DESIGN.md and docs/provenance/frontend/mockups/night-wire.html
+ * Flat ink on warm carbon. Sharp 0px corners, flat hairlines, zero shadows/gradients/glass.
+ */
+
+/* ---------- Shared Right Rail Panel Shell ---------- */
+.nightwire-panel {
+  padding: 10px 14px 10px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  min-width: 0;
+  border-radius: 0;
+}
+
+.nightwire-panel:last-child {
+  border-bottom: 0;
+}
+
+.nightwire-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+
+.nightwire-panel-title {
+  margin: 0;
+}
+
+.nightwire-panel-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nightwire-panel-note {
+  margin: 0 0 7px;
+  font-family: var(--nw-font-serif);
+  font-style: italic;
+  font-size: var(--nw-size-note);
+  line-height: 1.42;
+  color: var(--nw-dim);
+}
+
+.nightwire-panel-empty {
+  margin: 4px 0 0;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  line-height: 1.45;
+  color: var(--nw-micro);
+}
+
+.nightwire-side-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.nightwire-side-skeleton-bar {
+  height: 12px;
+  background-color: var(--nw-skeleton-fill);
+  border: 1px solid var(--nw-skeleton-stroke);
+}
+
+.nightwire-side-skeleton-bar-wide {
+  width: 88%;
+}
+
+.nightwire-side-skeleton-bar-mid {
+  width: 64%;
+}
+
+.nightwire-side-problem {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--nw-dissent-border);
+  background-color: var(--nw-dissent-tint);
+  color: var(--nw-dissent-ink);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.nightwire-side-problem-title {
+  color: var(--nw-dissent-red);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-right: 6px;
+}
+
+.nightwire-side-problem-detail {
+  color: var(--nw-dissent-ink);
+}
+
+.nightwire-side-problem-fields {
+  margin: 5px 0 0;
+  padding-left: 16px;
+  font-size: var(--nw-size-label);
+  color: var(--nw-dissent-ink);
+}
+
+.nightwire-side-retry {
+  margin-top: 7px;
+  min-height: 28px;
+  padding: 4px 10px;
+  background-color: transparent;
+  border: 1px solid var(--nw-hairline);
+  color: var(--nw-bone);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  border-radius: 0;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.nightwire-side-retry:hover {
+  border-color: var(--nw-amber);
+  color: var(--nw-amber);
+}
+
+.nightwire-side-retry:focus-visible {
+  outline: 2px solid var(--nw-amber);
+  outline-offset: 2px;
+}
+
+/* ---------- Mandate Panel ---------- */
+.nightwire-field {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.nightwire-field-label {
+  display: block;
+  margin-bottom: 3px;
+}
+
+.nightwire-select-wrap {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+
+/* Pure CSS geometric caret (zero gradients, zero external URLs) */
+.nightwire-select-wrap::after {
+  content: "";
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  margin-top: -2px;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid var(--nw-amber-dim);
+  pointer-events: none;
+  transition: border-top-color 0.15s ease;
+}
+
+.nightwire-select-wrap:focus-within::after {
+  border-top-color: var(--nw-amber);
+}
+
+.nightwire-select-wrap.is-disabled::after {
+  opacity: 0.45;
+}
+
+.nightwire-field-select {
+  width: 100%;
+  min-height: 30px;
+  background-color: var(--nw-input-bg);
+  border: 1px solid var(--nw-hairline);
+  color: var(--nw-bone);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  padding: 5px 26px 5px 8px;
+  appearance: none;
+  border-radius: 0;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.nightwire-field-select:hover:not(:disabled) {
+  border-color: var(--nw-amber-dim);
+}
+
+.nightwire-field-select:focus {
+  border-color: var(--nw-amber);
+}
+
+.nightwire-field-select:focus-visible {
+  outline: 2px solid var(--nw-amber);
+  outline-offset: 2px;
+}
+
+.nightwire-field-select:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.nightwire-mandate-status-wrap {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--nw-hairline-subtle);
+}
+
+.nightwire-mandate-status {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  color: var(--nw-bone-2);
+  overflow-wrap: anywhere;
+}
+
+.nightwire-mandate-status.is-flash {
+  animation: nightwire-flash 0.7s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ---------- Book Panel ---------- */
+.nightwire-book-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-data);
+  font-variant-numeric: tabular-nums;
+}
+
+.nightwire-book-table th {
+  text-align: left;
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--nw-micro);
+  font-weight: 400;
+  padding: 0 2px 5px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+}
+
+.nightwire-book-table th:first-child {
+  padding-left: 0;
+}
+
+.nightwire-book-table th:last-child {
+  padding-right: 0;
+}
+
+.nightwire-book-table th.nightwire-book-num {
+  text-align: right;
+}
+
+.nightwire-book-row {
+  cursor: pointer;
+}
+
+.nightwire-book-row td {
+  padding: 5px 2px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  color: var(--nw-bone-2);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.nightwire-book-row td:first-child {
+  padding-left: 0;
+}
+
+.nightwire-book-row td:last-child {
+  padding-right: 0;
+}
+
+.nightwire-book-row:last-child td {
+  border-bottom: 0;
+}
+
+.nightwire-book-row:hover td {
+  color: var(--nw-bone);
+  background-color: var(--nw-hover-bg);
+}
+
+.nightwire-book-row:focus-visible {
+  outline: 2px solid var(--nw-amber);
+  outline-offset: -1px;
+}
+
+.nightwire-book-row:focus-visible td {
+  background-color: var(--nw-hover-bg);
+  color: var(--nw-bone);
+}
+
+.nightwire-book-sym {
+  color: var(--nw-bone);
+  letter-spacing: 0.03em;
+}
+
+.nightwire-book-num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.nightwire-book-row td.nightwire-book-up,
+.nightwire-book-row:hover td.nightwire-book-up,
+.nightwire-book-row:focus-visible td.nightwire-book-up {
+  color: var(--nw-positive-green);
+}
+
+.nightwire-book-row td.nightwire-book-down,
+.nightwire-book-row:hover td.nightwire-book-down,
+.nightwire-book-row:focus-visible td.nightwire-book-down {
+  color: var(--nw-dissent-red);
+}
+
+.nightwire-book-flag {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.02em;
+  line-height: 1.45;
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--nw-hairline-subtle);
+  color: var(--nw-micro);
+  overflow-wrap: anywhere;
+}
+
+.nightwire-book-flag.is-warn {
+  color: var(--nw-amber);
+}
+
+.nightwire-book-flag.is-ok {
+  color: var(--nw-positive-green);
+}
+
+.nightwire-book-foot {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.nightwire-book-warnings {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--nw-hairline-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  line-height: 1.45;
+  color: var(--nw-amber);
+}
+
+/* ---------- Ledger Panel ---------- */
+.nightwire-ledger-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.nightwire-ledger-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  line-height: 1.45;
+  color: var(--nw-bone-2);
+}
+
+.nightwire-ledger-row:last-child {
+  border-bottom: 0;
+}
+
+.nightwire-ledger-tag {
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  border: 1px solid var(--nw-hairline);
+  padding: 1px 5px;
+  color: var(--nw-micro);
+  white-space: nowrap;
+  border-radius: 0;
+}
+
+.nightwire-ledger-tag.is-ok {
+  color: var(--nw-positive-green);
+  border-color: var(--nw-positive-border);
+}
+
+.nightwire-ledger-tag.is-flag {
+  color: var(--nw-dissent-red);
+  border-color: var(--nw-dissent-flag-border);
+}
+
+.nightwire-ledger-tag.is-warn {
+  color: var(--nw-amber);
+  border-color: var(--nw-hairline-amber);
+}
+
+.nightwire-ledger-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nightwire-ledger-toggle {
+  margin-top: 4px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  background-color: transparent;
+  border: 1px solid var(--nw-hairline);
+  color: var(--nw-dim);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  border-radius: 0;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.nightwire-ledger-toggle:hover {
+  border-color: var(--nw-amber);
+  color: var(--nw-amber);
+}
+
+.nightwire-ledger-toggle:focus-visible {
+  outline: 2px solid var(--nw-amber);
+  outline-offset: 2px;
+}
+
+.nightwire-synth-note {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--nw-hairline-subtle);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  letter-spacing: 0.02em;
+  line-height: 1.55;
+  color: var(--nw-micro);
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Responsive Right Rail Refinements ---------- */
+@media (max-width: 1120px) {
+  .nightwire-panel {
+    padding: 11px 12px 10px;
+  }
+
+  .nightwire-panel-head {
+    gap: 2px 6px;
+  }
+}
+
+@media (max-width: 350px) {
+  .nightwire-panel {
+    padding: 10px 10px;
+  }
+
+  .nightwire-book-table {
+    font-size: var(--nw-size-label);
+  }
+}
+
+/* ---------- Reduced Motion Preference ---------- */
+@media (prefers-reduced-motion: reduce) {
+  .nightwire-mandate-status.is-flash {
+    animation: none;
+    opacity: 1;
+    color: var(--nw-bone-2);
+  }
+
+  .nightwire-field-select,
+  .nightwire-select-wrap::after,
+  .nightwire-book-row td,
+  .nightwire-ledger-toggle,
+  .nightwire-side-retry {
+    transition: none;
+  }
+}
