@@ -228,8 +228,6 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers", "traceability_rejection(reference): consume a gate-executed rejection result"
     )
-    config._terminalq_collection_records = []  # type: ignore[attr-defined]
-    config._terminalq_runtime_reports = {}  # type: ignore[attr-defined]
 
 
 @pytest.hookimpl(trylast=True)
@@ -255,26 +253,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
-    # This hook runs after every pytest_collection_modifyitems hookwrapper has
-    # resumed, so ``session.items`` is the authoritative final collection.
-    session.config._terminalq_collection_records = [  # type: ignore[attr-defined]
-        _item_record(item) for item in session.items
-    ]
+    # Collection records are computed by the gate-owned out-of-process runner
+    # from the final session items and signed for parent verification.  Keeping
+    # them off ``session.config`` prevents a candidate conftest hook from
+    # overwriting authoritative provenance fields.
+    return None
 
-
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
-    outcome = yield
-    report = outcome.get_result()
-    reports = item.config._terminalq_runtime_reports.setdefault(item.nodeid, {})  # type: ignore[attr-defined]
-    reports[report.when] = {
-        "outcome": report.outcome,
-        "passed": bool(report.passed),
-        "skipped": bool(report.skipped),
-        "failed": bool(report.failed),
-        "wasxfail": bool(getattr(report, "wasxfail", False)),
-    }
 
 
 def _gate_traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
@@ -306,19 +290,3 @@ _GATE_FIXTURE_FUNCTIONS: dict[str, Any] = {
 
 traceability_scenario = pytest.fixture(name="traceability_scenario")(_gate_traceability_scenario)
 traceability_rejection = pytest.fixture(name="traceability_rejection")(_gate_traceability_rejection)
-
-
-def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
-    report_text = os.environ.get(_REPORT_ENV)
-    if not report_text:
-        return
-    report = Path(report_text)
-    payload = {
-        "exitstatus": exitstatus,
-        "items": getattr(session.config, "_terminalq_collection_records", []),
-        "reports": getattr(session.config, "_terminalq_runtime_reports", {}),
-    }
-    try:
-        report.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    except OSError:
-        pass

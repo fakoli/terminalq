@@ -56,10 +56,13 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -1500,20 +1503,118 @@ def _run_python_evidence(
         try:
             isolated_config.write_text("[pytest]\naddopts =\n", encoding="utf-8")
             runner.write_text(
-                """import json
+                """import hashlib
+import hmac
+import json
 import os
 import sys
+import unittest
 from pathlib import Path
 
+key_text = os.environ.pop("TERMINALQ_PYTEST_REPORT_KEY_FD", "")
+report_key = b""
+if key_text:
+    try:
+        key_fd = int(key_text)
+    except ValueError:
+        key_fd = None
+    if key_fd is not None:
+        chunks = []
+        while True:
+            chunk = os.read(key_fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(key_fd)
+        report_key = b"".join(chunks)
+
 import pytest
+from _pytest.outcomes import OutcomeException
+import contracts.pytest_traceability_plugin as gate_plugin
 
 root = Path(sys.argv[1]).resolve()
 root_text = os.fspath(root)
 root_prefix = root_text + os.sep
 output = Path(sys.argv[2])
-pytest_args = sys.argv[3:]
+report_output = Path(sys.argv[3])
+pytest_args = sys.argv[4:]
 executed = {}
 locations = {}
+gate_fixtures = dict(gate_plugin._GATE_FIXTURE_FUNCTIONS)
+skip_marks = gate_plugin.evaluate_skip_marks
+xfail_marks = gate_plugin.evaluate_xfail_marks
+declared_ignored = gate_plugin._declared_ignored_by_conftest
+unittest_loadable = gate_plugin._unittest_load_tests_includes
+
+def gate_fixture_provenance(item):
+    fixtureinfo = getattr(item, "_fixtureinfo", None)
+    name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
+    manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
+    requested = set()
+    get_closest_marker = getattr(item, "get_closest_marker", None)
+    if callable(get_closest_marker):
+        for name in gate_fixtures:
+            try:
+                marker = get_closest_marker(name)
+            except Exception:
+                return False
+            if marker is not None:
+                requested.add(name)
+    fixturenames = getattr(item, "fixturenames", ()) or ()
+    if isinstance(fixturenames, (list, tuple, set, frozenset)):
+        requested.update(name for name in gate_fixtures if name in fixturenames)
+    for name in sorted(requested):
+        definitions = None
+        if isinstance(name2fixturedefs, dict):
+            definitions = name2fixturedefs.get(name)
+        if not definitions:
+            lookup = getattr(manager, "getfixturedefs", None)
+            if callable(lookup):
+                try:
+                    definitions = lookup(name, item)
+                except Exception:
+                    definitions = None
+        if not definitions:
+            return False
+        active = definitions[-1]
+        if getattr(active, "func", None) is not gate_fixtures[name]:
+            return False
+        if getattr(active, "params", None) is not None:
+            return False
+    return True
+
+def gate_item_record(item):
+    try:
+        skipped = skip_marks(item) is not None
+        xfailed = xfail_marks(item) is not None
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except OutcomeException:
+        skipped = True
+        xfailed = True
+    testcase = getattr(item, "_testcase", None)
+    test_object = getattr(item, "obj", None)
+    unittest_objects = [test_object]
+    if isinstance(testcase, unittest.TestCase):
+        unittest_objects.extend([testcase, testcase.__class__])
+    skipped = skipped or any(
+        bool(getattr(value, "__unittest_skip__", False))
+        for value in unittest_objects
+        if value is not None
+    )
+    xfailed = xfailed or any(
+        bool(getattr(value, "__unittest_expecting_failure__", False))
+        for value in unittest_objects
+        if value is not None
+    )
+    return {
+        "nodeid": item.nodeid,
+        "skipped": skipped,
+        "xfailed": xfailed,
+        "ignored_by_conftest": declared_ignored(item.config, item),
+        "unittest_loadable": unittest_loadable(item),
+        "fixture_provenance_valid": gate_fixture_provenance(item),
+    }
 
 def relative_source(filename):
     if filename in locations:
@@ -1536,9 +1637,35 @@ def trace(frame, event, arg):
         executed.setdefault(relative, set()).add(frame.f_lineno)
     return trace
 
+state = {"session": None, "reports": {}, "exitstatus": None}
+
+class GateEvidencePlugin:
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        report = outcome.get_result()
+        reports = state["reports"].setdefault(item.nodeid, {})
+        reports[report.when] = {
+            "outcome": report.outcome,
+            "passed": bool(report.passed),
+            "skipped": bool(report.skipped),
+            "failed": bool(report.failed),
+            "wasxfail": bool(getattr(report, "wasxfail", False)),
+        }
+
+    def pytest_sessionfinish(self, session, exitstatus):
+        state["session"] = session
+        state["exitstatus"] = exitstatus
+
 sys.settrace(trace)
-status = pytest.main(pytest_args)
+status = pytest.main(pytest_args, plugins=[GateEvidencePlugin()])
 sys.settrace(None)
+_captured_session = state["session"]
+items = (
+    [gate_item_record(item) for item in _captured_session.items]
+    if _captured_session is not None
+    else []
+)
 payload = {path: sorted(lines) for path, lines in executed.items()}
 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
 if hasattr(os, "O_NOFOLLOW"):
@@ -1547,6 +1674,22 @@ fd = os.open(output, flags, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as stream:
     json.dump(payload, stream, sort_keys=True)
     stream.write("\\n")
+signed_payload = {
+    "exitstatus": state["exitstatus"] if state["exitstatus"] is not None else int(status),
+    "items": items,
+    "reports": state["reports"],
+    "executed_lines": payload,
+}
+payload_bytes = json.dumps(signed_payload, sort_keys=True).encode("utf-8")
+mac = hmac.new(report_key, payload_bytes, hashlib.sha256).hexdigest() if report_key else ""
+envelope = {"payload": signed_payload, "mac": mac}
+report_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+if hasattr(os, "O_NOFOLLOW"):
+    report_flags |= os.O_NOFOLLOW
+report_fd = os.open(report_output, report_flags, 0o600)
+with os.fdopen(report_fd, "w", encoding="utf-8") as stream:
+    stream.write(json.dumps(envelope, sort_keys=True))
+    stream.write(chr(10))
 raise SystemExit(int(status))
 """,
                 encoding="utf-8",
@@ -1565,7 +1708,7 @@ raise SystemExit(int(status))
         environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         environment["PYTHONNOUSERSITE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment["TERMINALQ_PYTEST_COLLECTION_REPORT"] = str(report)
+        environment.pop("TERMINALQ_PYTEST_COLLECTION_REPORT", None)
         environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
             controlled_results or {}, sort_keys=True
         )
@@ -1575,6 +1718,18 @@ raise SystemExit(int(status))
         )
         python_path = [str(plugin_root), str(root)]
         environment["PYTHONPATH"] = os.pathsep.join(python_path)
+        read_fd, write_fd = os.pipe()
+        report_key = secrets.token_bytes(32)
+        try:
+            written = 0
+            while written < len(report_key):
+                written += os.write(write_fd, report_key[written:])
+        except OSError:
+            os.close(read_fd)
+            os.close(write_fd)
+            return evidence
+        os.close(write_fd)
+        environment["TERMINALQ_PYTEST_REPORT_KEY_FD"] = str(read_fd)
         try:
             completed = subprocess.run(
                 [
@@ -1582,6 +1737,7 @@ raise SystemExit(int(status))
                     str(runner),
                     str(root),
                     str(execution_lines),
+                    str(report),
                     "-q",
                     "--disable-warnings",
                     "-c",
@@ -1601,29 +1757,43 @@ raise SystemExit(int(status))
                 text=True,
                 timeout=120,
                 check=False,
+                pass_fds=(read_fd,),
             )
         except (OSError, subprocess.SubprocessError):
             return evidence
+        finally:
+            os.close(read_fd)
         if not report.is_file() or not execution_lines.is_file():
             return evidence
         try:
-            document = json.loads(
+            envelope = json.loads(
                 report.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique_json_object,
-                parse_constant=_reject_json_constant,
-            )
-            observed_lines = json.loads(
-                execution_lines.read_text(encoding="utf-8"),
                 object_pairs_hook=_unique_json_object,
                 parse_constant=_reject_json_constant,
             )
         except (OSError, UnicodeError, ValueError):
             return evidence
+    if not isinstance(envelope, dict) or completed.returncode != 0:
+        return evidence
+    payload = envelope.get("payload")
+    signature = envelope.get("mac")
     if (
-        not isinstance(document, dict)
-        or not isinstance(observed_lines, dict)
-        or completed.returncode != 0
+        not isinstance(payload, dict)
+        or set(payload)
+        != {"exitstatus", "items", "reports", "executed_lines"}
+        or not isinstance(signature, str)
     ):
+        return evidence
+    expected_signature = hmac.new(
+        report_key,
+        json.dumps(payload, sort_keys=True).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected_signature):
+        return evidence
+    document = payload
+    observed_lines = payload.get("executed_lines")
+    if not isinstance(observed_lines, dict):
         return evidence
     evidence["active"] = {
         reference: _pytest_item_is_active(document, nodeid)
@@ -4129,7 +4299,7 @@ def _rust_split_reference_expression(
     split_separator = expression[4]
     return (
         name_token[0] == "identifier"
-        and state.get(name_token[1]) in {"reference", "path"}
+        and state.get(name_token[1]) == "reference"
         and expression[1:4]
         == [
             ("punctuation", "."),
@@ -4153,15 +4323,84 @@ def _rust_split_reference_expression(
     )
 
 
+RUST_FIXTURE_UNSUPPORTED_IDENTIFIERS = {
+    "if",
+    "else",
+    "match",
+    "loop",
+    "while",
+    "for",
+    "break",
+    "continue",
+    "return",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+}
+
+
+def _rust_fixture_body_straight_line(tokens: list[tuple[str, str]]) -> bool:
+    """Accept only straight-line, single-scope Rust fixture bodies.
+
+    Branch-sensitive or block-scoped provenance is deliberately unsupported:
+    Rust control flow can guard reassignments and shadow outer bindings, so a
+    flat token scan cannot prove which value an assertion actually consumed.
+    Failing closed keeps fixture evidence honest rather than guessing.
+    """
+    for kind, value in tokens:
+        if kind == "punctuation" and value in {"{", "}", "?"}:
+            return False
+        if kind == "identifier" and value in RUST_FIXTURE_UNSUPPORTED_IDENTIFIERS:
+            return False
+    return True
+
+
+def _rust_root_expression(expression: list[tuple[str, str]]) -> bool:
+    """Recognize the gate-injected repository root path binding exactly."""
+    return expression == [
+        ("identifier", "std"),
+        ("punctuation", "::"),
+        ("identifier", "path"),
+        ("punctuation", "::"),
+        ("identifier", "PathBuf"),
+        ("punctuation", "::"),
+        ("identifier", "from"),
+        ("punctuation", "("),
+        ("identifier", "std"),
+        ("punctuation", "::"),
+        ("identifier", "env"),
+        ("punctuation", "::"),
+        ("identifier", "var"),
+        ("punctuation", "("),
+        ("string", "TERMINALQ_TRACEABILITY_ROOT"),
+        ("punctuation", ")"),
+        ("punctuation", "."),
+        ("identifier", "unwrap"),
+        ("punctuation", "("),
+        ("punctuation", ")"),
+        ("punctuation", ")"),
+    ]
+
+
+def _rust_should_panic_attribute(text: str) -> bool:
+    """Detect a should_panic attribute so panicking tests cannot prove fixtures."""
+    views = _rust_source_views(text)
+    if views is None:
+        return True
+    structural = views[1]
+    return re.search(r"\bshould_panic\b", structural) is not None
+
+
 def _rust_trusted_path_expression(
     expression: list[tuple[str, str]], state: dict[str, str]
 ) -> bool:
     if len(expression) == 1 and expression[0][0] == "identifier":
-        return state.get(expression[0][1]) in {"reference", "path"}
+        return state.get(expression[0][1]) == "path"
     if (
         len(expression) == 5
         and expression[0][0] == "identifier"
-        and state.get(expression[0][1]) in {"reference", "path"}
+        and state.get(expression[0][1]) == "path"
         and expression[1:]
         == [
             ("punctuation", "."),
@@ -4171,24 +4410,17 @@ def _rust_trusted_path_expression(
         ]
     ):
         return True
-    join_start: int | None = None
     if (
-        len(expression) > 2
+        len(expression) > 3
         and expression[0][0] == "identifier"
+        and state.get(expression[0][1]) == "root"
         and expression[1] == ("punctuation", ".")
         and expression[2] == ("identifier", "join")
+        and expression[3] == ("punctuation", "(")
     ):
-        join_start = 2
-    elif expression and expression[0] == ("identifier", "join"):
-        join_start = 0
-    if (
-        join_start is not None
-        and join_start + 1 < len(expression)
-        and expression[join_start + 1] == ("punctuation", "(")
-    ):
-        inner = _rust_call_argument(expression, join_start + 1)
+        inner = _rust_call_argument(expression, 3)
         if inner is not None and _rust_split_reference_expression(inner, state):
-            closing = join_start + 1 + len(inner) + 1
+            closing = 3 + len(inner) + 1
             return closing == len(expression) - 1
     return False
 
@@ -4196,14 +4428,13 @@ def _rust_trusted_path_expression(
 def _rust_trusted_read_argument(
     argument: list[tuple[str, str]],
     state: dict[str, str],
-    fixture_reference: str,
     fixture_path: str,
 ) -> bool:
     if len(argument) == 1:
         kind, value = argument[0]
-        if kind == "string" and value in {fixture_reference, fixture_path}:
+        if kind == "string" and value == fixture_path:
             return True
-        if kind == "identifier" and state.get(value) in {"reference", "path"}:
+        if kind == "identifier" and state.get(value) == "path":
             return True
     return False
 
@@ -4211,52 +4442,82 @@ def _rust_trusted_read_argument(
 def _rust_file_source_expression(
     expression: list[tuple[str, str]],
     state: dict[str, str],
-    fixture_reference: str,
     fixture_path: str,
 ) -> bool:
-    trusted = 0
-    untrusted = 0
-    for index, token in enumerate(expression):
-        argument_index: int | None = None
-        if (
-            token == ("identifier", "read_to_string")
-            and index + 1 < len(expression)
-            and expression[index + 1] == ("punctuation", "(")
+    allowed_prefix = [
+        ("identifier", "std"),
+        ("punctuation", "::"),
+        ("identifier", "fs"),
+        ("punctuation", "::"),
+    ]
+    read_indices = [
+        index
+        for index in range(len(expression) - 1)
+        if expression[index] == ("identifier", "read_to_string")
+        and expression[index + 1] == ("punctuation", "(")
+    ]
+    include_indices = [
+        index
+        for index in range(len(expression) - 2)
+        if expression[index] == ("identifier", "include_str")
+        and expression[index + 1 : index + 3]
+        == [("punctuation", "!"), ("punctuation", "(")]
+    ]
+    if len(read_indices) + len(include_indices) != 1:
+        return False
+    if read_indices:
+        index = read_indices[0]
+        if expression[:index] not in ([], allowed_prefix):
+            return False
+        argument = _rust_call_argument(expression, index + 1)
+        if argument is None:
+            return False
+        closing = index + 1 + len(argument) + 1
+        suffix = expression[closing + 1 :]
+        if suffix not in (
+            [
+                ("punctuation", "."),
+                ("identifier", "unwrap"),
+                ("punctuation", "("),
+                ("punctuation", ")"),
+            ],
+            [
+                ("punctuation", "."),
+                ("identifier", "expect"),
+                ("punctuation", "("),
+                ("string", "fixture read failure"),
+                ("punctuation", ")"),
+            ],
         ):
-            argument_index = index + 1
-        elif (
-            token == ("identifier", "include_str")
-            and expression[index + 1 : index + 3]
-            == [("punctuation", "!"), ("punctuation", "(")]
-        ):
-            argument_index = index + 2
-        if argument_index is None:
-            continue
-        argument = _rust_call_argument(expression, argument_index)
-        if argument is not None and _rust_trusted_read_argument(
-            argument, state, fixture_reference, fixture_path
-        ):
-            trusted += 1
-        else:
-            untrusted += 1
-    return trusted > 0 and untrusted == 0
+            return False
+        return _rust_trusted_read_argument(argument, state, fixture_path)
+    index = include_indices[0]
+    if expression[:index]:
+        return False
+    argument = _rust_call_argument(expression, index + 2)
+    if argument is None:
+        return False
+    closing = index + 2 + len(argument) + 1
+    if expression[closing + 1 :]:
+        return False
+    return _rust_trusted_read_argument(argument, state, fixture_path)
 
 
 def _rust_runtime_source_expression(expression: list[tuple[str, str]]) -> bool:
-    for index in range(len(expression) - 5):
-        if (
-            expression[index : index + 6]
-            == [
-                ("identifier", "env"),
-                ("punctuation", "::"),
-                ("identifier", "var"),
-                ("punctuation", "("),
-                ("string", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
-                ("punctuation", ")"),
-            ]
-        ):
-            return True
-    return False
+    return expression == [
+        ("identifier", "std"),
+        ("punctuation", "::"),
+        ("identifier", "env"),
+        ("punctuation", "::"),
+        ("identifier", "var"),
+        ("punctuation", "("),
+        ("string", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
+        ("punctuation", ")"),
+        ("punctuation", "."),
+        ("identifier", "unwrap"),
+        ("punctuation", "("),
+        ("punctuation", ")"),
+    ]
 
 
 def _rust_binding_events(
@@ -4330,12 +4591,16 @@ def _rust_asserted_fixture_values(
 ) -> tuple[set[str], set[str], bool]:
     """Return assertions over unambiguous mapped-file and controlled-result reads.
 
-    Evidence is consumed from Rust tokens in execution order so string literal
-    contents cannot masquerade as code and later reassignments invalidate an
-    earlier provenance binding.
+    Evidence is consumed from a small fail-closed, straight-line Rust subset:
+    nested blocks, control flow, and early exits are rejected so branch-guarded
+    reassignments or shadowed bindings cannot masquerade as executed reads.
+    String literal contents never become code tokens and later untrusted
+    reassignments invalidate earlier provenance bindings.
     """
     tokens = _rust_tokens(body)
     if tokens is None:
+        return set(), set(), False
+    if not _rust_fixture_body_straight_line(tokens):
         return set(), set(), False
     fixture_path = fixture_reference.split("#", 1)[0]
     events = _rust_binding_events(tokens)
@@ -4359,9 +4624,17 @@ def _rust_asserted_fixture_values(
                 and expression[0][1] in {fixture_reference, fixture_path}
             ):
                 category = "reference"
+            elif _rust_root_expression(expression):
+                category = "root"
+            elif (
+                len(expression) == 1
+                and expression[0][0] == "identifier"
+                and state.get(expression[0][1]) == "root"
+            ):
+                category = "root"
             elif _rust_trusted_path_expression(expression, state):
                 category = "path"
-            elif _rust_file_source_expression(expression, state, fixture_reference, fixture_path):
+            elif _rust_file_source_expression(expression, state, fixture_path):
                 category = "file"
                 consumes_file = True
             elif _rust_runtime_source_expression(expression):
@@ -4372,36 +4645,40 @@ def _rust_asserted_fixture_values(
                 state[name] = category
             index = end + 1
             continue
-        pattern = [
-            ("identifier", "assert"),
-            ("punctuation", "!"),
-            ("punctuation", "("),
-        ]
-        if tokens[index : index + 3] == pattern and index + 5 < len(tokens):
+        if tokens[index] == ("punctuation", ";"):
+            index += 1
+            continue
+        if (
+            index + 9 < len(tokens)
+            and tokens[index : index + 3]
+            == [
+                ("identifier", "assert"),
+                ("punctuation", "!"),
+                ("punctuation", "("),
+            ]
+            and tokens[index + 3][0] == "identifier"
+            and tokens[index + 4 : index + 6]
+            == [
+                ("punctuation", "."),
+                ("identifier", "contains"),
+            ]
+            and tokens[index + 6] == ("punctuation", "(")
+            and tokens[index + 7][0] == "string"
+            and tokens[index + 8] == ("punctuation", ")")
+            and tokens[index + 9] == ("punctuation", ")")
+        ):
             source = tokens[index + 3]
-            if (
-                source[0] == "identifier"
-                and tokens[index + 4 : index + 6]
-                == [
-                    ("punctuation", "."),
-                    ("identifier", "contains"),
-                ]
-            ):
-                cursor = index + 6
-                if (
-                    cursor + 3 < len(tokens)
-                    and tokens[cursor] == ("punctuation", "(")
-                    and tokens[cursor + 1][0] == "string"
-                    and tokens[cursor + 2] == ("punctuation", ")")
-                    and tokens[cursor + 3] == ("punctuation", ")")
-                ):
-                    value = tokens[cursor + 1][1]
-                    source_category = state.get(source[1])
-                    if source_category == "file":
-                        file_asserted.add(value)
-                    elif source_category == "runtime":
-                        runtime_asserted.add(value)
-        index += 1
+            value = tokens[index + 7][1]
+            source_category = state.get(source[1])
+            if source_category == "file":
+                file_asserted.add(value)
+            elif source_category == "runtime":
+                runtime_asserted.add(value)
+            index += 10
+            if index < len(tokens) and tokens[index] == ("punctuation", ";"):
+                index += 1
+            continue
+        return set(), set(), False
     return file_asserted, runtime_asserted, consumes_file
 
 
@@ -4500,6 +4777,66 @@ def _typescript_binding_events(
     return events
 
 
+TYPESCRIPT_FIXTURE_UNSUPPORTED_IDENTIFIERS = {
+    "if",
+    "else",
+    "for",
+    "while",
+    "switch",
+    "case",
+    "default",
+    "try",
+    "catch",
+    "finally",
+    "return",
+    "throw",
+    "await",
+    "yield",
+    "do",
+    "break",
+    "continue",
+    "function",
+    "class",
+    "void",
+}
+
+
+def _typescript_fixture_body_straight_line(tokens: list[tuple[str, str]]) -> bool:
+    """Accept only straight-line, single-scope TypeScript fixture bodies."""
+    for kind, value in tokens:
+        if kind == "punctuation" and value in {"{", "}", "&", "|"}:
+            return False
+        if kind == "identifier" and value in TYPESCRIPT_FIXTURE_UNSUPPORTED_IDENTIFIERS:
+            return False
+    return True
+
+
+def _typescript_fixture_statements(
+    tokens: list[tuple[str, str]],
+) -> list[list[tuple[str, str]]] | None:
+    statements: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    depth = 0
+    for token in tokens:
+        if token in (("punctuation", "("), ("punctuation", "[")):
+            depth += 1
+        elif token in (("punctuation", ")"), ("punctuation", "]")):
+            depth -= 1
+            if depth < 0:
+                return None
+        if token == ("punctuation", ";") and depth == 0:
+            if current:
+                statements.append(current)
+                current = []
+            continue
+        current.append(token)
+    if depth != 0:
+        return None
+    if current:
+        statements.append(current)
+    return statements
+
+
 def _typescript_expression_category(
     expression: list[tuple[str, str]],
     state: dict[str, str],
@@ -4543,72 +4880,108 @@ def _typescript_expression_category(
         and expression[0][1] in TYPESCRIPT_READ_NAMES
         and expression[1] == ("punctuation", "(")
     ):
+        closing = _matching_typescript_token(expression, 1, "(", ")")
+        if closing is None or closing != len(expression) - 1:
+            return None
+        inner = expression[2:closing]
+        arguments: list[list[tuple[str, str]]] = []
+        current: list[tuple[str, str]] = []
         depth = 0
-        argument_end: int | None = None
-        for index, token in enumerate(expression[2:], start=2):
-            if token[0] == "punctuation" and token[1] in {"(", "[", "{"}:
+        for token in inner:
+            if token in (("punctuation", "("), ("punctuation", "[")):
                 depth += 1
-            elif token[0] == "punctuation" and token[1] in {")", "]", "}"}:
-                if depth == 0:
-                    argument_end = index
-                    break
+            elif token in (("punctuation", ")"), ("punctuation", "]")):
                 depth -= 1
-            elif token == ("punctuation", ",") and depth == 0:
-                argument_end = index
-                break
-        if argument_end is not None and fixture_argument(expression[2:argument_end]):
-            return "file"
+                if depth < 0:
+                    return None
+            if token == ("punctuation", ",") and depth == 0:
+                arguments.append(current)
+                current = []
+                continue
+            current.append(token)
+        if depth != 0:
+            return None
+        arguments.append(current)
+        if not arguments or not fixture_argument(arguments[0]):
+            return None
+        if any(
+            len(argument) != 1 or argument[0][0] != "string"
+            for argument in arguments[1:]
+        ):
+            return None
+        return "file"
     if expression[: len(TYPESCRIPT_CONTROLLED_RESULTS_PREFIX)] == TYPESCRIPT_CONTROLLED_RESULTS_PREFIX:
-        return "runtime"
+        suffix = expression[len(TYPESCRIPT_CONTROLLED_RESULTS_PREFIX) :]
+        if not suffix or (
+            len(suffix) == 3
+            and suffix[0] == ("punctuation", "?")
+            and suffix[1] == ("punctuation", "?")
+            and suffix[2][0] == "string"
+        ):
+            return "runtime"
     return None
 
 
-def _typescript_contains_assertion(
-    tokens: list[tuple[str, str]], index: int
+def _typescript_contains_assertion_statement(
+    statement: list[tuple[str, str]],
 ) -> tuple[str, str] | None:
-    if tokens[index : index + 4] != [
+    if len(statement) != 11 or statement[:4] != [
         ("identifier", "assert"),
         ("punctuation", "."),
         ("identifier", "ok"),
         ("punctuation", "("),
     ]:
         return None
-    candidate = tokens[index + 4 : index + 10]
-    if len(candidate) < 6:
+    if statement[4][0] != "identifier" or statement[5:8] != [
+        ("punctuation", "."),
+        ("identifier", "includes"),
+        ("punctuation", "("),
+    ]:
         return None
     if (
-        candidate[0][0] == "identifier"
-        and candidate[1:4]
-        == [
-            ("punctuation", "."),
-            ("identifier", "includes"),
-            ("punctuation", "("),
-        ]
-        and candidate[4][0] == "string"
-        and candidate[5] == ("punctuation", ")")
+        statement[8][0] == "string"
+        and statement[9] == ("punctuation", ")")
+        and statement[10] == ("punctuation", ")")
     ):
-        return candidate[0][1], candidate[4][1]
+        return statement[4][1], statement[8][1]
     return None
 
 
 def _typescript_asserted_fixture_values(
     tokens: list[tuple[str, str]], fixture_reference: str
 ) -> tuple[set[str], set[str], bool]:
+    """Evaluate a fail-closed, straight-line TypeScript fixture body subset."""
     fixture_path = fixture_reference.split("#", 1)[0]
-    events = _typescript_binding_events(tokens)
-    events_by_start: dict[int, tuple[int, str, list[tuple[str, str]]]] = {
-        start: (end, name, expression)
-        for start, end, name, expression in events
-    }
+    if not _typescript_fixture_body_straight_line(tokens):
+        return set(), set(), False
+    statements = _typescript_fixture_statements(tokens)
+    if statements is None:
+        return set(), set(), False
     state: dict[str, str] = {}
     file_asserted: set[str] = set()
     runtime_asserted: set[str] = set()
     consumes_file = False
-    index = 0
-    while index < len(tokens):
-        event = events_by_start.get(index)
-        if event is not None:
-            end, name, expression = event
+    for statement in statements:
+        if not statement:
+            continue
+        first = statement[0]
+        if first[0] == "identifier" and first[1] in TYPESCRIPT_DECLARATION_KEYWORDS:
+            if (
+                len(statement) < 4
+                or statement[1][0] != "identifier"
+                or statement[2] != ("punctuation", "=")
+            ):
+                return set(), set(), False
+            name = statement[1][1]
+            expression = statement[3:]
+            depth = 0
+            for token in expression:
+                if token in (("punctuation", "("), ("punctuation", "[")):
+                    depth += 1
+                elif token in (("punctuation", ")"), ("punctuation", "]")):
+                    depth -= 1
+                elif token == ("punctuation", ",") and depth == 0:
+                    return set(), set(), False
             category = _typescript_expression_category(
                 expression, state, fixture_reference, fixture_path
             )
@@ -4618,17 +4991,37 @@ def _typescript_asserted_fixture_values(
                 state[name] = category
                 if category == "file":
                     consumes_file = True
-            index = end + 1
             continue
-        assertion = _typescript_contains_assertion(tokens, index)
-        if assertion is not None:
+        if first == ("identifier", "assert"):
+            assertion = _typescript_contains_assertion_statement(statement)
+            if assertion is None:
+                return set(), set(), False
             source, value = assertion
             source_category = state.get(source)
             if source_category == "file":
                 file_asserted.add(value)
             elif source_category == "runtime":
                 runtime_asserted.add(value)
-        index += 1
+            continue
+        if (
+            first[0] == "identifier"
+            and len(statement) >= 3
+            and statement[1] == ("punctuation", "=")
+            and statement[2] != ("punctuation", "=")
+        ):
+            name = first[1]
+            expression = statement[2:]
+            category = _typescript_expression_category(
+                expression, state, fixture_reference, fixture_path
+            )
+            if category is None:
+                state.pop(name, None)
+            else:
+                state[name] = category
+                if category == "file":
+                    consumes_file = True
+            continue
+        return set(), set(), False
     return file_asserted, runtime_asserted, consumes_file
 
 
@@ -4655,6 +5048,8 @@ def _runner_test_proves_fixture(
         try:
             text = source.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
+            return False
+        if _rust_should_panic_attribute(text):
             return False
         body = _rust_selected_test_body(text, selector)
         if body is None:
