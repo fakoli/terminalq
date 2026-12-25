@@ -10,15 +10,19 @@ permissions:
 
 jobs:
   contracts:
-    name: Contract validation and traceability
+    name: Contract validation, compatibility, and traceability
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - name: Validate OpenAPI, SSE contracts, baseline, and fixtures
         run: ./scripts/validate-contracts
+      - name: Check additive-only v1 contract compatibility
+        run: ./scripts/check-contract-compat
       - name: Check contract traceability matrix
         run: ./scripts/check-traceability
+      - name: Verify design provenance manifest
+        run: ./scripts/verify-design-provenance
       - name: Test contract validation and traceability gates
         run: ./scripts/test-contract-tools
 
