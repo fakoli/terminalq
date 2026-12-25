@@ -3,12 +3,14 @@
 //! `terminalq-finance`.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use std::fmt;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use terminalq_finance::{
     AssetClass, CapEvaluation, FinanceError, HoldingInput, PortfolioDrift, RiskBand, TargetMix,
@@ -121,7 +123,7 @@ pub struct PortfolioIngestOptions {
     /// Maximum UTF-8 byte count permitted per file.
     pub max_bytes: usize,
     /// Optional root directory; if set, files must reside inside this directory
-    /// without traversing any symlink or escaping via `..`.
+    /// without traversing any symlink, hard link, or `..` segment.
     pub allowed_root: Option<PathBuf>,
     /// Risk band applied when evaluating single-name concentration caps.
     pub risk_band: RiskBand,
@@ -139,12 +141,50 @@ impl Default for PortfolioIngestOptions {
 }
 
 /// Validated target asset-class allocation summing to `100.0 ± 0.1`.
+///
+/// Fields are encapsulated and validated on both construction and deserialization
+/// so invalid target mixes cannot be represented or trigger arithmetic panics.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawValidatedTargetMix")]
 pub struct ValidatedTargetMix {
-    pub equity_pct: f64,
-    pub fixed_income_pct: f64,
-    pub cash_pct: f64,
-    pub sum_pct: f64,
+    equity_pct: f64,
+    fixed_income_pct: f64,
+    cash_pct: f64,
+    sum_pct: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawValidatedTargetMix {
+    equity_pct: f64,
+    fixed_income_pct: f64,
+    cash_pct: f64,
+    #[serde(default)]
+    sum_pct: Option<f64>,
+}
+
+impl TryFrom<RawValidatedTargetMix> for ValidatedTargetMix {
+    type Error = IngestError;
+
+    fn try_from(raw: RawValidatedTargetMix) -> Result<Self, Self::Error> {
+        let validated = Self::new(raw.equity_pct, raw.fixed_income_pct, raw.cash_pct)?;
+        if let Some(declared_sum) = raw.sum_pct {
+            if !declared_sum.is_finite() || (declared_sum - validated.sum_pct).abs() > 1e-6 {
+                return Err(IngestError::ValidationFailed {
+                    issues: vec![ValidationIssue {
+                        field: "sum_pct".to_string(),
+                        row: None,
+                        code: "inconsistent_target_mix_sum".to_string(),
+                        message: format!(
+                            "declared sum_pct ({declared_sum}) does not match component sum ({})",
+                            validated.sum_pct
+                        ),
+                    }],
+                });
+            }
+        }
+        Ok(validated)
+    }
 }
 
 impl ValidatedTargetMix {
@@ -191,21 +231,33 @@ impl ValidatedTargetMix {
         }
 
         Ok(Self {
-            equity_pct,
-            fixed_income_pct,
-            cash_pct,
-            sum_pct,
+            equity_pct: normalize_zero(equity_pct),
+            fixed_income_pct: normalize_zero(fixed_income_pct),
+            cash_pct: normalize_zero(cash_pct),
+            sum_pct: normalize_zero(sum_pct),
         })
+    }
+
+    pub const fn equity_pct(self) -> f64 {
+        self.equity_pct
+    }
+
+    pub const fn fixed_income_pct(self) -> f64 {
+        self.fixed_income_pct
+    }
+
+    pub const fn cash_pct(self) -> f64 {
+        self.cash_pct
+    }
+
+    pub const fn sum_pct(self) -> f64 {
+        self.sum_pct
     }
 
     /// Converts to `terminalq-finance`'s integer `TargetMix` summing to exact `100%`
     /// using deterministic largest-remainder rounding.
     pub fn to_finance_target_mix(self) -> TargetMix {
-        let scale = if self.sum_pct > 0.0 {
-            100.0 / self.sum_pct
-        } else {
-            1.0
-        };
+        let scale = 100.0 / self.sum_pct;
         let raw = [
             self.equity_pct * scale,
             self.fixed_income_pct * scale,
@@ -230,11 +282,16 @@ impl ValidatedTargetMix {
             remaining -= 1;
         }
         TargetMix::new(floors[0], floors[1], floors[2])
-            .expect("largest-remainder target mix always sums to 100")
+            .expect("validated target mix always scales to sum 100")
     }
 }
 
 /// Fully validated local portfolio book paired with exact `terminalq-finance` outputs.
+///
+/// Note on currency formatting: `currency` and integer `*_cents` values in
+/// `valued_portfolio` preserve the exact validated ISO 4217 currency, while
+/// `terminalq-finance` display strings (`*_display`) currently render with `$`
+/// formatting pending currency-aware display support in `terminalq-finance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ValidatedPortfolioBook {
     pub as_of: String,
@@ -255,55 +312,157 @@ impl ValidatedPortfolioBook {
         let drift = compute_portfolio_drift(&self.valued_portfolio, finance_target)?;
         self.target_mix = Some(target_mix);
         self.drift = Some(drift);
-        self.content_sha256 = compute_book_digest(
-            &self.as_of,
-            &self.currency,
-            &self.valued_portfolio,
-            self.target_mix.as_ref(),
-            self.watchlist.as_ref(),
-        );
+        self.content_sha256 = self.recompute_content_sha256();
         Ok(self)
     }
 
     /// Attaches a validated watchlist and updates the canonical content digest.
     pub fn with_watchlist(mut self, watchlist: ValidatedWatchlist) -> Self {
         self.watchlist = Some(watchlist);
-        self.content_sha256 = compute_book_digest(
+        self.content_sha256 = self.recompute_content_sha256();
+        self
+    }
+
+    /// Recomputes the canonical SHA-256 content digest over all semantic fields
+    /// of this book, target mix, risk band, and watchlist.
+    pub fn recompute_content_sha256(&self) -> String {
+        compute_book_digest(
             &self.as_of,
             &self.currency,
             &self.valued_portfolio,
+            self.cap_evaluation.risk_band,
             self.target_mix.as_ref(),
             self.watchlist.as_ref(),
-        );
-        self
+        )
     }
 }
 
-/// Reads a UTF-8 file with strict size limits and symlink-escape protection.
+/// Strictly validates that a JSON document contains no duplicate object keys at
+/// any nesting depth and has no trailing non-whitespace tokens.
+pub(crate) fn reject_duplicate_json_keys(json_text: &str) -> Result<(), IngestError> {
+    struct NoDupValue;
+
+    impl<'de> DeserializeSeed<'de> for NoDupValue {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(NoDupVisitor)
+        }
+    }
+
+    struct NoDupVisitor;
+
+    impl<'de> Visitor<'de> for NoDupVisitor {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any valid JSON value without duplicate object keys")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_string<E>(self, _v: String) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_none<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq.next_element_seed(NoDupValue)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut seen = HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key: {key:?}"
+                    )));
+                }
+                map.next_value_seed(NoDupValue)?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(json_text);
+    NoDupValue
+        .deserialize(&mut de)
+        .map_err(|error| IngestError::MalformedJson {
+            message: error.to_string(),
+        })?;
+    de.end().map_err(|error| IngestError::MalformedJson {
+        message: error.to_string(),
+    })
+}
+
+/// Reads a UTF-8 file with strict size limits, `O_NOFOLLOW`/`nlink == 1`,
+/// `(dev, ino)` continuity, and symlink-escape protection.
 pub fn read_bounded_utf8_file(
     path: &Path,
     allowed_root: Option<&Path>,
     max_bytes: usize,
 ) -> Result<String, IngestError> {
-    validate_path_no_symlink_escape(path, allowed_root)?;
+    let pre_meta = validate_path_no_symlink_escape(path, allowed_root)?;
 
-    let mut file = File::open(path).map_err(|error| IngestError::Io {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-
-    let metadata = file.metadata().map_err(|error| IngestError::Io {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
-    if !metadata.is_file() {
-        return Err(IngestError::SymlinkEscape {
-            path: path.to_path_buf(),
-            reason: "target must be a regular file".to_string(),
-        });
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    if metadata.len() > max_bytes as u64 {
-        let actual_bytes = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+
+    let mut file = open_opts.open(path).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return IngestError::SymlinkEscape {
+                path: path.to_path_buf(),
+                reason: "O_NOFOLLOW rejected symlink target".to_string(),
+            };
+        }
+        IngestError::Io {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        }
+    })?;
+
+    let opened_meta = file.metadata().map_err(|error| IngestError::Io {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    validate_regular_single_link(path, &opened_meta)?;
+    ensure_same_file_identity(path, &pre_meta, &opened_meta)?;
+
+    if opened_meta.len() > max_bytes as u64 {
+        let actual_bytes = usize::try_from(opened_meta.len()).unwrap_or(usize::MAX);
         return Err(IngestError::PayloadTooLarge {
             max_bytes,
             actual_bytes,
@@ -311,7 +470,11 @@ pub fn read_bounded_utf8_file(
     }
 
     let cap = (max_bytes as u64).saturating_add(1);
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0).min(max_bytes));
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(opened_meta.len())
+            .unwrap_or(0)
+            .min(max_bytes),
+    );
     file.by_ref()
         .take(cap)
         .read_to_end(&mut bytes)
@@ -327,22 +490,16 @@ pub fn read_bounded_utf8_file(
         });
     }
 
-    // Re-check symlink safety after reading to narrow TOCTOU windows.
-    validate_path_no_symlink_escape(path, allowed_root)?;
+    // Re-check path safety and file identity after reading to narrow TOCTOU windows.
+    let post_meta = validate_path_no_symlink_escape(path, allowed_root)?;
+    ensure_same_file_identity(path, &opened_meta, &post_meta)?;
 
     String::from_utf8(bytes).map_err(|error| IngestError::InvalidUtf8 {
         message: error.utf8_error().to_string(),
     })
 }
 
-fn validate_path_no_symlink_escape(
-    path: &Path,
-    allowed_root: Option<&Path>,
-) -> Result<(), IngestError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|error| IngestError::Io {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
+fn validate_regular_single_link(path: &Path, meta: &std::fs::Metadata) -> Result<(), IngestError> {
     if meta.file_type().is_symlink() {
         return Err(IngestError::SymlinkEscape {
             path: path.to_path_buf(),
@@ -355,8 +512,75 @@ fn validate_path_no_symlink_escape(
             reason: "target must be a regular file".to_string(),
         });
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(IngestError::SymlinkEscape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "hard-linked files are forbidden (link count = {})",
+                    meta.nlink()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
-    // Walk every ancestor component of the provided path to catch symlinked parent directories.
+fn ensure_same_file_identity(
+    path: &Path,
+    left: &std::fs::Metadata,
+    right: &std::fs::Metadata,
+) -> Result<(), IngestError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if left.dev() != right.dev() || left.ino() != right.ino() {
+            return Err(IngestError::SymlinkEscape {
+                path: path.to_path_buf(),
+                reason: "file identity changed during bounded read".to_string(),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, left, right);
+    }
+    Ok(())
+}
+
+fn validate_path_no_symlink_escape(
+    path: &Path,
+    allowed_root: Option<&Path>,
+) -> Result<std::fs::Metadata, IngestError> {
+    // Unconditionally forbid parent-directory traversal ('..') regardless of allowed_root.
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(IngestError::SymlinkEscape {
+                path: path.to_path_buf(),
+                reason: "parent directory traversal ('..') is forbidden".to_string(),
+            });
+        }
+    }
+
+    let meta = std::fs::symlink_metadata(path).map_err(|error| IngestError::Io {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    validate_regular_single_link(path, &meta)?;
+
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| IngestError::Io {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?
+            .join(path)
+    };
+
     if let Some(root) = allowed_root {
         let root_meta = std::fs::symlink_metadata(root).map_err(|error| IngestError::Io {
             path: root.to_path_buf(),
@@ -373,37 +597,7 @@ fn validate_path_no_symlink_escape(
             reason: error.to_string(),
         })?;
 
-        // Check if path contains parent-dir traversal or intermediate symlinks.
-        let mut cursor = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::ParentDir => {
-                    return Err(IngestError::SymlinkEscape {
-                        path: path.to_path_buf(),
-                        reason: "parent directory traversal ('..') is forbidden".to_string(),
-                    });
-                }
-                other => {
-                    cursor.push(other.as_os_str());
-                    if cursor.starts_with(root) && cursor != root {
-                        let step_meta = std::fs::symlink_metadata(&cursor).map_err(|error| {
-                            IngestError::Io {
-                                path: cursor.clone(),
-                                reason: error.to_string(),
-                            }
-                        })?;
-                        if step_meta.file_type().is_symlink() {
-                            return Err(IngestError::SymlinkEscape {
-                                path: cursor,
-                                reason: "intermediate path component is a symlink".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let canonical_file = std::fs::canonicalize(path).map_err(|error| IngestError::Io {
+        let canonical_file = std::fs::canonicalize(&abs_path).map_err(|error| IngestError::Io {
             path: path.to_path_buf(),
             reason: error.to_string(),
         })?;
@@ -416,9 +610,76 @@ fn validate_path_no_symlink_escape(
                 ),
             });
         }
+
+        // Walk every component of the relative path inside allowed_root using
+        // the non-canonicalized prefix so symlinked subdirectories cannot slip
+        // past mismatched lexical forms (e.g. relative vs absolute paths).
+        let abs_root = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| IngestError::Io {
+                    path: root.to_path_buf(),
+                    reason: error.to_string(),
+                })?
+                .join(root)
+        };
+        let rel_under_root = abs_path
+            .strip_prefix(&abs_root)
+            .or_else(|_| abs_path.strip_prefix(&canonical_root))
+            .map_err(|_| IngestError::SymlinkEscape {
+                path: path.to_path_buf(),
+                reason: format!(
+                    "path does not lie lexically under allowed root {}",
+                    canonical_root.display()
+                ),
+            })?;
+
+        let mut cursor = canonical_root;
+        for component in rel_under_root.components() {
+            if matches!(component, Component::CurDir) {
+                continue;
+            }
+            cursor.push(component.as_os_str());
+            let step_meta =
+                std::fs::symlink_metadata(&cursor).map_err(|error| IngestError::Io {
+                    path: cursor.clone(),
+                    reason: error.to_string(),
+                })?;
+            if step_meta.file_type().is_symlink() {
+                return Err(IngestError::SymlinkEscape {
+                    path: cursor,
+                    reason: "intermediate path component is a symlink".to_string(),
+                });
+            }
+        }
+    } else {
+        // Without an explicit allowed_root, walk every component of the provided
+        // path to ensure neither the target nor any intermediate segment is a symlink.
+        let mut cursor = PathBuf::new();
+        for component in path.components() {
+            cursor.push(component.as_os_str());
+            if matches!(
+                component,
+                Component::RootDir | Component::Prefix(_) | Component::CurDir
+            ) {
+                continue;
+            }
+            let step_meta =
+                std::fs::symlink_metadata(&cursor).map_err(|error| IngestError::Io {
+                    path: cursor.clone(),
+                    reason: error.to_string(),
+                })?;
+            if step_meta.file_type().is_symlink() {
+                return Err(IngestError::SymlinkEscape {
+                    path: cursor,
+                    reason: "path component is a symlink".to_string(),
+                });
+            }
+        }
     }
 
-    Ok(())
+    Ok(meta)
 }
 
 /// Pure-Rust RFC 4180 CSV parser returning `(headers, rows)`.
@@ -544,7 +805,6 @@ pub fn parse_rfc4180_csv(input: &str) -> Result<(Vec<String>, Vec<Vec<String>>),
         records.push((row_num, current_row));
     }
 
-    // Drop completely empty trailing lines only if a single empty field appeared at EOF.
     let mut iter = records.into_iter();
     let (_, raw_headers) = iter.next().ok_or(IngestError::MalformedCsv {
         row: 1,
@@ -785,7 +1045,9 @@ fn validate_non_negative_f64(
 fn dollars_to_cents(value: f64, row: Option<usize>, field: &str) -> Result<i64, ValidationIssue> {
     let value = validate_non_negative_f64(value, row, field)?;
     let scaled = (value * 100.0).round();
-    if !scaled.is_finite() || scaled < 0.0 || scaled > (i64::MAX as f64) {
+    // In IEEE 754 f64, `i64::MAX as f64 == 2^63`, which is the exact first
+    // unrepresentable i64 value; reject `>=` so conversion never saturates.
+    if !scaled.is_finite() || scaled >= (i64::MAX as f64) {
         return Err(ValidationIssue {
             field: field.to_string(),
             row,
@@ -813,16 +1075,14 @@ fn parse_optional_change_bps_str(
     Ok(Some(parsed))
 }
 
-fn parse_optional_u64_shares_f64(
-    value: f64,
-    row: Option<usize>,
-    field: &str,
-) -> Result<Option<u64>, ValidationIssue> {
-    let value = validate_non_negative_f64(value, row, field)?;
-    if (value - value.trunc()).abs() <= 1e-9 && value <= (u64::MAX as f64) {
-        Ok(Some(value.trunc() as u64))
+fn optional_u64_shares(validated_non_negative: f64) -> Option<u64> {
+    // `u64::MAX as f64 == 2^64`, the exact first unrepresentable u64 value.
+    if (validated_non_negative - validated_non_negative.trunc()).abs() <= 1e-9
+        && validated_non_negative < (u64::MAX as f64)
+    {
+        Some(validated_non_negative.trunc() as u64)
     } else {
-        Ok(None)
+        None
     }
 }
 
@@ -842,6 +1102,8 @@ struct NormalizedHoldingRow {
 fn finalize_portfolio_book(
     rows: Vec<NormalizedHoldingRow>,
     options: &PortfolioIngestOptions,
+    expected_currency: Option<String>,
+    expected_as_of: Option<String>,
 ) -> Result<ValidatedPortfolioBook, IngestError> {
     if rows.is_empty() {
         return Err(IngestError::ValidationFailed {
@@ -856,8 +1118,8 @@ fn finalize_portfolio_book(
 
     let mut issues = Vec::new();
     let mut seen_symbols: HashSet<String> = HashSet::with_capacity(rows.len());
-    let mut book_currency: Option<String> = None;
-    let mut book_as_of: Option<String> = None;
+    let mut book_currency: Option<String> = expected_currency;
+    let mut book_as_of: Option<String> = expected_as_of;
     let mut inputs: Vec<HoldingInput> = Vec::with_capacity(rows.len());
 
     for row in rows {
@@ -921,11 +1183,13 @@ fn finalize_portfolio_book(
             Err(issue) => issues.push(issue),
         }
 
+        let mut row_numeric_error = false;
         let validated_shares = match row.shares {
             Some(s) => match validate_non_negative_f64(s, r, "quantity") {
                 Ok(v) => Some(v),
                 Err(issue) => {
                     issues.push(issue);
+                    row_numeric_error = true;
                     None
                 }
             },
@@ -937,6 +1201,7 @@ fn finalize_portfolio_book(
                 Ok(c) => Some(c),
                 Err(issue) => {
                     issues.push(issue);
+                    row_numeric_error = true;
                     None
                 }
             },
@@ -951,8 +1216,9 @@ fn finalize_portfolio_book(
                     None
                 }
             },
-            None => match (validated_shares, row.last_price) {
-                (Some(qty), Some(price)) if price.is_finite() && price >= 0.0 => {
+            None if row_numeric_error => None,
+            None => match (validated_shares, validated_price_cents, row.last_price) {
+                (Some(qty), Some(_), Some(price)) => {
                     let computed = qty * price;
                     match dollars_to_cents(computed, r, "market_value") {
                         Ok(c) => Some(c),
@@ -976,10 +1242,7 @@ fn finalize_portfolio_book(
             },
         };
 
-        let shares_u64 = match validated_shares {
-            Some(s) => parse_optional_u64_shares_f64(s, r, "quantity").unwrap_or(None),
-            None => None,
-        };
+        let shares_u64 = validated_shares.and_then(optional_u64_shares);
 
         let display_name = if row.name.trim().is_empty() {
             symbol.clone()
@@ -1004,26 +1267,19 @@ fn finalize_portfolio_book(
         return Err(IngestError::ValidationFailed { issues });
     }
 
-    let as_of = book_as_of.ok_or_else(|| IngestError::ValidationFailed {
-        issues: vec![ValidationIssue {
-            field: "as_of".to_string(),
-            row: None,
-            code: "missing_as_of".to_string(),
-            message: "portfolio is missing a valid as_of date".to_string(),
-        }],
-    })?;
-    let currency = book_currency.ok_or_else(|| IngestError::ValidationFailed {
-        issues: vec![ValidationIssue {
-            field: "currency".to_string(),
-            row: None,
-            code: "missing_currency".to_string(),
-            message: "portfolio is missing a valid ISO 4217 currency".to_string(),
-        }],
-    })?;
+    let as_of = book_as_of.expect("non-empty validated rows always yield as_of");
+    let currency = book_currency.expect("non-empty validated rows always yield currency");
 
     let mut valued_portfolio = value_portfolio(&as_of, &currency, &inputs)?;
     let cap_evaluation = apply_cap_policy(&mut valued_portfolio, options.risk_band)?;
-    let content_sha256 = compute_book_digest(&as_of, &currency, &valued_portfolio, None, None);
+    let content_sha256 = compute_book_digest(
+        &as_of,
+        &currency,
+        &valued_portfolio,
+        cap_evaluation.risk_band,
+        None,
+        None,
+    );
 
     Ok(ValidatedPortfolioBook {
         as_of,
@@ -1035,6 +1291,10 @@ fn finalize_portfolio_book(
         watchlist: None,
         content_sha256,
     })
+}
+
+fn csv_cell<'a>(col_map: &BTreeMap<&str, usize>, row: &'a [String], name: &str) -> Option<&'a str> {
+    col_map.get(name).map(|&idx| row[idx].as_str())
 }
 
 /// Parses and validates a local portfolio CSV payload (pure-Rust RFC 4180).
@@ -1107,22 +1367,20 @@ pub fn parse_portfolio_csv(
         });
     }
 
-    let get = |row: &[String], name: &str| -> Option<String> {
-        col_map.get(name).map(|&idx| row[idx].clone())
-    };
-
     let mut parse_issues = Vec::new();
     let mut normalized_rows = Vec::with_capacity(rows.len());
 
     for (idx, row) in rows.iter().enumerate() {
         let row_num = idx + 2; // 1-based line number including header
-        let symbol = get(row, "symbol").unwrap_or_default();
-        let name = get(row, "name").unwrap_or_default();
-        let currency = get(row, "currency").unwrap_or_default();
-        let as_of = get(row, "as_of").unwrap_or_default();
+        let symbol = csv_cell(&col_map, row, "symbol").unwrap_or("").to_string();
+        let name = csv_cell(&col_map, row, "name").unwrap_or("").to_string();
+        let currency = csv_cell(&col_map, row, "currency")
+            .unwrap_or("")
+            .to_string();
+        let as_of = csv_cell(&col_map, row, "as_of").unwrap_or("").to_string();
 
         let asset_class = match parse_asset_class(
-            get(row, "asset_class").as_deref().unwrap_or(""),
+            csv_cell(&col_map, row, "asset_class").unwrap_or(""),
             Some(row_num),
             "asset_class",
         ) {
@@ -1133,8 +1391,9 @@ pub fn parse_portfolio_csv(
             }
         };
 
-        let qty_raw = get(row, "quantity").or_else(|| get(row, "shares"));
-        let shares = match qty_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let qty_raw =
+            csv_cell(&col_map, row, "quantity").or_else(|| csv_cell(&col_map, row, "shares"));
+        let shares = match qty_raw.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match parse_non_negative_f64_str(raw, Some(row_num), "quantity") {
                 Ok(v) => Some(v),
                 Err(issue) => {
@@ -1145,8 +1404,7 @@ pub fn parse_portfolio_csv(
             None => None,
         };
 
-        let market_value = match get(row, "market_value")
-            .as_deref()
+        let market_value = match csv_cell(&col_map, row, "market_value")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -1160,8 +1418,7 @@ pub fn parse_portfolio_csv(
             None => None,
         };
 
-        let last_price = match get(row, "last_price")
-            .as_deref()
+        let last_price = match csv_cell(&col_map, row, "last_price")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -1176,7 +1433,7 @@ pub fn parse_portfolio_csv(
         };
 
         let change_bps = match parse_optional_change_bps_str(
-            get(row, "change_bps").as_deref(),
+            csv_cell(&col_map, row, "change_bps"),
             Some(row_num),
             "change_bps",
         ) {
@@ -1207,7 +1464,7 @@ pub fn parse_portfolio_csv(
         });
     }
 
-    finalize_portfolio_book(normalized_rows, options)
+    finalize_portfolio_book(normalized_rows, options, None, None)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1243,7 +1500,8 @@ struct RawHoldingJson {
     as_of: Option<String>,
 }
 
-/// Parses and validates a local portfolio JSON payload with strict closed-schema checking.
+/// Parses and validates a local portfolio JSON payload with strict closed-schema
+/// and duplicate-key checking.
 pub fn parse_portfolio_json(
     json_text: &str,
     options: &PortfolioIngestOptions,
@@ -1255,12 +1513,32 @@ pub fn parse_portfolio_json(
         });
     }
 
+    reject_duplicate_json_keys(json_text)?;
+
     let raw: RawPortfolioJson =
         serde_json::from_str(json_text).map_err(|error| IngestError::MalformedJson {
             message: error.to_string(),
         })?;
 
     let mut issues = Vec::new();
+
+    // Always validate top-level `currency` and `as_of` even if every holding
+    // specifies its own overrides.
+    let top_currency = match validate_currency(&raw.currency, None, "currency") {
+        Ok(c) => Some(c),
+        Err(issue) => {
+            issues.push(issue);
+            None
+        }
+    };
+    let top_as_of = match validate_as_of(&raw.as_of, options.reference_now, None, "as_of") {
+        Ok(d) => Some(d),
+        Err(issue) => {
+            issues.push(issue);
+            None
+        }
+    };
+
     let mut normalized_rows = Vec::with_capacity(raw.holdings.len());
 
     for (idx, item) in raw.holdings.into_iter().enumerate() {
@@ -1304,7 +1582,7 @@ pub fn parse_portfolio_json(
         return Err(IngestError::ValidationFailed { issues });
     }
 
-    let mut book = finalize_portfolio_book(normalized_rows, options)?;
+    let mut book = finalize_portfolio_book(normalized_rows, options, top_currency, top_as_of)?;
     if let Some(raw_target) = raw.target_mix {
         let target = ValidatedTargetMix::new(
             raw_target.equity_pct,
@@ -1348,6 +1626,7 @@ pub fn parse_target_mix_json(
             actual_bytes: json_text.len(),
         });
     }
+    reject_duplicate_json_keys(json_text)?;
     let raw: RawTargetMixJson =
         serde_json::from_str(json_text).map_err(|error| IngestError::MalformedJson {
             message: error.to_string(),
@@ -1455,44 +1734,84 @@ pub fn ingest_target_mix_file(
     }
 }
 
+fn asset_class_tag(asset_class: AssetClass) -> &'static str {
+    match asset_class {
+        AssetClass::SingleNameEquity => "single_name_equity",
+        AssetClass::BroadMarketEtf => "broad_market_etf",
+        AssetClass::FixedIncomeEtf => "fixed_income_etf",
+        AssetClass::Cash => "cash",
+    }
+}
+
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+pub(crate) fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn update_opt_i64(hasher: &mut Sha256, value: Option<i64>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+    }
+}
+
 fn compute_book_digest(
     as_of: &str,
     currency: &str,
     valued: &ValuedPortfolio,
+    risk_band: RiskBand,
     target_mix: Option<&ValidatedTargetMix>,
     watchlist: Option<&ValidatedWatchlist>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq-live-book-v1\n");
-    hasher.update(as_of.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(currency.as_bytes());
-    hasher.update(b"\n");
+    hasher.update(b"terminalq-live-book-v2\n");
+    update_len_prefixed(&mut hasher, as_of.as_bytes());
+    update_len_prefixed(&mut hasher, currency.as_bytes());
+    update_len_prefixed(&mut hasher, risk_band.value().as_bytes());
+
     let mut sorted_holdings: Vec<_> = valued.holdings.iter().collect();
     sorted_holdings.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    hasher.update((sorted_holdings.len() as u64).to_le_bytes());
     for h in sorted_holdings {
-        hasher.update(h.symbol.as_bytes());
-        hasher.update(b"|");
-        hasher.update(h.market_value_cents.to_le_bytes());
-        hasher.update(b"|");
+        update_len_prefixed(&mut hasher, h.symbol.as_bytes());
+        update_len_prefixed(&mut hasher, h.name.as_bytes());
+        update_len_prefixed(&mut hasher, asset_class_tag(h.asset_class).as_bytes());
         hasher.update([u8::from(h.cap_eligible)]);
-        hasher.update(b"\n");
+        hasher.update(h.market_value_cents.to_le_bytes());
+        update_opt_i64(&mut hasher, h.last_price_cents);
+        update_opt_i64(&mut hasher, h.change_bps);
     }
-    if let Some(tm) = target_mix {
-        hasher.update(b"target_mix:");
-        hasher.update(
-            format!(
-                "{:.4},{:.4},{:.4}\n",
-                tm.equity_pct, tm.fixed_income_pct, tm.cash_pct
-            )
-            .as_bytes(),
-        );
+
+    match target_mix {
+        None => hasher.update([0u8]),
+        Some(tm) => {
+            hasher.update([1u8]);
+            hasher.update(normalize_zero(tm.equity_pct()).to_bits().to_le_bytes());
+            hasher.update(
+                normalize_zero(tm.fixed_income_pct())
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+            hasher.update(normalize_zero(tm.cash_pct()).to_bits().to_le_bytes());
+        }
     }
-    if let Some(wl) = watchlist {
-        hasher.update(b"watchlist:");
-        hasher.update(wl.content_sha256.as_bytes());
-        hasher.update(b"\n");
+
+    match watchlist {
+        None => hasher.update([0u8]),
+        Some(wl) => {
+            hasher.update([1u8]);
+            let recomputed = wl.recompute_content_sha256();
+            update_len_prefixed(&mut hasher, recomputed.as_bytes());
+        }
     }
+
     hex_lower(&hasher.finalize())
 }
 

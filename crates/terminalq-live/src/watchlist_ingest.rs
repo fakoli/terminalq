@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::portfolio_ingest::{
     IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidationIssue, hex_lower,
-    parse_rfc4180_csv, read_bounded_utf8_file, validate_symbol,
+    parse_rfc4180_csv, read_bounded_utf8_file, reject_duplicate_json_keys, update_len_prefixed,
+    validate_symbol,
 };
 
 /// Maximum UTF-8 byte length permitted for optional watchlist text fields.
@@ -24,6 +25,14 @@ pub enum WatchlistPriority {
 }
 
 impl WatchlistPriority {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
     fn parse(raw: &str, row: Option<usize>, field: &str) -> Result<Self, ValidationIssue> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "high" => Ok(Self::High),
@@ -67,10 +76,41 @@ impl ValidatedWatchlist {
     pub fn contains_symbol(&self, symbol: &str) -> bool {
         self.entries.iter().any(|e| e.symbol == symbol)
     }
+
+    /// Recomputes the canonical SHA-256 digest over all semantic fields of every entry.
+    pub fn recompute_content_sha256(&self) -> String {
+        compute_watchlist_digest(&self.entries)
+    }
+}
+
+fn update_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(text) => {
+            hasher.update([1u8]);
+            update_len_prefixed(hasher, text.as_bytes());
+        }
+    }
+}
+
+fn compute_watchlist_digest(entries: &[WatchlistEntry]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq-live-watchlist-v2\n");
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    hasher.update((sorted.len() as u64).to_le_bytes());
+    for entry in sorted {
+        update_len_prefixed(&mut hasher, entry.symbol.as_bytes());
+        update_opt_str(&mut hasher, entry.name.as_deref());
+        update_opt_str(&mut hasher, entry.sector.as_deref());
+        update_opt_str(&mut hasher, entry.priority.map(WatchlistPriority::tag));
+        update_opt_str(&mut hasher, entry.notes.as_deref());
+    }
+    hex_lower(&hasher.finalize())
 }
 
 fn clean_optional_text(
-    raw: Option<String>,
+    raw: Option<&str>,
     row: Option<usize>,
     field: &str,
 ) -> Result<Option<String>, ValidationIssue> {
@@ -92,16 +132,16 @@ fn clean_optional_text(
     Ok(Some(trimmed.to_string()))
 }
 
-struct RawWatchlistRow {
-    symbol: String,
-    name: Option<String>,
-    sector: Option<String>,
-    priority: Option<String>,
-    notes: Option<String>,
+struct RawWatchlistRow<'a> {
+    symbol: &'a str,
+    name: Option<&'a str>,
+    sector: Option<&'a str>,
+    priority: Option<&'a str>,
+    notes: Option<&'a str>,
     row_index: usize,
 }
 
-fn finalize_watchlist(rows: Vec<RawWatchlistRow>) -> Result<ValidatedWatchlist, IngestError> {
+fn finalize_watchlist(rows: Vec<RawWatchlistRow<'_>>) -> Result<ValidatedWatchlist, IngestError> {
     if rows.is_empty() {
         return Err(IngestError::ValidationFailed {
             issues: vec![ValidationIssue {
@@ -119,7 +159,7 @@ fn finalize_watchlist(rows: Vec<RawWatchlistRow>) -> Result<ValidatedWatchlist, 
 
     for row in rows {
         let r = Some(row.row_index);
-        let symbol = match validate_symbol(&row.symbol, r, "symbol") {
+        let symbol = match validate_symbol(row.symbol, r, "symbol") {
             Ok(sym) => sym,
             Err(issue) => {
                 issues.push(issue);
@@ -157,12 +197,7 @@ fn finalize_watchlist(rows: Vec<RawWatchlistRow>) -> Result<ValidatedWatchlist, 
                 None
             }
         };
-        let priority = match row
-            .priority
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let priority = match row.priority.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => match WatchlistPriority::parse(p, r, "priority") {
                 Ok(v) => Some(v),
                 Err(issue) => {
@@ -186,20 +221,15 @@ fn finalize_watchlist(rows: Vec<RawWatchlistRow>) -> Result<ValidatedWatchlist, 
         return Err(IngestError::ValidationFailed { issues });
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"terminalq-live-watchlist-v1\n");
-    let mut sorted: Vec<_> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    for entry in sorted {
-        hasher.update(entry.symbol.as_bytes());
-        hasher.update(b"\n");
-    }
-    let content_sha256 = hex_lower(&hasher.finalize());
-
+    let content_sha256 = compute_watchlist_digest(&entries);
     Ok(ValidatedWatchlist {
         entries,
         content_sha256,
     })
+}
+
+fn csv_cell<'a>(col_map: &BTreeMap<&str, usize>, row: &'a [String], name: &str) -> Option<&'a str> {
+    col_map.get(name).map(|&idx| row[idx].as_str())
 }
 
 /// Parses and validates a watchlist CSV payload using pure-Rust RFC 4180 parsing.
@@ -256,19 +286,15 @@ pub fn parse_watchlist_csv(
         return Err(IngestError::ValidationFailed { issues });
     }
 
-    let get = |row: &[String], name: &str| -> Option<String> {
-        col_map.get(name).map(|&idx| row[idx].clone())
-    };
-
     let raw_rows = rows
         .iter()
         .enumerate()
         .map(|(idx, row)| RawWatchlistRow {
-            symbol: get(row, "symbol").unwrap_or_default(),
-            name: get(row, "name"),
-            sector: get(row, "sector"),
-            priority: get(row, "priority"),
-            notes: get(row, "notes").or_else(|| get(row, "thesis")),
+            symbol: csv_cell(&col_map, row, "symbol").unwrap_or(""),
+            name: csv_cell(&col_map, row, "name"),
+            sector: csv_cell(&col_map, row, "sector"),
+            priority: csv_cell(&col_map, row, "priority"),
+            notes: csv_cell(&col_map, row, "notes").or_else(|| csv_cell(&col_map, row, "thesis")),
             row_index: idx + 2,
         })
         .collect();
@@ -305,7 +331,7 @@ struct RawWatchlistObjectJson {
     thesis: Option<String>,
 }
 
-/// Parses and validates a watchlist JSON payload with closed-schema checking.
+/// Parses and validates a watchlist JSON payload with closed-schema and duplicate-key checking.
 pub fn parse_watchlist_json(
     json_text: &str,
     max_bytes: usize,
@@ -317,6 +343,8 @@ pub fn parse_watchlist_json(
         });
     }
 
+    reject_duplicate_json_keys(json_text)?;
+
     let raw: RawWatchlistJson =
         serde_json::from_str(json_text).map_err(|error| IngestError::MalformedJson {
             message: error.to_string(),
@@ -325,12 +353,12 @@ pub fn parse_watchlist_json(
     let mut issues = Vec::new();
     let mut raw_rows = Vec::with_capacity(raw.symbols.len());
 
-    for (idx, entry) in raw.symbols.into_iter().enumerate() {
+    for (idx, entry) in raw.symbols.iter().enumerate() {
         let row_num = idx + 1;
         match entry {
             RawWatchlistEntryJson::SymbolOnly(symbol) => {
                 raw_rows.push(RawWatchlistRow {
-                    symbol,
+                    symbol: symbol.as_str(),
                     name: None,
                     sector: None,
                     priority: None,
@@ -350,11 +378,11 @@ pub fn parse_watchlist_json(
                     continue;
                 }
                 raw_rows.push(RawWatchlistRow {
-                    symbol: obj.symbol,
-                    name: obj.name,
-                    sector: obj.sector,
-                    priority: obj.priority,
-                    notes: obj.notes.or(obj.thesis),
+                    symbol: obj.symbol.as_str(),
+                    name: obj.name.as_deref(),
+                    sector: obj.sector.as_deref(),
+                    priority: obj.priority.as_deref(),
+                    notes: obj.notes.as_deref().or(obj.thesis.as_deref()),
                     row_index: row_num,
                 });
             }

@@ -10,8 +10,14 @@ build = false
 [lints]
 workspace = true
 
+# Note: HTTP client dependencies (pinned `reqwest` with `rustls-tls`) are
+# intentionally deferred to T704 (where read-only market/FRED/SEC HTTP adapters
+# live) so T702 introduces zero new external crates into `Cargo.lock`.
+# `libc = "0.2"` is already locked in `Cargo.lock` (used by `terminalq-store`)
+# and enables Unix `O_NOFOLLOW | O_CLOEXEC` symlink-safe file opens.
 [dependencies]
 chrono = { workspace = true }
+libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

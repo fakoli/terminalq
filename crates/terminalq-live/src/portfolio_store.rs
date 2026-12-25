@@ -13,8 +13,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
+use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::startup::{SEED_OWNER_PRINCIPAL_ID, open_local};
@@ -58,6 +59,9 @@ pub struct PortfolioServiceBinding {
 pub struct PersistedPortfolioImport {
     pub kind: String,
     pub import_id: String,
+    /// Monotonic committed room revision assigned transactionally by
+    /// `AtomicMutationStore` via `final_room_revision_json_pointer`.
+    pub room_revision: u64,
     pub owner_principal_id: String,
     pub source_format: PortfolioIngestFormat,
     pub imported_at: String,
@@ -130,6 +134,14 @@ pub enum LivePortfolioStoreError {
     CorruptState(String),
 }
 
+/// Lightweight deserialization probe to filter `resource_states.state_json`
+/// without allocating a full `serde_json::Value` DOM for every resource.
+#[derive(Debug, Deserialize)]
+struct KindProbe<'a> {
+    #[serde(default)]
+    kind: Option<&'a str>,
+}
+
 /// Isolated live-mode portfolio store backed by `terminalq-store`'s `AtomicMutationStore`.
 #[derive(Debug, Clone)]
 pub struct LivePortfolioStore {
@@ -137,6 +149,58 @@ pub struct LivePortfolioStore {
     mutations: AtomicMutationStore,
     room_id: RoomId,
     owner_principal_id: PrincipalId,
+}
+
+/// Inspects an existing SQLite file in strict read-only mode before `open_local`
+/// touches permissions, WAL/SHM sidecars, or migrations, failing closed if it
+/// is a synthetic Night Wire store.
+async fn reject_existing_synthetic_store_readonly(
+    path: &Path,
+) -> Result<(), LivePortfolioStoreError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Ok(());
+    }
+
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true);
+    let Ok(ro_pool) = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+    else {
+        // Let `open_local` perform its canonical corrupt/incompatible store error handling.
+        return Ok(());
+    };
+
+    let has_rooms_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'rooms'",
+    )
+    .fetch_one(&ro_pool)
+    .await
+    .unwrap_or(0);
+
+    let synthetic_room_count: i64 = if has_rooms_table > 0 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE id = 'room_night_wire'")
+            .fetch_one(&ro_pool)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    ro_pool.close().await;
+
+    if synthetic_room_count > 0 {
+        return Err(LivePortfolioStoreError::SyntheticStoreForbidden);
+    }
+    Ok(())
 }
 
 impl LivePortfolioStore {
@@ -155,47 +219,78 @@ impl LivePortfolioStore {
         owner_principal_id: PrincipalId,
         owner_display_name: &str,
     ) -> Result<Self, LivePortfolioStoreError> {
-        // Never seed synthetic Night Wire room/demo holdings (`seed_night_wire = false`).
-        let pool = open_local(live_db_path, false).await?;
-
-        // Fail closed if someone points live mode at an already-seeded synthetic Night Wire DB.
-        let synthetic_room_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE id = 'room_night_wire'")
-                .fetch_one(&pool)
-                .await?;
-        if synthetic_room_count > 0 {
-            pool.close().await;
-            return Err(LivePortfolioStoreError::SyntheticStoreForbidden);
-        }
+        // Inspect existing DB read-only first so rejecting a synthetic store
+        // never mutates its permissions, WAL sidecars, or seed rows.
+        reject_existing_synthetic_store_readonly(live_db_path).await?;
 
         let room_id = RoomId::parse(LIVE_PORTFOLIO_ROOM_ID)
             .map_err(|e| LivePortfolioStoreError::InvalidIdentifier(e.to_string()))?;
 
-        // Provision the human owner principal and owner-only live portfolio room
-        // (zero bot members; SQLite triggers enforce owner is human).
-        let now_rfc3339 = "2026-01-10T09:00:00Z";
-        sqlx::query(
-            "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
-             VALUES (?, 'human', ?, ?)",
-        )
-        .bind(owner_principal_id.as_str())
-        .bind(owner_display_name)
-        .bind(now_rfc3339)
-        .execute(&pool)
-        .await?;
+        // Never seed synthetic Night Wire room/demo holdings (`seed_night_wire = false`).
+        let pool = open_local(live_db_path, false).await?;
 
-        sqlx::query(
-            "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
-             VALUES (?, ?, 'Live Portfolio Store', ?)",
-        )
-        .bind(room_id.as_str())
-        .bind(owner_principal_id.as_str())
-        .bind(now_rfc3339)
-        .execute(&pool)
-        .await?;
+        let init_result: Result<AtomicMutationStore, LivePortfolioStoreError> = async {
+            // Double-check after open in case the DB was raced before open_local.
+            let synthetic_room_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE id = 'room_night_wire'")
+                    .fetch_one(&pool)
+                    .await?;
+            if synthetic_room_count > 0 {
+                return Err(LivePortfolioStoreError::SyntheticStoreForbidden);
+            }
 
-        let mutations = AtomicMutationStore::new(pool.clone());
-        mutations.initialize().await?;
+            // Check whether the live portfolio room already exists before inserting
+            // any principal/room rows so an unauthorized caller never mutates state.
+            let existing_owner: Option<String> =
+                sqlx::query_scalar("SELECT owner_principal_id FROM rooms WHERE id = ?")
+                    .bind(room_id.as_str())
+                    .fetch_optional(&pool)
+                    .await?;
+            match existing_owner {
+                Some(persisted_owner) => {
+                    if persisted_owner != owner_principal_id.as_str() {
+                        return Err(LivePortfolioStoreError::Unauthorized);
+                    }
+                }
+                None => {
+                    // Provision the human owner principal and owner-only live portfolio room
+                    // (zero bot members; SQLite triggers enforce owner is human).
+                    let now_rfc3339 = "2026-01-10T09:00:00Z";
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
+                         VALUES (?, 'human', ?, ?)",
+                    )
+                    .bind(owner_principal_id.as_str())
+                    .bind(owner_display_name)
+                    .bind(now_rfc3339)
+                    .execute(&pool)
+                    .await?;
+
+                    sqlx::query(
+                        "INSERT INTO rooms (id, owner_principal_id, title, created_at) \
+                         VALUES (?, ?, 'Live Portfolio Store', ?)",
+                    )
+                    .bind(room_id.as_str())
+                    .bind(owner_principal_id.as_str())
+                    .bind(now_rfc3339)
+                    .execute(&pool)
+                    .await?;
+                }
+            }
+
+            let mutations = AtomicMutationStore::new(pool.clone());
+            mutations.initialize().await?;
+            Ok(mutations)
+        }
+        .await;
+
+        let mutations = match init_result {
+            Ok(mutations) => mutations,
+            Err(error) => {
+                pool.close().await;
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             pool,
@@ -224,9 +319,14 @@ impl LivePortfolioStore {
     /// enforcing principal-scoped `idempotency_key` replay and conflict detection.
     pub async fn import_book(
         &self,
-        request: ImportPortfolioRequest,
+        mut request: ImportPortfolioRequest,
     ) -> Result<PortfolioImportReceipt, LivePortfolioStoreError> {
         let occurred_at = request.imported_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        // Always recompute the canonical book digest over all semantic fields
+        // instead of trusting a caller-supplied `content_sha256`.
+        let canonical_book_sha256 = request.book.recompute_content_sha256();
+        request.book.content_sha256 = canonical_book_sha256.clone();
 
         // Semantic request fingerprint excludes wall-clock timestamps so transport
         // retries with the same key and book replay cleanly, while conflicting
@@ -236,7 +336,7 @@ impl LivePortfolioStore {
             "owner_principal_id": request.owner_principal_id.as_str(),
             "room_id": self.room_id.as_str(),
             "source_format": request.source_format,
-            "book_sha256": request.book.content_sha256,
+            "book_sha256": canonical_book_sha256,
             "vault_ref": request.vault_ref,
         });
         let fingerprint_bytes = serde_json::to_vec(&fingerprint_payload)
@@ -244,14 +344,13 @@ impl LivePortfolioStore {
         let request_fingerprint = RequestFingerprint::from_bytes(&fingerprint_bytes);
 
         // Derive deterministic contract-valid resource and event identifiers from
-        // principal + idempotency key + content digest so retries and concurrent
-        // distinct imports never collide on primary keys.
+        // principal + idempotency key + canonical content digest.
         let mut id_hasher = Sha256::new();
         id_hasher.update(request.owner_principal_id.as_str().as_bytes());
         id_hasher.update(b"|");
         id_hasher.update(request.idempotency_key.as_str().as_bytes());
         id_hasher.update(b"|");
-        id_hasher.update(request.book.content_sha256.as_bytes());
+        id_hasher.update(canonical_book_sha256.as_bytes());
         let id_hex = hex_lower(&id_hasher.finalize());
         let short_hex = &id_hex[..16];
 
@@ -262,9 +361,12 @@ impl LivePortfolioStore {
             .map_err(|e| LivePortfolioStoreError::InvalidIdentifier(e.to_string()))?;
 
         let binding_id = format!("svc_live_portfolio_{short_hex}");
-        let record = PersistedPortfolioImport {
+        let mut record = PersistedPortfolioImport {
             kind: LIVE_PORTFOLIO_RESOURCE_KIND.to_string(),
             import_id: import_id.clone(),
+            // Replaced inside the serialized `BEGIN IMMEDIATE` transaction via
+            // `final_room_revision_json_pointer: Some("/room_revision")`.
+            room_revision: 0,
             owner_principal_id: request.owner_principal_id.as_str().to_string(),
             source_format: request.source_format,
             imported_at: occurred_at.clone(),
@@ -301,7 +403,7 @@ impl LivePortfolioStore {
             resource_id,
             expected_room_revision: None,
             unmatchable_expected_room_revision: None,
-            final_room_revision_json_pointer: None,
+            final_room_revision_json_pointer: Some("/room_revision".to_string()),
             state_json,
             occurred_at,
             events: vec![event],
@@ -334,6 +436,7 @@ impl LivePortfolioStore {
             serde_json::from_str::<PersistedPortfolioImport>(state.state_json())
                 .map_err(|e| LivePortfolioStoreError::CorruptState(e.to_string()))?
         } else {
+            record.room_revision = receipt.room_revision().get();
             record
         };
 
@@ -346,7 +449,8 @@ impl LivePortfolioStore {
         })
     }
 
-    /// Queries the latest imported live portfolio book for an authorized actor.
+    /// Queries the most recently committed live portfolio book for an authorized actor,
+    /// ordered strictly by monotonic committed `room_revision`.
     ///
     /// Returns [`LiveBookQueryState::Unconfigured`] when no local book has been
     /// imported; never reads any synthetic database or substitutes demo holdings.
@@ -366,32 +470,22 @@ impl LivePortfolioStore {
             Err(other) => return Err(LivePortfolioStoreError::Mutation(other)),
         };
 
-        let mut best: Option<(Revision, PersistedPortfolioImport)> = None;
+        let mut best: Option<PersistedPortfolioImport> = None;
         for resource in snapshot.resources() {
-            let value: serde_json::Value = serde_json::from_str(resource.state_json())
+            let probe: KindProbe<'_> = serde_json::from_str(resource.state_json())
                 .map_err(|e| LivePortfolioStoreError::CorruptState(e.to_string()))?;
-            if value.get("kind").and_then(|v| v.as_str()) != Some(LIVE_PORTFOLIO_RESOURCE_KIND) {
+            if probe.kind != Some(LIVE_PORTFOLIO_RESOURCE_KIND) {
                 continue;
             }
-            let parsed: PersistedPortfolioImport = serde_json::from_value(value)
+            let parsed: PersistedPortfolioImport = serde_json::from_str(resource.state_json())
                 .map_err(|e| LivePortfolioStoreError::CorruptState(e.to_string()))?;
 
             let replace = match &best {
                 None => true,
-                Some((best_rev, best_rec)) => {
-                    (
-                        resource.revision(),
-                        parsed.imported_at.as_str(),
-                        parsed.import_id.as_str(),
-                    ) > (
-                        *best_rev,
-                        best_rec.imported_at.as_str(),
-                        best_rec.import_id.as_str(),
-                    )
-                }
+                Some(best_rec) => parsed.room_revision > best_rec.room_revision,
             };
             if replace {
-                best = Some((resource.revision(), parsed));
+                best = Some(parsed);
             }
         }
 
@@ -400,7 +494,7 @@ impl LivePortfolioStore {
                 message: "No local portfolio book has been imported into the live store."
                     .to_string(),
             }),
-            Some((_, latest)) => Ok(LiveBookQueryState::Configured {
+            Some(latest) => Ok(LiveBookQueryState::Configured {
                 room_revision: snapshot.metadata().revision().get(),
                 latest: Box::new(latest),
             }),

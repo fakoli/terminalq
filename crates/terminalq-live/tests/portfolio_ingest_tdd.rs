@@ -204,6 +204,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
 
     assert!(!receipt.replayed);
     assert_eq!(receipt.room_revision, 1);
+    assert_eq!(receipt.record.room_revision, 1);
     assert_eq!(receipt.entity_revision, 1);
     assert_eq!(
         receipt.record.service_binding.access_mode,
@@ -225,12 +226,14 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         } => {
             assert_eq!(room_revision, 1);
             assert_eq!(latest.import_id, receipt.import_id);
+            assert_eq!(latest.room_revision, 1);
             assert_eq!(latest.book.valued_portfolio.total_value_cents, 10_000_000);
         }
         LiveBookQueryState::Unconfigured { .. } => panic!("expected configured live book"),
     }
 
-    // Replaying the same idempotency_key with identical book returns replayed=true.
+    // Replaying the same idempotency_key with identical book returns replayed=true
+    // and preserves the originally committed imported_at timestamp.
     let replay = store
         .import_book(ImportPortfolioRequest {
             owner_principal_id: owner.clone(),
@@ -245,27 +248,60 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
     assert!(replay.replayed);
     assert_eq!(replay.import_id, receipt.import_id);
     assert_eq!(replay.room_revision, 1);
+    assert_eq!(replay.record.imported_at, receipt.record.imported_at);
 
-    // Conflicting reuse of the same idempotency_key with a different book fails closed (409 conflict).
-    let mut alt_book = book.clone();
-    alt_book.content_sha256 = "0".repeat(64);
-    let conflict = store
+    // Conflicting reuse of the same idempotency_key when reclassifying an ETF
+    // (FixedIncomeEtf -> BroadMarketEtf, both cap_eligible=false!) MUST fail
+    // closed with ImportConflict (409) even if caller leaves stale content_sha256.
+    let mut reclassified_book = book.clone();
+    reclassified_book
+        .valued_portfolio
+        .holdings
+        .iter_mut()
+        .find(|h| h.symbol == "BND")
+        .expect("BND")
+        .asset_class = AssetClass::BroadMarketEtf;
+    let conflict_asset = store
         .import_book(ImportPortfolioRequest {
             owner_principal_id: owner.clone(),
             idempotency_key: IdempotencyKey::parse("imp_csv_book_0001").unwrap(),
             source_format: PortfolioIngestFormat::Csv,
-            book: alt_book,
+            book: reclassified_book,
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 6, 0).unwrap(),
             vault_ref: Some("vault://local-owner/live-book".to_string()),
         })
         .await
-        .expect_err("conflicting idempotency reuse must fail closed");
+        .expect_err("reclassifying asset_class under same idempotency key must conflict");
     assert!(matches!(
-        conflict,
+        conflict_asset,
         LivePortfolioStoreError::ImportConflict { .. }
     ));
 
-    // Committed live state remains untouched after conflict.
+    // Conflicting reuse when changing watchlist priority/notes MUST also conflict.
+    let mut edited_wl_book = book.clone();
+    edited_wl_book
+        .watchlist
+        .as_mut()
+        .expect("watchlist")
+        .entries[0]
+        .priority = Some(WatchlistPriority::Low);
+    let conflict_wl = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: IdempotencyKey::parse("imp_csv_book_0001").unwrap(),
+            source_format: PortfolioIngestFormat::Csv,
+            book: edited_wl_book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 7, 0).unwrap(),
+            vault_ref: Some("vault://local-owner/live-book".to_string()),
+        })
+        .await
+        .expect_err("mutating watchlist priority under same idempotency key must conflict");
+    assert!(matches!(
+        conflict_wl,
+        LivePortfolioStoreError::ImportConflict { .. }
+    ));
+
+    // Committed live state remains untouched after conflicts.
     let after_conflict = store
         .require_latest_import(&owner)
         .await
@@ -273,11 +309,56 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
     assert_eq!(after_conflict.import_id, receipt.import_id);
     assert_eq!(after_conflict.book.content_sha256, book.content_sha256);
 
+    // Commit-order test (F-001): a second import in the SAME second AND a third
+    // import with a BACKDATED `imported_at` must always win `latest_import` by
+    // monotonic committed `room_revision`.
+    let second_book = parse_portfolio_csv(
+        "symbol,name,asset_class,market_value,currency,as_of\nMSFT,Microsoft,single_name_equity,50000.00,USD,2026-12-24\n",
+        &opts,
+    )
+    .expect("second book");
+    let receipt2 = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: IdempotencyKey::parse("imp_csv_book_0002").unwrap(),
+            source_format: PortfolioIngestFormat::Csv,
+            book: second_book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap(), // same second as receipt 1
+            vault_ref: None,
+        })
+        .await
+        .expect("second import");
+    assert_eq!(receipt2.room_revision, 2);
+    let latest2 = store.require_latest_import(&owner).await.expect("latest 2");
+    assert_eq!(latest2.import_id, receipt2.import_id);
+    assert_eq!(latest2.room_revision, 2);
+
+    let third_book = parse_portfolio_csv(
+        "symbol,name,asset_class,market_value,currency,as_of\nNVDA,NVIDIA,single_name_equity,75000.00,USD,2026-12-24\n",
+        &opts,
+    )
+    .expect("third book");
+    let receipt3 = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: IdempotencyKey::parse("imp_csv_book_0003").unwrap(),
+            source_format: PortfolioIngestFormat::Csv,
+            book: third_book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 20, 8, 0, 0).unwrap(), // backdated
+            vault_ref: None,
+        })
+        .await
+        .expect("third import");
+    assert_eq!(receipt3.room_revision, 3);
+    let latest3 = store.require_latest_import(&owner).await.expect("latest 3");
+    assert_eq!(latest3.import_id, receipt3.import_id);
+    assert_eq!(latest3.room_revision, 3);
+
     store.close().await;
 }
 
-#[tokio::test]
-async fn valid_json_book_and_watchlist_ingest_and_target_mix_tolerance_bounds() {
+#[test]
+fn valid_json_book_and_watchlist_ingest_and_target_mix_tolerance_bounds() {
     let opts = fixed_options(None);
     let book = parse_portfolio_json(valid_json_book(), &opts).expect("valid json book");
     assert_eq!(book.currency, "USD");
@@ -290,6 +371,12 @@ async fn valid_json_book_and_watchlist_ingest_and_target_mix_tolerance_bounds() 
     assert_eq!(tm_low.to_finance_target_mix().equity_pct, 60);
     let tm_high = ValidatedTargetMix::new(60.1, 30.0, 10.0).expect("100.1 within tolerance");
     assert_eq!(tm_high.to_finance_target_mix().equity_pct, 60);
+
+    // Deserializing an invalid ValidatedTargetMix fails closed (F-006).
+    let bad_deser: Result<ValidatedTargetMix, _> = serde_json::from_str(
+        r#"{"equity_pct":0.0,"fixed_income_pct":0.0,"cash_pct":0.0,"sum_pct":0.0}"#,
+    );
+    assert!(bad_deser.is_err());
 
     let err_low = parse_target_mix_json(
         r#"{"equity_pct": 59.8, "fixed_income_pct": 30.0, "cash_pct": 10.0}"#,
@@ -367,7 +454,7 @@ async fn fail_closed_on_malformed_invalid_oversized_and_symlink_escape_leaves_li
         Err(IngestError::MalformedCsv { .. })
     ));
 
-    // 2. Malformed JSON and unknown extra JSON fields.
+    // 2. Malformed JSON, unknown extra JSON fields, and duplicate JSON object keys (F-008).
     assert!(matches!(
         parse_portfolio_json("{not json", &opts),
         Err(IngestError::MalformedJson { .. })
@@ -379,8 +466,57 @@ async fn fail_closed_on_malformed_invalid_oversized_and_symlink_escape_leaves_li
         ),
         Err(IngestError::MalformedJson { .. })
     ));
+    assert!(matches!(
+        parse_portfolio_json(
+            r#"{"as_of":"2026-12-24","as_of":"2026-12-23","currency":"USD","holdings":[{"symbol":"AAPL","asset_class":"single_name_equity","market_value":1000}]}"#,
+            &opts
+        ),
+        Err(IngestError::MalformedJson { .. })
+    ));
+    assert!(matches!(
+        parse_target_mix_json(
+            r#"{"equity_pct":60.0,"equity_pct":70.0,"fixed_income_pct":20.0,"cash_pct":10.0}"#,
+            4096
+        ),
+        Err(IngestError::MalformedJson { .. })
+    ));
+    assert!(matches!(
+        parse_watchlist_json(r#"{"symbols":["AAPL"],"symbols":["MSFT"]}"#, 4096),
+        Err(IngestError::MalformedJson { .. })
+    ));
 
-    // 3. Unknown currency and mixed currencies.
+    // 3. Top-level JSON as_of and currency must be validated even when holdings override them (F-004).
+    let bad_top_json = parse_portfolio_json(
+        r#"{
+          "as_of": "2099-01-01",
+          "currency": "BOGUS",
+          "holdings": [
+            {
+              "symbol": "AAPL",
+              "asset_class": "single_name_equity",
+              "market_value": 1000.0,
+              "currency": "USD",
+              "as_of": "2026-12-24"
+            }
+          ]
+        }"#,
+        &opts,
+    )
+    .expect_err("invalid top-level JSON metadata must fail closed");
+    assert!(
+        bad_top_json
+            .issues()
+            .iter()
+            .any(|i| i.field == "currency" && i.code == "invalid_currency")
+    );
+    assert!(
+        bad_top_json
+            .issues()
+            .iter()
+            .any(|i| i.field == "as_of" && i.code == "future_as_of")
+    );
+
+    // 4. Unknown currency and mixed currencies.
     let unknown_curr = parse_portfolio_csv(
         "symbol,asset_class,market_value,currency,as_of\nAAPL,single_name_equity,1000,XYZ,2026-12-24\n",
         &opts,
@@ -407,7 +543,7 @@ VTI,broad_market_etf,2000,EUR,2026-12-24\n",
             .any(|i| i.field == "currency" && i.code == "mixed_currency")
     );
 
-    // 4. Future as_of date and invalid calendar as_of date.
+    // 5. Future as_of date and invalid calendar as_of date.
     let future_date = parse_portfolio_csv(
         "symbol,asset_class,market_value,currency,as_of\nAAPL,single_name_equity,1000,USD,2026-12-26\n",
         &opts,
@@ -432,24 +568,25 @@ VTI,broad_market_etf,2000,EUR,2026-12-24\n",
             .any(|i| i.field == "as_of" && i.code == "invalid_as_of")
     );
 
-    // 5. Negative, NaN, and Inf numbers.
+    // 6. Negative, NaN, Inf, and i64::MAX boundary overflow numbers (F-007).
     for (bad_val, expected_code) in [
         ("-100.0", "negative_number"),
         ("NaN", "non_finite_number"),
         ("inf", "non_finite_number"),
         ("-inf", "non_finite_number"),
+        ("92233720368547758.08", "numeric_overflow"),
     ] {
         let csv = format!(
             "symbol,asset_class,market_value,currency,as_of\nAAPL,single_name_equity,{bad_val},USD,2026-12-24\n"
         );
-        let err = parse_portfolio_csv(&csv, &opts).expect_err("non-finite/negative must fail");
+        let err = parse_portfolio_csv(&csv, &opts).expect_err("invalid numeric value must fail");
         assert!(
             err.issues().iter().any(|i| i.code == expected_code),
             "expected {expected_code} for {bad_val}, got {err:?}"
         );
     }
 
-    // 6. Duplicate conflicting symbols (case-insensitive) in portfolio and watchlist.
+    // 7. Duplicate conflicting symbols (case-insensitive) in portfolio and watchlist.
     let dup_book = parse_portfolio_csv(
         "symbol,asset_class,market_value,currency,as_of\n\
 AAPL,single_name_equity,1000,USD,2026-12-24\n\
@@ -473,7 +610,7 @@ aapl,single_name_equity,2000,USD,2026-12-24\n",
             .any(|i| i.field == "symbol" && i.code == "duplicate_symbol")
     );
 
-    // 7. Missing valuation (never fabricates missing prices).
+    // 8. Missing valuation (never fabricates missing prices).
     let missing_price = parse_portfolio_csv(
         "symbol,asset_class,quantity,last_price,market_value,currency,as_of\n\
 AAPL,single_name_equity,100,,,USD,2026-12-24\n",
@@ -487,7 +624,7 @@ AAPL,single_name_equity,100,,,USD,2026-12-24\n",
             .any(|i| i.field == "market_value" && i.code == "missing_valuation")
     );
 
-    // 8. Oversized payload.
+    // 9. Oversized payload.
     let small_opts = PortfolioIngestOptions {
         max_bytes: 32,
         ..fixed_options(Some(&allowed_root))
@@ -499,16 +636,30 @@ AAPL,single_name_equity,100,,,USD,2026-12-24\n",
         Err(IngestError::PayloadTooLarge { max_bytes: 32, .. })
     ));
 
-    // 9. Symlink escape outside allowed root (Unix).
+    // 10. Symlink escape, hard-link escape, and parent traversal ('..') (F-005).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
         let secret_outside = outside_dir.join("outside.csv");
         fs::write(&secret_outside, valid_csv_book()).expect("write outside file");
+
         let symlink_path = allowed_root.join("escape.csv");
         symlink(&secret_outside, &symlink_path).expect("create symlink");
         assert!(matches!(
             ingest_portfolio_file(&symlink_path, &opts),
+            Err(IngestError::SymlinkEscape { .. })
+        ));
+
+        let hardlink_path = allowed_root.join("hardlink_escape.csv");
+        fs::hard_link(&secret_outside, &hardlink_path).expect("create hard link");
+        assert!(matches!(
+            ingest_portfolio_file(&hardlink_path, &opts),
+            Err(IngestError::SymlinkEscape { .. })
+        ));
+
+        let traversal_path = allowed_root.join("..").join("outside").join("outside.csv");
+        assert!(matches!(
+            ingest_portfolio_file(&traversal_path, &opts),
             Err(IngestError::SymlinkEscape { .. })
         ));
     }
@@ -550,13 +701,25 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
 
     store.close().await;
 
-    // Pointing LivePortfolioStore at a synthetic Night Wire database fails closed.
+    // Opening an existing live DB under a different owner fails closed (F-003).
+    let other_owner = PrincipalId::parse("prn_other_human").unwrap();
+    let wrong_owner_err = LivePortfolioStore::open_for_owner(&live_db, other_owner, "Other")
+        .await
+        .expect_err("different owner must fail closed");
+    assert!(matches!(
+        wrong_owner_err,
+        LivePortfolioStoreError::Unauthorized
+    ));
+
+    // Pointing LivePortfolioStore at a synthetic Night Wire database fails closed
+    // read-only without mutating the synthetic database file (F-003).
     let synthetic_db = tmp.path().join("synthetic.sqlite3");
     let synth_pool = open_local(&synthetic_db, true)
         .await
         .expect("open synthetic db");
     synth_pool.close().await;
 
+    let before_bytes = fs::read(&synthetic_db).expect("read synthetic db bytes");
     let open_err = LivePortfolioStore::open(&synthetic_db)
         .await
         .expect_err("live mode must refuse synthetic database");
@@ -564,4 +727,6 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
         open_err,
         LivePortfolioStoreError::SyntheticStoreForbidden
     ));
+    let after_bytes = fs::read(&synthetic_db).expect("re-read synthetic db bytes");
+    assert_eq!(before_bytes, after_bytes);
 }
