@@ -207,7 +207,7 @@ fn narrower_room_grants_keep_declared_and_effective_permissions_distinguishable(
 
     // Local processing is chosen by default.
     let chosen = effective
-        .authorize_processing(None, None)
+        .authorize_processing(None, None, None)
         .expect("default local processing must succeed");
     assert_eq!(
         chosen,
@@ -224,16 +224,50 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
     let bot_actor = bot_principal("prn_bot_wire");
     let rev = Revision::new(5).unwrap();
 
-    // Default policy blocks external and paid destinations fail-closed.
+    // Default policy blocks external, unpinned local, and paid destinations fail-closed.
     let default_policy = ProcessingPolicy::local_default();
     assert_eq!(
-        default_policy.authorize_destination(None, None, rev),
+        default_policy.authorize_destination(None, None, None, rev),
         Ok(ProcessingDestination::local_default())
+    );
+
+    // Local endpoint identifier validation & policy pinning (F004).
+    assert_eq!(
+        ProcessingDestination::local("https://external.example"),
+        Err(ProcessingPolicyError::InvalidLocalEndpointIdentifier {
+            endpoint_id: "https://external.example".to_owned(),
+        })
+    );
+    let smuggled_local = ProcessingDestination::Local {
+        endpoint_id: "https://external.example".to_owned(),
+    };
+    assert_eq!(
+        default_policy.authorize_destination(Some(&smuggled_local), None, None, rev),
+        Err(ProcessingPolicyError::InvalidLocalEndpointIdentifier {
+            endpoint_id: "https://external.example".to_owned(),
+        })
+    );
+    let unpinned_local = ProcessingDestination::local("other_local_router").unwrap();
+    assert_eq!(
+        default_policy.authorize_destination(Some(&unpinned_local), None, None, rev),
+        Err(ProcessingPolicyError::LocalEndpointNotAllowed {
+            endpoint_id: "other_local_router".to_owned(),
+        })
+    );
+
+    // Intersecting disjoint local endpoint policies fails closed.
+    let custom_local_policy = ProcessingPolicy::local_only("local_custom").unwrap();
+    let disjoint = default_policy.intersect(&custom_local_policy);
+    assert_eq!(
+        disjoint.authorize_destination(None, None, None, rev),
+        Err(ProcessingPolicyError::LocalEndpointNotAllowed {
+            endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+        })
     );
 
     let external_dest = ProcessingDestination::external("partner_eu_cluster").unwrap();
     assert_eq!(
-        default_policy.authorize_destination(Some(&external_dest), None, rev),
+        default_policy.authorize_destination(Some(&external_dest), None, Some("room_summary"), rev),
         Err(ProcessingPolicyError::ExternalProcessingNotAuthorized {
             destination_id: "partner_eu_cluster".to_owned(),
         })
@@ -241,16 +275,20 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
 
     let paid_dest = ProcessingDestination::paid_api("vendor_api", "vendor_us_east").unwrap();
     assert_eq!(
-        default_policy.authorize_destination(Some(&paid_dest), None, rev),
+        default_policy.authorize_destination(Some(&paid_dest), None, Some("room_summary"), rev),
         Err(ProcessingPolicyError::PaidApiDisabledInV1 {
             provider_id: "vendor_api".to_owned(),
         })
     );
 
-    // Even with explicit opt-in and spending policy, paid APIs remain disabled in v1.
+    // SpendingPolicy enforces positive SQLite i64::MAX bounds (F008).
     let spending = SpendingPolicy::new(500_000, "USD").expect("valid spending cap");
     assert_eq!(
         SpendingPolicy::new(0, "USD"),
+        Err(ProcessingPolicyError::InvalidSpendingCap)
+    );
+    assert_eq!(
+        SpendingPolicy::new((i64::MAX as u64) + 1, "USD"),
         Err(ProcessingPolicyError::InvalidSpendingCap)
     );
     let opted_in = ProcessingPolicy::local_default()
@@ -271,16 +309,21 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
             .expect("human disclosure authorization");
 
     // External destination fails if not selected, missing disclosure, mismatched destination,
-    // or mismatched policy revision.
+    // missing/mismatched data scope (F005), or mismatched policy revision.
     let unselected_dest = ProcessingDestination::external("other_cluster").unwrap();
     assert_eq!(
-        opted_in.authorize_destination(Some(&unselected_dest), Some(&disclosure), rev),
+        opted_in.authorize_destination(
+            Some(&unselected_dest),
+            Some(&disclosure),
+            Some("room_summary"),
+            rev,
+        ),
         Err(ProcessingPolicyError::ExternalDestinationNotSelected {
             destination_id: "other_cluster".to_owned(),
         })
     );
     assert_eq!(
-        opted_in.authorize_destination(Some(&external_dest), None, rev),
+        opted_in.authorize_destination(Some(&external_dest), None, Some("room_summary"), rev),
         Err(ProcessingPolicyError::DisclosureAuthorizationRequired {
             destination_id: "partner_eu_cluster".to_owned(),
         })
@@ -288,16 +331,38 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
     let wrong_dest_disclosure =
         DisclosureAuthorization::grant(&operator, "other_cluster", "room_summary", rev).unwrap();
     assert_eq!(
-        opted_in.authorize_destination(Some(&external_dest), Some(&wrong_dest_disclosure), rev),
+        opted_in.authorize_destination(
+            Some(&external_dest),
+            Some(&wrong_dest_disclosure),
+            Some("room_summary"),
+            rev,
+        ),
         Err(ProcessingPolicyError::DisclosureDestinationMismatch {
             expected: "partner_eu_cluster".to_owned(),
             actual: "other_cluster".to_owned(),
         })
     );
     assert_eq!(
+        opted_in.authorize_destination(Some(&external_dest), Some(&disclosure), None, rev),
+        Err(ProcessingPolicyError::EmptyDisclosureScope)
+    );
+    assert_eq!(
         opted_in.authorize_destination(
             Some(&external_dest),
             Some(&disclosure),
+            Some("private_portfolio"),
+            rev,
+        ),
+        Err(ProcessingPolicyError::DisclosureScopeMismatch {
+            expected: "private_portfolio".to_owned(),
+            actual: "room_summary".to_owned(),
+        })
+    );
+    assert_eq!(
+        opted_in.authorize_destination(
+            Some(&external_dest),
+            Some(&disclosure),
+            Some("room_summary"),
             Revision::new(6).unwrap(),
         ),
         Err(ProcessingPolicyError::PolicyRevisionMismatch {
@@ -306,15 +371,26 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
         })
     );
 
-    // Authorized non-paid external destination succeeds when explicitly selected and consented.
+    // Authorized non-paid external destination succeeds when explicitly selected,
+    // scope-matched, and consented.
     assert_eq!(
-        opted_in.authorize_destination(Some(&external_dest), Some(&disclosure), rev),
+        opted_in.authorize_destination(
+            Some(&external_dest),
+            Some(&disclosure),
+            Some("room_summary"),
+            rev,
+        ),
         Ok(external_dest.clone())
     );
 
     // Paid API still fails closed in v1 even after opt-in and valid disclosure.
     assert_eq!(
-        opted_in.authorize_destination(Some(&paid_dest), Some(&disclosure), rev),
+        opted_in.authorize_destination(
+            Some(&paid_dest),
+            Some(&disclosure),
+            Some("room_summary"),
+            rev,
+        ),
         Err(ProcessingPolicyError::PaidApiDisabledInV1 {
             provider_id: "vendor_api".to_owned(),
         })
@@ -338,7 +414,11 @@ fn processing_policy_defaults_local_blocks_unauthorized_external_and_disables_pa
     );
     let narrowed = EffectiveBotPermissions::resolve(&bot_with_external, &local_only_room);
     assert_eq!(
-        narrowed.authorize_processing(Some(&external_dest), Some(&disclosure)),
+        narrowed.authorize_processing(
+            Some(&external_dest),
+            Some(&disclosure),
+            Some("room_summary"),
+        ),
         Err(ProcessingPolicyError::ExternalProcessingNotAuthorized {
             destination_id: "partner_eu_cluster".to_owned(),
         })

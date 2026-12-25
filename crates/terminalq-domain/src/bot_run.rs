@@ -4,26 +4,11 @@
 use crate::bot::{BotId, BotVersion};
 use crate::ids::Revision;
 use crate::room::RoomId;
+use crate::validate_lowercase_identifier;
 use std::fmt;
 
 /// Maximum single-run wall-clock budget (120 seconds per D008).
 pub const MAX_RUN_TIME_BUDGET_MS: u64 = 120_000;
-
-const MAX_IDENTIFIER_LEN: usize = 128;
-
-fn validate_lowercase_identifier(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_IDENTIFIER_LEN {
-        return false;
-    }
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-'))
-}
 
 /// Stable identifier of a single `BotRun`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -339,12 +324,16 @@ impl TurnBudget {
         })
     }
 
-    /// Validates a child handoff budget against the parent's remaining budget.
+    /// Partitions a child handoff budget from the parent's remaining budget,
+    /// returning `(updated_parent_budget, child_budget)`.
     ///
     /// Rejects any handoff when no handoffs remain and rejects any child budget
     /// dimension that attempts to expand beyond the parent's remaining allowance
     /// (with child handoffs bounded by `parent.remaining_handoffs - 1`).
-    pub fn derive_handoff_budget(self, requested: Self) -> Result<Self, BotRunError> {
+    /// Deducts the child's allocated time, tokens, tool calls, and
+    /// `1 + requested.remaining_handoffs` from the parent so siblings and
+    /// descendants can never amplify or multiply parent turn budgets.
+    pub fn derive_handoff_budget(self, requested: Self) -> Result<(Self, Self), BotRunError> {
         let max_child_handoffs =
             self.remaining_handoffs
                 .checked_sub(1)
@@ -382,7 +371,14 @@ impl TurnBudget {
                 parent_remaining: u64::from(max_child_handoffs),
             });
         }
-        Ok(requested)
+
+        let updated_parent = Self {
+            remaining_time_ms: self.remaining_time_ms - requested.remaining_time_ms,
+            remaining_tokens: self.remaining_tokens - requested.remaining_tokens,
+            remaining_tool_calls: self.remaining_tool_calls - requested.remaining_tool_calls,
+            remaining_handoffs: max_child_handoffs - requested.remaining_handoffs,
+        };
+        Ok((updated_parent, requested))
     }
 }
 
@@ -590,8 +586,9 @@ impl BotRun {
                 run_id: child_run_id,
             });
         }
-        let child_budget = self.budget.derive_handoff_budget(requested_budget)?;
-        self.budget.remaining_handoffs -= 1;
+        let (updated_parent_budget, child_budget) =
+            self.budget.derive_handoff_budget(requested_budget)?;
+        self.budget = updated_parent_budget;
 
         Ok(Self {
             run_id: child_run_id,
@@ -613,6 +610,10 @@ impl BotRun {
     ///
     /// Transitions into `Cancelled`, `TimedOut`, or `Interrupted` automatically
     /// advance `execution_generation` to fence out late worker outputs.
+    /// Transitioning directly into `Interrupted` fails closed by setting
+    /// `has_uncertain_external_effect = true`; callers must use
+    /// [`BotRun::mark_interrupted`] with `false` to explicitly attest that no
+    /// uncertain external effects occurred.
     pub fn transition_to(&mut self, next: BotRunState) -> Result<(), BotRunError> {
         if !self.state.can_transition_to(next) {
             return Err(BotRunError::IllegalStateTransition {
@@ -628,6 +629,9 @@ impl BotRun {
                 .execution_generation
                 .checked_next()
                 .map_err(|_| BotRunError::GenerationOverflow)?;
+        }
+        if next == BotRunState::Interrupted {
+            self.has_uncertain_external_effect = true;
         }
         self.state = next;
         Ok(())

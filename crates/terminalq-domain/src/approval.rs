@@ -7,27 +7,13 @@ use crate::bot_run::BotRunId;
 use crate::identity::{Principal, PrincipalId, PrincipalKind};
 use crate::ids::Revision;
 use crate::room::{ResourceId, RoomId};
+use crate::validate_lowercase_identifier;
 use std::fmt;
 
 /// Single-use approval allowance enforced in v1 (no standing approvals).
 pub const SINGLE_USE_MAX_USES: u32 = 1;
 
-const MAX_IDENTIFIER_LEN: usize = 128;
 const SHA256_HEX_LEN: usize = 64;
-
-fn validate_lowercase_identifier(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_IDENTIFIER_LEN {
-        return false;
-    }
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-'))
-}
 
 /// Stable identifier of an approval request.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,7 +140,7 @@ impl ApprovalBinding {
                 requested_max_uses: spec.max_uses,
             });
         }
-        if spec.expires_at_epoch_ms == 0 {
+        if spec.expires_at_epoch_ms == 0 || spec.expires_at_epoch_ms > i64::MAX as u64 {
             return Err(ApprovalError::InvalidExpiry);
         }
         if !spec.destination.has_valid_identifiers() {
@@ -244,6 +230,9 @@ impl ApprovalDecision {
                 principal: authorizer.id().clone(),
             });
         }
+        if decided_at_epoch_ms > i64::MAX as u64 {
+            return Err(ApprovalError::InvalidTimestamp);
+        }
         Ok(Self {
             authorizer: authorizer.id().clone(),
             kind,
@@ -272,6 +261,7 @@ impl ApprovalDecision {
 /// Concrete tool invocation context validated against an approved [`ApprovalRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalInvocation {
+    pub run_id: BotRunId,
     pub tool_id: ToolId,
     pub tool_version: ToolVersion,
     pub canonical_args_digest: CanonicalArgsDigest,
@@ -320,6 +310,7 @@ pub enum ApprovalError {
         requested_max_uses: u32,
     },
     InvalidExpiry,
+    InvalidTimestamp,
     InvalidDestination,
     AlreadyExpiredAtCreation {
         created_at_epoch_ms: u64,
@@ -344,6 +335,10 @@ pub enum ApprovalError {
     Expired {
         now_epoch_ms: u64,
         expires_at_epoch_ms: u64,
+    },
+    RunIdMismatch {
+        expected: BotRunId,
+        actual: BotRunId,
     },
     ToolIdMismatch {
         expected: ToolId,
@@ -386,7 +381,12 @@ impl fmt::Display for ApprovalError {
                 f,
                 "standing approvals are forbidden in v1: max_uses must be {SINGLE_USE_MAX_USES}, got {requested_max_uses}"
             ),
-            Self::InvalidExpiry => f.write_str("approval expiry timestamp must be positive"),
+            Self::InvalidExpiry => {
+                f.write_str("approval expiry timestamp must be positive and SQLite-compatible")
+            }
+            Self::InvalidTimestamp => {
+                f.write_str("approval timestamp must fit a non-negative SQLite integer")
+            }
             Self::InvalidDestination => {
                 f.write_str("approval destination identifier must not be blank")
             }
@@ -432,6 +432,12 @@ impl fmt::Display for ApprovalError {
                 f,
                 "approval expired at {expires_at_epoch_ms} (checked at {now_epoch_ms})"
             ),
+            Self::RunIdMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "approval run id mismatch: expected {expected}, got {actual}"
+                )
+            }
             Self::ToolIdMismatch { expected, actual } => {
                 write!(
                     f,
@@ -493,6 +499,9 @@ impl ApprovalRequest {
         binding: ApprovalBinding,
         created_at_epoch_ms: u64,
     ) -> Result<Self, ApprovalError> {
+        if created_at_epoch_ms > i64::MAX as u64 {
+            return Err(ApprovalError::InvalidTimestamp);
+        }
         if created_at_epoch_ms >= binding.expires_at_epoch_ms() {
             return Err(ApprovalError::AlreadyExpiredAtCreation {
                 created_at_epoch_ms,
@@ -607,6 +616,12 @@ impl ApprovalRequest {
             return Err(ApprovalError::Expired {
                 now_epoch_ms: invocation.invoked_at_epoch_ms,
                 expires_at_epoch_ms: self.binding.expires_at_epoch_ms(),
+            });
+        }
+        if invocation.run_id != self.run_id {
+            return Err(ApprovalError::RunIdMismatch {
+                expected: self.run_id.clone(),
+                actual: invocation.run_id.clone(),
             });
         }
         if &invocation.tool_id != self.binding.tool_id() {

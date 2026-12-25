@@ -4,11 +4,9 @@
 use crate::identity::{Principal, PrincipalId, PrincipalKind};
 use crate::ids::Revision;
 use crate::room::RoomId;
+use crate::validate_lowercase_identifier;
 use std::collections::BTreeSet;
 use std::fmt;
-
-/// Maximum ASCII byte length of validated runtime domain identifiers.
-const MAX_IDENTIFIER_LEN: usize = 128;
 
 /// Maximum ASCII byte length of validated tool version strings.
 const MAX_VERSION_LEN: usize = 64;
@@ -18,20 +16,6 @@ pub const DEFAULT_LOCAL_ENDPOINT_ID: &str = "local_anvil";
 
 fn is_blank(value: &str) -> bool {
     value.trim().is_empty()
-}
-
-fn validate_lowercase_identifier(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_IDENTIFIER_LEN {
-        return false;
-    }
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_lowercase() {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-'))
 }
 
 /// Stable identifier of a registered bot across all immutable versions.
@@ -357,8 +341,8 @@ impl ProcessingDestination {
     /// Creates a validated local processing destination.
     pub fn local(endpoint_id: impl Into<String>) -> Result<Self, ProcessingPolicyError> {
         let endpoint_id = endpoint_id.into();
-        if is_blank(&endpoint_id) {
-            return Err(ProcessingPolicyError::EmptyDestinationIdentifier);
+        if !validate_lowercase_identifier(&endpoint_id) {
+            return Err(ProcessingPolicyError::InvalidLocalEndpointIdentifier { endpoint_id });
         }
         Ok(Self::Local { endpoint_id })
     }
@@ -393,10 +377,10 @@ impl ProcessingDestination {
         matches!(self, Self::Local { .. })
     }
 
-    /// True when all embedded destination identifiers are non-blank.
+    /// True when all embedded destination identifiers are valid.
     pub fn has_valid_identifiers(&self) -> bool {
         match self {
-            Self::Local { endpoint_id } => !is_blank(endpoint_id),
+            Self::Local { endpoint_id } => validate_lowercase_identifier(endpoint_id),
             Self::External { destination_id } => !is_blank(destination_id),
             Self::PaidApi {
                 provider_id,
@@ -419,7 +403,7 @@ impl SpendingPolicy {
         currency: impl Into<String>,
     ) -> Result<Self, ProcessingPolicyError> {
         let currency = currency.into();
-        if max_spend_micros == 0 {
+        if max_spend_micros == 0 || max_spend_micros > i64::MAX as u64 {
             return Err(ProcessingPolicyError::InvalidSpendingCap);
         }
         if is_blank(&currency) {
@@ -499,6 +483,12 @@ impl DisclosureAuthorization {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessingPolicyError {
     EmptyDestinationIdentifier,
+    InvalidLocalEndpointIdentifier {
+        endpoint_id: String,
+    },
+    LocalEndpointNotAllowed {
+        endpoint_id: String,
+    },
     EmptyDisclosureScope,
     InvalidSpendingCap,
     BotDisclosureAuthorizationForbidden {
@@ -517,17 +507,15 @@ pub enum ProcessingPolicyError {
         expected: String,
         actual: String,
     },
+    DisclosureScopeMismatch {
+        expected: String,
+        actual: String,
+    },
     PolicyRevisionMismatch {
         expected: Revision,
         actual: Revision,
     },
     PaidApiDisabledInV1 {
-        provider_id: String,
-    },
-    PaidApiOptInRequired {
-        provider_id: String,
-    },
-    SpendingPolicyRequired {
         provider_id: String,
     },
 }
@@ -538,10 +526,18 @@ impl fmt::Display for ProcessingPolicyError {
             Self::EmptyDestinationIdentifier => {
                 f.write_str("processing destination identifier must not be blank")
             }
+            Self::InvalidLocalEndpointIdentifier { endpoint_id } => write!(
+                f,
+                "local endpoint identifier {endpoint_id:?} must be 1-128 chars, start lowercase, and use ascii lowercase, digits, . _ -"
+            ),
+            Self::LocalEndpointNotAllowed { endpoint_id } => write!(
+                f,
+                "local processing endpoint {endpoint_id} is not allowed by the active policy"
+            ),
             Self::EmptyDisclosureScope => f.write_str("disclosure data scope must not be blank"),
-            Self::InvalidSpendingCap => {
-                f.write_str("spending policy requires a positive cap and non-blank currency")
-            }
+            Self::InvalidSpendingCap => f.write_str(
+                "spending policy requires a positive SQLite-compatible cap and non-blank currency",
+            ),
             Self::BotDisclosureAuthorizationForbidden { principal } => {
                 write!(
                     f,
@@ -572,6 +568,12 @@ impl fmt::Display for ProcessingPolicyError {
                     "disclosure authorization destination {actual} does not match requested destination {expected}"
                 )
             }
+            Self::DisclosureScopeMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "disclosure authorization scope {actual} does not match requested scope {expected}"
+                )
+            }
             Self::PolicyRevisionMismatch { expected, actual } => {
                 write!(
                     f,
@@ -584,32 +586,19 @@ impl fmt::Display for ProcessingPolicyError {
                     "paid API processing for provider {provider_id} is disabled in v1"
                 )
             }
-            Self::PaidApiOptInRequired { provider_id } => {
-                write!(
-                    f,
-                    "paid API processing for provider {provider_id} requires explicit affirmative opt-in"
-                )
-            }
-            Self::SpendingPolicyRequired { provider_id } => {
-                write!(
-                    f,
-                    "paid API processing for provider {provider_id} requires an enforceable spending policy"
-                )
-            }
         }
     }
 }
 
 impl std::error::Error for ProcessingPolicyError {}
 
-/// Local-first processing policy that refuses unauthorized external destinations
-/// and keeps paid APIs disabled in v1.
+/// Local-first processing policy that refuses unauthorized external destinations,
+/// pins allowed local endpoints, and keeps paid APIs disabled in v1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessingPolicy {
     default_destination: ProcessingDestination,
-    allow_external_processing: bool,
+    allowed_local_endpoints: BTreeSet<String>,
     selected_external_destinations: BTreeSet<String>,
-    paid_api_disabled_in_v1: bool,
     paid_api_opt_in: bool,
     spending_policy: Option<SpendingPolicy>,
 }
@@ -626,20 +615,23 @@ impl ProcessingPolicy {
     pub fn local_default() -> Self {
         Self {
             default_destination: ProcessingDestination::local_default(),
-            allow_external_processing: false,
+            allowed_local_endpoints: BTreeSet::from([DEFAULT_LOCAL_ENDPOINT_ID.to_owned()]),
             selected_external_destinations: BTreeSet::new(),
-            paid_api_disabled_in_v1: true,
             paid_api_opt_in: false,
             spending_policy: None,
         }
     }
 
-    /// Creates a local-first policy with an explicit local endpoint identifier.
+    /// Creates a local-first policy pinned to an explicit local endpoint identifier.
     pub fn local_only(endpoint_id: impl Into<String>) -> Result<Self, ProcessingPolicyError> {
-        let default_destination = ProcessingDestination::local(endpoint_id)?;
+        let endpoint_id = endpoint_id.into();
+        let default_destination = ProcessingDestination::local(endpoint_id.clone())?;
         Ok(Self {
             default_destination,
-            ..Self::local_default()
+            allowed_local_endpoints: BTreeSet::from([endpoint_id]),
+            selected_external_destinations: BTreeSet::new(),
+            paid_api_opt_in: false,
+            spending_policy: None,
         })
     }
 
@@ -664,7 +656,6 @@ impl ProcessingPolicy {
         if selected.is_empty() {
             return Err(ProcessingPolicyError::EmptyDestinationIdentifier);
         }
-        self.allow_external_processing = true;
         self.selected_external_destinations = selected;
         Ok(self)
     }
@@ -681,8 +672,12 @@ impl ProcessingPolicy {
         &self.default_destination
     }
 
-    pub const fn allows_external_processing(&self) -> bool {
-        self.allow_external_processing
+    pub fn allowed_local_endpoints(&self) -> &BTreeSet<String> {
+        &self.allowed_local_endpoints
+    }
+
+    pub fn allows_external_processing(&self) -> bool {
+        !self.selected_external_destinations.is_empty()
     }
 
     pub fn selected_external_destinations(&self) -> &BTreeSet<String> {
@@ -690,7 +685,7 @@ impl ProcessingPolicy {
     }
 
     pub const fn is_paid_api_disabled_in_v1(&self) -> bool {
-        self.paid_api_disabled_in_v1
+        true
     }
 
     pub const fn has_paid_api_opt_in(&self) -> bool {
@@ -701,19 +696,33 @@ impl ProcessingPolicy {
         self.spending_policy.as_ref()
     }
 
-    /// Intersects two policies, keeping only what both policies permit.
+    /// Intersects two policies, keeping only local endpoints and external
+    /// destinations that both policies permit.
     pub fn intersect(&self, other: &Self) -> Self {
-        let allow_external_processing =
-            self.allow_external_processing && other.allow_external_processing;
-        let selected_external_destinations = if allow_external_processing {
-            self.selected_external_destinations
-                .intersection(&other.selected_external_destinations)
-                .cloned()
-                .collect()
-        } else {
-            BTreeSet::new()
+        let allowed_local_endpoints: BTreeSet<String> = self
+            .allowed_local_endpoints
+            .intersection(&other.allowed_local_endpoints)
+            .cloned()
+            .collect();
+        let default_destination = match &self.default_destination {
+            ProcessingDestination::Local { endpoint_id }
+                if allowed_local_endpoints.contains(endpoint_id) =>
+            {
+                self.default_destination.clone()
+            }
+            _ => allowed_local_endpoints
+                .iter()
+                .next()
+                .map(|endpoint_id| ProcessingDestination::Local {
+                    endpoint_id: endpoint_id.clone(),
+                })
+                .unwrap_or_else(|| self.default_destination.clone()),
         };
-        let paid_api_disabled_in_v1 = self.paid_api_disabled_in_v1 || other.paid_api_disabled_in_v1;
+        let selected_external_destinations: BTreeSet<String> = self
+            .selected_external_destinations
+            .intersection(&other.selected_external_destinations)
+            .cloned()
+            .collect();
         let paid_api_opt_in = self.paid_api_opt_in && other.paid_api_opt_in;
         let spending_policy = match (&self.spending_policy, &other.spending_policy) {
             (Some(left), Some(right)) if left.currency == right.currency => Some(SpendingPolicy {
@@ -723,11 +732,9 @@ impl ProcessingPolicy {
             _ => None,
         };
         Self {
-            default_destination: self.default_destination.clone(),
-            allow_external_processing: allow_external_processing
-                && !selected_external_destinations.is_empty(),
+            default_destination,
+            allowed_local_endpoints,
             selected_external_destinations,
-            paid_api_disabled_in_v1,
             paid_api_opt_in,
             spending_policy,
         }
@@ -735,49 +742,46 @@ impl ProcessingPolicy {
 
     /// Resolves and authorizes a requested processing destination.
     ///
-    /// When `requested` is `None`, local processing is chosen by default.
-    /// External destinations fail closed without explicit consent, destination
-    /// selection, and matching human disclosure authorization. Paid APIs always
-    /// fail closed in v1.
+    /// When `requested` is `None`, local processing is chosen by default and
+    /// verified against `allowed_local_endpoints`. External destinations fail
+    /// closed without explicit consent, destination selection, and matching
+    /// human disclosure authorization for the requested data scope. Paid APIs
+    /// always fail closed in v1.
     pub fn authorize_destination(
         &self,
         requested: Option<&ProcessingDestination>,
         disclosure: Option<&DisclosureAuthorization>,
+        requested_data_scope: Option<&str>,
         active_policy_revision: Revision,
     ) -> Result<ProcessingDestination, ProcessingPolicyError> {
         let candidate = requested.unwrap_or(&self.default_destination);
         match candidate {
             ProcessingDestination::Local { endpoint_id } => {
-                if is_blank(endpoint_id) {
-                    return Err(ProcessingPolicyError::EmptyDestinationIdentifier);
+                if !validate_lowercase_identifier(endpoint_id) {
+                    return Err(ProcessingPolicyError::InvalidLocalEndpointIdentifier {
+                        endpoint_id: endpoint_id.clone(),
+                    });
+                }
+                if !self.allowed_local_endpoints.contains(endpoint_id) {
+                    return Err(ProcessingPolicyError::LocalEndpointNotAllowed {
+                        endpoint_id: endpoint_id.clone(),
+                    });
                 }
                 Ok(candidate.clone())
             }
             ProcessingDestination::External { destination_id } => {
-                self.authorize_external(destination_id, disclosure, active_policy_revision)?;
+                self.authorize_external(
+                    destination_id,
+                    disclosure,
+                    requested_data_scope,
+                    active_policy_revision,
+                )?;
                 Ok(candidate.clone())
             }
-            ProcessingDestination::PaidApi {
-                provider_id,
-                destination_id,
-            } => {
-                if self.paid_api_disabled_in_v1 {
-                    return Err(ProcessingPolicyError::PaidApiDisabledInV1 {
-                        provider_id: provider_id.clone(),
-                    });
-                }
-                if !self.paid_api_opt_in {
-                    return Err(ProcessingPolicyError::PaidApiOptInRequired {
-                        provider_id: provider_id.clone(),
-                    });
-                }
-                if self.spending_policy.is_none() {
-                    return Err(ProcessingPolicyError::SpendingPolicyRequired {
-                        provider_id: provider_id.clone(),
-                    });
-                }
-                self.authorize_external(destination_id, disclosure, active_policy_revision)?;
-                Ok(candidate.clone())
+            ProcessingDestination::PaidApi { provider_id, .. } => {
+                Err(ProcessingPolicyError::PaidApiDisabledInV1 {
+                    provider_id: provider_id.clone(),
+                })
             }
         }
     }
@@ -786,12 +790,13 @@ impl ProcessingPolicy {
         &self,
         destination_id: &str,
         disclosure: Option<&DisclosureAuthorization>,
+        requested_data_scope: Option<&str>,
         active_policy_revision: Revision,
     ) -> Result<(), ProcessingPolicyError> {
         if is_blank(destination_id) {
             return Err(ProcessingPolicyError::EmptyDestinationIdentifier);
         }
-        if !self.allow_external_processing {
+        if !self.allows_external_processing() {
             return Err(ProcessingPolicyError::ExternalProcessingNotAuthorized {
                 destination_id: destination_id.to_owned(),
             });
@@ -810,6 +815,15 @@ impl ProcessingPolicy {
             return Err(ProcessingPolicyError::DisclosureDestinationMismatch {
                 expected: destination_id.to_owned(),
                 actual: disclosure.destination_id().to_owned(),
+            });
+        }
+        let Some(expected_scope) = requested_data_scope.filter(|scope| !is_blank(scope)) else {
+            return Err(ProcessingPolicyError::EmptyDisclosureScope);
+        };
+        if disclosure.data_scope() != expected_scope {
+            return Err(ProcessingPolicyError::DisclosureScopeMismatch {
+                expected: expected_scope.to_owned(),
+                actual: disclosure.data_scope().to_owned(),
             });
         }
         if disclosure.policy_revision() != active_policy_revision {
@@ -1179,10 +1193,12 @@ impl EffectiveBotPermissions {
         &self,
         requested: Option<&ProcessingDestination>,
         disclosure: Option<&DisclosureAuthorization>,
+        requested_data_scope: Option<&str>,
     ) -> Result<ProcessingDestination, ProcessingPolicyError> {
         self.effective_processing_policy.authorize_destination(
             requested,
             disclosure,
+            requested_data_scope,
             self.policy_revision,
         )
     }

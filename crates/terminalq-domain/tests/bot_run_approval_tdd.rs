@@ -66,6 +66,7 @@ fn sample_binding_spec() -> ApprovalBindingSpec {
 
 fn matching_invocation(invoked_at_epoch_ms: u64) -> ApprovalInvocation {
     ApprovalInvocation {
+        run_id: BotRunId::parse("run_01").unwrap(),
         tool_id: ToolId::parse("portfolio_inspect").unwrap(),
         tool_version: ToolVersion::parse("1.0.0").unwrap(),
         canonical_args_digest: sample_digest('a'),
@@ -267,7 +268,7 @@ fn turn_budget_enforces_120s_cap_consumption_and_blocks_handoff_expansions() {
         })
     );
 
-    // Valid handoff succeeds and decrements parent remaining handoffs.
+    // Valid handoff succeeds and strictly deducts delegated budgets from parent (F001).
     let mut child = parent
         .spawn_handoff(
             BotRunId::parse("run_child_ok").unwrap(),
@@ -276,10 +277,73 @@ fn turn_budget_enforces_120s_cap_consumption_and_blocks_handoff_expansions() {
             TurnBudget::new(30_000, 2_000, 2, 0).unwrap(),
         )
         .expect("valid handoff");
+    assert_eq!(parent.budget().remaining_time_ms(), 15_000);
+    assert_eq!(parent.budget().remaining_tokens(), 500);
+    assert_eq!(parent.budget().remaining_tool_calls(), 1);
     assert_eq!(parent.budget().remaining_handoffs(), 1);
     assert_eq!(child.parent_run_id(), Some(parent.run_id()));
     assert_eq!(child.root_run_id(), parent.root_run_id());
     assert_eq!(child.turn_id(), parent.turn_id());
+
+    // Sibling handoff cannot exceed parent's post-deduction remaining budget.
+    assert_eq!(
+        parent.spawn_handoff(
+            BotRunId::parse("run_sibling_over").unwrap(),
+            BotId::parse("bot_extra").unwrap(),
+            BotVersion::initial(),
+            TurnBudget::new(10_000, 501, 1, 0).unwrap(),
+        ),
+        Err(BotRunError::HandoffBudgetExpansion {
+            dimension: BudgetDimension::Tokens,
+            requested: 501,
+            parent_remaining: 500,
+        })
+    );
+
+    // Delegating sub-handoff capacity deducts 1 + child.remaining_handoffs from parent,
+    // preventing 2^H - 1 exponential handoff amplification across the tree.
+    let mut tree_parent = root_run(
+        "run_tree_root",
+        "turn_tree",
+        "bot_lead",
+        TurnBudget::new(60_000, 4_000, 4, 2).unwrap(),
+    );
+    tree_parent.transition_to(BotRunState::Running).unwrap();
+    let mut tree_child = tree_parent
+        .spawn_handoff(
+            BotRunId::parse("run_tree_c1").unwrap(),
+            BotId::parse("bot_risk").unwrap(),
+            BotVersion::initial(),
+            TurnBudget::new(40_000, 3_000, 3, 1).unwrap(),
+        )
+        .expect("handoff with 1 sub-handoff");
+    assert_eq!(tree_parent.budget().remaining_handoffs(), 0);
+    assert_eq!(tree_parent.budget().remaining_time_ms(), 20_000);
+    assert_eq!(tree_parent.budget().remaining_tokens(), 1_000);
+    assert_eq!(tree_parent.budget().remaining_tool_calls(), 1);
+    assert_eq!(
+        tree_parent.spawn_handoff(
+            BotRunId::parse("run_tree_c2").unwrap(),
+            BotId::parse("bot_extra").unwrap(),
+            BotVersion::initial(),
+            TurnBudget::new(10_000, 500, 1, 0).unwrap(),
+        ),
+        Err(BotRunError::BudgetExhausted {
+            dimension: BudgetDimension::Handoffs,
+            requested: 1,
+            remaining: 0,
+        })
+    );
+    tree_child.transition_to(BotRunState::Running).unwrap();
+    let _grandchild = tree_child
+        .spawn_handoff(
+            BotRunId::parse("run_tree_gc1").unwrap(),
+            BotId::parse("bot_extra").unwrap(),
+            BotVersion::initial(),
+            TurnBudget::new(20_000, 1_500, 1, 0).unwrap(),
+        )
+        .expect("single permitted grandchild handoff");
+    assert_eq!(tree_child.budget().remaining_handoffs(), 0);
 
     // Child with 0 remaining handoffs cannot delegate further.
     child.transition_to(BotRunState::Running).unwrap();
@@ -377,6 +441,22 @@ fn execution_generation_fencing_scoped_cancellation_and_interrupted_recovery_fai
         })
     );
 
+    // Direct transition_to(Interrupted) fails closed on recovery without explicit attestation (F003).
+    let mut direct_interrupted = root_run("run_direct_int", "turn_04", "bot_alpha", budget);
+    direct_interrupted
+        .transition_to(BotRunState::Running)
+        .unwrap();
+    direct_interrupted
+        .transition_to(BotRunState::Interrupted)
+        .unwrap();
+    assert!(direct_interrupted.has_uncertain_external_effect());
+    assert_eq!(
+        direct_interrupted.require_safe_recovery(),
+        Err(BotRunError::UncertainExternalEffectBlocksRetry {
+            run_id: direct_interrupted.run_id().clone(),
+        })
+    );
+
     let mut clean_interrupted = root_run("run_clean_int", "turn_04", "bot_alpha", budget);
     clean_interrupted
         .transition_to(BotRunState::Running)
@@ -406,6 +486,14 @@ fn approval_enforces_single_use_exact_binding_and_refuses_bot_self_approval() {
     assert!(CanonicalArgsDigest::parse("abcd").is_err());
     assert!(CanonicalArgsDigest::parse("A".repeat(64)).is_err());
     assert!(CanonicalArgsDigest::parse("g".repeat(64)).is_err());
+
+    // SQLite i64::MAX upper bound on expiry and decision timestamps (F008).
+    let mut overflow_expiry = sample_binding_spec();
+    overflow_expiry.expires_at_epoch_ms = (i64::MAX as u64) + 1;
+    assert_eq!(
+        ApprovalBinding::new(overflow_expiry),
+        Err(ApprovalError::InvalidExpiry)
+    );
 
     let binding = ApprovalBinding::new(sample_binding_spec()).expect("valid single-use binding");
 
@@ -490,7 +578,14 @@ fn approval_enforces_single_use_exact_binding_and_refuses_bot_self_approval() {
         .expect("human approval");
     assert_eq!(request.status(), ApprovalStatus::Approved);
 
-    // Every bound field mismatch fails closed without consuming allowance.
+    // Every bound field mismatch fails closed without consuming allowance (including run_id, F002).
+    let mut bad_run_id = matching_invocation(1_500_000);
+    bad_run_id.run_id = BotRunId::parse("run_02").unwrap();
+    assert!(matches!(
+        request.validate_and_consume(&bad_run_id),
+        Err(ApprovalError::RunIdMismatch { .. })
+    ));
+
     let mut bad_tool_id = matching_invocation(1_500_000);
     bad_tool_id.tool_id = ToolId::parse("doc_retrieve").unwrap();
     assert!(matches!(
