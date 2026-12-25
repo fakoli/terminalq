@@ -651,6 +651,45 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
         }),
       },
       {
+        label: "duplicate nested key in reply_policy",
+        body: JSON.stringify({ rooms: [enrichedRoom] }).replace(
+          '"allow_broadcast":true',
+          '"allow_broadcast":true,"allow_broadcast":true',
+        ),
+      },
+      {
+        label: "extra key in unread_counts",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              unread_counts: {
+                ...roomDetail.unread.unread_counts,
+                unexpected_count: 0,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "missing required key in execution_limits",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              execution_limits: {
+                max_active_turns_per_bot: 1,
+                max_bot_replies_per_message: 3,
+                max_handoff_hops: 2,
+                max_runs_per_turn: 6,
+                max_tool_calls_per_turn: 16,
+                token_budget: 32000,
+              },
+            },
+          ],
+        }),
+      },
+      {
         label: "duplicate nested key in unread_counts",
         body: JSON.stringify({ rooms: [enrichedRoom] }).replace(
           '"unread_replies":1',

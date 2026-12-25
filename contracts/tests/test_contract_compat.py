@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 211
+EXPECTED_REPO_ADDITIVE_COUNT = 212
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:

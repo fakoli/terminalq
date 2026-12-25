@@ -1968,6 +1968,23 @@ export interface components {
             idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
         /**
+         * @description Core room identity, ownership, revision, creation timestamp, role and
+         *     purpose used inside RoomDetail and RoomLifecycleResult where policy and
+         *     unread state live in their dedicated canonical sections.
+         */
+        RoomCoreDescriptor: {
+            room_id: components["schemas"]["Identifier"];
+            title: string;
+            /** @enum {string} */
+            profile: "night_wire" | "general";
+            owner_principal_id: components["schemas"]["Identifier"];
+            revision: number;
+            created_at: components["schemas"]["Timestamp"];
+            room_role?: components["schemas"]["RoomMembershipRole"];
+            /** @description Optional room purpose statement. */
+            purpose?: string | null;
+        };
+        /**
          * @description Authoritative detail for one room. `room` carries core identity,
          *     `revision`, `created_at`, `room_role` and `purpose`; `policy` is the
          *     single source of truth for room kind, status, reply policy, execution
@@ -1975,21 +1992,20 @@ export interface components {
          *     truth for caller read state and unread counters.
          */
         RoomDetail: {
-            room: components["schemas"]["RoomDescriptor"];
+            room: components["schemas"]["RoomCoreDescriptor"];
             policy: components["schemas"]["RoomPolicy"];
             members: components["schemas"]["RoomMember"][];
             watermark: components["schemas"]["Watermark"];
             unread: components["schemas"]["RoomReadState"];
             updated_at: components["schemas"]["Timestamp"];
         };
-        /** @description Result of archiving or transitioning a room, including atomically cancelled work. */
+        /** @description Result of archiving or transitioning a room, including atomically cancelled work. `room.revision` is the authoritative post-transition room revision. */
         RoomLifecycleResult: {
-            room: components["schemas"]["RoomDescriptor"];
+            room: components["schemas"]["RoomCoreDescriptor"];
             policy: components["schemas"]["RoomPolicy"];
             cancelled_turn_ids: components["schemas"]["Identifier"][];
             cancelled_run_ids: components["schemas"]["Identifier"][];
             revoked_invitation_ids: components["schemas"]["Identifier"][];
-            revision: number;
             occurred_at: components["schemas"]["Timestamp"];
         };
         /** @description Minimal non-content tombstone retained after temporary room expiry and purge. */
@@ -2037,7 +2053,7 @@ export interface components {
             availability_status?: components["schemas"]["BotAvailabilityStatus"];
             availability_label?: string | null;
             bot_disclosure?: components["schemas"]["BotCapabilityDisclosure"];
-        };
+        } & (unknown & unknown);
         RoomMemberList: {
             room_id: components["schemas"]["Identifier"];
             roster_revision: number;
@@ -2414,6 +2430,8 @@ export interface components {
             room_id: components["schemas"]["Identifier"];
             scope: components["schemas"]["RoomPinScope"];
             removed: boolean;
+            /** @description Final monotonic pin entity revision matching the unpinned pin.updated SSE event. */
+            revision: number;
             room_revision: number;
         };
         RoomReadState: {
