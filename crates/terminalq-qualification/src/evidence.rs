@@ -40,7 +40,7 @@ pub const EVIDENCE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MAX_EVIDENCE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CAPABILITY_INVENTORY_BYTES: u64 = 64 * 1024;
 const MAX_HASHED_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_COLLECTION_ITEMS: usize = 512;
+pub(crate) const MAX_COLLECTION_ITEMS: usize = 512;
 
 const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "-----begin ",
@@ -1800,53 +1800,12 @@ impl EvidenceManifest {
     /// exists and never leaves a partially written file at `path`.
     pub fn write_immutable(&self, path: &Path) -> Result<(), EvidenceError> {
         let pretty = self.to_pretty_json()?;
-        let parent = path.parent().ok_or_else(|| {
-            EvidenceError::UnsafePath(
-                "manifest destination must include a parent directory".to_owned(),
-            )
-        })?;
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(EvidenceError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("parent directory {} does not exist", parent.display()),
-            )));
-        }
-
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let (tmp_path, mut tmp_file) = create_staging_file(dir, &self.inner.manifest_sha256)?;
-        let write_result = (|| -> Result<(), EvidenceError> {
-            tmp_file.write_all(pretty.as_bytes())?;
-            tmp_file.sync_all()?;
-            drop(tmp_file);
-            #[cfg(unix)]
-            make_readonly(&tmp_path)?;
-            match fs::hard_link(&tmp_path, path) {
-                Ok(()) => {
-                    #[cfg(not(unix))]
-                    {
-                        fs::remove_file(&tmp_path)?;
-                        make_readonly(path)?;
-                    }
-                    Ok(())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(EvidenceError::AlreadyExists(path.to_path_buf()))
-                }
-                Err(error) => Err(EvidenceError::Io(error)),
-            }
-        })();
-        #[cfg(unix)]
-        let _ = fs::remove_file(&tmp_path);
-        #[cfg(not(unix))]
-        if tmp_path.exists() {
-            let _ = clear_readonly(&tmp_path);
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result
+        write_immutable_json_file(
+            path,
+            "evidence",
+            &self.inner.manifest_sha256,
+            pretty.as_bytes(),
+        )
     }
 
     /// Writes the manifest into `directory` under its deterministic
@@ -2289,6 +2248,15 @@ fn validate_strictly_sorted_unique(field: &str, values: &[String]) -> Result<(),
     )
 }
 
+pub(crate) fn is_valid_requirement_id(requirement_id: &str) -> bool {
+    !requirement_id.is_empty()
+        && requirement_id.len() <= 128
+        && requirement_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+        && !requirement_id.contains("..")
+}
+
 fn validate_requirement_ids(
     check_id: &str,
     requirement_ids: &[String],
@@ -2299,13 +2267,7 @@ fn validate_requirement_ids(
         )));
     }
     for requirement_id in requirement_ids {
-        let valid = !requirement_id.is_empty()
-            && requirement_id.len() <= 128
-            && requirement_id.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
-            })
-            && !requirement_id.contains("..");
-        if !valid {
+        if !is_valid_requirement_id(requirement_id) {
             return Err(EvidenceError::InvalidManifest(format!(
                 "check {check_id:?} has invalid requirement_id {requirement_id:?}"
             )));
@@ -2331,7 +2293,7 @@ fn validate_non_empty_text(field: &str, value: &str, max_len: usize) -> Result<(
     validate_safe_text_content(value)
 }
 
-fn validate_safe_text_content(text: &str) -> Result<(), EvidenceError> {
+pub(crate) fn validate_safe_text_content(text: &str) -> Result<(), EvidenceError> {
     let mut normalized = String::with_capacity(text.len());
     let mut prev_ws = false;
     for ch in text.chars() {
@@ -2355,7 +2317,7 @@ fn validate_safe_text_content(text: &str) -> Result<(), EvidenceError> {
     Ok(())
 }
 
-fn validate_safe_json_value(value: &Value) -> Result<(), EvidenceError> {
+pub(crate) fn validate_safe_json_value(value: &Value) -> Result<(), EvidenceError> {
     validate_offline_value(value)
         .map_err(|error| EvidenceError::ForbiddenContent(error.to_string()))?;
     scan_json_strings_for_secrets(value)
@@ -2467,12 +2429,71 @@ fn read_bounded_repo_file(
     Ok(bytes)
 }
 
-fn create_staging_file(dir: &Path, digest: &str) -> Result<(PathBuf, File), EvidenceError> {
+pub(crate) fn write_immutable_json_file(
+    path: &Path,
+    staging_label: &str,
+    digest: &str,
+    contents: &[u8],
+) -> Result<(), EvidenceError> {
+    let parent = path.parent().ok_or_else(|| {
+        EvidenceError::UnsafePath(format!(
+            "{staging_label} destination must include a parent directory"
+        ))
+    })?;
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        return Err(EvidenceError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("parent directory {} does not exist", parent.display()),
+        )));
+    }
+
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let (tmp_path, mut tmp_file) = create_staging_file(dir, staging_label, digest)?;
+    let write_result = (|| -> Result<(), EvidenceError> {
+        tmp_file.write_all(contents)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        #[cfg(unix)]
+        make_readonly(&tmp_path)?;
+        match fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                #[cfg(not(unix))]
+                {
+                    fs::remove_file(&tmp_path)?;
+                    make_readonly(path)?;
+                }
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(EvidenceError::AlreadyExists(path.to_path_buf()))
+            }
+            Err(error) => Err(EvidenceError::Io(error)),
+        }
+    })();
+    #[cfg(unix)]
+    let _ = fs::remove_file(&tmp_path);
+    #[cfg(not(unix))]
+    if tmp_path.exists() {
+        let _ = clear_readonly(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+fn create_staging_file(
+    dir: &Path,
+    staging_label: &str,
+    digest: &str,
+) -> Result<(PathBuf, File), EvidenceError> {
     let prefix = &digest[..16];
     let pid = std::process::id();
     for _ in 0..64u32 {
         let seq = STAGING_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".evidence-staging-{prefix}-{pid}-{seq}.tmp"));
+        let candidate = dir.join(format!(".{staging_label}-staging-{prefix}-{pid}-{seq}.tmp"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -2488,7 +2509,7 @@ fn create_staging_file(dir: &Path, digest: &str) -> Result<(PathBuf, File), Evid
     }
     Err(EvidenceError::Io(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique staging file for evidence manifest",
+        format!("could not allocate unique staging file for {staging_label}"),
     )))
 }
 
@@ -2515,21 +2536,21 @@ fn clear_readonly(path: &Path) -> Result<(), EvidenceError> {
     Ok(())
 }
 
-fn is_sha256_hex(value: &str) -> bool {
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn is_valid_git_commit(value: &str) -> bool {
+pub(crate) fn is_valid_git_commit(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn is_safe_release_identifier(value: &str) -> bool {
+pub(crate) fn is_safe_release_identifier(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 64
@@ -2541,7 +2562,7 @@ fn is_safe_release_identifier(value: &str) -> bool {
         && !bytes.windows(2).any(|pair| pair == b"..")
 }
 
-fn is_safe_capability_id(value: &str) -> bool {
+pub(crate) fn is_safe_capability_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value
@@ -2551,7 +2572,7 @@ fn is_safe_capability_id(value: &str) -> bool {
         && !value.ends_with('-')
 }
 
-fn is_safe_slug(value: &str) -> bool {
+pub(crate) fn is_safe_slug(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 96
@@ -2565,7 +2586,7 @@ fn is_safe_slug(value: &str) -> bool {
         && !bytes.windows(2).any(|pair| pair == b"..")
 }
 
-struct StrictValue(Value);
+pub(crate) struct StrictValue(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for StrictValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -2650,7 +2671,7 @@ impl<'de> Deserialize<'de> for StrictValue {
     }
 }
 
-fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
+pub(crate) fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
     let parsed: StrictValue = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     Ok(parsed.0)
 }
