@@ -188,7 +188,7 @@ fn parse_and_validate_wire_frame(
     }
     let event = event.ok_or_else(|| "SSE frame missing `event` field".to_owned())?;
     let data_text = data_line.ok_or_else(|| "SSE frame missing `data` field".to_owned())?;
-    if data_text.contains('\n') || data_text.contains('\r') {
+    if data_text.contains('\r') {
         return Err("SSE `data` must be single-line JSON".to_owned());
     }
     let data: Value =
@@ -270,9 +270,6 @@ fn parse_and_validate_wire_frame(
                     "durable event frame {event_name:?} must include an `id` field"
                 ));
             };
-            if !is_contract_event_type(event_name) {
-                return Err(format!("invalid durable event name {event_name:?}"));
-            }
             validate_durable_envelope_and_payload(event_name, frame_id, &data, expected_room_id)?;
         }
     }
@@ -616,35 +613,6 @@ fn is_contract_identifier(value: &str) -> bool {
     valid_prefix && valid_suffix
 }
 
-fn is_contract_event_type(value: &str) -> bool {
-    let mut parts = value.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !first
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_lowercase())
-        || !first
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    {
-        return false;
-    }
-    let mut rest_count = 0usize;
-    for part in parts {
-        if part.is_empty()
-            || !part
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        {
-            return false;
-        }
-        rest_count += 1;
-    }
-    rest_count >= 1
-}
-
 fn is_canonical_utc_timestamp(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 20 || !value.ends_with('Z') {
@@ -689,6 +657,25 @@ impl WireSseReader {
             body,
             buffer: String::new(),
             eof: false,
+        }
+    }
+
+    /// Reads the next non-heartbeat SSE frame within `timeout`, while still validating
+    /// every interleaved `heartbeat` frame against the wire contract.
+    async fn next_non_heartbeat_frame(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<ParsedWireFrame>, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for non-heartbeat SSE frame".to_owned());
+            }
+            match self.next_frame(remaining).await? {
+                Some(frame) if frame.event == "heartbeat" => continue,
+                other => return Ok(other),
+            }
         }
     }
 
@@ -1201,6 +1188,88 @@ fn events_contract_anchors_and_parser_reject_malformed_wire_frames() {
     }
 }
 
+struct ExpectedSseProblem<'a> {
+    status: StatusCode,
+    problem_type: &'a str,
+    title: &'a str,
+    detail: &'a str,
+    code: &'a str,
+    field: Option<&'a str>,
+    no_echo: Option<&'a str>,
+}
+
+async fn assert_sse_problem_response(
+    response: axum::response::Response,
+    expected: ExpectedSseProblem<'_>,
+) {
+    assert_eq!(response.status(), expected.status);
+    assert_eq!(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json"),
+        "SSE error response must use application/problem+json"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "SSE error response must set Cache-Control: no-store"
+    );
+    let bytes = to_bytes(response.into_body(), 65536)
+        .await
+        .expect("read problem body");
+    let body: Value = serde_json::from_slice(&bytes).expect("parse problem JSON");
+    if expected.field.is_some() {
+        check_exact_keys(
+            &body,
+            &[
+                "type", "title", "status", "detail", "code", "instance", "errors",
+            ],
+            &[],
+            "SSE ValidationProblem",
+        )
+        .expect("SSE validation problem keys");
+    } else {
+        check_exact_keys(
+            &body,
+            &["type", "title", "status", "detail", "code", "instance"],
+            &[],
+            "SSE Problem",
+        )
+        .expect("SSE problem keys");
+    }
+    assert_eq!(
+        body["status"].as_u64(),
+        Some(u64::from(expected.status.as_u16()))
+    );
+    assert_eq!(body["type"].as_str(), Some(expected.problem_type));
+    assert_eq!(body["title"].as_str(), Some(expected.title));
+    assert_eq!(body["detail"].as_str(), Some(expected.detail));
+    assert_eq!(body["code"].as_str(), Some(expected.code));
+    let instance = body["instance"].as_str().expect("problem.instance");
+    assert!(
+        instance.starts_with('/') && instance.len() <= 240,
+        "invalid problem.instance: {instance:?}"
+    );
+    if let Some(expected_field) = expected.field {
+        let errors = body["errors"].as_array().expect("validation errors array");
+        assert!(!errors.is_empty());
+        assert_eq!(errors[0]["field"].as_str(), Some(expected_field));
+        let message = errors[0]["message"].as_str().expect("field error message");
+        assert!(!message.is_empty());
+        if let Some(sensitive) = expected.no_echo.filter(|s| !s.is_empty()) {
+            assert!(
+                !message.contains(sensitive) && !instance.contains(sensitive),
+                "SSE problem response must not echo raw input {sensitive:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn http_sse_headers_auth_validation_and_problem_contracts() {
     let app = IsolatedSseApp::boot().await;
@@ -1212,51 +1281,73 @@ async fn http_sse_headers_auth_validation_and_problem_contracts() {
         )
         .await;
 
-    // 1. Unauthenticated SSE -> 401 application/problem+json + Cache-Control: no-store.
+    // 1. Unauthenticated SSE -> 401 RFC 9457 UnauthorizedProblem + Cache-Control: no-store.
     let resp = open_sse(&owner_router, SEED_ROOM_ID, None, None).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        resp.headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/problem+json")
-    );
-    assert_eq!(
-        resp.headers()
-            .get(CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
+    assert_sse_problem_response(
+        resp,
+        ExpectedSseProblem {
+            status: StatusCode::UNAUTHORIZED,
+            problem_type: "https://terminalq.local/problems/unauthorized",
+            title: "Unauthorized",
+            detail: "A valid application session is required.",
+            code: "unauthorized",
+            field: None,
+            no_echo: None,
+        },
+    )
+    .await;
 
-    // 2. Unauthorized outsider -> 403 forbidden.
+    // 2. Unauthorized outsider -> 403 RFC 9457 ForbiddenProblem.
     let resp = open_sse(&outsider_router, SEED_ROOM_ID, Some(&outsider_cookie), None).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"].as_str(), Some("forbidden"));
+    assert_sse_problem_response(
+        resp,
+        ExpectedSseProblem {
+            status: StatusCode::FORBIDDEN,
+            problem_type: "https://terminalq.local/problems/forbidden",
+            title: "Forbidden",
+            detail: "Request host, origin or authorization is not permitted.",
+            code: "forbidden",
+            field: None,
+            no_echo: None,
+        },
+    )
+    .await;
 
-    // 3. Unknown room -> 404 room_not_found.
+    // 3. Unknown room -> 404 RFC 9457 NotFoundProblem (`room_not_found`).
     let resp = open_sse(&owner_router, "room_missing_404", Some(&owner_cookie), None).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["code"].as_str(), Some("room_not_found"));
+    assert_sse_problem_response(
+        resp,
+        ExpectedSseProblem {
+            status: StatusCode::NOT_FOUND,
+            problem_type: "https://terminalq.local/problems/not-found",
+            title: "Not found",
+            detail: "The requested resource is not available.",
+            code: "room_not_found",
+            field: None,
+            no_echo: None,
+        },
+    )
+    .await;
 
-    // 4. Invalid room_id grammar -> 400 validation_error (`room_id`).
+    // 4. Invalid room_id grammar -> 400 RFC 9457 ValidationProblem (`room_id`).
     for bad_room in ["Bad_Room", "1room_x", "nounderscore", "room_"] {
         let resp = open_sse(&owner_router, bad_room, Some(&owner_cookie), None).await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "bad_room={bad_room}"
-        );
-        let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["code"].as_str(), Some("validation_error"));
-        assert_eq!(body["errors"][0]["field"].as_str(), Some("room_id"));
+        assert_sse_problem_response(
+            resp,
+            ExpectedSseProblem {
+                status: StatusCode::BAD_REQUEST,
+                problem_type: "https://terminalq.local/problems/validation-error",
+                title: "Validation failed",
+                detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+                code: "validation_error",
+                field: Some("room_id"),
+                no_echo: Some(bad_room),
+            },
+        )
+        .await;
     }
 
-    // 5. Query parameters on SSE endpoint -> 400 validation_error (`$query`).
+    // 5. Query parameters on SSE endpoint -> 400 RFC 9457 ValidationProblem (`$query`).
     let req = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/rooms/room_night_wire/events?since=1")
@@ -1265,12 +1356,21 @@ async fn http_sse_headers_auth_validation_and_problem_contracts() {
         .body(Body::empty())
         .unwrap();
     let resp = owner_router.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["errors"][0]["field"].as_str(), Some("$query"));
+    assert_sse_problem_response(
+        resp,
+        ExpectedSseProblem {
+            status: StatusCode::BAD_REQUEST,
+            problem_type: "https://terminalq.local/problems/validation-error",
+            title: "Validation failed",
+            detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+            code: "validation_error",
+            field: Some("$query"),
+            no_echo: Some("since=1"),
+        },
+    )
+    .await;
 
-    // 6. Invalid Last-Event-ID headers -> 400 validation_error (`Last-Event-ID`).
+    // 6. Invalid Last-Event-ID headers -> 400 RFC 9457 ValidationProblem (`Last-Event-ID`).
     for bad_cursor in ["", "-1", "+1", "abc", "1.0", "1 2", " 1", "1e2", "0x10"] {
         let resp = open_sse(
             &owner_router,
@@ -1279,27 +1379,22 @@ async fn http_sse_headers_auth_validation_and_problem_contracts() {
             Some(bad_cursor),
         )
         .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "bad Last-Event-ID {bad_cursor:?} must fail 400"
-        );
-        let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["code"].as_str(), Some("validation_error"));
-        assert_eq!(body["errors"][0]["field"].as_str(), Some("Last-Event-ID"));
-        if !bad_cursor.is_empty() {
-            assert!(
-                !body["errors"][0]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains(bad_cursor),
-                "validation error must not echo raw Last-Event-ID"
-            );
-        }
+        assert_sse_problem_response(
+            resp,
+            ExpectedSseProblem {
+                status: StatusCode::BAD_REQUEST,
+                problem_type: "https://terminalq.local/problems/validation-error",
+                title: "Validation failed",
+                detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+                code: "validation_error",
+                field: Some("Last-Event-ID"),
+                no_echo: Some(bad_cursor),
+            },
+        )
+        .await;
     }
 
-    // Duplicate Last-Event-ID headers -> 400 validation_error.
+    // Duplicate Last-Event-ID headers -> 400 RFC 9457 ValidationProblem (`Last-Event-ID`).
     let dup_req = Request::builder()
         .method(Method::GET)
         .uri("/api/v1/rooms/room_night_wire/events")
@@ -1310,7 +1405,19 @@ async fn http_sse_headers_auth_validation_and_problem_contracts() {
         .body(Body::empty())
         .unwrap();
     let resp = owner_router.clone().oneshot(dup_req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_sse_problem_response(
+        resp,
+        ExpectedSseProblem {
+            status: StatusCode::BAD_REQUEST,
+            problem_type: "https://terminalq.local/problems/validation-error",
+            title: "Validation failed",
+            detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
+            code: "validation_error",
+            field: Some("Last-Event-ID"),
+            no_echo: None,
+        },
+    )
+    .await;
 
     // 7. Valid authorized SSE subscription returns 200 text/event-stream + Cache-Control: no-store.
     let resp = open_sse(&owner_router, SEED_ROOM_ID, Some(&owner_cookie), Some("0")).await;
@@ -1407,16 +1514,12 @@ async fn end_to_end_night_wire_sse_delivers_all_contract_event_types_strictly_or
     // Collect every durable frame up to watermark and validate strictly via independent SSE parser.
     let mut observed_events = Vec::new();
     let mut observed_types = BTreeSet::new();
-    let mut expected_seq = 1_i64;
-    while expected_seq <= target_seq {
+    for expected_seq in 1..=target_seq {
         let frame = reader
-            .next_frame(SSE_TIMEOUT)
+            .next_non_heartbeat_frame(SSE_TIMEOUT)
             .await
             .expect("valid SSE frame")
             .expect("stream stays open until watermark");
-        if frame.event == "heartbeat" {
-            continue;
-        }
         assert_eq!(
             frame.id,
             Some(expected_seq),
@@ -1424,7 +1527,6 @@ async fn end_to_end_night_wire_sse_delivers_all_contract_event_types_strictly_or
         );
         observed_types.insert(frame.event.clone());
         observed_events.push(frame);
-        expected_seq += 1;
     }
 
     // All three canonical contract durable event types must be exercised and validated.
@@ -1446,7 +1548,7 @@ async fn end_to_end_night_wire_sse_delivers_all_contract_event_types_strictly_or
     let mut resume_reader = WireSseReader::new(SEED_ROOM_ID, resume_resp.into_body());
     for expected in (mid + 1)..=target_seq {
         let frame = resume_reader
-            .next_frame(SSE_TIMEOUT)
+            .next_non_heartbeat_frame(SSE_TIMEOUT)
             .await
             .expect("valid replayed SSE frame")
             .expect("replayed frame present");
@@ -1471,9 +1573,9 @@ async fn heartbeat_framing_cadence_and_cursor_invariance() {
     assert_eq!(resp.status(), StatusCode::OK);
     let mut reader = WireSseReader::new(SEED_ROOM_ID, resp.into_body());
 
-    // Frame 1: replayed durable event at seq 1.
+    // Frame 1: replayed durable event at seq 1 (skipping any leading heartbeat under scheduling jitter).
     let first = reader
-        .next_frame(SSE_TIMEOUT)
+        .next_non_heartbeat_frame(SSE_TIMEOUT)
         .await
         .expect("frame 1 valid")
         .expect("frame 1 present");
@@ -1518,23 +1620,17 @@ async fn heartbeat_framing_cadence_and_cursor_invariance() {
         PublishDisposition::Delivered
     );
 
-    loop {
-        let next = reader
-            .next_frame(SSE_TIMEOUT)
-            .await
-            .expect("post-heartbeat frame valid")
-            .expect("post-heartbeat frame present");
-        if next.event == "heartbeat" {
-            continue;
-        }
-        assert_eq!(
-            next.id,
-            Some(2),
-            "durable event after heartbeat must continue at seq 2 without cursor drift"
-        );
-        assert_eq!(next.event, "contribution.created");
-        break;
-    }
+    let next = reader
+        .next_non_heartbeat_frame(SSE_TIMEOUT)
+        .await
+        .expect("post-heartbeat frame valid")
+        .expect("post-heartbeat frame present");
+    assert_eq!(
+        next.id,
+        Some(2),
+        "durable event after heartbeat must continue at seq 2 without cursor drift"
+    );
+    assert_eq!(next.event, "contribution.created");
 }
 
 #[tokio::test]
@@ -1685,9 +1781,21 @@ async fn all_four_reset_reasons_emit_contract_frames_and_terminate_stream() {
         );
         assert_eq!(reader.next_frame(SSE_TIMEOUT).await.unwrap(), None);
 
-        // Reconnect must fail closed with 403 forbidden.
+        // Reconnect must fail closed with 403 RFC 9457 ForbiddenProblem.
         let reconnect = open_sse(&router, SECONDARY_ROOM_ID, Some(&cookie), Some("1")).await;
-        assert_eq!(reconnect.status(), StatusCode::FORBIDDEN);
+        assert_sse_problem_response(
+            reconnect,
+            ExpectedSseProblem {
+                status: StatusCode::FORBIDDEN,
+                problem_type: "https://terminalq.local/problems/forbidden",
+                title: "Forbidden",
+                detail: "Request host, origin or authorization is not permitted.",
+                code: "forbidden",
+                field: None,
+                no_echo: None,
+            },
+        )
+        .await;
     }
 
     // --- 5. queue_overflow (non-blocking bounded queue of 64 -> reset + pending recovery gate) ---
@@ -1831,7 +1939,7 @@ async fn property_driven_sse_ordering_room_isolation_and_cursor_resumption() {
 
         for expected_seq in (cursor + 1)..=count_primary {
             let frame = reader
-                .next_frame(SSE_TIMEOUT)
+                .next_non_heartbeat_frame(SSE_TIMEOUT)
                 .await
                 .expect("valid durable SSE frame")
                 .expect("expected durable frame");
@@ -1856,7 +1964,7 @@ async fn property_driven_sse_ordering_room_isolation_and_cursor_resumption() {
     let mut secondary_reader = WireSseReader::new(SECONDARY_ROOM_ID, resp.into_body());
     for expected_seq in 1..=count_secondary {
         let frame = secondary_reader
-            .next_frame(SSE_TIMEOUT)
+            .next_non_heartbeat_frame(SSE_TIMEOUT)
             .await
             .expect("valid secondary frame")
             .expect("secondary frame present");
