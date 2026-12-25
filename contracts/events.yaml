@@ -132,6 +132,27 @@ entity_bindings:
     revision_field: revision
     rule: entity_id equals payload.principal_id and entity_revision equals
       payload.revision.
+  botrun.status:
+    entity_id_field: run_id
+    revision_field: revision
+    rule: entity_id equals payload.run_id and entity_revision equals
+      payload.revision (monotonic across runtime BotRun lifecycle transitions,
+      independent of cancellation fencing execution_generation).
+  toolcall.status:
+    entity_id_field: tool_call_id
+    revision_field: revision
+    rule: entity_id equals payload.tool_call_id and entity_revision equals
+      payload.revision.
+  approval.requested:
+    entity_id_field: approval_id
+    revision_field: revision
+    rule: entity_id equals payload.approval_id and entity_revision equals
+      payload.revision.
+  approval.resolved:
+    entity_id_field: approval_id
+    revision_field: revision
+    rule: entity_id equals payload.approval_id and entity_revision equals
+      payload.revision.
 polling_fallback:
   trigger: [stream_unavailable, reconnect_budget_exhausted, 
       reset_required_without_stream]
@@ -783,4 +804,204 @@ events:
       reading_position_contribution_id:
         type: [string, 'null']
         pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    additionalProperties: false
+- name: botrun.status
+  durable: true
+  description: A runtime BotRun transitioned across queued, running, awaiting_approval or terminal lifecycle states with monotonic generation fencing.
+  payload_schema:
+    type: object
+    required: [run_id, turn_id, bot_id, bot_version, status, revision,
+      execution_generation, execution_mode]
+    properties:
+      run_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      turn_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      bot_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      bot_version:
+        type: integer
+        minimum: 1
+      status:
+        type: string
+        enum: [queued, running, awaiting_approval, completed, failed, cancelled,
+          timed_out, interrupted]
+      revision:
+        type: integer
+        minimum: 1
+      execution_generation:
+        type: integer
+        minimum: 1
+      execution_mode:
+        type: string
+        enum: [synthetic, live]
+      has_uncertain_external_effect:
+        type: boolean
+      contribution_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      failure_code:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9_.]*$'
+    additionalProperties: false
+- name: toolcall.status
+  durable: true
+  description: A brokered tool invocation changed authorization, isolation or execution status.
+  payload_schema:
+    type: object
+    required: [tool_call_id, run_id, turn_id, bot_id, tool_id, tool_version,
+      status, revision, execution_generation, execution_mode]
+    properties:
+      tool_call_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      run_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      turn_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      bot_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      tool_id:
+        type: string
+        pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+      tool_version:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+      status:
+        type: string
+        enum: [requested, awaiting_approval, authorized, running, completed,
+          denied, failed, cancelled, timed_out, uncertain]
+      revision:
+        type: integer
+        minimum: 1
+      execution_generation:
+        type: integer
+        minimum: 1
+      execution_mode:
+        type: string
+        enum: [synthetic, live]
+      approval_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      evidence_ids:
+        type: array
+        uniqueItems: true
+        items:
+          type: string
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      safe_input_summary:
+        type: string
+        minLength: 1
+        maxLength: 500
+      outcome_summary:
+        type: [string, 'null']
+        maxLength: 500
+    additionalProperties: false
+- name: approval.requested
+  durable: true
+  description: A single-use invocation-bound tool-execution approval request was created for a human resource owner.
+  payload_schema:
+    type: object
+    required: [approval_id, run_id, tool_call_id, requester_bot_id,
+      owner_principal_id, tool_id, tool_version, canonical_args_digest,
+      target_resource_id, disclosure_audience_kind, destination_kind,
+      policy_revision, max_uses, expires_at, revision]
+    properties:
+      approval_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      run_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      tool_call_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      requester_bot_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      tool_id:
+        type: string
+        pattern: '^[a-z][a-z0-9_.-]{0,127}$'
+      tool_version:
+        type: string
+        pattern: '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+      canonical_args_digest:
+        type: string
+        pattern: '^[0-9a-f]{64}$'
+      target_resource_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      disclosure_audience_kind:
+        type: string
+        enum: [private_owner, room]
+      destination_kind:
+        type: string
+        enum: [local, external, paid_api]
+      policy_revision:
+        type: integer
+        minimum: 0
+      max_uses:
+        type: integer
+        const: 1
+      expires_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      revision:
+        type: integer
+        minimum: 1
+      purpose:
+        type: string
+        minLength: 1
+        maxLength: 400
+    additionalProperties: false
+- name: approval.resolved
+  durable: true
+  description: A single-use invocation-bound tool-execution approval was decided, cancelled, expired or consumed.
+  payload_schema:
+    type: object
+    required: [approval_id, run_id, tool_call_id, status, revision,
+      policy_revision, uses_consumed]
+    properties:
+      approval_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      run_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      tool_call_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      status:
+        type: string
+        enum: [approved, denied, cancelled, expired, consumed]
+      revision:
+        type: integer
+        minimum: 1
+      policy_revision:
+        type: integer
+        minimum: 0
+      uses_consumed:
+        type: integer
+        minimum: 0
+        maximum: 1
+      authorizer_principal_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      decision:
+        type: [string, 'null']
+        enum: [approve, deny, null]
+      resolved_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
     additionalProperties: false

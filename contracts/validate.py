@@ -153,6 +153,29 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
         False,
         None,
     ),
+    "RuntimeConflictProblem": (
+        409,
+        {
+            "conflicting_idempotency_key",
+            "stale_revision",
+            "stale_policy_revision",
+            "stale_execution_generation",
+            "version_already_exists",
+            "bot_disabled",
+            "tool_disabled",
+            "approval_not_pending",
+            "approval_expired",
+            "approval_cancelled",
+            "approval_revoked",
+            "allowance_exhausted",
+            "binding_mismatch",
+            "uncertain_external_effect",
+            "budget_exceeded",
+            "isolation_unavailable",
+        },
+        False,
+        None,
+    ),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -166,6 +189,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "StaleRevisionConflictProblem": "The preferences revision is stale.",
     "MandateConflictProblem": "The mandate update could not be accepted because of a conflict.",
     "RoomConflictProblem": "The room operation could not be completed because of a conflict.",
+    "RuntimeConflictProblem": "The runtime operation could not be completed because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -179,6 +203,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "StaleRevisionConflictProblem": "https://terminalq.local/problems/stale-revision-conflict",
     "MandateConflictProblem": "https://terminalq.local/problems/mandate-conflict",
     "RoomConflictProblem": "https://terminalq.local/problems/room-conflict",
+    "RuntimeConflictProblem": "https://terminalq.local/problems/runtime-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -192,6 +217,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "StaleRevisionConflictProblem": "Conflict",
     "MandateConflictProblem": "Conflict",
     "RoomConflictProblem": "Conflict",
+    "RuntimeConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -222,6 +248,11 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "roomDraftUpsert": {"RoomConflictProblem"},
     "roomDraftDelete": {"RoomConflictProblem"},
     "roomPresenceUpdate": {"RoomConflictProblem"},
+    "botsCreate": {"RuntimeConflictProblem"},
+    "botUpdate": {"RuntimeConflictProblem"},
+    "toolsCreate": {"RuntimeConflictProblem"},
+    "toolVersionUpdate": {"RuntimeConflictProblem"},
+    "meApprovalDecide": {"RuntimeConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -324,6 +355,8 @@ EXAMPLE_SCHEMA_MAP = {
     "night-wire-snapshot": "RoomSnapshot",
     "room-detail": "RoomDetail",
     "room-turn": "RoomTurn",
+    "runtime-bots": "BotList",
+    "runtime-approvals": "ApprovalList",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [
@@ -712,11 +745,83 @@ def _required_fields(schema: dict[str, Any], label: str, errors: list[str]) -> l
     return list(required)
 
 
+def _find_non_re2_feature(pattern: str) -> str | None:
+    """Detect regex lookarounds or numeric backreferences unsupported by RE2/Rust regex."""
+    in_char_class = False
+    i = 0
+    length = len(pattern)
+    while i < length:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 < length:
+                nxt = pattern[i + 1]
+                if not in_char_class and nxt in "123456789":
+                    return f"backreference \\{nxt}"
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            if i + 1 < length and pattern[i + 1] == "^":
+                i += 1
+            if i + 1 < length and pattern[i + 1] == "]":
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "(" and i + 1 < length and pattern[i + 1] == "?":
+            tail = pattern[i + 2 : i + 4]
+            if tail.startswith(("=", "!")):
+                return f"lookahead (?{tail[0]}"
+            if tail in ("<=", "<!"):
+                return f"lookbehind (?{tail}"
+        i += 1
+    return None
+
+
+FROZEN_LOOKAROUND_PATTERN_PATHS = frozenset(
+    {
+        "openapi.yaml: schema Problem.properties.title",
+        "openapi.yaml: schema Problem.properties.detail",
+        "openapi.yaml: schema ProblemFieldError.properties.message",
+    }
+)
+
+
+def _check_re2_patterns(
+    node: Any,
+    label: str,
+    errors: list[str],
+    exempt_paths: frozenset[str] = FROZEN_LOOKAROUND_PATTERN_PATHS,
+) -> None:
+    if isinstance(node, dict):
+        pattern = node.get("pattern")
+        if isinstance(pattern, str) and label not in exempt_paths:
+            unsupported = _find_non_re2_feature(pattern)
+            if unsupported is not None:
+                _error(
+                    errors,
+                    f"{label}: regex pattern uses non-RE2 feature ({unsupported})",
+                )
+        for key, child in node.items():
+            _check_re2_patterns(child, f"{label}.{key}", errors, exempt_paths)
+    elif isinstance(node, list):
+        for index, child in enumerate(node):
+            _check_re2_patterns(child, f"{label}[{index}]", errors, exempt_paths)
+
+
 def _check_json_schema(label: str, schema: dict[str, Any], errors: list[str]) -> None:
     try:
         Draft202012Validator.check_schema(schema)
     except jsonschema.SchemaError as exc:
         _error(errors, f"{label}: invalid JSON Schema: {' '.join(exc.message.split())[:300]}")
+    _check_re2_patterns(schema, label, errors)
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1265,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     "must require exactly [{cookieAuth: []}] with no anonymous or bearer alternatives",
                 )
 
+    _check_re2_patterns(paths, "openapi.yaml: paths", errors)
     components = optional_mapping(openapi_doc, "components", "openapi.yaml", errors)
     schemas = optional_mapping(components, "schemas", "openapi.yaml components", errors)
     for schema_name in REQUIRED_SCHEMAS:
@@ -1175,6 +1281,11 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: components.{section_name}.{entry_name}",
                     errors,
                     schemas,
+                )
+                _check_re2_patterns(
+                    entry,
+                    f"openapi.yaml: components.{section_name}.{entry_name}",
+                    errors,
                 )
                 if section_name == "parameters" and _is_credential_name(entry.get("name")):
                     _error(
@@ -1242,6 +1353,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             errors,
             allow_open_allof=schema_name in PROBLEM_SCHEMA_SPECS,
         )
+        _check_re2_patterns(schema, f"openapi.yaml: schema {schema_name}", errors)
     for request_body_name, request_body_component in (
         components.get("requestBodies")
         if isinstance(components.get("requestBodies"), dict)

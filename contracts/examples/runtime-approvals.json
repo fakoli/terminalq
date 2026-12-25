@@ -1,0 +1,99 @@
+{
+  "principal_id": "prn_owner_human",
+  "items": [
+    {
+      "approval_id": "apr_0001",
+      "room_id": "room_night_wire",
+      "turn_id": "trn_0001",
+      "run_id": "run_0001",
+      "tool_call_id": "tcl_0001",
+      "requester_bot_id": "bot_desk_wire",
+      "requester_bot_version": 2,
+      "requester_display_name": "Desk Wire",
+      "owner_principal_id": "prn_owner_human",
+      "purpose": "Inspect read-only ARC position weight before checking single-name concentration headroom.",
+      "action_summary": "Read synthetic portfolio snapshot for ARC concentration weight (read-only).",
+      "affected_resource_summary": "Synthetic book position ARC in room_night_wire (read-only).",
+      "safe_input_summary": "tool=portfolio_inspect@1.0.0 scope=book_0001 symbol=ARC read_only=true",
+      "binding": {
+        "binding_ref": "bnd_apr_0001",
+        "tool_id": "portfolio_inspect",
+        "tool_version": "1.0.0",
+        "canonical_args_digest": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+        "target_resource_id": "book_0001",
+        "acting_principal_id": "prn_owner_human",
+        "disclosure_audience": {
+          "kind": "private_owner",
+          "principal_id": "prn_owner_human",
+          "room_id": null
+        },
+        "destination": {
+          "kind": "local",
+          "endpoint_id": "local_anvil",
+          "destination_id": null,
+          "provider_id": null
+        },
+        "policy_revision": 2,
+        "max_uses": 1,
+        "expires_at": "2026-01-15T14:40:00Z"
+      },
+      "status": "consumed",
+      "revision": 3,
+      "uses_consumed": 1,
+      "decision": {
+        "authorizer_principal_id": "prn_owner_human",
+        "decision": "approve",
+        "policy_revision": 2,
+        "note": "Approved for single read-only check; keep result private to owner until reviewed.",
+        "decided_at": "2026-01-15T14:28:55Z"
+      },
+      "created_at": "2026-01-15T14:28:40Z",
+      "updated_at": "2026-01-15T14:29:05Z"
+    },
+    {
+      "approval_id": "apr_0002",
+      "room_id": "room_night_wire",
+      "turn_id": "trn_0001",
+      "run_id": "run_0002",
+      "tool_call_id": "tcl_0002",
+      "requester_bot_id": "bot_risk_desk",
+      "requester_bot_version": 1,
+      "requester_display_name": "Risk Desk",
+      "owner_principal_id": "prn_owner_human",
+      "purpose": "Inspect read-only reserve balance to verify concentration headroom against the mandate.",
+      "action_summary": "Read synthetic portfolio cash reserve summary (read-only).",
+      "affected_resource_summary": "Synthetic book totals in room_night_wire (read-only).",
+      "safe_input_summary": "tool=portfolio_inspect@1.0.0 scope=book_0001 view=totals read_only=true",
+      "binding": {
+        "binding_ref": "bnd_apr_0002",
+        "tool_id": "portfolio_inspect",
+        "tool_version": "1.0.0",
+        "canonical_args_digest": "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+        "target_resource_id": "book_0001",
+        "acting_principal_id": "prn_owner_human",
+        "disclosure_audience": {
+          "kind": "room",
+          "principal_id": null,
+          "room_id": "room_night_wire"
+        },
+        "destination": {
+          "kind": "local",
+          "endpoint_id": "local_anvil",
+          "destination_id": null,
+          "provider_id": null
+        },
+        "policy_revision": 2,
+        "max_uses": 1,
+        "expires_at": "2026-01-15T14:45:00Z"
+      },
+      "status": "pending",
+      "revision": 1,
+      "uses_consumed": 0,
+      "created_at": "2026-01-15T14:29:25Z",
+      "updated_at": "2026-01-15T14:29:25Z"
+    }
+  ],
+  "pending_count": 1,
+  "next_cursor": null,
+  "total": 2
+}

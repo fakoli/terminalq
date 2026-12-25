@@ -61,6 +61,8 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "room-snapshot.json",
   "room-turn.json",
   "rooms.json",
+  "runtime-approvals.json",
+  "runtime-bots.json",
   "session.json",
   "submission.json",
 ] as const;
@@ -143,7 +145,21 @@ type ExpectedOperationIds =
   | "roomPresenceGet"
   | "roomPresenceUpdate"
   | "preferencesGet"
-  | "preferencesUpdate";
+  | "preferencesUpdate"
+  | "botsList"
+  | "botsCreate"
+  | "botGet"
+  | "botUpdate"
+  | "roomRunsList"
+  | "roomRunGet"
+  | "toolsList"
+  | "toolsCreate"
+  | "toolVersionGet"
+  | "toolVersionUpdate"
+  | "roomToolCallGet"
+  | "meApprovalsList"
+  | "meApprovalDecide"
+  | "auditEventsList";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -180,7 +196,17 @@ type ExpectedApiPaths =
   | "/api/v1/rooms/{room_id}/read-state"
   | "/api/v1/rooms/{room_id}/draft"
   | "/api/v1/rooms/{room_id}/presence"
-  | "/api/v1/preferences";
+  | "/api/v1/preferences"
+  | "/api/v1/bots"
+  | "/api/v1/bots/{bot_id}"
+  | "/api/v1/rooms/{room_id}/runs"
+  | "/api/v1/rooms/{room_id}/runs/{run_id}"
+  | "/api/v1/tools"
+  | "/api/v1/tools/{tool_id}/versions/{version}"
+  | "/api/v1/rooms/{room_id}/tool-calls/{tool_call_id}"
+  | "/api/v1/me/approvals"
+  | "/api/v1/me/approvals/{approval_id}/decision"
+  | "/api/v1/audit/events";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactKeys<keyof operations, ExpectedOperationIds>>,
@@ -809,6 +835,12 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const roomTurn = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "room-turn.json"), "utf8"),
     ) as components["schemas"]["RoomTurn"];
+    const runtimeBots = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "runtime-bots.json"), "utf8"),
+    ) as components["schemas"]["BotList"];
+    const runtimeApprovals = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "runtime-approvals.json"), "utf8"),
+    ) as components["schemas"]["ApprovalList"];
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -882,6 +914,37 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(roomTurn.handoffs[0]?.parent_run_id).toBe(roomTurn.runs[0]?.run_id);
     expect(roomTurn.handoffs[0]?.child_run_id).toBe(roomTurn.runs[1]?.run_id);
     expect(roomTurn.missing_contributions).toEqual([]);
+
+    expect(runtimeBots.room_id).toBe(snapshot.room.room_id);
+    expect(runtimeBots.total).toBe(runtimeBots.items.length);
+    expect(runtimeBots.items.length).toBe(2);
+    const deskWireBot = runtimeBots.items.find((item) => item.bot_id === "bot_desk_wire");
+    expect(deskWireBot?.principal_id).toBe("prn_wire_bot");
+    expect(deskWireBot?.definition.processing_policy.default_destination.kind).toBe("local");
+    expect(deskWireBot?.definition.processing_policy.paid_api_disabled_in_v1).toBe(true);
+    expect(deskWireBot?.definition.declared_capabilities).toContain("inspect_portfolio");
+    expect(deskWireBot?.effective_permissions?.denied_capabilities).toContain("inspect_portfolio");
+    expect(deskWireBot?.effective_permissions?.room_id).toBe(snapshot.room.room_id);
+
+    expect(runtimeApprovals.principal_id).toBe(session.principal.principal_id);
+    expect(runtimeApprovals.total).toBe(runtimeApprovals.items.length);
+    expect(runtimeApprovals.pending_count).toBe(
+      runtimeApprovals.items.filter((item) => item.status === "pending").length,
+    );
+    expect(runtimeApprovals.items.every((item) => item.binding.max_uses === 1)).toBe(true);
+    expect(runtimeApprovals.items.every((item) => item.room_id === snapshot.room.room_id)).toBe(
+      true,
+    );
+    expect(runtimeApprovals.items[0]?.run_id).toBe(roomTurn.runs[0]?.run_id);
+    expect(runtimeApprovals.items[0]?.status).toBe("consumed");
+    expect(runtimeApprovals.items[0]?.uses_consumed).toBe(1);
+    expect(runtimeApprovals.items[0]?.decision?.authorizer_principal_id).toBe(
+      session.principal.principal_id,
+    );
+    expect(runtimeApprovals.items[1]?.run_id).toBe(roomTurn.runs[1]?.run_id);
+    expect(runtimeApprovals.items[1]?.status).toBe("pending");
+    expect(runtimeApprovals.items[1]?.uses_consumed).toBe(0);
+    expect(runtimeApprovals.items[1]?.decision).toBeUndefined();
 
     const sseFrames = parseSseTranscript(
       readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),
