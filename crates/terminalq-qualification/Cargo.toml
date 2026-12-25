@@ -28,3 +28,6 @@ terminalq-runtime = { path = "../terminalq-runtime" }
 terminalq-store = { path = "../terminalq-store" }
 tokio.workspace = true
 tower.workspace = true
+
+[dev-dependencies]
+terminalq-cli = { path = "../terminalq-cli" }

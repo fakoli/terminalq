@@ -1520,6 +1520,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "terminalq-api",
+ "terminalq-cli",
  "terminalq-domain",
  "terminalq-runtime",
  "terminalq-store",
