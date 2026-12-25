@@ -13,6 +13,7 @@ pub mod bot;
 pub mod bot_run;
 pub mod identity;
 pub mod ids;
+pub mod policy;
 pub mod room;
 
 /// Domain model schema revision used to tag serialized domain records.

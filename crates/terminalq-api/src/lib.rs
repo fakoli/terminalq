@@ -11,6 +11,7 @@ pub mod auth;
 pub mod config;
 pub mod errors;
 pub mod health;
+pub mod policy_guard;
 pub mod routes;
 pub mod server;
 pub mod sse;
