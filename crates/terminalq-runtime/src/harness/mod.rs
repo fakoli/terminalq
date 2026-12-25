@@ -1,8 +1,11 @@
 //! Serving-engine-agnostic `HarnessAdapter` protocol, autonomous-capability
 //! disclosure, application-enforced restriction verification and cancellation.
 
+pub mod destination_guard;
 pub mod events;
+pub mod local_anvil;
 pub mod registry;
+pub mod synthetic;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,6 +22,9 @@ use terminalq_domain::bot_run::{BotRunId, ExecutionGeneration, TurnBudget, TurnI
 use terminalq_domain::ids::Revision;
 use tokio::sync::watch;
 
+pub use destination_guard::{
+    DestinationGuard, DestinationGuardError, FORBIDDEN_PAID_API_ENV_VARS, LoopbackEndpoint,
+};
 pub use events::{
     AuthorizationDenialReason, HarnessEventError, HarnessEventKind, HarnessEventSender,
     HarnessEventStream, HarnessOutcomeHandle, HarnessOutcomeSender, HarnessPhase,
@@ -26,10 +32,23 @@ pub use events::{
     OutcomeValidationError, RunVersionRecord, TerminalOutcomeDetail, TerminalOutcomeKind,
     event_channel, outcome_channel, validate_public_event, validate_public_text,
 };
+pub use local_anvil::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEALTH_TIMEOUT, DEFAULT_LOCAL_ANVIL_HARNESS_ID,
+    DEFAULT_LOCAL_ANVIL_HARNESS_VERSION, DEFAULT_MAX_PROMPT_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
+    DEFAULT_MAX_RESPONSE_HEADER_BYTES, DEFAULT_REQUEST_TIMEOUT, LocalAnvilAdapter,
+    LocalAnvilConfig, LocalAnvilConfigError, structured_output_schema,
+};
 pub use registry::{
     AdapterStatus, ConformanceCheckResult, ConformanceReport, DispatchError, HarnessRegistry,
     HarnessRegistryError, HistoricalRunRecord, PrivilegedContextEligibility,
     RegisteredHarnessRecord, run_adapter_conformance,
+};
+pub use synthetic::{
+    DEFAULT_SYNTHETIC_ENDPOINT_ID, DEFAULT_SYNTHETIC_HARNESS_ID, DEFAULT_SYNTHETIC_HARNESS_VERSION,
+    MaterializedCitation, SyntheticCitation, SyntheticClock, SyntheticForcedOutcome,
+    SyntheticHarnessAdapter, SyntheticHarnessConfig, SyntheticHarnessError, SyntheticIdGenerator,
+    SyntheticProgressStep, SyntheticReceipt, SyntheticScenarioKey, SyntheticScriptedResponse,
+    default_synthetic_model, sha256_canonical_json,
 };
 
 /// Object-safe boxed future type used by [`HarnessAdapter`] methods.
@@ -674,4 +693,15 @@ pub fn verify_capabilities_against_restrictions(
         verified_at_epoch_ms,
         enforcement_proof,
     })
+}
+
+/// Complete set of [`BotOutputType`] variants shared by adapters that support all output kinds.
+pub(super) fn all_output_types() -> BTreeSet<BotOutputType> {
+    BTreeSet::from([
+        BotOutputType::Contribution,
+        BotOutputType::EvidenceSummary,
+        BotOutputType::Dissent,
+        BotOutputType::CalculationReport,
+        BotOutputType::HandoffRequest,
+    ])
 }
