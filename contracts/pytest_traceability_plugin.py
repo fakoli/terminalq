@@ -14,7 +14,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 import yaml
@@ -93,20 +93,24 @@ def _declared_ignored_by_conftest(config: pytest.Config, item: pytest.Item) -> b
     return False
 
 
-def _gate_fixture_provenance_valid(item: pytest.Item) -> bool:
+def _gate_fixture_provenance_valid(
+    item: pytest.Item,
+    gate_fixtures: dict[str, Any] | None = None,
+) -> bool:
     """Require marker fixtures to resolve to the gate plugin's own providers.
 
     A closer conftest.py or test module fixture has higher precedence than the
     plugin fixture and could fabricate scenario data. Check the active fixture
     definition identity and ensure it carries no candidate-supplied parameters.
     """
+    expected_fixtures = _GATE_FIXTURE_FUNCTIONS if gate_fixtures is None else gate_fixtures
     fixtureinfo = getattr(item, "_fixtureinfo", None)
     name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
     manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
     requested: set[str] = set()
     get_closest_marker = getattr(item, "get_closest_marker", None)
     if callable(get_closest_marker):
-        for name in _GATE_FIXTURE_FUNCTIONS:
+        for name in expected_fixtures:
             try:
                 marker = get_closest_marker(name)
             except Exception:
@@ -115,7 +119,7 @@ def _gate_fixture_provenance_valid(item: pytest.Item) -> bool:
                 requested.add(name)
     fixturenames = getattr(item, "fixturenames", ()) or ()
     if isinstance(fixturenames, (list, tuple, set, frozenset)):
-        requested.update(name for name in _GATE_FIXTURE_FUNCTIONS if name in fixturenames)
+        requested.update(name for name in expected_fixtures if name in fixturenames)
     for name in sorted(requested):
         definitions = None
         if isinstance(name2fixturedefs, dict):
@@ -130,45 +134,64 @@ def _gate_fixture_provenance_valid(item: pytest.Item) -> bool:
         if not definitions:
             return False
         active = definitions[-1]
-        if getattr(active, "func", None) is not _GATE_FIXTURE_FUNCTIONS[name]:
+        if getattr(active, "func", None) is not expected_fixtures[name]:
             return False
         if getattr(active, "params", None) is not None:
             return False
     return True
 
 
+def build_item_recorder() -> Callable[[pytest.Item], dict[str, Any]]:
+    """Snapshot plugin helpers and fixture bindings before candidate code runs."""
+    gate_fixtures = dict(_GATE_FIXTURE_FUNCTIONS)
+    skip_marks = evaluate_skip_marks
+    xfail_marks = evaluate_xfail_marks
+    declared_ignored = _declared_ignored_by_conftest
+    unittest_loadable = _unittest_load_tests_includes
+    provenance_valid = _gate_fixture_provenance_valid
+    outcome_exception = OutcomeException
+    testcase_type = unittest.TestCase
+
+    def record(item: pytest.Item) -> dict[str, Any]:
+        try:
+            skipped = skip_marks(item) is not None
+            xfailed = xfail_marks(item) is not None
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except outcome_exception:
+            skipped = True
+            xfailed = True
+        testcase = getattr(item, "_testcase", None)
+        test_object = getattr(item, "obj", None)
+        unittest_objects = [test_object]
+        if isinstance(testcase, testcase_type):
+            unittest_objects.extend([testcase, testcase.__class__])
+        skipped = skipped or any(
+            bool(getattr(value, "__unittest_skip__", False))
+            for value in unittest_objects
+            if value is not None
+        )
+        xfailed = xfailed or any(
+            bool(getattr(value, "__unittest_expecting_failure__", False))
+            for value in unittest_objects
+            if value is not None
+        )
+        return {
+            "nodeid": item.nodeid,
+            "skipped": skipped,
+            "xfailed": xfailed,
+            "ignored_by_conftest": declared_ignored(item.config, item),
+            "unittest_loadable": unittest_loadable(item),
+            "fixture_provenance_valid": provenance_valid(
+                item, gate_fixtures=gate_fixtures
+            ),
+        }
+
+    return record
+
+
 def _item_record(item: pytest.Item) -> dict[str, Any]:
-    try:
-        skipped = evaluate_skip_marks(item) is not None
-        xfailed = evaluate_xfail_marks(item) is not None
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except OutcomeException:
-        skipped = True
-        xfailed = True
-    testcase = getattr(item, "_testcase", None)
-    test_object = getattr(item, "obj", None)
-    unittest_objects = [test_object]
-    if isinstance(testcase, unittest.TestCase):
-        unittest_objects.extend([testcase, testcase.__class__])
-    skipped = skipped or any(
-        bool(getattr(value, "__unittest_skip__", False))
-        for value in unittest_objects
-        if value is not None
-    )
-    xfailed = xfailed or any(
-        bool(getattr(value, "__unittest_expecting_failure__", False))
-        for value in unittest_objects
-        if value is not None
-    )
-    return {
-        "nodeid": item.nodeid,
-        "skipped": skipped,
-        "xfailed": xfailed,
-        "ignored_by_conftest": _declared_ignored_by_conftest(item.config, item),
-        "unittest_loadable": _unittest_load_tests_includes(item),
-        "fixture_provenance_valid": _gate_fixture_provenance_valid(item),
-    }
+    return build_item_recorder()(item)
 
 
 def _scenario_from_reference(reference: str) -> dict[str, Any]:

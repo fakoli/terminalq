@@ -1615,10 +1615,24 @@ def _python_test_module_forbidden(path: Path) -> bool:
         return True
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            if any(alias.name in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS for alias in node.names):
+            if any(
+                alias.name in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS
+                or alias.name == "contracts.pytest_traceability_plugin"
+                for alias in node.names
+            ):
                 return True
         elif isinstance(node, ast.ImportFrom):
-            if node.module in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS:
+            if (
+                node.module in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS
+                or node.module == "contracts.pytest_traceability_plugin"
+                or (
+                    node.module == "contracts"
+                    and any(
+                        alias.name == "pytest_traceability_plugin"
+                        for alias in node.names
+                    )
+                )
+            ):
                 return True
         elif isinstance(node, ast.Name):
             if node.id in _PYTHON_TEST_MODULE_FORBIDDEN_NAMES or node.id == "atexit":
@@ -1829,7 +1843,7 @@ def _run_python_evidence(
                         objects.update(collect_code_objects(value_code))
         return objects
 
-    item_record = gate_plugin._item_record
+    item_record = gate_plugin.build_item_recorder()
 
     def relative_source(filename):
         if filename in locations:
@@ -1938,7 +1952,9 @@ if __name__ == "__main__":
         )
         environment["PYTHONPATH"] = os.pathsep.join([str(plugin_copy_root)])
 
-        def run_probe(isolated_root: Path, allow_conftest: bool) -> dict[str, Any] | None:
+        def run_probe(
+            isolated_root: Path, allow_conftest: bool, target_nodeids: list[str]
+        ) -> dict[str, Any] | None:
             args = [
                 sys.executable,
                 str(runner),
@@ -1957,7 +1973,7 @@ if __name__ == "__main__":
             ]
             if not allow_conftest:
                 args.append("--noconftest")
-            args.extend(exact_nodeids)
+            args.extend(target_nodeids)
             read_fd, write_fd = os.pipe()
             chunks: list[bytes] = []
 
@@ -1975,6 +1991,9 @@ if __name__ == "__main__":
             reader.start()
             probe_environment = environment.copy()
             probe_environment["TERMINALQ_PYTEST_REPORT_FD"] = str(write_fd)
+            probe_environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
+                target_nodeids, sort_keys=True
+            )
             probe_environment["TERMINALQ_TRACEABILITY_ROOT"] = str(isolated_root)
             probe_environment["PWD"] = str(isolated_root)
             returncode: int | None = None
@@ -2038,43 +2057,75 @@ if __name__ == "__main__":
                 return None
             return payload
 
-        authoritative_root = temporary_root / "authoritative-root"
-        if not _copy_candidate_tree(root, authoritative_root):
-            return evidence
-        authoritative_baseline = _repository_tree_digest(
-            authoritative_root, skip_build=False
+        def run_isolated_batch(
+            label: str, allow_conftest: bool, target_nodeids: list[str]
+        ) -> dict[str, dict[str, Any]]:
+            probe_root = temporary_root / f"{label}-batch"
+            if not _copy_candidate_tree(root, probe_root):
+                return {}
+            baseline = _repository_tree_digest(probe_root, skip_build=False)
+            if baseline is None:
+                return {}
+            payload = run_probe(probe_root, allow_conftest, target_nodeids)
+            if (
+                payload is not None
+                and _repository_tree_digest(probe_root, skip_build=False) == baseline
+            ):
+                return {nodeid: payload for nodeid in target_nodeids}
+            if len(target_nodeids) <= 1:
+                return {}
+            isolated: dict[str, dict[str, Any]] = {}
+            for index, nodeid in enumerate(target_nodeids):
+                single_root = temporary_root / f"{label}-single-{index}"
+                if not _copy_candidate_tree(root, single_root):
+                    continue
+                single_baseline = _repository_tree_digest(single_root, skip_build=False)
+                if single_baseline is None:
+                    continue
+                single_payload = run_probe(single_root, allow_conftest, [nodeid])
+                if (
+                    single_payload is not None
+                    and _repository_tree_digest(single_root, skip_build=False)
+                    == single_baseline
+                ):
+                    isolated[nodeid] = single_payload
+            return isolated
+
+        authoritative_by_nodeid = run_isolated_batch(
+            "authoritative", False, exact_nodeids
         )
-        if authoritative_baseline is None:
+        if not authoritative_by_nodeid:
             return evidence
-        authoritative = run_probe(authoritative_root, False)
-        if authoritative is None:
-            return evidence
-        if _repository_tree_digest(authoritative_root, skip_build=False) != authoritative_baseline:
-            return evidence
-        conftest_probe: dict[str, Any] | None = None
+        conftest_by_nodeid: dict[str, dict[str, Any]] = {}
         if conftest_files:
-            conftest_root = temporary_root / "conftest-root"
-            if not _copy_candidate_tree(root, conftest_root):
-                return evidence
-            conftest_baseline = _repository_tree_digest(conftest_root, skip_build=False)
-            if conftest_baseline is None:
-                return evidence
-            conftest_probe = run_probe(conftest_root, True)
-            if conftest_probe is None:
-                return evidence
-            if _repository_tree_digest(conftest_root, skip_build=False) != conftest_baseline:
-                return evidence
+            conftest_by_nodeid = run_isolated_batch("conftest", True, exact_nodeids)
         if _repository_tree_digest(root) != repository_digest:
             return evidence
-        observed_lines = authoritative.get("executed_lines")
-        if not isinstance(observed_lines, dict):
-            return evidence
+        merged_lines: dict[str, set[int]] = {}
+        for payload in authoritative_by_nodeid.values():
+            observed = payload.get("executed_lines")
+            if not isinstance(observed, dict):
+                continue
+            for relative, lines in observed.items():
+                if isinstance(relative, str) and isinstance(lines, list):
+                    merged_lines.setdefault(relative, set()).update(
+                        line for line in lines if type(line) is int
+                    )
+        observed_lines = {
+            relative: sorted(lines) for relative, lines in merged_lines.items()
+        }
         active: dict[str, bool] = {reference: False for reference in references}
         for reference, nodeid in allowed_nodeids.items():
+            authoritative = authoritative_by_nodeid.get(nodeid)
+            if authoritative is None:
+                continue
             is_active = _pytest_item_is_active(authoritative, nodeid)
             if is_active and conftest_files:
-                assert conftest_probe is not None
-                is_active = _pytest_item_is_active(conftest_probe, nodeid)
+                conftest_probe = conftest_by_nodeid.get(nodeid)
+                is_active = (
+                    conftest_probe is not None
+                    and _pytest_item_is_active(conftest_probe, nodeid)
+                )
             active[reference] = is_active
         evidence["active"] = active
         evidence["executed_lines"] = observed_lines
@@ -2670,12 +2721,15 @@ _JSX_REGEX_PRECEDING_KEYWORDS = {
 }
 
 
-def _replace_self_closing_jsx(text: str) -> str:
-    """Replace self-closing JSX outside strings, templates, comments, and regexes."""
+def _scan_jsx_segment(
+    text: str, start: int, *, stop_at_closing_brace: bool
+) -> tuple[str, int]:
+    """Scan JS/TS/JSX code, recursively transforming ``${...}`` template expressions."""
     output: list[str] = []
-    index = 0
+    index = start
     length = len(text)
     expect_regex = True
+    brace_depth = 1 if stop_at_closing_brace else 0
 
     while index < length:
         char = text[index]
@@ -2711,42 +2765,26 @@ def _replace_self_closing_jsx(text: str) -> str:
             expect_regex = False
             continue
         if char == "`":
-            cursor = index + 1
-            while cursor < length:
-                if text[cursor] == "\\":
-                    cursor += 2
+            output.append("`")
+            index += 1
+            while index < length:
+                if text[index] == "\\":
+                    output.append(text[index : index + 2])
+                    index += 2
                     continue
-                if text[cursor] == "`":
-                    cursor += 1
+                if text[index] == "`":
+                    output.append("`")
+                    index += 1
                     break
-                if text.startswith("${", cursor):
-                    cursor += 2
-                    brace_depth = 1
-                    while cursor < length and brace_depth > 0:
-                        if text[cursor] == "\\":
-                            cursor += 2
-                            continue
-                        if text[cursor] in {"'", '"'}:
-                            inner_quote = text[cursor]
-                            cursor += 1
-                            while cursor < length:
-                                if text[cursor] == "\\":
-                                    cursor += 2
-                                    continue
-                                if text[cursor] == inner_quote:
-                                    cursor += 1
-                                    break
-                                cursor += 1
-                            continue
-                        if text[cursor] == "{":
-                            brace_depth += 1
-                        elif text[cursor] == "}":
-                            brace_depth -= 1
-                        cursor += 1
+                if text.startswith("${", index):
+                    output.append("${")
+                    segment, index = _scan_jsx_segment(
+                        text, index + 2, stop_at_closing_brace=True
+                    )
+                    output.append(segment)
                     continue
-                cursor += 1
-            output.append(text[index:cursor])
-            index = cursor
+                output.append(text[index])
+                index += 1
             expect_regex = False
             continue
         if char == "/" and expect_regex:
@@ -2783,6 +2821,20 @@ def _replace_self_closing_jsx(text: str) -> str:
             index += 1
             expect_regex = True
             continue
+        if stop_at_closing_brace and char == "{":
+            brace_depth += 1
+            output.append(char)
+            index += 1
+            expect_regex = True
+            continue
+        if stop_at_closing_brace and char == "}":
+            brace_depth -= 1
+            output.append(char)
+            index += 1
+            if brace_depth == 0:
+                return "".join(output), index
+            expect_regex = True
+            continue
         if char.isalpha() or char in {"_", "$"}:
             end = index + 1
             while end < length and (text[end].isalnum() or text[end] in {"_", "$"}):
@@ -2804,7 +2856,13 @@ def _replace_self_closing_jsx(text: str) -> str:
         index += 1
         expect_regex = char in "=([,:;!&|?{}+-*^~%<>\\"
 
-    return "".join(output)
+    return "".join(output), index
+
+
+def _replace_self_closing_jsx(text: str) -> str:
+    """Replace self-closing JSX outside strings, templates, comments, and regexes."""
+    result, _ = _scan_jsx_segment(text, 0, stop_at_closing_brace=False)
+    return result
 
 
 def _typescript_parser_output(path: Path, text: str) -> tuple[str | None, str | None]:
@@ -3654,18 +3712,37 @@ def _typescript_pure_local_callables(
     return callables
 
 
+_TYPESCRIPT_RUNNER_CHAIN_MODIFIERS = {
+    "only",
+    "skip",
+    "todo",
+    "skipIf",
+    "runIf",
+    "each",
+    "concurrent",
+    "sequential",
+}
+_TYPESCRIPT_RUNNER_CALLABLE_MODIFIERS = {"skipIf", "runIf", "each"}
+
+
 def _is_typescript_runner_chain(
     tokens: list[tuple[str, str]],
     index: int,
     runner_bindings: set[str],
 ) -> bool:
-    """Verify ``tokens[index]`` is a property call rooted directly on a runner binding."""
+    """Verify ``tokens[index]`` is a supported modifier call rooted on a runner binding."""
+    if (
+        tokens[index][0] != "identifier"
+        or tokens[index][1] not in _TYPESCRIPT_RUNNER_CHAIN_MODIFIERS
+    ):
+        return False
     cursor = index - 1
     if cursor < 1 or tokens[cursor] != ("punctuation", "."):
         return False
     while cursor >= 1 and tokens[cursor] == ("punctuation", "."):
         cursor -= 1
-        while cursor >= 0 and tokens[cursor] == ("punctuation", ")"):
+        had_call = False
+        if cursor >= 0 and tokens[cursor] == ("punctuation", ")"):
             depth = 0
             opening: int | None = None
             for scan in range(cursor, -1, -1):
@@ -3679,12 +3756,21 @@ def _is_typescript_runner_chain(
             if opening is None or opening == 0:
                 return False
             cursor = opening - 1
+            had_call = True
         if cursor < 0 or tokens[cursor][0] != "identifier":
             return False
-        if tokens[cursor][1] in runner_bindings and (
+        segment = tokens[cursor][1]
+        if had_call:
+            if segment not in _TYPESCRIPT_RUNNER_CALLABLE_MODIFIERS:
+                return False
+            cursor -= 1
+            continue
+        if segment in runner_bindings and (
             cursor == 0 or tokens[cursor - 1] != ("punctuation", ".")
         ):
             return True
+        if segment not in _TYPESCRIPT_RUNNER_CHAIN_MODIFIERS:
+            return False
         cursor -= 1
     return False
 
@@ -5130,14 +5216,20 @@ if (!importError && activeMatches.length === 1) {
           hookPath.every((id, index) => targetSuitePath[index] === id)
         );
       };
-      const beforeAll = (globalThis.__terminalqGateBeforeAll ?? []).filter(matchesSuite);
+      const beforeAll = (globalThis.__terminalqGateBeforeAll ?? [])
+        .filter(matchesSuite)
+        .sort((a, b) => (a.suitePath?.length ?? 0) - (b.suitePath?.length ?? 0));
       const afterAll = (globalThis.__terminalqGateAfterAll ?? [])
         .filter(matchesSuite)
-        .reverse();
-      const beforeEach = (globalThis.__terminalqGateBeforeEach ?? []).filter(matchesSuite);
+        .reverse()
+        .sort((a, b) => (b.suitePath?.length ?? 0) - (a.suitePath?.length ?? 0));
+      const beforeEach = (globalThis.__terminalqGateBeforeEach ?? [])
+        .filter(matchesSuite)
+        .sort((a, b) => (a.suitePath?.length ?? 0) - (b.suitePath?.length ?? 0));
       const afterEach = (globalThis.__terminalqGateAfterEach ?? [])
         .filter(matchesSuite)
-        .reverse();
+        .reverse()
+        .sort((a, b) => (b.suitePath?.length ?? 0) - (a.suitePath?.length ?? 0));
       try {
         for (const hook of beforeAll) {
           await hook.fn();

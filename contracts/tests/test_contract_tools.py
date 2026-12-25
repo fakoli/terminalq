@@ -6717,6 +6717,177 @@ test("health contract", () => {
             errors,
         )
 
+    def test_item_recorder_snapshot_resists_post_creation_plugin_mutation(self) -> None:
+        import pytest_traceability_plugin
+
+        recorder = pytest_traceability_plugin.build_item_recorder()
+        fake_item = mock.Mock()
+        fake_item.nodeid = "tests/test_sample.py::test_ok"
+        fake_item.path = str(self.root / "tests" / "test_sample.py")
+        fake_item.iter_markers.return_value = ()
+        fake_item._testcase = None
+        fake_item.obj = None
+        fake_item.get_closest_marker.return_value = None
+        fake_item.fixturenames = ("traceability_scenario",)
+        fake_def = mock.Mock(
+            func=pytest_traceability_plugin._GATE_FIXTURE_FUNCTIONS["traceability_scenario"],
+            params=None,
+        )
+        fake_item._fixtureinfo = mock.Mock(
+            name2fixturedefs={"traceability_scenario": [fake_def]}
+        )
+        fake_item.config = mock.Mock(pluginmanager=mock.Mock(_conftest_plugins=()))
+
+        with (
+            mock.patch.dict(
+                pytest_traceability_plugin._GATE_FIXTURE_FUNCTIONS,
+                {"traceability_scenario": lambda *_: None},
+            ),
+            mock.patch.object(
+                pytest_traceability_plugin,
+                "_declared_ignored_by_conftest",
+                return_value=True,
+            ),
+        ):
+            record = recorder(fake_item)
+
+        self.assertTrue(record["fixture_provenance_valid"])
+        self.assertFalse(record["ignored_by_conftest"])
+
+        tamper_test = self.root / "tests" / "test_plugin_import.py"
+        tamper_test.parent.mkdir(parents=True, exist_ok=True)
+        tamper_test.write_text(
+            "import contracts.pytest_traceability_plugin\n\ndef test_x():\n    assert True\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(check_traceability._python_test_module_forbidden(tamper_test))
+
+    def test_python_batch_evidence_isolates_collection_error_module(self) -> None:
+        tests_dir = self.root / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (tests_dir / "test_good.py").write_text(
+            "def test_good() -> None:\n    assert True\n", encoding="utf-8"
+        )
+        (tests_dir / "test_collect_error.py").write_text(
+            "import definitely_nonexistent_module_for_t518\n\n"
+            "def test_broken() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+
+        evidence = check_traceability._run_python_evidence(
+            self.root,
+            [
+                "tests/test_good.py::test_good",
+                "tests/test_collect_error.py::test_broken",
+            ],
+        )
+
+        self.assertTrue(evidence["active"]["tests/test_good.py::test_good"])
+        self.assertFalse(evidence["active"]["tests/test_collect_error.py::test_broken"])
+
+    def test_replace_self_closing_jsx_handles_nested_templates_and_jsx_interpolations(self) -> None:
+        nested_template = "const a = `x ${`}`} <br />`;"
+        self.assertEqual(
+            nested_template,
+            check_traceability._replace_self_closing_jsx(nested_template),
+        )
+        jsx_in_interp = "const b = `x ${render(<Icon />)} <br />`;"
+        self.assertEqual(
+            "const b = `x ${render(undefined)} <br />`;",
+            check_traceability._replace_self_closing_jsx(jsx_in_interp),
+        )
+        comment_in_interp = "const c = `x ${/* } */ 1} <br />`;"
+        self.assertEqual(
+            comment_in_interp,
+            check_traceability._replace_self_closing_jsx(comment_in_interp),
+        )
+
+    def test_typescript_runner_chain_rejects_arbitrary_methods_on_test_or_describe(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        for snippet in (
+            'import { test } from "vitest";\ntest.call(null, "health contract", () => {});\n',
+            'import { test } from "vitest";\ntest.apply(null, ["health contract", () => {}]);\n',
+            'import { describe, test } from "vitest";\ndescribe("s", () => {}).evil();\ntest("health contract", () => {});\n',
+        ):
+            with self.subTest(snippet=snippet):
+                source.write_text(snippet, encoding="utf-8")
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+                    ]
+                )
+                result, _, stderr = self.run_checker()
+                self.assertEqual(1, result)
+                self.assertIn("TypeScript collection-time call expression is unsupported", stderr)
+
+    def test_typescript_gate_orders_nested_suite_hooks_outer_to_inner(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        source.write_text(
+            """import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
+
+const order: string[] = [];
+
+describe("outer", () => {
+  describe("inner", () => {
+    beforeAll(() => {
+      order.push("inner:beforeAll");
+    });
+    beforeEach(() => {
+      order.push("inner:beforeEach");
+    });
+    afterEach(() => {
+      order.push("inner:afterEach");
+    });
+    afterAll(() => {
+      order.push("inner:afterAll");
+    });
+    test("health contract", () => {
+      order.push("test");
+      expect(order).toEqual([
+        "outer:beforeAll",
+        "inner:beforeAll",
+        "outer:beforeEach",
+        "inner:beforeEach",
+        "test",
+      ]);
+    });
+  });
+
+  beforeAll(() => {
+    order.push("outer:beforeAll");
+  });
+  beforeEach(() => {
+    order.push("outer:beforeEach");
+  });
+  afterEach(() => {
+    order.push("outer:afterEach");
+  });
+  afterAll(() => {
+    order.push("outer:afterAll");
+    if (
+      order.join(",") !==
+      "outer:beforeAll,inner:beforeAll,outer:beforeEach,inner:beforeEach,test,inner:afterEach,outer:afterEach,inner:afterAll,outer:afterAll"
+    ) {
+      throw new Error(`unexpected nested hook order: ${order.join(",")}`);
+    }
+  });
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
 
 def _all_contract_test_nodes(test_file: Path) -> list[str]:
     nodes: list[str] = []
