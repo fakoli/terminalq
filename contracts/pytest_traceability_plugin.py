@@ -94,6 +94,50 @@ def _declared_ignored_by_conftest(config: pytest.Config, item: pytest.Item) -> b
     return False
 
 
+def _gate_fixture_provenance_valid(item: pytest.Item) -> bool:
+    """Require marker fixtures to resolve to the gate plugin's own providers.
+
+    A closer conftest.py or test module fixture has higher precedence than the
+    plugin fixture and could fabricate scenario data. Check the active fixture
+    definition identity and ensure it carries no candidate-supplied parameters.
+    """
+    fixtureinfo = getattr(item, "_fixtureinfo", None)
+    name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
+    manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
+    requested: set[str] = set()
+    get_closest_marker = getattr(item, "get_closest_marker", None)
+    if callable(get_closest_marker):
+        for name in _GATE_FIXTURE_FUNCTIONS:
+            try:
+                marker = get_closest_marker(name)
+            except Exception:
+                return False
+            if marker is not None:
+                requested.add(name)
+    fixturenames = getattr(item, "fixturenames", ()) or ()
+    if isinstance(fixturenames, (list, tuple, set, frozenset)):
+        requested.update(name for name in _GATE_FIXTURE_FUNCTIONS if name in fixturenames)
+    for name in sorted(requested):
+        definitions = None
+        if isinstance(name2fixturedefs, dict):
+            definitions = name2fixturedefs.get(name)
+        if not definitions:
+            lookup = getattr(manager, "getfixturedefs", None)
+            if callable(lookup):
+                try:
+                    definitions = lookup(name, item)
+                except Exception:
+                    definitions = None
+        if not definitions:
+            return False
+        active = definitions[-1]
+        if getattr(active, "func", None) is not _GATE_FIXTURE_FUNCTIONS[name]:
+            return False
+        if getattr(active, "params", None) is not None:
+            return False
+    return True
+
+
 def _item_record(item: pytest.Item) -> dict[str, Any]:
     try:
         skipped = evaluate_skip_marks(item) is not None
@@ -124,6 +168,7 @@ def _item_record(item: pytest.Item) -> dict[str, Any]:
         "xfailed": xfailed,
         "ignored_by_conftest": _declared_ignored_by_conftest(item.config, item),
         "unittest_loadable": _unittest_load_tests_includes(item),
+        "fixture_provenance_valid": _gate_fixture_provenance_valid(item),
     }
 
 
@@ -232,16 +277,14 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
     }
 
 
-@pytest.fixture
-def traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
+def _gate_traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
     marker = request.node.get_closest_marker("traceability_scenario")
     if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
         raise pytest.UsageError("traceability_scenario fixture requires one marker reference")
     return _scenario_from_reference(marker.args[0])
 
 
-@pytest.fixture
-def traceability_rejection(request: pytest.FixtureRequest) -> dict[str, Any]:
+def _gate_traceability_rejection(request: pytest.FixtureRequest) -> dict[str, Any]:
     marker = request.node.get_closest_marker("traceability_rejection")
     if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
         raise pytest.UsageError("traceability_rejection fixture requires one marker reference")
@@ -254,6 +297,15 @@ def traceability_rejection(request: pytest.FixtureRequest) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise pytest.UsageError(f"no gate-executed result for {reference!r}")
     return value
+
+
+_GATE_FIXTURE_FUNCTIONS: dict[str, Any] = {
+    "traceability_scenario": _gate_traceability_scenario,
+    "traceability_rejection": _gate_traceability_rejection,
+}
+
+traceability_scenario = pytest.fixture(name="traceability_scenario")(_gate_traceability_scenario)
+traceability_rejection = pytest.fixture(name="traceability_rejection")(_gate_traceability_rejection)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

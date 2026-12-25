@@ -1453,6 +1453,7 @@ def _pytest_item_is_active(
             item.get("skipped")
             or item.get("xfailed")
             or item.get("ignored_by_conftest")
+            or item.get("fixture_provenance_valid") is not True
             or not item.get("unittest_loadable")
         ):
             return False
@@ -3126,8 +3127,41 @@ def _cleanup_runner_execution_cache(cache: dict[tuple[str, str], Any]) -> None:
             and state
             and isinstance(state[0], tempfile.TemporaryDirectory)
         ):
-            state[0].cleanup()
             cache.pop(key, None)
+            try:
+                state[0].cleanup()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _isolated_cargo_working_directory(root: Path):
+    """Yield a checker-owned cwd that cannot discover candidate Cargo config.
+
+    Cargo reads ``.cargo/config.toml`` hierarchically from its invocation cwd
+    and every parent. Running from the candidate repository root (or a temp
+    directory inside it) lets candidate ``[target.*] runner`` or ``[env]``
+    settings intercept build/test execution, so invoke cargo from an unrelated
+    temporary directory and pass ``--manifest-path`` explicitly instead.
+    """
+    try:
+        resolved_root = root.resolve()
+        temporary = tempfile.TemporaryDirectory(prefix="terminalq-cargo-cwd-")
+        cwd = Path(os.path.abspath(temporary.name))
+        resolved_cwd = cwd.resolve()
+    except OSError:
+        yield None
+        return
+    try:
+        if resolved_root == resolved_cwd or resolved_root in resolved_cwd.parents:
+            yield None
+            return
+        yield cwd
+    finally:
+        try:
+            temporary.cleanup()
+        except OSError:
+            pass
 
 
 def _cargo_listed_tests(
@@ -3137,12 +3171,16 @@ def _cargo_listed_tests(
 
     Cargo/rustc performs the Rust parsing, so comments, lifetimes, attributes,
     modules, and disabled tests have their real language semantics rather than
-    being approximated with a source regex.
+    being approximated with a source regex. The invocation runs outside the
+    candidate repository so repository Cargo config cannot select a runner.
     """
+    root_path = Path(os.path.abspath(root_text))
     command = [
         "cargo",
         "test",
         "--locked",
+        "--manifest-path",
+        str(root_path / "Cargo.toml"),
         "-p",
         package,
         "--test",
@@ -3152,32 +3190,35 @@ def _cargo_listed_tests(
     ]
     if ignored_only:
         command.append("--ignored")
-    with _isolated_cargo_target(Path(root_text)) as target_directory:
+    with _isolated_cargo_target(root_path) as target_directory:
         if target_directory is None:
             return None, f"cargo test target directory is unsafe for package {package!r}"
-        environment = os.environ.copy()
-        environment["CARGO_NET_OFFLINE"] = "true"
-        environment["CARGO_TARGET_DIR"] = str(target_directory)
-        timeout = _cargo_listing_timeout_seconds()
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=root_text,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return None, (
-                f"cargo test listing timed out after {timeout} seconds for "
-                f"package {package!r} target {target!r}"
-            )
-        except OSError as exc:
-            return None, f"cargo test listing could not start: {exc.__class__.__name__}"
-        except subprocess.SubprocessError as exc:
-            return None, f"cargo test listing failed: {exc.__class__.__name__}"
+        with _isolated_cargo_working_directory(root_path) as cargo_cwd:
+            if cargo_cwd is None:
+                return None, f"cargo test working directory is unsafe for package {package!r}"
+            environment = os.environ.copy()
+            environment["CARGO_NET_OFFLINE"] = "true"
+            environment["CARGO_TARGET_DIR"] = str(target_directory)
+            timeout = _cargo_listing_timeout_seconds()
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=cargo_cwd,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return None, (
+                    f"cargo test listing timed out after {timeout} seconds for "
+                    f"package {package!r} target {target!r}"
+                )
+            except OSError as exc:
+                return None, f"cargo test listing could not start: {exc.__class__.__name__}"
+            except subprocess.SubprocessError as exc:
+                return None, f"cargo test listing failed: {exc.__class__.__name__}"
     if completed.returncode != 0:
         return None, (
             f"cargo test listing exited {completed.returncode} for "
@@ -3371,40 +3412,47 @@ def _rust_exact_test_passes(root: Path, source: Path, selector: str) -> bool:
 
     def execute() -> bool:
         timeout = _cargo_listing_timeout_seconds()
-        with _isolated_cargo_target(root) as target_directory:
+        resolved_root = Path(os.path.abspath(root))
+        with _isolated_cargo_target(resolved_root) as target_directory:
             if target_directory is None:
                 return False
-            environment = _controlled_runner_environment(root)
-            environment["CARGO_TARGET_DIR"] = str(target_directory)
-            try:
-                completed = subprocess.run(
-                    [
-                        "cargo",
-                        "test",
-                        "--locked",
-                        "-p",
-                        package,
-                        "--test",
-                        target_name,
-                        selector,
-                        "--",
-                        "--exact",
-                    ],
-                    cwd=root,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return False
+            with _isolated_cargo_working_directory(resolved_root) as cargo_cwd:
+                if cargo_cwd is None:
+                    return False
+                environment = _controlled_runner_environment(resolved_root)
+                environment["CARGO_TARGET_DIR"] = str(target_directory)
+                try:
+                    completed = subprocess.run(
+                        [
+                            "cargo",
+                            "test",
+                            "--locked",
+                            "--manifest-path",
+                            str(resolved_root / "Cargo.toml"),
+                            "-p",
+                            package,
+                            "--test",
+                            target_name,
+                            selector,
+                            "--",
+                            "--exact",
+                        ],
+                        cwd=cargo_cwd,
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    return False
         output = completed.stdout + "\n" + completed.stderr
         return (
             completed.returncode == 0
             and re.search(r"(?m)^running 1 test$", output) is not None
             and re.search(
-                rf"(?m)^test {re.escape(selector)} \.\.\. ok$", output
+                rf"(?m)^test {re.escape(selector)}(?: - should panic)? \.\.\. ok$",
+                output,
             )
             is not None
             and re.search(
@@ -3893,142 +3941,576 @@ def _fixture_proof_values(fixture_reference: str, required_fields: set[str]) -> 
     return values
 
 
+RUST_MULTI_PUNCTUATION = (
+    "<<=",
+    ">>=",
+    "...",
+    "..=",
+    "::",
+    "->",
+    "=>",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<",
+    ">>",
+    "..",
+)
+
+
+def _rust_scan_string(text: str, index: int, quote: str = '"') -> int | None:
+    """Return the index just past a Rust string literal starting at quote."""
+    cursor = index + 1
+    while cursor < len(text):
+        if text[cursor] == "\\":
+            cursor += 2
+            continue
+        if text[cursor] == quote:
+            return cursor + 1
+        cursor += 1
+    return None
+
+
+def _rust_scan_char(text: str, index: int) -> int | None:
+    """Return the index just past a Rust character literal, or None for a lifetime."""
+    if index + 1 >= len(text):
+        return None
+    if text[index + 1] == "\\":
+        if index + 2 >= len(text):
+            return None
+        escape = text[index + 2]
+        if escape == "u" and index + 3 < len(text) and text[index + 3] == "{":
+            closing = text.find("}", index + 4)
+            if closing < 0 or closing + 1 >= len(text) or text[closing + 1] != "'":
+                return None
+            return closing + 2
+        if escape == "x":
+            if index + 5 < len(text) and text[index + 5] == "'":
+                return index + 6
+            return None
+        return index + 4 if index + 3 < len(text) and text[index + 3] == "'" else None
+    if index + 2 < len(text) and text[index + 2] == "'" and text[index + 1] not in {"\n", "\r", "'"}:
+        return index + 3
+    return None
+
+
+def _rust_tokens(text: str) -> list[tuple[str, str]] | None:
+    """Tokenize Rust syntax without exposing contents of string literals as code.
+
+    Returning ``None`` is fail-closed for unterminated comments or literals,
+    because malformed source cannot provide trustworthy fixture evidence.
+    """
+    tokens: list[tuple[str, str]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character.isspace():
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index + 2)
+            index = length if end < 0 else end
+            continue
+        if text.startswith("/*", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < length and depth:
+                if text.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif text.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            if depth:
+                return None
+            index = cursor
+            continue
+        raw = re.match(r"(?:b|c)?r(?P<hashes>#{0,16})\"", text[index:])
+        if raw is not None:
+            hashes = raw.group("hashes")
+            close = '"' + hashes
+            content_start = index + raw.end()
+            end = text.find(close, content_start)
+            if end < 0:
+                return None
+            tokens.append(("string", text[content_start:end]))
+            index = end + len(close)
+            continue
+        string_prefix = None
+        if character in {"b", "c"} and index + 1 < length and text[index + 1] == '"':
+            string_prefix = 1
+        elif character == '"':
+            string_prefix = 0
+        if string_prefix is not None:
+            quote_index = index + string_prefix
+            end = _rust_scan_string(text, quote_index)
+            if end is None:
+                return None
+            tokens.append(("string", text[quote_index + 1 : end - 1]))
+            index = end
+            continue
+        if character == "b" and index + 1 < length and text[index + 1] == "'":
+            end = _rust_scan_char(text, index + 1)
+            if end is None:
+                return None
+            tokens.append(("char", text[index + 2 : end - 1]))
+            index = end
+            continue
+        if character == "'":
+            char_end = _rust_scan_char(text, index)
+            if char_end is not None:
+                tokens.append(("char", text[index + 1 : char_end - 1]))
+                index = char_end
+                continue
+        if character.isalpha() or character == "_":
+            end = index + 1
+            while end < length and (text[end].isalnum() or text[end] == "_"):
+                end += 1
+            tokens.append(("identifier", text[index:end]))
+            index = end
+            continue
+        if character.isdigit():
+            end = index + 1
+            while end < length and (text[end].isalnum() or text[end] in {"_", "."}):
+                end += 1
+            tokens.append(("number", text[index:end]))
+            index = end
+            continue
+        matched = next(
+            (punctuation for punctuation in RUST_MULTI_PUNCTUATION if text.startswith(punctuation, index)),
+            None,
+        )
+        if matched is not None:
+            tokens.append(("punctuation", matched))
+            index += len(matched)
+            continue
+        tokens.append(("punctuation", character))
+        index += 1
+    return tokens
+
+
+def _rust_call_argument(
+    expression: list[tuple[str, str]], open_index: int
+) -> list[tuple[str, str]] | None:
+    if open_index >= len(expression) or expression[open_index] != ("punctuation", "("):
+        return None
+    depth = 0
+    for index in range(open_index, len(expression)):
+        token = expression[index]
+        if token == ("punctuation", "("):
+            depth += 1
+        elif token == ("punctuation", ")"):
+            depth -= 1
+            if depth == 0:
+                return expression[open_index + 1 : index]
+    return None
+
+
+def _rust_split_reference_expression(
+    expression: list[tuple[str, str]], state: dict[str, str]
+) -> bool:
+    if len(expression) != 14:
+        return False
+    name_token = expression[0]
+    split_separator = expression[4]
+    return (
+        name_token[0] == "identifier"
+        and state.get(name_token[1]) in {"reference", "path"}
+        and expression[1:4]
+        == [
+            ("punctuation", "."),
+            ("identifier", "split"),
+            ("punctuation", "("),
+        ]
+        and split_separator[0] in {"string", "char"}
+        and split_separator[1] == "#"
+        and expression[5:]
+        == [
+            ("punctuation", ")"),
+            ("punctuation", "."),
+            ("identifier", "next"),
+            ("punctuation", "("),
+            ("punctuation", ")"),
+            ("punctuation", "."),
+            ("identifier", "unwrap"),
+            ("punctuation", "("),
+            ("punctuation", ")"),
+        ]
+    )
+
+
+def _rust_trusted_path_expression(
+    expression: list[tuple[str, str]], state: dict[str, str]
+) -> bool:
+    if len(expression) == 1 and expression[0][0] == "identifier":
+        return state.get(expression[0][1]) in {"reference", "path"}
+    if (
+        len(expression) == 5
+        and expression[0][0] == "identifier"
+        and state.get(expression[0][1]) in {"reference", "path"}
+        and expression[1:]
+        == [
+            ("punctuation", "."),
+            ("identifier", "clone"),
+            ("punctuation", "("),
+            ("punctuation", ")"),
+        ]
+    ):
+        return True
+    join_start: int | None = None
+    if (
+        len(expression) > 2
+        and expression[0][0] == "identifier"
+        and expression[1] == ("punctuation", ".")
+        and expression[2] == ("identifier", "join")
+    ):
+        join_start = 2
+    elif expression and expression[0] == ("identifier", "join"):
+        join_start = 0
+    if (
+        join_start is not None
+        and join_start + 1 < len(expression)
+        and expression[join_start + 1] == ("punctuation", "(")
+    ):
+        inner = _rust_call_argument(expression, join_start + 1)
+        if inner is not None and _rust_split_reference_expression(inner, state):
+            closing = join_start + 1 + len(inner) + 1
+            return closing == len(expression) - 1
+    return False
+
+
+def _rust_trusted_read_argument(
+    argument: list[tuple[str, str]],
+    state: dict[str, str],
+    fixture_reference: str,
+    fixture_path: str,
+) -> bool:
+    if len(argument) == 1:
+        kind, value = argument[0]
+        if kind == "string" and value in {fixture_reference, fixture_path}:
+            return True
+        if kind == "identifier" and state.get(value) in {"reference", "path"}:
+            return True
+    return False
+
+
+def _rust_file_source_expression(
+    expression: list[tuple[str, str]],
+    state: dict[str, str],
+    fixture_reference: str,
+    fixture_path: str,
+) -> bool:
+    trusted = 0
+    untrusted = 0
+    for index, token in enumerate(expression):
+        argument_index: int | None = None
+        if (
+            token == ("identifier", "read_to_string")
+            and index + 1 < len(expression)
+            and expression[index + 1] == ("punctuation", "(")
+        ):
+            argument_index = index + 1
+        elif (
+            token == ("identifier", "include_str")
+            and expression[index + 1 : index + 3]
+            == [("punctuation", "!"), ("punctuation", "(")]
+        ):
+            argument_index = index + 2
+        if argument_index is None:
+            continue
+        argument = _rust_call_argument(expression, argument_index)
+        if argument is not None and _rust_trusted_read_argument(
+            argument, state, fixture_reference, fixture_path
+        ):
+            trusted += 1
+        else:
+            untrusted += 1
+    return trusted > 0 and untrusted == 0
+
+
+def _rust_runtime_source_expression(expression: list[tuple[str, str]]) -> bool:
+    for index in range(len(expression) - 5):
+        if (
+            expression[index : index + 6]
+            == [
+                ("identifier", "env"),
+                ("punctuation", "::"),
+                ("identifier", "var"),
+                ("punctuation", "("),
+                ("string", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
+                ("punctuation", ")"),
+            ]
+        ):
+            return True
+    return False
+
+
+def _rust_binding_events(
+    tokens: list[tuple[str, str]]
+) -> list[tuple[int, int, str, list[tuple[str, str]]]]:
+    """Collect ordered let/reassignment events with their statement spans."""
+    events: list[tuple[int, int, str, list[tuple[str, str]]]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        declaration = False
+        name_index = index
+        if token == ("identifier", "let"):
+            declaration = True
+            name_index = index + 1
+            if name_index < len(tokens) and tokens[name_index] == ("identifier", "mut"):
+                name_index += 1
+            if (
+                name_index + 1 >= len(tokens)
+                or tokens[name_index][0] != "identifier"
+                or tokens[name_index + 1] != ("punctuation", "=")
+            ):
+                index += 1
+                continue
+        elif (
+            token[0] == "identifier"
+            and token[1] not in {"let", "mut", "const", "static", "type", "fn", "struct", "enum"}
+            and index + 1 < len(tokens)
+            and tokens[index + 1] == ("punctuation", "=")
+            and (index == 0 or tokens[index - 1] not in {("punctuation", "."), ("punctuation", ":")})
+        ):
+            name_index = index
+        else:
+            index += 1
+            continue
+        expression_start = name_index + 2
+        depth = 0
+        expression_end = expression_start
+        while expression_end < len(tokens):
+            current = tokens[expression_end]
+            if current[0] == "punctuation" and current[1] in {"(", "[", "{"}:
+                depth += 1
+            elif current[0] == "punctuation" and current[1] in {")", "]", "}"}:
+                if depth == 0:
+                    break
+                depth -= 1
+            if depth == 0 and current == ("punctuation", ";"):
+                break
+            expression_end += 1
+        if expression_end >= len(tokens) or tokens[expression_end] != ("punctuation", ";"):
+            if not declaration:
+                index += 1
+                continue
+            # A malformed declaration cannot prove provenance; fail closed.
+            events.append((index, len(tokens), tokens[name_index][1], []))
+            break
+        events.append(
+            (
+                index,
+                expression_end,
+                tokens[name_index][1],
+                tokens[expression_start:expression_end],
+            )
+        )
+        index = expression_end + 1
+    return events
+
+
 def _rust_asserted_fixture_values(
     body: str, fixture_reference: str
 ) -> tuple[set[str], set[str], bool]:
-    """Return assertions over unambiguous mapped-file and controlled-result reads."""
+    """Return assertions over unambiguous mapped-file and controlled-result reads.
+
+    Evidence is consumed from Rust tokens in execution order so string literal
+    contents cannot masquerade as code and later reassignments invalidate an
+    earlier provenance binding.
+    """
+    tokens = _rust_tokens(body)
+    if tokens is None:
+        return set(), set(), False
     fixture_path = fixture_reference.split("#", 1)[0]
-    assignment = re.compile(
-        r"\blet\s+(?:mut\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
-        r"(?P<expression>.*?);",
-        re.DOTALL,
-    )
-    assignments = [
-        (match.group("name"), match.group("expression").strip())
-        for match in assignment.finditer(body)
-    ]
-
-    def exact_string(expression: str) -> str | None:
-        match = re.fullmatch(r'"([^"\\]*(?:\\.[^"\\]*)*)"', expression.strip())
-        return match.group(1) if match is not None else None
-
-    reference_variables = {
-        name
-        for name, expression in assignments
-        if exact_string(expression) in {fixture_reference, fixture_path}
+    events = _rust_binding_events(tokens)
+    events_by_start: dict[int, tuple[int, str, list[tuple[str, str]]]] = {
+        start: (end, name, expression)
+        for start, end, name, expression in events
     }
-    path_variables = set(reference_variables)
-    changed = True
-    while changed:
-        changed = False
-        for name, expression in assignments:
-            if name in path_variables:
-                continue
-            compact = re.sub(r"\s+", "", expression)
-            for trusted in path_variables:
-                trusted_pattern = re.escape(trusted)
-                if re.fullmatch(
-                    rf"(?:[A-Za-z_][A-Za-z0-9_]*\.)?join\({trusted_pattern}\.split\('#'\)\.next\(\)\.unwrap\(\)\)",
-                    compact,
-                ) or re.fullmatch(rf"{trusted_pattern}(?:\.clone\(\))?", compact):
-                    path_variables.add(name)
-                    changed = True
-                    break
-
-    file_sources: set[str] = set()
-    runtime_sources: set[str] = set()
-    for name, expression in assignments:
-        compact = re.sub(r"\s+", "", expression)
-        read_match = re.search(r"(?:read_to_string|include_str!)\((?P<argument>[^()]*)\)", compact)
-        if read_match is not None:
-            argument = read_match.group("argument")
-            literal = exact_string(argument)
-            if literal in {fixture_path, fixture_reference} or argument in path_variables:
-                file_sources.add(name)
-        if re.search(
-            r'(?:std::)?env::var\("TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"\)',
-            compact,
-        ):
-            runtime_sources.add(name)
-
+    state: dict[str, str] = {}
     file_asserted: set[str] = set()
     runtime_asserted: set[str] = set()
-    contains_assertion = re.compile(
-        r"\bassert!\s*\(\s*(?P<source>[A-Za-z_][A-Za-z0-9_]*)"
-        r"\s*\.\s*contains\s*\(\s*\"(?P<value>[^\"\\]*(?:\\.[^\"\\]*)*)\"\s*\)\s*\)",
-        re.DOTALL,
-    )
-    for match in contains_assertion.finditer(body):
-        source = match.group("source")
-        value = match.group("value")
-        if source in file_sources:
-            file_asserted.add(value)
-        if source in runtime_sources:
-            runtime_asserted.add(value)
-    return file_asserted, runtime_asserted, bool(file_sources)
-
-
-def _typescript_assignment_expressions(
-    tokens: list[tuple[str, str]],
-) -> dict[str, list[tuple[str, str]]]:
-    assignments: dict[str, list[tuple[str, str]]] = {}
-    for index, token in enumerate(tokens):
-        if token not in {
-            ("identifier", "const"),
-            ("identifier", "let"),
-            ("identifier", "var"),
-        }:
-            continue
-        cursor = index + 1
-        while cursor + 1 < len(tokens):
-            if tokens[cursor][0] != "identifier":
-                break
-            name = tokens[cursor][1]
-            if tokens[cursor + 1] != ("punctuation", "="):
-                break
-            expression_start = cursor + 2
-            expression_end = expression_start
-            depth = 0
-            while expression_end < len(tokens):
-                current = tokens[expression_end]
-                if current[0] == "punctuation" and current[1] in {"(", "[", "{"}:
-                    depth += 1
-                elif current[0] == "punctuation" and current[1] in {")",
-                    "]",
-                    "}",
-                }:
-                    if depth == 0:
-                        break
-                    depth -= 1
-                if depth == 0 and current in {
-                    ("punctuation", ","),
-                    ("punctuation", ";"),
-                }:
-                    break
-                expression_end += 1
-            assignments[name] = tokens[expression_start:expression_end]
-            if expression_end >= len(tokens) or tokens[expression_end] != (
-                "punctuation",
-                ",",
+    consumes_file = False
+    index = 0
+    while index < len(tokens):
+        event = events_by_start.get(index)
+        if event is not None:
+            end, name, expression = event
+            category: str | None = None
+            if (
+                len(expression) == 1
+                and expression[0][0] == "string"
+                and expression[0][1] in {fixture_reference, fixture_path}
             ):
+                category = "reference"
+            elif _rust_trusted_path_expression(expression, state):
+                category = "path"
+            elif _rust_file_source_expression(expression, state, fixture_reference, fixture_path):
+                category = "file"
+                consumes_file = True
+            elif _rust_runtime_source_expression(expression):
+                category = "runtime"
+            if category is None:
+                state.pop(name, None)
+            else:
+                state[name] = category
+            index = end + 1
+            continue
+        pattern = [
+            ("identifier", "assert"),
+            ("punctuation", "!"),
+            ("punctuation", "("),
+        ]
+        if tokens[index : index + 3] == pattern and index + 5 < len(tokens):
+            source = tokens[index + 3]
+            if (
+                source[0] == "identifier"
+                and tokens[index + 4 : index + 6]
+                == [
+                    ("punctuation", "."),
+                    ("identifier", "contains"),
+                ]
+            ):
+                cursor = index + 6
+                if (
+                    cursor + 3 < len(tokens)
+                    and tokens[cursor] == ("punctuation", "(")
+                    and tokens[cursor + 1][0] == "string"
+                    and tokens[cursor + 2] == ("punctuation", ")")
+                    and tokens[cursor + 3] == ("punctuation", ")")
+                ):
+                    value = tokens[cursor + 1][1]
+                    source_category = state.get(source[1])
+                    if source_category == "file":
+                        file_asserted.add(value)
+                    elif source_category == "runtime":
+                        runtime_asserted.add(value)
+        index += 1
+    return file_asserted, runtime_asserted, consumes_file
+
+
+TYPESCRIPT_READ_NAMES = {"readFile", "readFileSync", "readTextFile"}
+TYPESCRIPT_DECLARATION_KEYWORDS = {"const", "let", "var"}
+TYPESCRIPT_CONTROLLED_RESULTS_PREFIX = [
+    ("identifier", "process"),
+    ("punctuation", "."),
+    ("identifier", "env"),
+    ("punctuation", "."),
+    ("identifier", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
+]
+
+
+def _typescript_expression_span(
+    tokens: list[tuple[str, str]], start: int
+) -> int:
+    expression_end = start
+    depth = 0
+    while expression_end < len(tokens):
+        current = tokens[expression_end]
+        if current[0] == "punctuation" and current[1] in {"(", "[", "{"}:
+            depth += 1
+        elif current[0] == "punctuation" and current[1] in {")", "]", "}"}:
+            if depth == 0:
                 break
-            cursor = expression_end + 1
-    return assignments
+            depth -= 1
+        if depth == 0 and current in {
+            ("punctuation", ","),
+            ("punctuation", ";"),
+        }:
+            break
+        expression_end += 1
+    return expression_end
 
 
-def _typescript_evidence_sources(
-    tokens: list[tuple[str, str]], fixture_reference: str
-) -> tuple[set[str], set[str]]:
-    fixture_path = fixture_reference.split("#", 1)[0]
-    assignments = _typescript_assignment_expressions(tokens)
-    trusted_references = {
-        name
-        for name, expression in assignments.items()
-        if expression in (
-            [("string", fixture_reference)],
-            [("string", fixture_path)],
-        )
-    }
+def _typescript_binding_events(
+    tokens: list[tuple[str, str]],
+) -> list[tuple[int, int, str, list[tuple[str, str]]]]:
+    """Collect ordered declaration and reassignment events with token spans."""
+    events: list[tuple[int, int, str, list[tuple[str, str]]]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token[0] == "identifier" and token[1] in TYPESCRIPT_DECLARATION_KEYWORDS:
+            cursor = index + 1
+            last_end: int | None = None
+            while cursor + 1 < len(tokens):
+                if tokens[cursor][0] != "identifier":
+                    break
+                name = tokens[cursor][1]
+                if tokens[cursor + 1] != ("punctuation", "="):
+                    break
+                expression_start = cursor + 2
+                expression_end = _typescript_expression_span(tokens, expression_start)
+                events.append(
+                    (cursor, expression_end, name, tokens[expression_start:expression_end])
+                )
+                last_end = expression_end
+                if (
+                    expression_end < len(tokens)
+                    and tokens[expression_end] == ("punctuation", ",")
+                ):
+                    cursor = expression_end + 1
+                    continue
+                break
+            if last_end is None:
+                index += 1
+                continue
+            index = last_end + 1
+            continue
+        if (
+            token[0] == "identifier"
+            and token[1] not in TYPESCRIPT_DECLARATION_KEYWORDS
+            and index + 2 < len(tokens)
+            and tokens[index + 1] == ("punctuation", "=")
+            and tokens[index + 2] != ("punctuation", "=")
+            and (
+                index == 0
+                or tokens[index - 1]
+                not in {
+                    ("punctuation", "."),
+                    ("punctuation", ":"),
+                    ("punctuation", "="),
+                }
+            )
+        ):
+            expression_start = index + 2
+            expression_end = _typescript_expression_span(tokens, expression_start)
+            events.append(
+                (index, expression_end, token[1], tokens[expression_start:expression_end])
+            )
+            index = expression_end + 1
+            continue
+        index += 1
+    return events
+
+
+def _typescript_expression_category(
+    expression: list[tuple[str, str]],
+    state: dict[str, str],
+    fixture_reference: str,
+    fixture_path: str,
+) -> str | None:
+    if expression in (
+        [("string", fixture_reference)],
+        [("string", fixture_path)],
+    ):
+        return "reference"
 
     def fixture_argument(argument: list[tuple[str, str]]) -> bool:
         if argument in (
@@ -4037,7 +4519,7 @@ def _typescript_evidence_sources(
         ):
             return True
         if len(argument) == 1 and argument[0][0] == "identifier":
-            return argument[0][1] in trusted_references
+            return state.get(argument[0][1]) == "reference"
         expected_suffix = [
             ("punctuation", "."),
             ("identifier", "split"),
@@ -4051,88 +4533,103 @@ def _typescript_evidence_sources(
         return (
             len(argument) == 1 + len(expected_suffix)
             and argument[0][0] == "identifier"
-            and argument[0][1] in trusted_references
+            and state.get(argument[0][1]) == "reference"
             and argument[1:] == expected_suffix
         )
 
-    file_sources: set[str] = set()
-    runtime_sources: set[str] = set()
-    read_names = {"readFile", "readFileSync", "readTextFile"}
-    for name, expression in assignments.items():
-        if (
-            len(expression) >= 2
-            and expression[0][0] == "identifier"
-            and expression[0][1] in read_names
-            and expression[1] == ("punctuation", "(")
-        ):
-            depth = 0
-            argument_end: int | None = None
-            for index, token in enumerate(expression[2:], start=2):
-                if token[0] == "punctuation" and token[1] in {"(", "[", "{"}:
-                    depth += 1
-                elif token[0] == "punctuation" and token[1] in {")",
-                    "]",
-                    "}",
-                }:
-                    if depth == 0:
-                        argument_end = index
-                        break
-                    depth -= 1
-                elif token == ("punctuation", ",") and depth == 0:
+    if (
+        len(expression) >= 2
+        and expression[0][0] == "identifier"
+        and expression[0][1] in TYPESCRIPT_READ_NAMES
+        and expression[1] == ("punctuation", "(")
+    ):
+        depth = 0
+        argument_end: int | None = None
+        for index, token in enumerate(expression[2:], start=2):
+            if token[0] == "punctuation" and token[1] in {"(", "[", "{"}:
+                depth += 1
+            elif token[0] == "punctuation" and token[1] in {")", "]", "}"}:
+                if depth == 0:
                     argument_end = index
                     break
-            if argument_end is not None and fixture_argument(expression[2:argument_end]):
-                file_sources.add(name)
-        controlled_prefix = [
-            ("identifier", "process"),
+                depth -= 1
+            elif token == ("punctuation", ",") and depth == 0:
+                argument_end = index
+                break
+        if argument_end is not None and fixture_argument(expression[2:argument_end]):
+            return "file"
+    if expression[: len(TYPESCRIPT_CONTROLLED_RESULTS_PREFIX)] == TYPESCRIPT_CONTROLLED_RESULTS_PREFIX:
+        return "runtime"
+    return None
+
+
+def _typescript_contains_assertion(
+    tokens: list[tuple[str, str]], index: int
+) -> tuple[str, str] | None:
+    if tokens[index : index + 4] != [
+        ("identifier", "assert"),
+        ("punctuation", "."),
+        ("identifier", "ok"),
+        ("punctuation", "("),
+    ]:
+        return None
+    candidate = tokens[index + 4 : index + 10]
+    if len(candidate) < 6:
+        return None
+    if (
+        candidate[0][0] == "identifier"
+        and candidate[1:4]
+        == [
             ("punctuation", "."),
-            ("identifier", "env"),
-            ("punctuation", "."),
-            ("identifier", "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS"),
+            ("identifier", "includes"),
+            ("punctuation", "("),
         ]
-        if expression[: len(controlled_prefix)] == controlled_prefix:
-            runtime_sources.add(name)
-    return file_sources, runtime_sources
+        and candidate[4][0] == "string"
+        and candidate[5] == ("punctuation", ")")
+    ):
+        return candidate[0][1], candidate[4][1]
+    return None
 
 
 def _typescript_asserted_fixture_values(
     tokens: list[tuple[str, str]], fixture_reference: str
 ) -> tuple[set[str], set[str], bool]:
-    file_sources, runtime_sources = _typescript_evidence_sources(
-        tokens, fixture_reference
-    )
+    fixture_path = fixture_reference.split("#", 1)[0]
+    events = _typescript_binding_events(tokens)
+    events_by_start: dict[int, tuple[int, str, list[tuple[str, str]]]] = {
+        start: (end, name, expression)
+        for start, end, name, expression in events
+    }
+    state: dict[str, str] = {}
     file_asserted: set[str] = set()
     runtime_asserted: set[str] = set()
-    for index in range(len(tokens) - 8):
-        # Only a direct assertion over data loaded by this exact test body is proof.
-        if tokens[index : index + 4] != [
-            ("identifier", "assert"),
-            ("punctuation", "."),
-            ("identifier", "ok"),
-            ("punctuation", "("),
-        ]:
+    consumes_file = False
+    index = 0
+    while index < len(tokens):
+        event = events_by_start.get(index)
+        if event is not None:
+            end, name, expression = event
+            category = _typescript_expression_category(
+                expression, state, fixture_reference, fixture_path
+            )
+            if category is None:
+                state.pop(name, None)
+            else:
+                state[name] = category
+                if category == "file":
+                    consumes_file = True
+            index = end + 1
             continue
-        candidate = tokens[index + 4 : index + 10]
-        if len(candidate) < 6:
-            continue
-        if (
-            candidate[0][0] == "identifier"
-            and candidate[1:4]
-            == [
-                ("punctuation", "."),
-                ("identifier", "includes"),
-                ("punctuation", "("),
-            ]
-            and candidate[4][0] == "string"
-            and candidate[5] == ("punctuation", ")")
-        ):
-            source = candidate[0][1]
-            value = candidate[4][1]
-            if source in file_sources:
+        assertion = _typescript_contains_assertion(tokens, index)
+        if assertion is not None:
+            source, value = assertion
+            source_category = state.get(source)
+            if source_category == "file":
                 file_asserted.add(value)
-            if source in runtime_sources:
+            elif source_category == "runtime":
                 runtime_asserted.add(value)
-    return file_asserted, runtime_asserted, bool(file_sources)
+        index += 1
+    return file_asserted, runtime_asserted, consumes_file
 
 
 def _runner_test_proves_fixture(
@@ -4497,98 +4994,99 @@ def check_traceability(
     runner_cache: dict[tuple[str, str], Any] = {}
     runner_cache_token = _RUNNER_EXECUTION_CACHE.set(runner_cache)
 
-    for row in rows:
-        line = row["_line"]
-        row_label = f"{matrix_path.name}:{line}"
-        prd_value = row["prd"].removeprefix("PRD-")
-        requirement = row["requirement"]
-        qualified_requirement = f"{prd_value}:{requirement}"
-        scope_key = (prd_value, requirement)
-        if prd_value not in requirements:
-            _error(errors, f"{row_label}: unresolved PRD {row['prd']!r} for {qualified_requirement}")
-        elif requirement not in requirements[prd_value]:
-            _error(errors, f"{row_label}: unresolved requirement {qualified_requirement}")
-        elif scope_key not in shipping_requirements:
-            _error(errors, f"{row_label}: out-of-scope requirement {qualified_requirement}")
-        else:
-            covered.add(scope_key)
-
-        acceptance_refs = _split_references(row["acceptance criterion"])
-        if not acceptance_refs:
-            _error(errors, f"{row_label}: {qualified_requirement} lacks an acceptance criterion mapping")
-        for reference in acceptance_refs:
-            match = ACCEPTANCE_REFERENCE_PATTERN.fullmatch(reference)
-            if match is None:
-                _error(errors, f"{row_label}: invalid acceptance criterion reference {prd_value}:{reference}")
-                continue
-            task, raw_index = match.groups()
-            criterion_index = int(raw_index)
-            available = criteria.get(prd_value, {}).get(task, [])
-            if criterion_index > len(available):
-                _error(errors, f"{row_label}: unresolved acceptance criterion {prd_value}:{reference}")
-                continue
-            criterion_key = (prd_value, task, criterion_index)
-            if criterion_key not in shipping_criteria:
-                _error(errors, f"{row_label}: out-of-scope acceptance criterion {prd_value}:{reference}")
-                continue
-            requirement_feature = requirement_features.get(prd_value, {}).get(requirement)
-            task_feature = task_features.get(prd_value, {}).get(task)
-            task_obligations = task_requirements.get(prd_value, {}).get(task, set())
-            if requirement in task_obligations and requirement_feature is not None and task_feature == requirement_feature:
-                covered_criteria.add(criterion_key)
-            elif requirement not in task_obligations:
-                _error(
-                    errors,
-                    f"{row_label}: {prd_value}:{task} does not declare {requirement} as a requirement obligation",
-                )
-            elif requirement_feature is not None and task_feature is not None:
-                _error(
-                    errors,
-                    f"{row_label}: {qualified_requirement} is owned by {requirement_feature}, but "
-                    f"{prd_value}:{task} belongs to {task_feature}",
-                )
-
-        contract_refs = _split_references(row["contract reference"])
-        if not contract_refs:
-            _error(errors, f"{row_label}: {qualified_requirement} lacks a contract reference mapping")
-        for reference in contract_refs:
-            if reference.startswith("operation:"):
-                if reference.removeprefix("operation:") not in operations:
-                    _error(errors, f"{row_label}: unresolved contract reference {reference}")
-            elif reference.startswith("event:"):
-                if reference.removeprefix("event:") not in events:
-                    _error(errors, f"{row_label}: unresolved contract reference {reference}")
-            elif reference.startswith("invariant:"):
-                _validate_invariant(root, reference, errors, row_label)
+    try:
+        for row in rows:
+            line = row["_line"]
+            row_label = f"{matrix_path.name}:{line}"
+            prd_value = row["prd"].removeprefix("PRD-")
+            requirement = row["requirement"]
+            qualified_requirement = f"{prd_value}:{requirement}"
+            scope_key = (prd_value, requirement)
+            if prd_value not in requirements:
+                _error(errors, f"{row_label}: unresolved PRD {row['prd']!r} for {qualified_requirement}")
+            elif requirement not in requirements[prd_value]:
+                _error(errors, f"{row_label}: unresolved requirement {qualified_requirement}")
+            elif scope_key not in shipping_requirements:
+                _error(errors, f"{row_label}: out-of-scope requirement {qualified_requirement}")
             else:
-                _error(
+                covered.add(scope_key)
+
+            acceptance_refs = _split_references(row["acceptance criterion"])
+            if not acceptance_refs:
+                _error(errors, f"{row_label}: {qualified_requirement} lacks an acceptance criterion mapping")
+            for reference in acceptance_refs:
+                match = ACCEPTANCE_REFERENCE_PATTERN.fullmatch(reference)
+                if match is None:
+                    _error(errors, f"{row_label}: invalid acceptance criterion reference {prd_value}:{reference}")
+                    continue
+                task, raw_index = match.groups()
+                criterion_index = int(raw_index)
+                available = criteria.get(prd_value, {}).get(task, [])
+                if criterion_index > len(available):
+                    _error(errors, f"{row_label}: unresolved acceptance criterion {prd_value}:{reference}")
+                    continue
+                criterion_key = (prd_value, task, criterion_index)
+                if criterion_key not in shipping_criteria:
+                    _error(errors, f"{row_label}: out-of-scope acceptance criterion {prd_value}:{reference}")
+                    continue
+                requirement_feature = requirement_features.get(prd_value, {}).get(requirement)
+                task_feature = task_features.get(prd_value, {}).get(task)
+                task_obligations = task_requirements.get(prd_value, {}).get(task, set())
+                if requirement in task_obligations and requirement_feature is not None and task_feature == requirement_feature:
+                    covered_criteria.add(criterion_key)
+                elif requirement not in task_obligations:
+                    _error(
+                        errors,
+                        f"{row_label}: {prd_value}:{task} does not declare {requirement} as a requirement obligation",
+                    )
+                elif requirement_feature is not None and task_feature is not None:
+                    _error(
+                        errors,
+                        f"{row_label}: {qualified_requirement} is owned by {requirement_feature}, but "
+                        f"{prd_value}:{task} belongs to {task_feature}",
+                    )
+
+            contract_refs = _split_references(row["contract reference"])
+            if not contract_refs:
+                _error(errors, f"{row_label}: {qualified_requirement} lacks a contract reference mapping")
+            for reference in contract_refs:
+                if reference.startswith("operation:"):
+                    if reference.removeprefix("operation:") not in operations:
+                        _error(errors, f"{row_label}: unresolved contract reference {reference}")
+                elif reference.startswith("event:"):
+                    if reference.removeprefix("event:") not in events:
+                        _error(errors, f"{row_label}: unresolved contract reference {reference}")
+                elif reference.startswith("invariant:"):
+                    _validate_invariant(root, reference, errors, row_label)
+                else:
+                    _error(
+                        errors,
+                        f"{row_label}: contract reference {reference!r} must use operation:, event: or invariant:",
+                    )
+
+            fixture_refs = _split_references(row["fixture scenario"])
+            if not fixture_refs:
+                _error(errors, f"{row_label}: {qualified_requirement} lacks a fixture scenario mapping")
+            test_refs = _split_references(row["executable test"])
+            if not test_refs:
+                _error(errors, f"{row_label}: {qualified_requirement} lacks an executable test mapping")
+            for reference in fixture_refs:
+                _validate_fixture(
+                    root,
+                    reference,
+                    acceptance_refs,
+                    contract_refs,
+                    test_refs,
                     errors,
-                    f"{row_label}: contract reference {reference!r} must use operation:, event: or invariant:",
+                    row_label,
                 )
 
-        fixture_refs = _split_references(row["fixture scenario"])
-        if not fixture_refs:
-            _error(errors, f"{row_label}: {qualified_requirement} lacks a fixture scenario mapping")
-        test_refs = _split_references(row["executable test"])
-        if not test_refs:
-            _error(errors, f"{row_label}: {qualified_requirement} lacks an executable test mapping")
-        for reference in fixture_refs:
-            _validate_fixture(
-                root,
-                reference,
-                acceptance_refs,
-                contract_refs,
-                test_refs,
-                errors,
-                row_label,
-            )
-
-        for reference in test_refs:
-            _validate_test(root, reference, errors, row_label)
-
-    _cleanup_runner_execution_cache(runner_cache)
-    _RUNNER_EXECUTION_CACHE.reset(runner_cache_token)
-    _ACTIVE_PYTEST_EVIDENCE.reset(evidence_token)
+            for reference in test_refs:
+                _validate_test(root, reference, errors, row_label)
+    finally:
+        _cleanup_runner_execution_cache(runner_cache)
+        _RUNNER_EXECUTION_CACHE.reset(runner_cache_token)
+        _ACTIVE_PYTEST_EVIDENCE.reset(evidence_token)
     for prd, requirement in sorted(shipping_requirements):
         if (prd, requirement) not in covered:
             _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")
