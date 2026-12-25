@@ -28,6 +28,20 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       // 2. Bootstrap cookie exchange via real launcher handoff (file:// -> postMessage -> Set-Cookie).
       const page = await authenticateViaHandoff(context, backend);
 
+      // Consume the restarted backend's one-time bootstrap handoff immediately while its 60s
+      // BOOTSTRAP_LIFETIME window is fresh, verifying durable restart recovery across SQLite.
+      const restartedContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      try {
+        const reopenedPage = await authenticateViaHandoff(restartedContext, restartedBackend);
+        const reopenedMain = reopenedPage.locator("main#night-wire-main");
+        await expect(reopenedMain).toHaveAttribute("data-room-state", "ready");
+        await expect(reopenedMain).toHaveAttribute("data-room-id", SEED_ROOM_ID);
+        await expect(reopenedPage.getByRole("heading", { name: "Saved briefing" })).toBeVisible();
+        await expect(reopenedPage.locator("article.nw-dispatch-card").first()).toBeVisible();
+      } finally {
+        await restartedContext.close();
+      }
+
       // Consumed one-time bootstrap secret must be rejected on replay with HTTP 401.
       const replayResponse = await context.request.post(`${backend.origin}/api/v1/session/bootstrap`, {
         headers: {
@@ -239,20 +253,6 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await cdp.detach();
     } finally {
       await context.close();
-    }
-
-    // 10. Durable server restart recovery: authenticate against a real tq process restarted on
-    // a previously seeded SQLite home and verify the last-selected Night Wire room reopens.
-    const restartedContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    try {
-      const reopenedPage = await authenticateViaHandoff(restartedContext, restartedBackend);
-      const reopenedMain = reopenedPage.locator("main#night-wire-main");
-      await expect(reopenedMain).toHaveAttribute("data-room-state", "ready");
-      await expect(reopenedMain).toHaveAttribute("data-room-id", SEED_ROOM_ID);
-      await expect(reopenedPage.getByRole("heading", { name: "Saved briefing" })).toBeVisible();
-      await expect(reopenedPage.locator("article.nw-dispatch-card").first()).toBeVisible();
-    } finally {
-      await restartedContext.close();
     }
   });
 });

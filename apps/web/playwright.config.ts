@@ -1,7 +1,9 @@
 import { defineConfig } from "@playwright/test";
 
 const executablePath = process.env.TERMINALQ_CHROMIUM_EXECUTABLE;
-const artifactDir = process.env.TERMINALQ_E2E_ARTIFACT_DIR || "/tmp/terminalq-e2e-results";
+const defaultArtifactRoot = process.env.TMPDIR?.replace(/\/+$/, "") || "/tmp";
+const artifactDir =
+  process.env.TERMINALQ_E2E_ARTIFACT_DIR || `${defaultArtifactRoot}/terminalq-e2e-${process.pid}`;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -17,7 +19,8 @@ export default defineConfig({
   reporter: [["list"]],
   use: {
     viewport: { width: 1440, height: 900 },
-    trace: "retain-on-failure",
+    // Keep trace disabled so failure artifacts never persist plaintext bootstrap secrets or session cookies.
+    trace: "off",
     screenshot: "only-on-failure",
     actionTimeout: 10_000,
     navigationTimeout: 15_000,

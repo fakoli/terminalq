@@ -6,7 +6,7 @@
   "description": "TerminalQ local-first browser application (Vite + React 19 + TypeScript).",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && vite build",
+    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && npm run typecheck:e2e && vite build",
     "prepare:deps": "node scripts/ensure-dependencies.mjs",
     "pregenerate:types": "npm run prepare:deps",
     "generate:types": "openapi-typescript ../../contracts/openapi.yaml --output src/api/schema.d.ts",
@@ -17,7 +17,8 @@
     "pretest:e2e": "npm run prepare:deps",
     "test:e2e": "playwright test",
     "pretypecheck": "npm run prepare:deps",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json",
+    "typecheck:e2e": "tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --skipLibCheck --types node playwright.config.ts e2e/fixtures.ts e2e/synthetic-journeys.spec.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && npm run typecheck:e2e",
     "preview": "vite preview"
   },
   "dependencies": {

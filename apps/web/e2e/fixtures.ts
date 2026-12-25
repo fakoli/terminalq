@@ -39,50 +39,67 @@ export async function authenticateViaHandoff(
 ): Promise<Page> {
   const handoffPage = await context.newPage();
   const popupPromise = context.waitForEvent("page", { timeout: 10_000 });
+  // Attach a no-op rejection handler so a navigation failure in goto() never surfaces an unhandled rejection.
+  void popupPromise.catch(() => undefined);
+
   const handoffClosed = new Promise<void>((resolve) => {
     handoffPage.once("close", () => resolve());
   });
-  await handoffPage.goto(target.handoffUrl);
 
-  const appPage = await popupPromise;
-  await appPage.waitForURL(`${target.origin}/`, { timeout: 10_000 });
+  try {
+    await handoffPage.goto(target.handoffUrl);
 
-  // Wait for the real HttpOnly SameSite=Strict tq_session cookie scoped to /api/v1.
-  await expect
-    .poll(
-      async () => {
-        const cookies = await context.cookies(`${target.origin}/api/v1/session`);
-        return cookies.some(
-          (cookie) =>
-            cookie.name === "tq_session" &&
-            cookie.httpOnly &&
-            cookie.path === "/api/v1" &&
-            cookie.sameSite === "Strict",
-        );
-      },
-      {
-        message: "Bootstrap handoff did not establish an HttpOnly SameSite=Strict /api/v1 tq_session cookie",
-        timeout: 10_000,
-      },
-    )
-    .toBe(true);
+    const appPage = await popupPromise;
+    await appPage.waitForURL(`${target.origin}/`, { timeout: 10_000 });
 
-  await Promise.race([
-    handoffClosed,
-    new Promise((resolve) => setTimeout(resolve, 2_000)),
-  ]);
-  await appPage.waitForLoadState("networkidle");
+    // Wait for the real HttpOnly SameSite=Strict tq_session cookie scoped to /api/v1.
+    await expect
+      .poll(
+        async () => {
+          const cookies = await context.cookies(`${target.origin}/api/v1/session`);
+          return cookies.some(
+            (cookie) =>
+              cookie.name === "tq_session" &&
+              cookie.httpOnly &&
+              cookie.path === "/api/v1" &&
+              cookie.sameSite === "Strict",
+          );
+        },
+        {
+          message:
+            "Bootstrap handoff did not establish an HttpOnly SameSite=Strict /api/v1 tq_session cookie",
+          timeout: 10_000,
+        },
+      )
+      .toBe(true);
 
-  const sessionResponse = await context.request.get(`${target.origin}/api/v1/session`, {
-    headers: { Accept: "application/json" },
-  });
-  expect(sessionResponse.status()).toBe(200);
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        handoffClosed,
+        new Promise<void>((resolve) => {
+          closeTimer = setTimeout(resolve, 2_000);
+        }),
+      ]);
+    } finally {
+      if (closeTimer !== undefined) {
+        clearTimeout(closeTimer);
+      }
+    }
 
-  if (!handoffPage.isClosed()) {
-    await handoffPage.close();
+    await appPage.waitForLoadState("networkidle");
+
+    const sessionResponse = await context.request.get(`${target.origin}/api/v1/session`, {
+      headers: { Accept: "application/json" },
+    });
+    expect(sessionResponse.status()).toBe(200);
+
+    return appPage;
+  } finally {
+    if (!handoffPage.isClosed()) {
+      await handoffPage.close();
+    }
   }
-
-  return appPage;
 }
 
 export async function seedNightWireRoomAndSelect(

@@ -6,9 +6,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 npm --prefix "${repo_root}/apps/web" run prepare:deps
-npm --prefix "${repo_root}/apps/web" run build
 
 if [[ -z "${TERMINALQ_TQ_BIN:-}" ]]; then
+  # Rebuild the browser bundle immediately before compiling `tq` so the binary
+  # embeds the exact assets built from this checkout.
+  npm --prefix "${repo_root}/apps/web" run build
   cargo build --manifest-path "${repo_root}/Cargo.toml" --locked --offline --bin tq
   target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
   export TERMINALQ_TQ_BIN="${target_dir}/debug/tq"
@@ -20,9 +22,19 @@ if [[ ! -x "${TERMINALQ_TQ_BIN}" ]]; then
 fi
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/terminalq-e2e-run-XXXXXX")"
+chmod 0700 "${tmp_root}"
+
+managed_artifact_dir=""
+if [[ -z "${TERMINALQ_E2E_ARTIFACT_DIR:-}" ]]; then
+  managed_artifact_dir="$(mktemp -d "${TMPDIR:-/tmp}/terminalq-e2e-artifacts-XXXXXX")"
+  chmod 0700 "${managed_artifact_dir}"
+  export TERMINALQ_E2E_ARTIFACT_DIR="${managed_artifact_dir}"
+fi
+
 pids=()
 
 cleanup() {
+  local exit_code=$?
   local pid
   for pid in "${pids[@]:-}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
@@ -31,7 +43,16 @@ cleanup() {
     fi
   done
   rm -rf "${tmp_root}"
+  if [[ -n "${managed_artifact_dir}" ]]; then
+    if [[ "${exit_code}" -eq 0 ]]; then
+      rm -rf "${managed_artifact_dir}"
+    else
+      echo "e2e failure artifacts retained at ${managed_artifact_dir}" >&2
+    fi
+  fi
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 capture_script="${tmp_root}/capture-browser.sh"
@@ -120,14 +141,8 @@ if [[ -z "${TERMINALQ_CHROMIUM_EXECUTABLE:-}" ]]; then
   fi
 fi
 
-# 1. Start primary fresh isolated synthetic backend for full end-to-end journeys.
-start_tq "${tmp_root}/home-main" "main"
-export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
-export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
-export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
-
-# 2. Seed a separate isolated home, stop tq cleanly, and restart tq on the same SQLite home
-#    to verify durable restart recovery in the browser.
+# 1. Seed a separate isolated home and stop `tq` cleanly BEFORE launching the
+#    live Playwright targets so neither backend's 60s bootstrap TTL ticks early.
 restart_home="${tmp_root}/home-restart"
 start_tq "${restart_home}" "restart-seed"
 seed_pid="${LAST_PID}"
@@ -135,10 +150,10 @@ seed_origin="${LAST_ORIGIN}"
 seed_secret="${LAST_SECRET}"
 seed_cookies="${tmp_root}/restart-seed.cookies"
 
-curl -fsS -c "${seed_cookies}" \
+printf '{"secret":"%s"}' "${seed_secret}" | curl -fsS -c "${seed_cookies}" \
   -H "Origin: ${seed_origin}" \
   -H "Content-Type: application/json" \
-  -d "{\"secret\":\"${seed_secret}\"}" \
+  --data-binary @- \
   "${seed_origin}/api/v1/session/bootstrap" > /dev/null
 
 curl -fsS -b "${seed_cookies}" \
@@ -157,10 +172,14 @@ curl -fsS -b "${seed_cookies}" \
 kill "${seed_pid}" 2>/dev/null || true
 wait "${seed_pid}" 2>/dev/null || true
 
+# 2. Launch both live synthetic backends right before Playwright runs.
+start_tq "${tmp_root}/home-main" "main"
+export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
+export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
+
 start_tq "${restart_home}" "restart-reopen"
 export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
 export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
 
-export TERMINALQ_E2E_ARTIFACT_DIR="${TERMINALQ_E2E_ARTIFACT_DIR:-${TMPDIR:-/tmp}/terminalq-e2e-results}"
-
-npm --prefix "${repo_root}/apps/web" run test:e2e -- "$@"
+(cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
