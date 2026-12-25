@@ -1,14 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../docs/provenance"
-if [[ ! -f MANIFEST.sha256 ]]; then
-  echo "missing docs/provenance/MANIFEST.sha256" >&2
+
+provenance_dir="$(cd "$(dirname "$0")/../docs/provenance" && pwd -P)"
+cd "$provenance_dir"
+
+if [[ ! -f MANIFEST.sha256 || -L MANIFEST.sha256 ]]; then
+  echo "missing or invalid docs/provenance/MANIFEST.sha256" >&2
   exit 2
 fi
+
+if [[ ! -s MANIFEST.sha256 ]]; then
+  echo "empty docs/provenance/MANIFEST.sha256" >&2
+  exit 2
+fi
+
+# Reject symlinks and any non-regular, non-directory entries in the archive.
+non_regular="$(find . -mindepth 1 ! -type d ! -type f)"
+if [[ -n "$non_regular" ]]; then
+  echo "non-regular files or symlinks are not allowed in docs/provenance:" >&2
+  printf '%s\n' "$non_regular" >&2
+  exit 1
+fi
+
+# Validate every manifest line format and collect declared relative paths.
+manifest_paths=()
+line_no=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line_no=$((line_no + 1))
+  if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ ([^[:cntrl:]]+)$ ]]; then
+    echo "malformed entry in MANIFEST.sha256 at line ${line_no}" >&2
+    exit 1
+  fi
+  rel="${BASH_REMATCH[1]}"
+  if [[ "$rel" == /* || "$rel" == */ || "$rel" == *//* || "$rel" == "MANIFEST.sha256" \
+     || "$rel" == "." || "$rel" == ".." || "$rel" == ./* || "$rel" == ../* \
+     || "$rel" == */. || "$rel" == */.. || "$rel" == */./* || "$rel" == */../* ]]; then
+    echo "invalid path in MANIFEST.sha256 at line ${line_no}: ${rel}" >&2
+    exit 1
+  fi
+  manifest_paths+=("$rel")
+done < MANIFEST.sha256
+
+# Reject duplicate entries and enforce exact 1-to-1 coverage with files on disk.
+sorted_manifest="$(printf '%s\n' "${manifest_paths[@]}" | LC_ALL=C sort)"
+unique_manifest="$(printf '%s\n' "$sorted_manifest" | LC_ALL=C uniq)"
+if [[ "$sorted_manifest" != "$unique_manifest" ]]; then
+  echo "duplicate path entries in docs/provenance/MANIFEST.sha256" >&2
+  exit 1
+fi
+
+disk_files="$(find . -mindepth 1 -type f ! -path ./MANIFEST.sha256 | sed 's|^\./||' | LC_ALL=C sort)"
+disk_count="$(find . -mindepth 1 -type f ! -path ./MANIFEST.sha256 -print0 | tr -cd '\0' | wc -c | tr -d ' ')"
+if [[ "$disk_count" -ne "${#manifest_paths[@]}" || "$sorted_manifest" != "$disk_files" ]]; then
+  echo "docs/provenance inventory does not match MANIFEST.sha256:" >&2
+  diff -u <(printf '%s\n' "$sorted_manifest") <(printf '%s\n' "$disk_files") >&2 || true
+  exit 1
+fi
+
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -c MANIFEST.sha256
+  sha256sum --strict -c MANIFEST.sha256
 elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 -c MANIFEST.sha256
+  shasum -a 256 --strict -c MANIFEST.sha256
 else
   echo "need sha256sum or shasum to verify design provenance" >&2
   exit 2
