@@ -1216,11 +1216,27 @@ impl CanonicalQualificationOutcome {
 /// database migration, auth bootstrap, preferences, live SSE + `SyntheticRuntime`,
 /// scripted tool brokerage, Night Wire REST submission, snapshot, and SSE replay.
 pub async fn execute_qualification_run(
-    mut fixture: QualificationFixture,
+    fixture: QualificationFixture,
     config: HarnessConfig,
 ) -> Result<CanonicalQualificationOutcome, HarnessError> {
     let sse_timeout = config.sse_timeout;
     let harness = SyntheticQualificationHarness::boot(&fixture, config).await?;
+    let outcome = execute_qualification_on_harness(&harness, fixture, sse_timeout, None).await;
+    let shutdown = harness.shutdown().await;
+    let outcome = outcome?;
+    shutdown?;
+    Ok(outcome)
+}
+
+/// Runs the canonical qualification workflow on an already-booted
+/// [`SyntheticQualificationHarness`], optionally reusing a raw health JSON
+/// payload already retrieved over the loopback listener.
+pub(crate) async fn execute_qualification_on_harness(
+    harness: &SyntheticQualificationHarness,
+    mut fixture: QualificationFixture,
+    sse_timeout: Duration,
+    preverified_health: Option<&Value>,
+) -> Result<CanonicalQualificationOutcome, HarnessError> {
     let owner_principal = fixture
         .principals
         .first()
@@ -1230,15 +1246,20 @@ pub async fn execute_qualification_run(
 
     // 1. Health & migration contract check (strip temp-path-derived `instance_id`
     //    after verifying it is a 16-hex identifier).
-    let health_resp = owner.get_health().await?;
-    if health_resp.status != StatusCode::OK {
-        return Err(HarnessError::UnexpectedStatus {
-            operation: "get_health",
-            status: health_resp.status,
-            body: health_resp.body,
-        });
-    }
-    let canonical_health = canonical_health_report(&health_resp.body)?;
+    let canonical_health = match preverified_health {
+        Some(raw_health) => canonical_health_report(raw_health)?,
+        None => {
+            let health_resp = owner.get_health().await?;
+            if health_resp.status != StatusCode::OK {
+                return Err(HarnessError::UnexpectedStatus {
+                    operation: "get_health",
+                    status: health_resp.status,
+                    body: health_resp.body,
+                });
+            }
+            canonical_health_report(&health_resp.body)?
+        }
+    };
 
     // 2. Authenticated session check.
     let session_resp = owner.get_session().await?;
@@ -1394,9 +1415,6 @@ pub async fn execute_qualification_run(
         &serde_json::to_value(&synthetic_run)
             .map_err(|error| HarnessError::Http(error.to_string()))?,
     );
-
-    drop(owner);
-    harness.shutdown().await?;
 
     Ok(CanonicalQualificationOutcome {
         schema_version,
