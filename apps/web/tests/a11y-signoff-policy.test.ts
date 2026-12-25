@@ -39,6 +39,7 @@ const PLACEHOLDER_TOKENS = new Set([
   "null",
   "pending",
   "pending manual sign-off",
+  "placeholder",
   "tbd",
   "todo",
   "unassigned",
@@ -100,7 +101,10 @@ function isPlaceholderReason(value: string): boolean {
   if (PLACEHOLDER_TOKENS.has(normalized) || normalized.length < 5) {
     return true;
   }
-  return /^<[^>]+>$/.test(normalized) || /^\[[^\]]+\]$/.test(normalized);
+  if (/^<[^>]+>$/.test(normalized) || /^\[[^\]]+\]$/.test(normalized)) {
+    return true;
+  }
+  return /\b(tbd|todo|unassigned|placeholder)\b/.test(normalized);
 }
 
 function isValidIsoDate(value: string): boolean {
@@ -215,7 +219,7 @@ function parseSignoffDocument(markdown: string): ParsedSignoffDoc {
   };
 }
 
-function evaluateSignoffDocument(markdown: string): SignoffValidationResult {
+export function evaluateSignoffDocument(markdown: string): SignoffValidationResult {
   const parsed = parseSignoffDocument(markdown);
   const errors: string[] = [];
 
@@ -371,7 +375,7 @@ function buildCompleteSignoffFixture(templateMarkdown: string): string {
 }
 
 describe("manual accessibility sign-off and visual baseline approval policy (D005 / D007 / R015)", () => {
-  it("parses the committed docs/qualification-signoff.md and fails closed while manual sign-off is pending", () => {
+  it("parses the committed docs/qualification-signoff.md and enforces the fail-closed consistency invariant", () => {
     expect(existsSync(SIGNOFF_DOC_PATH), `Missing sign-off doc at ${SIGNOFF_DOC_PATH}`).toBe(true);
     const markdown = readFileSync(SIGNOFF_DOC_PATH, "utf8");
 
@@ -383,26 +387,89 @@ describe("manual accessibility sign-off and visual baseline approval policy (D00
     expect(markdown).toContain(`${REFLOW_WIDTH_CSS_PX}`);
 
     const result = evaluateSignoffDocument(markdown);
+    expect(result.parsed.malformedTableRows).toEqual([]);
+    expect(result.parsed.gateStatus).not.toBeNull();
 
-    // The committed record must declare every required matrix cell and baseline,
-    // without fabricating human approvals.
-    expect(result.parsed.gateStatus).toBe("pending manual sign-off");
-    expect(result.parsed.screenReaderRows).toHaveLength(4);
-    expect(result.parsed.baselineRows).toHaveLength(3);
-    for (const row of result.parsed.screenReaderRows) {
-      expect(row.status).toBe("pending manual sign-off");
-      expect(row.reviewer).toBe("pending");
-    }
-    for (const row of result.parsed.baselineRows) {
-      expect(row.status).toBe("pending manual sign-off");
-      expect(row.approvingReviewer).toBe("pending");
-    }
-
-    // Pending sign-off MUST fail closed and block promotion.
-    expect(result.promotable).toBe(false);
-    expect(result.errors.some((err) => err.includes("Promotion gate status is not approved"))).toBe(
-      true,
+    // Structural completeness: every required (screenReader, browser) cell and
+    // every committed visual baseline must be tracked in the document.
+    const recordedPairs = new Set(
+      result.parsed.screenReaderRows.map((row) => `${row.screenReader}::${row.browser}`),
     );
+    for (const screenReader of REQUIRED_SCREEN_READERS) {
+      for (const browser of REQUIRED_BROWSERS) {
+        expect(
+          recordedPairs.has(`${screenReader}::${browser}`),
+          `Missing matrix row for ${screenReader} + ${browser}`,
+        ).toBe(true);
+      }
+    }
+
+    const recordedBaselines = new Set(result.parsed.baselineRows.map((row) => row.baseline));
+    for (const requiredBaseline of getRequiredBaselines()) {
+      expect(
+        recordedBaselines.has(requiredBaseline),
+        `Missing visual baseline approval entry for ${requiredBaseline}`,
+      ).toBe(true);
+    }
+
+    // Fail-closed consistency invariant: declaring `approved` requires zero
+    // validation errors, while any non-approved status blocks promotion.
+    if (result.parsed.gateStatus?.toLowerCase() === "approved") {
+      expect(result.errors).toEqual([]);
+      expect(result.promotable).toBe(true);
+    } else {
+      expect(result.promotable).toBe(false);
+      expect(
+        result.errors.some((err) => err.includes("Promotion gate status is not approved")),
+      ).toBe(true);
+    }
+
+    // Opt-in release-promotion gate: fails closed while sign-off is pending.
+    if (process.env.TERMINALQ_ENFORCE_RELEASE_SIGNOFF === "1") {
+      expect(
+        result.promotable,
+        `Release promotion blocked by missing manual sign-off:\n${result.errors.join("\n")}`,
+      ).toBe(true);
+    }
+  });
+
+  it("fails closed when the promotion gate banner claims approved while sign-off entries remain pending", () => {
+    const template = readFileSync(SIGNOFF_DOC_PATH, "utf8");
+    const claimedApproved = template.replace(
+      /\*\*Current promotion gate status:\*\*\s*`[^`]+`/,
+      "**Current promotion gate status:** `approved`",
+    );
+
+    const result = evaluateSignoffDocument(claimedApproved);
+    expect(result.promotable).toBe(false);
+    expect(
+      result.errors.some((err) =>
+        err.includes('Screen-reader sign-off not approved for macOS VoiceOver + Chromium'),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects non-exact placeholder baseline reasons while allowing legitimate reasons containing 'pending'", () => {
+    const template = readFileSync(SIGNOFF_DOC_PATH, "utf8");
+    const placeholderDoc = buildCompleteSignoffFixture(template).replace(
+      "Initial 1440px desktop three-column baseline reviewed",
+      "TBD - explain change later",
+    );
+    const placeholderResult = evaluateSignoffDocument(placeholderDoc);
+    expect(placeholderResult.promotable).toBe(false);
+    expect(
+      placeholderResult.errors.some((err) =>
+        err.includes("night-wire-1440-chromium.png is missing a concrete change reason"),
+      ),
+    ).toBe(true);
+
+    const validPendingWordDoc = buildCompleteSignoffFixture(template).replace(
+      "Initial 1440px desktop three-column baseline reviewed",
+      "Updated pending badge alignment at 1440px",
+    );
+    const validResult = evaluateSignoffDocument(validPendingWordDoc);
+    expect(validResult.errors).toEqual([]);
+    expect(validResult.promotable).toBe(true);
   });
 
   it("passes when all required screen-reader matrix cells and visual baseline approvals are complete", () => {

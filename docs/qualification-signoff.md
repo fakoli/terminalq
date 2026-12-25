@@ -56,10 +56,17 @@ approvals below are recorded by human reviewers.
 
 ## Verification
 
-Run the policy verification test suite:
+Run the policy verification test suite during development:
 
 ```bash
 npm --prefix apps/web test
+```
+
+Enforce the fail-closed release-promotion gate (fails whenever manual sign-off
+or any visual baseline approval is missing or pending):
+
+```bash
+TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test
 ```
 
 `apps/web/tests/a11y-signoff-policy.test.ts` parses this document directly and
