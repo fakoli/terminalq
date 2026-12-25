@@ -212,14 +212,27 @@ async function startSyntheticTq(homeDir: string, label: string): Promise<Managed
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  let exited = false;
-  let exitCode: number | null = null;
-  let exitSignal: NodeJS.Signals | null = null;
+  const processState: {
+    exited: boolean;
+    exitCode: number | null;
+    exitSignal: NodeJS.Signals | null;
+    spawnError: Error | null;
+  } = {
+    exited: false,
+    exitCode: null,
+    exitSignal: null,
+    spawnError: null,
+  };
   const exitPromise = new Promise<void>((resolve) => {
+    child.once("error", (error) => {
+      processState.spawnError = error;
+      processState.exited = true;
+      resolve();
+    });
     child.once("exit", (code, signal) => {
-      exited = true;
-      exitCode = code;
-      exitSignal = signal;
+      processState.exited = true;
+      processState.exitCode = code;
+      processState.exitSignal = signal;
       resolve();
     });
   });
@@ -232,7 +245,7 @@ async function startSyntheticTq(homeDir: string, label: string): Promise<Managed
   });
 
   const stop = async (): Promise<void> => {
-    if (exited) {
+    if (processState.exited) {
       return;
     }
     child.kill("SIGTERM");
@@ -242,7 +255,7 @@ async function startSyntheticTq(homeDir: string, label: string): Promise<Managed
         exitPromise,
         new Promise<void>((resolve) => {
           killTimer = setTimeout(() => {
-            if (!exited) {
+            if (!processState.exited) {
               child.kill("SIGKILL");
             }
             resolve();
@@ -260,9 +273,14 @@ async function startSyntheticTq(homeDir: string, label: string): Promise<Managed
   const deadline = Date.now() + 15_000;
   try {
     while (Date.now() < deadline) {
-      if (exited) {
+      if (processState.spawnError) {
         throw new Error(
-          `tq (${label}) exited prematurely (code=${String(exitCode)}, signal=${String(exitSignal)}).\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+          `Failed spawning tq (${label}) at ${tqBin}: ${processState.spawnError.message}`,
+        );
+      }
+      if (processState.exited) {
+        throw new Error(
+          `tq (${label}) exited prematurely (code=${String(processState.exitCode)}, signal=${String(processState.exitSignal)}).\nstdout:\n${stdout}\nstderr:\n${stderr}`,
         );
       }
       const readyMatch = stdout.match(
@@ -349,28 +367,32 @@ export const test = base.extend<
       const managed = process.env.TERMINALQ_E2E_QUALIFICATION_ORIGIN
         ? null
         : await startSyntheticTq(requiredEnv("TERMINALQ_E2E_QUALIFICATION_HOME"), "qualification");
-      const origin = managed
-        ? managed.origin
-        : assertLoopbackOrigin(
-            requiredEnv("TERMINALQ_E2E_QUALIFICATION_ORIGIN"),
-            "TERMINALQ_E2E_QUALIFICATION_ORIGIN",
-          );
-      const handoffUrl = managed
-        ? managed.handoffUrl
-        : requiredEnv("TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL");
-      const bootstrapContext = await browser.newContext({
-        viewport: { width: 1440, height: 900 },
-      });
+      let bootstrapContext: BrowserContext | undefined;
       try {
+        const origin = managed
+          ? managed.origin
+          : assertLoopbackOrigin(
+              requiredEnv("TERMINALQ_E2E_QUALIFICATION_ORIGIN"),
+              "TERMINALQ_E2E_QUALIFICATION_ORIGIN",
+            );
+        const handoffUrl = managed
+          ? managed.handoffUrl
+          : requiredEnv("TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL");
+        bootstrapContext = await browser.newContext({
+          viewport: { width: 1440, height: 900 },
+        });
         const appPage = await authenticateViaHandoff(bootstrapContext, { origin, handoffUrl });
         const main = appPage.locator("main#night-wire-main");
         await expect(main).toHaveAttribute("data-room-state", "ready");
         await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);
         const cookies = await bootstrapContext.cookies();
         await bootstrapContext.close();
+        bootstrapContext = undefined;
         await use({ origin, cookies });
       } finally {
-        await bootstrapContext.close().catch(() => undefined);
+        if (bootstrapContext) {
+          await bootstrapContext.close().catch(() => undefined);
+        }
         if (managed) {
           await managed.stop();
         }
