@@ -3,6 +3,8 @@ import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
 import type { LastRoomState, RoomSnapshot } from "../hooks/useLastRoom";
 import type { ShellAssetState } from "../hooks/useShellAssets";
+import { ErrorState, PanelErrorState, PartialLoadNotice } from "./ErrorState";
+import { LoadingState } from "./LoadingState";
 
 const UTC_MONTHS = [
   "Jan",
@@ -19,9 +21,22 @@ const UTC_MONTHS = [
   "Dec",
 ] as const;
 
-const SKELETON_ROSTER_SLOTS = [1, 2, 3] as const;
-const SKELETON_DISPATCH_SLOTS = [1, 2] as const;
-const SKELETON_SIDE_SLOTS = [1, 2, 3] as const;
+export type OptionalPanelKey = "mandate" | "book" | "ledger";
+
+export interface PanelErrorDescriptor {
+  readonly title?: string;
+  readonly detail: string;
+  readonly code?: string;
+  readonly retrying?: boolean;
+}
+
+export type OptionalPanelErrors = Partial<Record<OptionalPanelKey, PanelErrorDescriptor>>;
+
+const OPTIONAL_PANEL_LABELS: Readonly<Record<OptionalPanelKey, string>> = {
+  mandate: "Mandate",
+  book: "The book",
+  ledger: "Ledger",
+};
 
 type JsonRecord = Record<string, unknown>;
 
@@ -125,36 +140,6 @@ function pluralize(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function stateEyebrow(status: LastRoomState["status"]): string {
-  switch (status) {
-    case "empty":
-      return "THE DESK IS IDLE";
-    case "unavailable":
-      return "ROOM UNAVAILABLE";
-    case "unauthorized":
-      return "SIGN-IN REQUIRED";
-    case "error":
-      return "DESK INTERRUPTED";
-    default:
-      return "NIGHT WIRE";
-  }
-}
-
-function stateHeading(status: LastRoomState["status"]): string {
-  switch (status) {
-    case "empty":
-      return "No saved room is selected.";
-    case "unavailable":
-      return "Saved room unavailable";
-    case "unauthorized":
-      return "Session authorization required";
-    case "error":
-      return "Could not restore saved room";
-    default:
-      return "Night Wire";
-  }
-}
-
 function participantDotClass(status: string | null): string {
   if (status === "active") {
     return "nw-dot nw-dot-ready";
@@ -189,6 +174,7 @@ export interface NightWireShellViewProps {
   readonly productName: string;
   readonly state: LastRoomState;
   readonly assetState?: ShellAssetState;
+  readonly panelErrors?: OptionalPanelErrors;
   readonly selectedPrincipalId: string | null;
   readonly dismissedAssetKey: string | null;
   readonly onAskInputElement: (element: HTMLInputElement | null) => void;
@@ -196,12 +182,14 @@ export interface NightWireShellViewProps {
   readonly onDismissAssetNotice: (assetKey: string) => void;
   readonly onShellKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onRetry?: () => void;
+  readonly onRetryPanel?: (panel: OptionalPanelKey) => void;
 }
 
 export function NightWireShellView({
   productName,
   state,
   assetState,
+  panelErrors,
   selectedPrincipalId,
   dismissedAssetKey,
   onAskInputElement,
@@ -209,9 +197,31 @@ export function NightWireShellView({
   onDismissAssetNotice,
   onShellKeyDown,
   onRetry,
+  onRetryPanel,
 }: NightWireShellViewProps) {
   const snapshot: RoomSnapshot | null = state.status === "ready" ? state.snapshot : null;
   const isLoading = state.status === "loading";
+
+  const mandateError = snapshot ? panelErrors?.mandate : undefined;
+  const bookError = snapshot ? panelErrors?.book : undefined;
+  const ledgerError = snapshot ? panelErrors?.ledger : undefined;
+
+  const failedPanelKeys: OptionalPanelKey[] = [];
+  if (snapshot) {
+    if (mandateError) {
+      failedPanelKeys.push("mandate");
+    }
+    if (bookError) {
+      failedPanelKeys.push("book");
+    }
+    if (ledgerError) {
+      failedPanelKeys.push("ledger");
+    }
+  }
+  const failedPanelLabels = failedPanelKeys.map((key) => OPTIONAL_PANEL_LABELS[key]);
+  const isPartial = snapshot !== null && failedPanelKeys.length > 0;
+  const anyPanelRetrying = failedPanelKeys.some((key) => Boolean(panelErrors?.[key]?.retrying));
+  const roomStateAttr = isPartial ? "partial" : state.status;
 
   const briefing = snapshot ? selectCurrentArtifact(snapshot.artifacts, "briefing") : undefined;
   const mandate = snapshot ? selectCurrentArtifact(snapshot.artifacts, "mandate") : undefined;
@@ -351,18 +361,7 @@ export function NightWireShellView({
           </div>
 
           {isLoading ? (
-            <div className="nw-roster-list">
-              <p className="nw-sr-only">Loading desk roster…</p>
-              {SKELETON_ROSTER_SLOTS.map((slot) => (
-                <div key={slot} className="nw-skeleton-row" aria-hidden="true">
-                  <span className="nw-skeleton-square" />
-                  <span className="nw-skeleton-stack">
-                    <span className="nw-skeleton-bar nw-skeleton-w-65" />
-                    <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-80" />
-                  </span>
-                </div>
-              ))}
-            </div>
+            <LoadingState variant="roster" />
           ) : snapshot && snapshot.participants.length > 0 ? (
             <ul className="nw-roster-list">
               <li>
@@ -468,7 +467,7 @@ export function NightWireShellView({
           className="nw-wire"
           aria-label="The wire"
           aria-busy={isLoading || undefined}
-          data-room-state={state.status}
+          data-room-state={roomStateAttr}
           data-room-id={snapshot ? state.roomId : undefined}
         >
           <div className="nw-wire-top">
@@ -489,107 +488,39 @@ export function NightWireShellView({
             </span>
           </div>
 
+          {isPartial ? (
+            <PartialLoadNotice
+              failedPanels={failedPanelLabels}
+              retrying={anyPanelRetrying}
+              onRetryAll={
+                onRetryPanel
+                  ? () => {
+                      for (const key of failedPanelKeys) {
+                        onRetryPanel(key);
+                      }
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
+
           <div className="nw-sr-only" aria-live="polite">
             {liveAnnouncement}
           </div>
 
           <div className="nw-wire-scroll">
             {isLoading ? (
-              <>
-                <section className="nw-room-header" aria-label="Restoring room">
-                  <span className="nw-micro">THE QUESTION</span>
-                  <p className="nw-question-meta">Restoring your saved room…</p>
-                  <div className="nw-skeleton-stack" aria-hidden="true">
-                    <span className="nw-skeleton-bar nw-skeleton-bar-lg nw-skeleton-w-80" />
-                    <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-45" />
-                  </div>
-                </section>
-
-                <section className="nw-lede-card" aria-label="Loading briefing">
-                  <div className="nw-lede-slug">
-                    <div className="nw-lede-slug-left">
-                      <span className="nw-lede-heading">THE DESK IS READING…</span>
-                      <span className="nw-slug-sep" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="nw-slug-italic">awaiting snapshot</span>
-                    </div>
-                    <span className="nw-micro">UTC</span>
-                  </div>
-                  <div className="nw-skeleton-stack" aria-hidden="true">
-                    <span className="nw-skeleton-bar nw-skeleton-bar-lg nw-skeleton-w-65" />
-                    <span className="nw-skeleton-bar nw-skeleton-w-full" />
-                    <span className="nw-skeleton-bar nw-skeleton-w-80" />
-                  </div>
-                  <div className="nw-verdict-strip" aria-hidden="true">
-                    <div className="nw-verdict-cell">
-                      <span className="nw-micro">VERDICT</span>
-                      <span className="nw-skeleton-bar nw-skeleton-w-65" />
-                    </div>
-                    <div className="nw-verdict-cell">
-                      <span className="nw-micro">POSTURE</span>
-                      <span className="nw-skeleton-bar nw-skeleton-w-45" />
-                    </div>
-                    <div className="nw-verdict-cell">
-                      <span className="nw-micro">CONFIDENCE</span>
-                      <span className="nw-skeleton-bar nw-skeleton-w-65" />
-                    </div>
-                  </div>
-                </section>
-
-                <section className="nw-dispatch-section" aria-label="Loading dispatches">
-                  <div className="nw-section-head">
-                    <h2 className="nw-section-heading">DISPATCHES FILED</h2>
-                    <span className="nw-micro">loading rail…</span>
-                  </div>
-                  <div className="nw-dispatch-stack" aria-hidden="true">
-                    {SKELETON_DISPATCH_SLOTS.map((slot) => (
-                      <div key={slot} className="nw-dispatch-card">
-                        <span className="nw-detent nw-detent-pending">·</span>
-                        <div className="nw-skeleton-stack">
-                          <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-45" />
-                          <span className="nw-skeleton-bar nw-skeleton-bar-lg nw-skeleton-w-65" />
-                          <span className="nw-skeleton-bar nw-skeleton-w-full" />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              </>
+              <LoadingState variant="wire" />
             ) : state.status === "empty" ? (
-              <section className="nw-state-card nw-state-card-amber" aria-label="Idle desk">
-                <span className="nw-micro">{stateEyebrow(state.status)}</span>
-                <h2 className="nw-state-title">{stateHeading(state.status)}</h2>
-                <p className="nw-state-copy">
-                  Select an existing room or run local setup to seed a Night Wire room. Empty
-                  workspaces do not display invented portfolio data.
-                </p>
-                {onRetry ? (
-                  <div className="nw-state-actions">
-                    <button type="button" className="nw-button-secondary" onClick={onRetry}>
-                      Check again
-                    </button>
-                  </div>
-                ) : null}
-              </section>
-            ) : state.status !== "ready" || !snapshot ? (
-              <section
-                className="nw-state-card nw-state-card-error"
-                aria-label="Room status notice"
-              >
-                <span className="nw-micro">{stateEyebrow(state.status)}</span>
-                <h2 className="nw-state-title">{stateHeading(state.status)}</h2>
-                <p className="nw-state-copy" role="status">
-                  {state.notice}
-                </p>
-                {onRetry ? (
-                  <div className="nw-state-actions">
-                    <button type="button" className="nw-button-secondary" onClick={onRetry}>
-                      Retry restore
-                    </button>
-                  </div>
-                ) : null}
-              </section>
+              <ErrorState kind="empty" onRetry={onRetry} />
+            ) : state.status !== "ready" ? (
+              <ErrorState
+                kind={state.status === "error" ? "interrupted" : state.status}
+                detail={state.notice}
+                onRetry={onRetry}
+              />
+            ) : !snapshot ? (
+              <ErrorState kind="interrupted" onRetry={onRetry} />
             ) : (
               <>
                 <header className="nw-room-header">
@@ -840,13 +771,19 @@ export function NightWireShellView({
           aria-label="Mandate, book and ledger"
           aria-busy={isLoading || undefined}
         >
-          <section className="nw-side-panel" aria-labelledby="side-mandate-heading">
+          <section
+            className="nw-side-panel"
+            aria-labelledby="side-mandate-heading"
+            data-panel-state={isLoading ? "loading" : mandateError ? "error" : mandate ? "ready" : "empty"}
+          >
             <div className="nw-side-head">
               <h2 id="side-mandate-heading" className="nw-side-title">
                 Mandate
               </h2>
               {isLoading ? (
                 <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
+              ) : mandateError ? (
+                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
               ) : (
                 <span className="nw-side-meta">
                   {text(mandate?.risk_band) ?? "—"}
@@ -858,11 +795,16 @@ export function NightWireShellView({
             </div>
 
             {isLoading ? (
-              <div className="nw-skeleton-stack" aria-hidden="true">
-                {SKELETON_SIDE_SLOTS.map((slot) => (
-                  <span key={slot} className="nw-skeleton-bar nw-skeleton-w-full" />
-                ))}
-              </div>
+              <LoadingState variant="panel" panelName="Mandate" barWidth="full" />
+            ) : mandateError ? (
+              <PanelErrorState
+                panelName="Mandate"
+                title={mandateError.title}
+                detail={mandateError.detail}
+                code={mandateError.code}
+                retrying={mandateError.retrying}
+                onRetry={onRetryPanel ? () => onRetryPanel("mandate") : undefined}
+              />
             ) : mandate ? (
               <>
                 <p className="nw-side-note">{text(mandate.mandate_text)}</p>
@@ -903,13 +845,19 @@ export function NightWireShellView({
             )}
           </section>
 
-          <section className="nw-side-panel" aria-labelledby="side-book-heading">
+          <section
+            className="nw-side-panel"
+            aria-labelledby="side-book-heading"
+            data-panel-state={isLoading ? "loading" : bookError ? "error" : book ? "ready" : "empty"}
+          >
             <div className="nw-side-head">
               <h2 id="side-book-heading" className="nw-side-title">
                 The book
               </h2>
               {isLoading ? (
                 <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-45" aria-hidden="true" />
+              ) : bookError ? (
+                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
               ) : book ? (
                 <span className="nw-side-meta">
                   {formatUtcDayMonth(text(book.as_of))} ·{" "}
@@ -921,11 +869,16 @@ export function NightWireShellView({
             </div>
 
             {isLoading ? (
-              <div className="nw-skeleton-stack" aria-hidden="true">
-                {SKELETON_SIDE_SLOTS.map((slot) => (
-                  <span key={slot} className="nw-skeleton-bar nw-skeleton-w-80" />
-                ))}
-              </div>
+              <LoadingState variant="panel" panelName="The book" barWidth="80" />
+            ) : bookError ? (
+              <PanelErrorState
+                panelName="The book"
+                title={bookError.title}
+                detail={bookError.detail}
+                code={bookError.code}
+                retrying={bookError.retrying}
+                onRetry={onRetryPanel ? () => onRetryPanel("book") : undefined}
+              />
             ) : book && Array.isArray(book.positions) && book.positions.length > 0 ? (
               <>
                 <table className="nw-book-table">
@@ -975,13 +928,19 @@ export function NightWireShellView({
             )}
           </section>
 
-          <section className="nw-side-panel" aria-labelledby="side-ledger-heading">
+          <section
+            className="nw-side-panel"
+            aria-labelledby="side-ledger-heading"
+            data-panel-state={isLoading ? "loading" : ledgerError ? "error" : ledger ? "ready" : "empty"}
+          >
             <div className="nw-side-head">
               <h2 id="side-ledger-heading" className="nw-side-title">
                 Ledger
               </h2>
               {isLoading ? (
                 <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
+              ) : ledgerError ? (
+                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
               ) : (
                 <span className="nw-side-meta">
                   {ledger && Array.isArray(ledger.entries)
@@ -992,11 +951,16 @@ export function NightWireShellView({
             </div>
 
             {isLoading ? (
-              <div className="nw-skeleton-stack" aria-hidden="true">
-                {SKELETON_SIDE_SLOTS.map((slot) => (
-                  <span key={slot} className="nw-skeleton-bar nw-skeleton-w-65" />
-                ))}
-              </div>
+              <LoadingState variant="panel" panelName="Ledger" barWidth="65" />
+            ) : ledgerError ? (
+              <PanelErrorState
+                panelName="Ledger"
+                title={ledgerError.title}
+                detail={ledgerError.detail}
+                code={ledgerError.code}
+                retrying={ledgerError.retrying}
+                onRetry={onRetryPanel ? () => onRetryPanel("ledger") : undefined}
+              />
             ) : ledger && Array.isArray(ledger.entries) && ledger.entries.length > 0 ? (
               <ul className="nw-ledger-list">
                 {ledger.entries.map((item) => {
@@ -1034,14 +998,18 @@ export interface NightWireShellProps {
   readonly productName: string;
   readonly state: LastRoomState;
   readonly assetState?: ShellAssetState;
+  readonly panelErrors?: OptionalPanelErrors;
   readonly onRetry?: () => void;
+  readonly onRetryPanel?: (panel: OptionalPanelKey) => void;
 }
 
 export function NightWireShell({
   productName,
   state,
   assetState,
+  panelErrors,
   onRetry,
+  onRetryPanel,
 }: NightWireShellProps) {
   const [selectedPrincipalId, setSelectedPrincipalId] = useState<string | null>(null);
   const [dismissedAssetKey, setDismissedAssetKey] = useState<string | null>(null);
@@ -1087,6 +1055,7 @@ export function NightWireShell({
       productName={productName}
       state={state}
       assetState={assetState}
+      panelErrors={panelErrors}
       selectedPrincipalId={selectedPrincipalId}
       dismissedAssetKey={dismissedAssetKey}
       onAskInputElement={handleAskInputElement}
@@ -1094,6 +1063,7 @@ export function NightWireShell({
       onDismissAssetNotice={setDismissedAssetKey}
       onShellKeyDown={handleShellKeyDown}
       onRetry={onRetry}
+      onRetryPanel={onRetryPanel}
     />
   );
 }
