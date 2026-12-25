@@ -1,0 +1,65 @@
+[
+  {
+    "scenario_id": "invalid-openapi-version",
+    "target": "contracts/openapi.yaml",
+    "replace": {
+      "from": "openapi: 3.1.0",
+      "to": "openapi: 3.0.3"
+    },
+    "expected_exit": 1,
+    "expected_diagnostic": "openapi version must be 3.1.x",
+    "executable_test": "contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence",
+    "protocol": {
+      "type": "contract-validator-replace",
+      "target": "contracts/openapi.yaml",
+      "from": "openapi: 3.1.0",
+      "to": "openapi: 3.0.3"
+    }
+  },
+  {
+    "scenario_id": "unvalidated-example",
+    "target": "contracts/examples/unvalidated.yaml",
+    "content": "status: ok\n",
+    "expected_exit": 1,
+    "expected_diagnostic": "examples/unvalidated.yaml: is not a recognized contract example",
+    "executable_test": "contracts/tests/test_contract_tools.py::test_t518_unvalidated_example_rejection_evidence",
+    "protocol": {
+      "type": "contract-validator-write-example",
+      "target": "contracts/examples/unvalidated.yaml",
+      "content": "status: ok\n"
+    }
+  },
+  {
+    "scenario_id": "missing-contract-reference",
+    "matrix_row": "| R001 | demo | T001:9 | operation:notAnOperation | scenarios/missing.json#case | tests/missing.py::test_missing |",
+    "expected_exit": 1,
+    "expected_diagnostic": "unresolved contract reference operation:notAnOperation",
+    "executable_test": "contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence",
+    "protocol": {
+      "type": "traceability-matrix-row",
+      "matrix_row": "| R001 | terminalq-05-qualification | T518:2 | operation:notAnOperation | scenarios/missing.json#case | tests/missing.py::test_missing |"
+    }
+  },
+  {
+    "scenario_id": "missing-prd-mapping",
+    "matrix_row": "| R001 | missing-prd | T001:1 | operation:healthGet | scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |",
+    "expected_exit": 1,
+    "expected_diagnostic": "unresolved PRD 'missing-prd'",
+    "executable_test": "contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence",
+    "protocol": {
+      "type": "traceability-matrix-row",
+      "matrix_row": "| R004 | missing-prd | T518:2 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-traceability-missing-prd | contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence |"
+    }
+  },
+  {
+    "scenario_id": "missing-shipping-requirement",
+    "matrix_row": "| R001 | terminalq-05-qualification | T518:1; T518:3 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-contract-validation | contracts/tests/test_contract_tools.py::test_t518_contract_primary_scenario; contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy |",
+    "expected_exit": 1,
+    "expected_diagnostic": "shipping requirement terminalq-05-qualification:R004 is missing from contract-matrix.md",
+    "executable_test": "contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence",
+    "protocol": {
+      "type": "traceability-matrix-row",
+      "matrix_row": "| R001 | terminalq-05-qualification | T518:1; T518:3 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-contract-validation | contracts/tests/test_contract_tools.py::test_t518_contract_primary_scenario; contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy |"
+    }
+  }
+]

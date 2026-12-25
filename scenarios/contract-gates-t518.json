@@ -1,0 +1,111 @@
+[
+  {
+    "scenario_id": "t518-contract-validation",
+    "acceptance_criteria": [
+      "T518:1",
+      "T518:3"
+    ],
+    "contract_references": [
+      "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::test_t518_contract_primary_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence",
+      "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example",
+      "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy"
+    ],
+    "verification": {
+      "mode": "acceptance-and-rejection",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#invalid-openapi-version",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence",
+      "expected_exit": 1,
+      "expected_diagnostic": "openapi version must be 3.1.x"
+    }
+  },
+  {
+    "scenario_id": "t518-unvalidated-example",
+    "acceptance_criteria": [
+      "T518:1",
+      "T518:3"
+    ],
+    "contract_references": [
+      "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::test_t518_unvalidated_example_rejection_evidence",
+      "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example",
+      "contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_example_file_the_validator_would_otherwise_ignore"
+    ],
+    "verification": {
+      "mode": "acceptance-and-rejection",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#unvalidated-example",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_unvalidated_example_rejection_evidence",
+      "expected_exit": 1,
+      "expected_diagnostic": "examples/unvalidated.yaml: is not a recognized contract example"
+    }
+  },
+  {
+    "scenario_id": "t518-traceability",
+    "acceptance_criteria": [
+      "T518:2"
+    ],
+    "contract_references": [
+      "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::test_t518_traceability_primary_scenario",
+      "contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_and_names_every_unresolved_reference"
+    ],
+    "verification": {
+      "mode": "acceptance-and-rejection",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#missing-contract-reference",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_traceability_rejection_evidence",
+      "expected_exit": 1,
+      "expected_diagnostic": "unresolved contract reference operation:notAnOperation"
+    }
+  },
+  {
+    "scenario_id": "t518-traceability-missing-prd",
+    "acceptance_criteria": [
+      "T518:2"
+    ],
+    "contract_references": [
+      "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_unknown_prd_mapping_by_qualified_id"
+    ],
+    "verification": {
+      "mode": "acceptance-and-rejection",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#missing-prd-mapping",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_missing_prd_rejection_evidence",
+      "expected_exit": 1,
+      "expected_diagnostic": "unresolved PRD 'missing-prd'"
+    }
+  },
+  {
+    "scenario_id": "t518-traceability-missing-requirement",
+    "acceptance_criteria": [
+      "T518:2"
+    ],
+    "contract_references": [
+      "invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts"
+    ],
+    "executable_tests": [
+      "contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_accepts_resolved_requirement_mapping",
+      "contracts/tests/test_contract_tools.py::TraceabilityGateTests::test_rejects_missing_requirement_mapping_by_qualified_id"
+    ],
+    "verification": {
+      "mode": "acceptance-and-rejection",
+      "controlled_invalid_fixture": "contracts/tests/fixtures/contract-gates-invalid.json#missing-shipping-requirement",
+      "rejection_test": "contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence",
+      "expected_exit": 1,
+      "expected_diagnostic": "shipping requirement terminalq-05-qualification:R004 is missing from contract-matrix.md"
+    }
+  }
+]
