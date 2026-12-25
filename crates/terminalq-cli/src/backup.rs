@@ -1092,28 +1092,33 @@ async fn restore_verified_backup_locked(
                 verified.schema_version, current_version
             )));
         }
-        if destination_status.inspectable && verified.schema_version == current_version {
+        if destination_status.inspectable && current_version > 0 {
             if let Some(opened) = opened_destination.as_ref() {
                 let destination_history =
-                    read_destination_history_position(opened, destination).await?;
-                let backup_history = read_history_position(&replacement).await?;
+                    read_destination_history_position(opened, destination, current_version).await?;
+                let backup_history =
+                    read_history_position(&replacement, verified.schema_version).await?;
                 if backup_history.is_strictly_older_than(&destination_history) {
                     return Err(BackupError::Verification(format!(
                         "backup history is older than the existing destination history: \
-                         backup revisions={} watermark={} resource_revisions={} events={} receipts={} rooms={}, \
-                         destination revisions={} watermark={} resource_revisions={} events={} receipts={} rooms={}",
+                         backup revisions={} watermark={} resource_revisions={} event_watermark={} \
+                         receipt_watermark={} rooms={} floor={:?}, \
+                         destination revisions={} watermark={} resource_revisions={} event_watermark={} \
+                         receipt_watermark={} rooms={} floor={:?}",
                         backup_history.room_revision_total,
                         backup_history.event_watermark_total,
                         backup_history.resource_revision_total,
-                        backup_history.event_count,
-                        backup_history.receipt_count,
+                        backup_history.max_event_sequence,
+                        backup_history.receipt_watermark_total,
                         backup_history.room_count,
+                        backup_history.retention_floor_total,
                         destination_history.room_revision_total,
                         destination_history.event_watermark_total,
                         destination_history.resource_revision_total,
-                        destination_history.event_count,
-                        destination_history.receipt_count,
-                        destination_history.room_count
+                        destination_history.max_event_sequence,
+                        destination_history.receipt_watermark_total,
+                        destination_history.room_count,
+                        destination_history.retention_floor_total
                     )));
                 }
             }
@@ -1634,34 +1639,33 @@ struct HistoryPosition {
     room_revision_total: i64,
     event_watermark_total: i64,
     resource_revision_total: i64,
-    event_count: i64,
     max_event_sequence: i64,
-    receipt_count: i64,
     receipt_watermark_total: i64,
     room_count: i64,
+    retention_floor_total: Option<i64>,
 }
 
 impl HistoryPosition {
-    fn metrics(&self) -> [i64; 8] {
+    fn monotonic_metrics(&self) -> [i64; 6] {
         [
             self.room_revision_total,
             self.event_watermark_total,
             self.resource_revision_total,
-            self.event_count,
             self.max_event_sequence,
-            self.receipt_count,
             self.receipt_watermark_total,
             self.room_count,
         ]
     }
 
-    /// True when every committed-history dimension is at or behind `newer` and
-    /// at least one dimension is strictly behind it.
+    /// True when every comparable committed-history dimension is at or behind
+    /// `newer` and at least one dimension is strictly behind it. Retained counts
+    /// are deliberately excluded: retention pruning lowers counts while the
+    /// store's revisions, watermarks, and retention floor advance.
     fn is_strictly_older_than(&self, newer: &Self) -> bool {
-        let older = self.metrics();
-        let newer = newer.metrics();
+        let older = self.monotonic_metrics();
+        let newer_metrics = newer.monotonic_metrics();
         let mut strictly_behind = false;
-        for (older_value, newer_value) in older.iter().zip(newer.iter()) {
+        for (older_value, newer_value) in older.iter().zip(newer_metrics.iter()) {
             if older_value > newer_value {
                 return false;
             }
@@ -1669,51 +1673,75 @@ impl HistoryPosition {
                 strictly_behind = true;
             }
         }
+        if let (Some(older_floor), Some(newer_floor)) =
+            (self.retention_floor_total, newer.retention_floor_total)
+        {
+            if older_floor > newer_floor {
+                return false;
+            }
+            if older_floor < newer_floor {
+                strictly_behind = true;
+            }
+        }
         strictly_behind
     }
 }
 
-async fn history_position_from_pool(pool: &SqlitePool) -> Result<HistoryPosition, BackupError> {
-    let metrics: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+async fn history_position_from_pool(
+    pool: &SqlitePool,
+    schema_version: u32,
+) -> Result<HistoryPosition, BackupError> {
+    let retention_floor = if schema_version >= 2 {
+        "COALESCE((SELECT SUM(first_retained_sequence) FROM durable_event_retention_floors), 0)"
+    } else {
+        "NULL"
+    };
+    let query = format!(
         "SELECT
              COALESCE((SELECT SUM(revision) FROM room_mutation_heads), 0),
              COALESCE((SELECT SUM(last_event_sequence) FROM room_mutation_heads), 0),
              COALESCE((SELECT SUM(revision) FROM resource_states), 0),
-             (SELECT COUNT(*) FROM durable_events),
              COALESCE((SELECT MAX(room_sequence) FROM durable_events), 0),
-             (SELECT COUNT(*) FROM idempotency_records),
-             COALESCE((SELECT SUM(last_event_sequence) FROM idempotency_records), 0),
-             (SELECT COUNT(*) FROM rooms)",
-    )
-    .fetch_one(pool)
-    .await?;
+             COALESCE((SELECT SUM(room_watermark) FROM (
+                 SELECT room_id, MAX(last_event_sequence) AS room_watermark
+                 FROM idempotency_records
+                 GROUP BY room_id
+             )), 0),
+             (SELECT COUNT(*) FROM rooms),
+             {retention_floor}"
+    );
+    let metrics: (i64, i64, i64, i64, i64, i64, Option<i64>) =
+        sqlx::query_as(&query).fetch_one(pool).await?;
     Ok(HistoryPosition {
         room_revision_total: metrics.0,
         event_watermark_total: metrics.1,
         resource_revision_total: metrics.2,
-        event_count: metrics.3,
-        max_event_sequence: metrics.4,
-        receipt_count: metrics.5,
-        receipt_watermark_total: metrics.6,
-        room_count: metrics.7,
+        max_event_sequence: metrics.3,
+        receipt_watermark_total: metrics.4,
+        room_count: metrics.5,
+        retention_floor_total: metrics.6,
     })
 }
 
 async fn read_destination_history_position(
     opened: &OpenedBackup,
     path: &Path,
+    schema_version: u32,
 ) -> Result<HistoryPosition, BackupError> {
     opened.require_path_unchanged(path)?;
     let pool = open_descriptor_read_only_pool(opened).await?;
-    let position = history_position_from_pool(&pool).await;
+    let position = history_position_from_pool(&pool, schema_version).await;
     pool.close().await;
     opened.require_path_unchanged(path)?;
     position
 }
 
-async fn read_history_position(path: &Path) -> Result<HistoryPosition, BackupError> {
+async fn read_history_position(
+    path: &Path,
+    schema_version: u32,
+) -> Result<HistoryPosition, BackupError> {
     let pool = open_read_only_pool(path).await?;
-    let position = history_position_from_pool(&pool).await;
+    let position = history_position_from_pool(&pool, schema_version).await;
     pool.close().await;
     position
 }
