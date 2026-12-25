@@ -12,6 +12,7 @@ pub mod config;
 pub mod health;
 pub mod routes;
 pub mod server;
+pub mod sse;
 pub mod submission;
 
 use axum::Router;
@@ -69,7 +70,7 @@ mod tests {
         assert_eq!(API_SURFACE, "/api/v1");
         let identity = startup_identity();
         assert_eq!(identity.domain_model_version, 1);
-        assert_eq!(identity.store_schema_version, 2);
+        assert_eq!(identity.store_schema_version, 3);
         assert_eq!(identity.default_mode, "synthetic");
         assert_eq!(
             linked_crates(),

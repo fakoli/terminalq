@@ -80,7 +80,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     assert_eq!(synthetic_report.status, HealthStatus::Ready);
     assert_eq!(synthetic_report.mode, Mode::Synthetic);
     assert_eq!(synthetic_report.chrome_mode_label(), "synthetic");
-    assert_eq!(synthetic_report.schema_version, 2);
+    assert_eq!(synthetic_report.schema_version, 3);
     assert!(synthetic_report.synthetic_isolated);
     assert!(synthetic_report.remediation.is_none());
 
@@ -161,7 +161,7 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(text.starts_with("HTTP/1.1 200"), "status line: {text}");
     assert!(text.contains("\"status\":\"ready\""));
     assert!(text.contains("\"mode\":\"synthetic\""));
-    assert!(text.contains("\"schema_version\":2"));
+    assert!(text.contains("\"schema_version\":3"));
     assert!(
         text.to_ascii_lowercase()
             .contains("cache-control: no-store")

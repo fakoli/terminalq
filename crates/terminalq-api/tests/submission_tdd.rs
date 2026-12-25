@@ -18,6 +18,8 @@ use terminalq_store::tx::AtomicMutationStore;
 use tower::ServiceExt;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+const EVENT_DISPATCH_MIGRATION: &str =
+    include_str!("../../terminalq-store/migrations/0003_event_dispatch_cursors.sql");
 const CONTRACT_EXAMPLE: &str = include_str!("../../../contracts/examples/submission.json");
 const SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +47,10 @@ async fn initialized_store(path: &Path) -> AtomicMutationStore {
         .execute(&pool)
         .await
         .expect("apply schema");
+    sqlx::raw_sql(EVENT_DISPATCH_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply event dispatch schema");
     for (id, name) in [
         ("prn_owner_human", "Demo Owner"),
         ("prn_outsider_human", "Outsider"),

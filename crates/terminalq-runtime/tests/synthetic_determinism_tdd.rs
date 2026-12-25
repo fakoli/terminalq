@@ -16,6 +16,8 @@ use terminalq_store::tx::{
 };
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+const DISPATCH_MIGRATION: &str =
+    include_str!("../../terminalq-store/migrations/0003_event_dispatch_cursors.sql");
 
 async fn initialized_store(actor_is_member: bool) -> AtomicMutationStore {
     let pool = SqlitePoolOptions::new()
@@ -31,6 +33,10 @@ async fn initialized_store(actor_is_member: bool) -> AtomicMutationStore {
         .execute(&pool)
         .await
         .expect("apply schema");
+    sqlx::raw_sql(DISPATCH_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply dispatch schema");
     sqlx::query(
         "INSERT INTO principals (id, kind, display_name, created_at) \
          VALUES ('prn_owner_human', 'human', 'Demo Owner', '2026-01-10T09:00:00Z')",

@@ -191,7 +191,7 @@ mod tests {
         assert!(summary.contains("api=terminalq-api"));
         assert!(summary.contains("runtime=terminalq-runtime"));
         assert!(summary.contains("domain_model=1"));
-        assert!(summary.contains("store_schema=2"));
+        assert!(summary.contains("store_schema=3"));
         assert!(summary.contains("mode=synthetic"));
     }
 

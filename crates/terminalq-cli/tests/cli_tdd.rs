@@ -36,6 +36,33 @@ fn run_tq(args: &[&str]) -> std::process::Output {
         .expect("run tq")
 }
 
+const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+
+fn create_sqlite(path: &std::path::Path, sql: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    runtime.block_on(async {
+        use sqlx::ConnectOptions;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .disable_statement_logging();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("create test sqlite store");
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("prepare test sqlite store");
+        pool.close().await;
+    });
+}
+
 fn http_request(address: &str, request: &str) -> String {
     let mut stream = TcpStream::connect(address).expect("connect tq server");
     stream
@@ -88,7 +115,7 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let before_text = String::from_utf8_lossy(&before.stdout);
     assert!(before_text.contains("startup_stage: unconfigured"));
     assert!(before_text.contains("application_version: 0.1.0"));
-    assert!(before_text.contains("schema_version: 2"));
+    assert!(before_text.contains("schema_version: 3"));
     assert!(before_text.contains("mode: synthetic"));
     assert!(before_text.contains("remediation: Run `tq setup`"));
 
@@ -118,7 +145,7 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
     let after_text = String::from_utf8_lossy(&after.stdout);
     assert!(after_text.contains("startup_stage: prepared"));
     assert!(after_text.contains("application_version: 0.1.0"));
-    assert!(after_text.contains("schema_version: 2"));
+    assert!(after_text.contains("schema_version: 3"));
     assert!(after_text.contains("mode: synthetic"));
     assert!(after_text.contains("remediation: none"));
     assert!(!after_text.contains("SECRET-PRIVATE-MARKER"));
@@ -352,6 +379,26 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(submission.contains("\"room_id\":\"room_night_wire\""));
     assert!(submission.contains("\"status\":\"filed\""));
 
+    let room_events = http_request(
+        address,
+        &format!(
+            "GET /api/v1/rooms/room_night_wire/events HTTP/1.1\r\nHost: {address}\r\nCookie: {session_cookie}\r\nLast-Event-ID: 9223372036854775808\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(room_events.starts_with("HTTP/1.1 200"), "{room_events}");
+    assert!(
+        room_events
+            .to_ascii_lowercase()
+            .contains("content-type: text/event-stream")
+    );
+    assert!(room_events.contains("event: reset\n"), "{room_events}");
+    assert!(
+        room_events.contains("\"reason\":\"sequence_gap\""),
+        "{room_events}"
+    );
+    assert!(!room_events.contains(bootstrap_secret));
+    assert!(!room_events.contains(session_cookie));
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while handoff_path.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -367,7 +414,7 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(health.starts_with("HTTP/1.1 200"));
     assert!(health.contains("\"status\":\"ready\""));
     assert!(health.contains("\"mode\":\"synthetic\""));
-    assert!(health.contains("\"schema_version\":2"));
+    assert!(health.contains("\"schema_version\":3"));
     assert!(!health.contains(bootstrap_secret));
     assert!(
         health
@@ -384,6 +431,194 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     assert!(!stderr_text.contains(bootstrap_secret));
 
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn second_tq_start_for_same_home_fails_before_browser_or_readiness() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = scratch_home("exclusive-start");
+    let home_arg = home.to_string_lossy().to_string();
+    let browser_launcher = home.join("exclusive-start-browser");
+    std::fs::write(&browser_launcher, "#!/bin/sh\nexit 0\n").expect("write fake browser launcher");
+    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake browser executable");
+
+    let mut first = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env("TERMINALQ_BROWSER", &browser_launcher)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn first tq start");
+    let first_stdout = first.stdout.take().expect("first stdout");
+    let mut first = ChildGuard(first);
+    let mut first_reader = BufReader::new(first_stdout);
+    let mut ready = String::new();
+    first_reader
+        .read_line(&mut ready)
+        .expect("read first readiness");
+    assert!(ready.starts_with("TerminalQ ready: http://127.0.0.1:"));
+    let first_port = ready
+        .split_once("http://127.0.0.1:")
+        .and_then(|(_, tail)| tail.split_whitespace().next())
+        .expect("first server port")
+        .to_owned();
+
+    let second_browser_marker = home.join("second-browser-launched");
+    let second_browser = home.join("second-start-browser");
+    std::fs::write(
+        &second_browser,
+        "#!/bin/sh\nprintf launched > \"$TERMINALQ_BROWSER_MARKER\"\n",
+    )
+    .expect("write second browser launcher");
+    std::fs::set_permissions(&second_browser, std::fs::Permissions::from_mode(0o700))
+        .expect("make second browser executable");
+    let second = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            &first_port,
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env("TERMINALQ_BROWSER", &second_browser)
+        .env("TERMINALQ_BROWSER_MARKER", &second_browser_marker)
+        .output()
+        .expect("run second tq start");
+    assert!(
+        !second.status.success(),
+        "second start unexpectedly succeeded"
+    );
+    assert!(
+        !String::from_utf8_lossy(&second.stdout).contains("TerminalQ ready"),
+        "second start reported false readiness"
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr)
+            .contains("local store is already in use by another TerminalQ server"),
+        "second start did not report exclusive ownership: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !second_browser_marker.exists(),
+        "second start launched a browser without store ownership"
+    );
+
+    first.0.kill().expect("stop first tq start");
+    first.0.wait().expect("wait for first tq start");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn start_fails_before_browser_or_readiness_for_invalid_store_shapes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for shape in ["corrupt", "partial", "incompatible"] {
+        let home = scratch_home(&format!("start-invalid-{shape}"));
+        let home_arg = home.to_string_lossy().to_string();
+        let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+        assert!(setup.status.success(), "setup for {shape}");
+        let store = home.join("synthetic/store.sqlite3");
+        match shape {
+            "corrupt" => {
+                std::fs::write(&store, b"not a sqlite database").expect("write corrupt database")
+            }
+            "partial" => create_sqlite(
+                &store,
+                "PRAGMA user_version = 1; CREATE TABLE principals (id TEXT PRIMARY KEY);",
+            ),
+            "incompatible" => {
+                create_sqlite(&store, INITIAL_MIGRATION);
+                create_sqlite(&store, "PRAGMA user_version = 99;");
+            }
+            _ => unreachable!(),
+        }
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600))
+            .expect("private store permissions");
+
+        let browser_marker = home.join("browser-launched");
+        let browser_launcher = home.join("invalid-store-browser");
+        std::fs::write(
+            &browser_launcher,
+            "#!/bin/sh\nprintf launched > \"$TERMINALQ_BROWSER_MARKER\"\n",
+        )
+        .expect("write browser launcher");
+        std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+            .expect("make browser launcher executable");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tq"))
+            .args([
+                "start",
+                "--home",
+                &home_arg,
+                "--mode",
+                "synthetic",
+                "--port",
+                "0",
+            ])
+            .env("TERMINALQ_BROWSER", &browser_launcher)
+            .env("TERMINALQ_BROWSER_MARKER", &browser_marker)
+            .env_remove("TERMINALQ_MODE")
+            .env_remove("TERMINALQ_PORT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn invalid-store start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let exited = loop {
+            if child
+                .try_wait()
+                .expect("poll invalid-store start")
+                .is_some()
+            {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().expect("stop falsely-ready server");
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let output = child
+            .wait_with_output()
+            .expect("collect invalid-store start");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(exited, "{shape} store left tq start running: {stdout}");
+        assert!(
+            !output.status.success(),
+            "{shape} store unexpectedly started"
+        );
+        assert!(!stdout.contains("status=ready"), "{shape}: {stdout}");
+        assert!(!stdout.contains("TerminalQ ready"), "{shape}: {stdout}");
+        assert!(
+            stderr.contains("cannot initialize local store"),
+            "{shape} startup error was not explicit: {stderr}"
+        );
+        assert!(
+            !browser_marker.exists(),
+            "{shape} store launched a browser before service initialization"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 #[test]

@@ -11,6 +11,8 @@ use terminalq_runtime::submission::{
 use terminalq_store::tx::AtomicMutationStore;
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
+const EVENT_DISPATCH_MIGRATION: &str =
+    include_str!("../../terminalq-store/migrations/0003_event_dispatch_cursors.sql");
 const CONTRACT_EXAMPLE: &str = include_str!("../../../contracts/examples/submission.json");
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -78,6 +80,18 @@ async fn initialize_path(path: &Path, initial_revision: u64) -> AtomicMutationSt
             .execute(&pool)
             .await
             .expect("apply schema");
+    }
+    let has_dispatch_cursor: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'event_dispatch_cursors')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect dispatch cursor schema");
+    if !has_dispatch_cursor {
+        sqlx::raw_sql(EVENT_DISPATCH_MIGRATION)
+            .execute(&pool)
+            .await
+            .expect("apply event dispatch schema");
     }
     sqlx::query(
         "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \

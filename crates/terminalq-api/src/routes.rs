@@ -653,7 +653,7 @@ fn normalize_authority(value: &str) -> Option<String> {
     })
 }
 
-fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     named_cookie(headers, COOKIE_NAME)
 }
 

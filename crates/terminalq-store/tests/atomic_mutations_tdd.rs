@@ -11,6 +11,7 @@ use terminalq_store::tx::{
 };
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const DISPATCH_MIGRATION: &str = include_str!("../migrations/0003_event_dispatch_cursors.sql");
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
 
 struct TestStore {
@@ -52,6 +53,10 @@ async fn test_store() -> TestStore {
         .execute(&pool)
         .await
         .expect("apply ownership migration");
+    sqlx::raw_sql(DISPATCH_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply dispatch migration");
 
     sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z')")
         .execute(&pool)
