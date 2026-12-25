@@ -217,6 +217,7 @@
   letter-spacing: 0.02em;
   color: var(--nw-bone-2);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: reduce) {

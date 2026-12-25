@@ -17,15 +17,22 @@
 }
 
 .nightwire-wire-top-left {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
 }
 
+.nightwire-wire-top-left > .nightwire-micro {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .nightwire-wire-top-right {
   flex: 0 0 auto;
   min-width: 0;
+  white-space: nowrap;
 }
 
 .nightwire-thread-id {
@@ -34,6 +41,9 @@
   color: var(--nw-dim);
   letter-spacing: 0.02em;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- Question Block ---------- */

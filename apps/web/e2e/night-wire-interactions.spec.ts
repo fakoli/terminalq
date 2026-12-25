@@ -1,0 +1,502 @@
+import { expect, test as base } from "@playwright/test";
+
+import {
+  NIGHT_WIRE_ROOM_ID,
+  isNightWirePlaywrightConfig,
+  launchNightWireSyntheticSession,
+  openNightWirePage,
+  type NightWireSyntheticSession,
+} from "./night-wire.playwright.config";
+
+const test = base.extend<object, { liveSession: NightWireSyntheticSession }>({
+  liveSession: [
+    async ({ browser }, use, workerInfo) => {
+      if (!isNightWirePlaywrightConfig(workerInfo.config.configFile)) {
+        await use({
+          origin: "",
+          sessionId: "",
+          cookies: [],
+          stop: async () => undefined,
+        });
+        return;
+      }
+      const session = await launchNightWireSyntheticSession(browser, {
+        label: "interactions",
+        seedScenario: true,
+      });
+      try {
+        await use(session);
+      } finally {
+        await session.stop();
+      }
+    },
+    { scope: "worker" },
+  ],
+});
+
+test.beforeEach(({}, testInfo) => {
+  test.skip(
+    !isNightWirePlaywrightConfig(testInfo.config.configFile),
+    "Isolated Night Wire qualification suite: run with -c e2e/night-wire.playwright.config.ts",
+  );
+});
+
+interface MatrixExpectation {
+  readonly starterId: "str_aapl_earnings" | "str_portfolio_drift" | "str_nvda_print";
+  readonly chipLabel: string;
+  readonly riskBand: "conservative" | "balanced" | "active";
+  readonly expectedStance: string;
+  readonly expectedMoveContains: string;
+  readonly expectedWindow: string;
+  readonly expectedCapSnippet: string;
+}
+
+const THREE_BY_THREE_MATRIX: readonly MatrixExpectation[] = [
+  // Scenario 1: AAPL · earnings (starts in Balanced)
+  {
+    starterId: "str_aapl_earnings",
+    chipLabel: "AAPL · earnings",
+    riskBand: "balanced",
+    expectedStance: "HOLD & TRIM",
+    expectedMoveContains: "$8,650",
+    expectedWindow: "into strength, before 06 Jan",
+    expectedCapSnippet: "15% single-name cap",
+  },
+  {
+    starterId: "str_aapl_earnings",
+    chipLabel: "AAPL · earnings",
+    riskBand: "conservative",
+    expectedStance: "CAP NOW",
+    expectedMoveContains: "$14,750",
+    expectedWindow: "before 06 Jan print",
+    expectedCapSnippet: "10% single-name cap",
+  },
+  {
+    starterId: "str_aapl_earnings",
+    chipLabel: "AAPL · earnings",
+    riskBand: "active",
+    expectedStance: "HOLD THROUGH",
+    expectedMoveContains: "no forced trim",
+    expectedWindow: "re-check 07 Jan",
+    expectedCapSnippet: "0.1 pts over the 22% single-name cap",
+  },
+  // Scenario 2: Portfolio drift (starts from Active, then Balanced, then Conservative)
+  {
+    starterId: "str_portfolio_drift",
+    chipLabel: "Portfolio drift",
+    riskBand: "active",
+    expectedStance: "TOLERATE DRIFT",
+    expectedMoveContains: "trim only above 96%",
+    expectedWindow: "re-check 02 Jan",
+    expectedCapSnippet: "22% single-name cap",
+  },
+  {
+    starterId: "str_portfolio_drift",
+    chipLabel: "Portfolio drift",
+    riskBand: "balanced",
+    expectedStance: "REBALANCE",
+    expectedMoveContains: "$11,200",
+    expectedWindow: "next two contributions, 02–16 Jan",
+    expectedCapSnippet: "15% single-name cap",
+  },
+  {
+    starterId: "str_portfolio_drift",
+    chipLabel: "Portfolio drift",
+    riskBand: "conservative",
+    expectedStance: "CAP, THEN REBALANCE",
+    expectedMoveContains: "$11,200 to BND + cap at 10%",
+    expectedWindow: "over two contributions",
+    expectedCapSnippet: "10% single-name cap",
+  },
+  // Scenario 3: NVDA · the print (starts from Conservative, then Balanced, then Active)
+  {
+    starterId: "str_nvda_print",
+    chipLabel: "NVDA · the print",
+    riskBand: "conservative",
+    expectedStance: "HOLD · NO ADD",
+    expectedMoveContains: "no change · 8.0% weight",
+    expectedWindow: "through the print",
+    expectedCapSnippet: "10% single-name cap",
+  },
+  {
+    starterId: "str_nvda_print",
+    chipLabel: "NVDA · the print",
+    riskBand: "balanced",
+    expectedStance: "HOLD THROUGH PRINT",
+    expectedMoveContains: "no change · 8.0% weight",
+    expectedWindow: "re-check after the guide",
+    expectedCapSnippet: "15% single-name cap",
+  },
+  {
+    starterId: "str_nvda_print",
+    chipLabel: "NVDA · the print",
+    riskBand: "active",
+    expectedStance: "HOLD · ADD AFTER",
+    expectedMoveContains: "add only after guide",
+    expectedWindow: "after the print",
+    expectedCapSnippet: "22% single-name cap",
+  },
+];
+
+test.describe("Night Wire live interactive E2E journeys (real synthetic backend, zero MSW)", () => {
+  test("exercises all 3 scenarios x 3 risk bands with non-destructive re-briefing, preserved history comparison, and no-op mandate save", async ({
+    browser,
+    liveSession,
+  }) => {
+    const { context, page, externalRequests, pageErrors } = await openNightWirePage(
+      browser,
+      liveSession,
+      { viewport: { width: 1440, height: 900 } },
+    );
+
+    try {
+      const riskSelect = page.locator("#nightwire-mandate-risk");
+      const horizonSelect = page.locator("#nightwire-mandate-horizon");
+      const coverageSelect = page.locator("#nightwire-mandate-coverage");
+      const verdictStrip = page.locator(".nightwire-verdict");
+      const bookFlag = page.locator(".nightwire-book-flag");
+      const lede = page.locator(".nightwire-lede");
+
+      let currentScenario: string = "str_aapl_earnings";
+      let currentBand: string = "balanced";
+
+      for (const cell of THREE_BY_THREE_MATRIX) {
+        if (cell.starterId !== currentScenario) {
+          const chip = page.locator(`.nightwire-chip[data-starter-id="${cell.starterId}"]`);
+          await expect(chip).toHaveText(cell.chipLabel);
+          await chip.click();
+          await expect(chip).toHaveAttribute("aria-pressed", "true");
+          currentScenario = cell.starterId;
+        }
+
+        if (cell.riskBand !== currentBand) {
+          const prevVersion = Number(await lede.getAttribute("data-briefing-version"));
+          const patchResponsePromise = page.waitForResponse(
+            (res) =>
+              res.url().endsWith(`/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate`) &&
+              res.request().method() === "PATCH",
+          );
+          await riskSelect.selectOption(cell.riskBand);
+          const patchResponse = await patchResponsePromise;
+          expect(patchResponse.status()).toBe(200);
+          const patchJson = (await patchResponse.json()) as {
+            changed: boolean;
+            rebrief_status: string;
+            superseded_artifact_id: string | null;
+            briefing_artifact_id: string | null;
+          };
+          expect(patchJson.changed).toBe(true);
+          expect(patchJson.rebrief_status).toBe("completed");
+          expect(patchJson.superseded_artifact_id).toBeTruthy();
+          expect(patchJson.briefing_artifact_id).toBeTruthy();
+
+          await expect
+            .poll(async () => Number(await lede.getAttribute("data-briefing-version")))
+            .toBeGreaterThan(prevVersion);
+          currentBand = cell.riskBand;
+        }
+
+        await expect(verdictStrip).toContainText(cell.expectedStance);
+        await expect(verdictStrip).toContainText(cell.expectedMoveContains);
+        await expect(verdictStrip).toContainText(cell.expectedWindow);
+        await expect(bookFlag).toContainText(cell.expectedCapSnippet);
+        await expect(bookFlag).toHaveAttribute("data-cap-status", "over");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+      }
+
+      // Verify preserved briefing version history & comparison drawer (D004).
+      const historyBar = page.locator(".nightwire-briefing-history");
+      await expect(historyBar).toBeVisible();
+      const versionButtons = historyBar.locator("button[data-briefing-version-button]");
+      const totalVersionsBeforeNoop = await versionButtons.count();
+      expect(totalVersionsBeforeNoop).toBeGreaterThanOrEqual(7);
+
+      const currentVersionAttr = Number(await lede.getAttribute("data-briefing-version"));
+      const compareBtn = historyBar.locator(".nightwire-version-compare-btn");
+      await compareBtn.click();
+      await expect(compareBtn).toHaveAttribute("aria-expanded", "true");
+      const comparePanel = historyBar.locator(".nightwire-version-compare");
+      await expect(comparePanel).toBeVisible();
+      await expect(comparePanel).toContainText("HOLD THROUGH PRINT");
+      await expect(comparePanel).toContainText("DISPATCHES: 5 preserved");
+
+      // Inspect a preserved prior briefing directly, then return to current.
+      const priorBtn = versionButtons.nth(1);
+      await priorBtn.click();
+      await expect(lede).toHaveAttribute("data-briefing-status", "superseded");
+      await expect(page.locator(".nightwire-lede-archived-badge")).toContainText("superseded");
+      await historyBar.getByRole("button", { name: /Return to current/i }).click();
+      await expect(lede).toHaveAttribute("data-briefing-status", "current");
+      await expect(lede).toHaveAttribute("data-briefing-version", String(currentVersionAttr));
+
+      // Verify Horizon & Coverage mandate dropdowns also trigger real PATCH updates.
+      await horizonSelect.selectOption("5y");
+      await expect(page.locator(".nightwire-mandate-status")).toContainText("5Y");
+      await coverageSelect.selectOption("global");
+      await expect(page.locator(".nightwire-mandate-status")).toContainText("GLOBAL");
+
+      const versionsAfterDropdowns = await versionButtons.count();
+      const revisionAfterDropdowns = Number(
+        await page.locator(".nightwire-panel-mandate").getAttribute("data-mandate-revision"),
+      );
+
+      // No-op mandate save emits NO new version, NO re-brief work, and leaves revision unchanged (D004).
+      const snapshotBeforeNoopRes = await context.request.get(
+        `${liveSession.origin}/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/snapshot`,
+        { headers: { Accept: "application/json" } },
+      );
+      expect(snapshotBeforeNoopRes.status()).toBe(200);
+      const snapshotBeforeNoop = (await snapshotBeforeNoopRes.json()) as { revision: number };
+
+      const noopPatchRes = await context.request.patch(
+        `${liveSession.origin}/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate`,
+        {
+          headers: {
+            Origin: liveSession.origin,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          data: {
+            risk_band: "active",
+            horizon: "5y",
+            coverage: "global",
+            expected_revision: snapshotBeforeNoop.revision,
+            idempotency_key: "nw-e2e-noop-mandate-check-1",
+          },
+        },
+      );
+      expect(noopPatchRes.status()).toBe(200);
+      const noopJson = (await noopPatchRes.json()) as {
+        changed: boolean;
+        rebrief_status: string;
+        room_revision: number;
+      };
+      expect(noopJson.changed).toBe(false);
+      expect(noopJson.rebrief_status).toBe("unchanged");
+      expect(noopJson.room_revision).toBe(snapshotBeforeNoop.revision);
+
+      // Reload to prove no extra briefing version or mandate revision was persisted.
+      await page.reload({ waitUntil: "load" });
+      await expect(page.locator("main#night-wire-main")).toHaveAttribute(
+        "data-workspace-state",
+        "ready",
+      );
+      expect(await historyBar.locator("button[data-briefing-version-button]").count()).toBe(
+        versionsAfterDropdowns,
+      );
+      expect(
+        Number(
+          await page.locator(".nightwire-panel-mandate").getAttribute("data-mandate-revision"),
+        ),
+      ).toBe(revisionAfterDropdowns);
+
+      expect(externalRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("verifies book prefill, presentation-only roster filter + Escape, '/' focus, '@agent' addressing, disclosures, ledger toggle, and honest scope fallback", async ({
+    browser,
+  }) => {
+    const isolatedSession = await launchNightWireSyntheticSession(browser, {
+      label: "interactions-controls",
+      seedScenario: true,
+    });
+    try {
+      const { context, page, externalRequests, pageErrors } = await openNightWirePage(
+        browser,
+        isolatedSession,
+        { viewport: { width: 1440, height: 900 } },
+      );
+      try {
+        const askInput = page.locator("#nightwire-ask-input");
+        const allButton = page.locator('.nightwire-desk button[data-agent="ALL"]');
+        const vigilButton = page.locator('.nightwire-desk button[data-agent="VIGIL"]');
+        const quillButton = page.locator('.nightwire-desk button[data-agent="QUILL"]');
+
+        // 1. Book row clicks prefill the ask bar and focus input without auto-submitting.
+        const submissionPosts: Array<{ url: string; body: unknown }> = [];
+        let apiCallsDuringFilter = 0;
+        let trackingFilterCalls = false;
+
+        page.on("request", (req) => {
+          const url = req.url();
+          if (trackingFilterCalls && url.includes("/api/v1/")) {
+            apiCallsDuringFilter += 1;
+          }
+          if (
+            url.endsWith(`/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/submissions`) &&
+            req.method() === "POST"
+          ) {
+            try {
+              submissionPosts.push({ url, body: JSON.parse(req.postData() ?? "{}") });
+            } catch {
+              submissionPosts.push({ url, body: null });
+            }
+          }
+        });
+
+        await page.locator('.nightwire-book-row[data-symbol="NVDA"] button').click();
+        await expect(askInput).toHaveValue("Brief the desk on NVDA.");
+        await expect(askInput).toBeFocused();
+        expect(submissionPosts).toHaveLength(0);
+
+        // Clicking a non-button cell in the AAPL row also prefills without submitting.
+        await page.locator('.nightwire-book-row[data-symbol="AAPL"] td').nth(1).click();
+        await expect(askInput).toHaveValue("Brief the desk on AAPL.");
+        await expect(askInput).toBeFocused();
+        expect(submissionPosts).toHaveLength(0);
+
+        // 2. Roster clicks + Escape filter strictly presentation-only (zero API traffic, preserves draft text).
+        trackingFilterCalls = true;
+        await vigilButton.click();
+        await expect(vigilButton).toHaveAttribute("aria-pressed", "true");
+        await expect(allButton).toHaveAttribute("aria-pressed", "false");
+        await expect(page.locator(".nightwire-wire-top-right")).toHaveText("Agent filter · VIGIL");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(1);
+        await expect(page.locator(".nightwire-dispatch").first()).toHaveAttribute(
+          "data-agent",
+          "VIGIL",
+        );
+        await expect(page.locator(".nightwire-dispatch").first()).toHaveAttribute(
+          "data-dissent",
+          "true",
+        );
+        // Server counts stay authoritative during display filtering.
+        await expect(page.locator(".nightwire-stack-head")).toContainText("5 filed · 1 dissent");
+        await expect(page.locator('[data-server-count="filed"]')).toHaveText("5 filed");
+
+        // Escape clears the active filter without wiping ask draft or calling the backend.
+        await page.keyboard.press("Escape");
+        await expect(allButton).toHaveAttribute("aria-pressed", "true");
+        await expect(vigilButton).toHaveAttribute("aria-pressed", "false");
+        await expect(page.locator(".nightwire-wire-top-right")).toHaveText("Filter · All agents");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+        await expect(askInput).toHaveValue("Brief the desk on AAPL.");
+
+        // Clicking an already-selected agent toggles back to ALL DISPATCHES.
+        await quillButton.click();
+        await expect(quillButton).toHaveAttribute("aria-pressed", "true");
+        await quillButton.click();
+        await expect(allButton).toHaveAttribute("aria-pressed", "true");
+        expect(apiCallsDuringFilter, "Roster filter must be strictly presentation-only").toBe(0);
+        trackingFilterCalls = false;
+
+        // 3. '/' focuses input; '@agent' addresses specialists independently of active visual filter (D010).
+        await quillButton.click();
+        await expect(quillButton).toHaveAttribute("aria-pressed", "true");
+        await expect(askInput).not.toBeFocused();
+
+        await page.keyboard.press("/");
+        await expect(askInput).toBeFocused();
+        await askInput.fill("@risk @macro How exposed am I to AAPL into the earnings print?");
+        await page.keyboard.press("Enter");
+
+        await expect.poll(() => submissionPosts.length).toBe(1);
+        const addressedBody = submissionPosts[0]!.body as {
+          prompt?: string;
+          addressed_principal_ids?: string[];
+        };
+        expect(addressedBody.addressed_principal_ids).toEqual(["prn_vigil_bot", "prn_mara_bot"]);
+        await expect(page.locator("main#night-wire-main")).toHaveAttribute(
+          "data-workspace-state",
+          "ready",
+        );
+        // Visual filter remains cleanly separated from @agent execution addressing.
+        await expect(quillButton).toHaveAttribute("aria-pressed", "true");
+        await page.keyboard.press("Escape");
+        await expect(allButton).toHaveAttribute("aria-pressed", "true");
+
+        // 4. Source chips, Show query, and SHOW FULL LEDGER toggle cleanly.
+        const ledeChip = page.locator(".nightwire-lede .nightwire-src-chip").first();
+        await expect(ledeChip).toHaveAttribute("aria-expanded", "false");
+        await ledeChip.click();
+        await expect(ledeChip).toHaveAttribute("aria-expanded", "true");
+        await expect(page.locator(".nightwire-lede .nightwire-src-details")).toBeVisible();
+        await ledeChip.click();
+        await expect(ledeChip).toHaveAttribute("aria-expanded", "false");
+        await expect(page.locator(".nightwire-lede .nightwire-src-details")).toHaveCount(0);
+
+        const dispatchChip = page.locator(".nightwire-dispatch .nightwire-src-chip").first();
+        await dispatchChip.click();
+        await expect(dispatchChip).toHaveAttribute("aria-expanded", "true");
+        await expect(page.locator(".nightwire-dispatch .nightwire-src-details").first()).toBeVisible();
+        await dispatchChip.click();
+        await expect(dispatchChip).toHaveAttribute("aria-expanded", "false");
+
+        const queryToggle = page.locator(".nightwire-query-toggle").first();
+        await expect(queryToggle).toHaveText("Show query");
+        await queryToggle.click();
+        await expect(queryToggle).toHaveText("Hide query");
+        await expect(queryToggle).toHaveAttribute("aria-expanded", "true");
+        await expect(page.locator("pre.nightwire-query-block").first()).toBeVisible();
+        await queryToggle.click();
+        await expect(queryToggle).toHaveText("Show query");
+        await expect(page.locator("pre.nightwire-query-block")).toHaveCount(0);
+
+        // Conflict-first Ledger: 3 rows collapsed with flagged conflict row visible immediately.
+        const ledgerRows = page.locator(".nightwire-ledger-row");
+        await expect(ledgerRows).toHaveCount(3);
+        await expect(page.locator('.nightwire-ledger-row[data-status="flag"]')).toBeVisible();
+        const ledgerToggle = page.locator(".nightwire-ledger-toggle");
+        await expect(ledgerToggle).toHaveText(/Show full ledger/i);
+        await ledgerToggle.click();
+        await expect(ledgerToggle).toHaveAttribute("aria-expanded", "true");
+        await expect(ledgerToggle).toHaveText(/Collapse ledger/i);
+        expect(await ledgerRows.count()).toBeGreaterThan(3);
+        await ledgerToggle.click();
+        await expect(ledgerToggle).toHaveAttribute("aria-expanded", "false");
+        await expect(ledgerRows).toHaveCount(3);
+
+        // 5. Unmatched prompt renders honest scope explanation (D007) with zero fabricated dispatches.
+        const scopeResponsePromise = page.waitForResponse(
+          (res) =>
+            res.url().endsWith(`/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/submissions`) &&
+            res.request().method() === "POST",
+        );
+        await askInput.fill("Should I buy 10x leveraged Bitcoin futures tomorrow?");
+        await page.locator("button.nightwire-ask-send").click();
+        const scopeRes = await scopeResponsePromise;
+        expect(scopeRes.status()).toBe(200);
+        const scopeJson = (await scopeRes.json()) as {
+          status: string;
+          lede: string | null;
+          dispatches: unknown[];
+          artifact_ids: unknown[];
+          scope_explanation: string | null;
+        };
+        expect(scopeJson.status).toBe("unsupported");
+        expect(scopeJson.lede).toBeNull();
+        expect(scopeJson.dispatches).toEqual([]);
+        expect(scopeJson.artifact_ids).toEqual([]);
+        expect(scopeJson.scope_explanation).toBeTruthy();
+
+        const scopeCard = page.locator('[data-nightwire-state="scope-sheet"]');
+        await expect(scopeCard).toBeVisible();
+        await expect(scopeCard).toContainText("The desk is on it.");
+        await expect(scopeCard).toContainText("scope sheet · no market claims made · synthetic demo");
+        await expect(scopeCard).toContainText("AAPL");
+        await expect(scopeCard).toContainText("NVDA");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(0);
+
+        // Recover cleanly from scope sheet by picking an authored scenario chip.
+        await scopeCard.getByRole("button", { name: "Portfolio drift" }).click();
+        await expect(page.locator("main#night-wire-main")).toHaveAttribute(
+          "data-workspace-state",
+          "ready",
+        );
+        await expect(page.locator(".nightwire-verdict")).toContainText("REBALANCE");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+
+        expect(externalRequests).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await isolatedSession.stop();
+    }
+  });
+});

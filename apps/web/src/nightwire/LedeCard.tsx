@@ -319,11 +319,29 @@ function pickVerdictForBriefing(
   verdicts: readonly WireVerdictArtifact[],
   fallbackVerdict: WireVerdictArtifact | null | undefined,
 ): WireVerdictArtifact | null {
-  const exactMatch = verdicts.find(
+  if (briefing.artifact_id.startsWith("brief_")) {
+    const pairedVerdictId = `verdict_${briefing.artifact_id.slice("brief_".length)}`;
+    const byId = verdicts.find(
+      (v) => v.artifact_id === pairedVerdictId && v.status === briefing.status,
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+  const byTimestamp = verdicts.find(
+    (v) =>
+      v.status === briefing.status &&
+      v.revision === briefing.revision &&
+      v.created_at === briefing.created_at,
+  );
+  if (byTimestamp) {
+    return byTimestamp;
+  }
+  const byRevision = verdicts.filter(
     (v) => v.status === briefing.status && v.revision === briefing.revision,
   );
-  if (exactMatch) {
-    return exactMatch;
+  if (byRevision.length === 1) {
+    return byRevision[0]!;
   }
   if (briefing.status === "current") {
     const currentVerdict = verdicts.find((v) => v.status === "current");

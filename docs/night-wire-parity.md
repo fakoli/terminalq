@@ -1,0 +1,145 @@
+# Night Wire Visual Parity, Interaction, Accessibility, and Reflow Qualification
+
+This document defines the automated browser qualification contract for the
+Night Wire five-agent finance desk (`PRD-terminalq-06-night-wire`, requirements
+`R016` and `R017`, task `T612`).
+
+Every browser test in this suite runs against a **real authenticated synthetic
+`tq` backend** bound to an ephemeral `127.0.0.1` loopback port with a real
+one-time bootstrap handoff and `HttpOnly; SameSite=Strict; Path=/api/v1`
+session cookie. Mock Service Worker (`msw`), Playwright `page.route()`
+interception, and external network requests are strictly prohibited.
+
+## Running the Qualification Suite
+
+Run the Night Wire typecheck, contrast-token verification, and browser parity
+and interaction suites from the repository root:
+
+```bash
+npm --prefix apps/web run typecheck
+npm --prefix apps/web test -- tests/nightwire/contrast-tokens.test.ts
+npm --prefix apps/web run test:e2e -- -c e2e/night-wire.playwright.config.ts e2e/night-wire-parity.spec.ts e2e/night-wire-interactions.spec.ts
+```
+
+Or run Playwright directly from `apps/web/`:
+
+```bash
+cd apps/web
+npx playwright test -c e2e/night-wire.playwright.config.ts e2e/night-wire-parity.spec.ts e2e/night-wire-interactions.spec.ts
+```
+
+`apps/web/e2e/night-wire.playwright.config.ts` resolves the compiled `tq` binary
+from `TERMINALQ_TQ_BIN`, `${CARGO_TARGET_DIR}/debug/tq`, or `target/debug/tq`
+(building `--locked --offline --bin tq` only when absent) and resolves the local
+Chromium executable automatically.
+
+## Isolation from Foundation Qualification (`T512` / `T513`)
+
+Night Wire qualification is isolated in dedicated files so it never collides
+with `apps/web/playwright.config.ts` or the foundation snapshots under
+`apps/web/e2e/responsive-visual.spec.ts-snapshots/`:
+
+| Surface | Path | Responsibility |
+| --- | --- | --- |
+| Playwright config & backend launcher | `apps/web/e2e/night-wire.playwright.config.ts` | Isolated config (`maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`, `trace: "off"`) plus real synthetic `tq` bootstrap helper. |
+| Visual parity, axe, reduced motion, reflow | `apps/web/e2e/night-wire-parity.spec.ts` | Computed token audit, local font verification, `1440×900` first-viewport checks, 4-viewport screenshot parity, `@axe-core/playwright` WCAG 2.2 AA, keyboard walkthrough, `prefers-reduced-motion: reduce`, and `320px` reflow. |
+| Live backend interactive journeys | `apps/web/e2e/night-wire-interactions.spec.ts` | Full `3×3` scenario × risk-band matrix, non-destructive re-briefing + history comparison, no-op mandate saves, book row prefill, presentation-only roster filter + `Escape`, `/` focus, `@agent` addressing, disclosures, full ledger toggle, and honest scope fallback. |
+| Committed baselines & manifest | `apps/web/e2e/night-wire-baselines/` | Four committed Chromium PNG baselines (`1440×900`, `1120×800`, `960×720`, `390×844`) and SHA-256 `manifest.json`. |
+| Token & contrast verification | `apps/web/tests/nightwire/contrast-tokens.test.ts` | Parses `docs/provenance/DESIGN.md` and `apps/web/src/nightwire/tokens.css`, verifies every foreground/background text pair meets `>= 4.5:1`, verifies flat geometry across all Night Wire CSS modules, and validates `manifest.json` against the PNGs on disk. |
+
+## Visual Parity Viewports and Baseline Policy
+
+All screenshot assertions pin `maxDiffPixelRatio: 0.005` (`<= 0.5%` perceptual
+pixel diff), `animations: "disabled"`, `caret: "hide"`, and
+`updateSnapshots: "none"`.
+
+| Viewport | Layout Contract | Committed Baseline |
+| --- | --- | --- |
+| `1440×900` | Three-column desktop (`236px \| minmax(0,1fr) \| 290px`), `46px` amber masthead (`#E89842`), `24px` Spectral lede, full first-viewport visibility (masthead, all 5 agents, question, lede, verdict strip, dissent line, start of first dispatch, ask zone, mandate, book + cap breach flag). | `apps/web/e2e/night-wire-baselines/night-wire-1440x900-chromium.png` |
+| `1120×800` | Intermediate three-column (`204px \| minmax(0,1fr) \| 262px`), `21px` Spectral lede, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-1120x800-chromium.png` |
+| `960×720` | Compact three-column (`204px \| minmax(0,1fr) \| 262px`), `21px` Spectral lede, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-960x720-chromium.png` |
+| `390×844` | Conversation-first mobile stack (`wire → desk → side`), `40px` single-line masthead with subtitle and session ID hidden, sticky ask zone, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-390x844-chromium.png` |
+| `320px` reflow | WCAG 1.4.10 reflow check across ready state, expanded source chip + `<pre>` query block + full ledger, and honest scope-sheet state (`documentElement.scrollWidth <= clientWidth`). | Verified programmatically in `night-wire-parity.spec.ts` |
+
+### Ephemeral Session Masking
+
+Each real synthetic `tq` process mints a fresh cryptographic `session_id`
+(`ses_<hex>`). Before screenshot comparison, `night-wire-parity.spec.ts` asserts
+the live session identifier format on `.nightwire-thread-id` and
+`.nightwire-session-meta`, then passes Playwright's built-in `mask` option on
+the three ephemeral session text locators (`.nightwire-session`,
+`.nightwire-thread-id`, `.nightwire-session-meta`) so visual regression checks
+remain deterministic without mocking or mutating backend responses.
+
+### Updating Committed Baselines
+
+Never enable silent snapshot updates in `night-wire.playwright.config.ts`.
+After an intentional, reviewed visual change:
+
+1. Regenerate the four PNGs explicitly against the live synthetic backend:
+
+   ```bash
+   cd apps/web
+   npx playwright test -c e2e/night-wire.playwright.config.ts e2e/night-wire-parity.spec.ts --update-snapshots
+   ```
+
+2. Visually inspect every updated PNG under `apps/web/e2e/night-wire-baselines/`.
+3. Update `bytes` and `sha256` entries in `apps/web/e2e/night-wire-baselines/manifest.json`.
+4. Re-run both `npm --prefix apps/web test -- tests/nightwire/contrast-tokens.test.ts`
+   and the full Playwright suite without `--update-snapshots`.
+
+## Interactive Matrix and Behavioral Coverage
+
+`apps/web/e2e/night-wire-interactions.spec.ts` executes every scenario × risk-band
+cell against the live synthetic Rust server (`D001`, `D004`, `D008`):
+
+| Scenario | Conservative (`10%` cap) | Balanced (`15%` cap) | Active (`22%` cap) |
+| --- | --- | --- | --- |
+| `AAPL · earnings` (`str_aapl_earnings`) | `CAP NOW` (`$14,750`) | `HOLD & TRIM` (`$8,650`) | `HOLD THROUGH` (`no forced trim`, `re-check 07 Jan`, cap still `over` by `0.1 pts`) |
+| `Portfolio drift` (`str_portfolio_drift`) | `CAP, THEN REBALANCE` (`$11,200 to BND + cap at 10%`) | `REBALANCE` (`$11,200`) | `TOLERATE DRIFT` (`trim only above 96%`) |
+| `NVDA · the print` (`str_nvda_print`) | `HOLD · NO ADD` (`no change · 8.0% weight`) | `HOLD THROUGH PRINT` (`no change · 8.0% weight`) | `HOLD · ADD AFTER` (`add only after guide`) |
+
+Additional live interactive assertions:
+
+- **Non-destructive re-briefing (`D004`):** Effective `PATCH /api/v1/rooms/room_night_wire/mandate`
+  updates increment the briefing version, preserve prior briefings in
+  `BriefingHistoryBar`, render the `Compare vN` drawer with preserved verdict
+  and dispatch counts, and support switching to a superseded version and back.
+- **No-op mandate save (`D004`):** Submitting an unchanged `{ risk_band, horizon, coverage }`
+  returns `changed: false`, `rebrief_status: "unchanged"`, and emits no new
+  briefing version or room revision.
+- **Book prefill:** Clicking a holding row or symbol button prefills
+  `Brief the desk on {SYMBOL}.` and focuses `#nightwire-ask-input` without
+  auto-submitting.
+- **Separated filtering vs. addressing (`D010`):** Desk rail clicks and `Escape`
+  filter dispatches strictly client-side with zero `/api/v1/` requests while
+  keeping authoritative server counts intact and preserving ask draft text.
+  Pressing `/` focuses `#nightwire-ask-input`, and `@risk @macro` populates
+  `addressed_principal_ids: ["prn_vigil_bot", "prn_mara_bot"]` independently of
+  the active roster filter.
+- **Provenance disclosures & conflict-first ledger (`D005`):** Source chips
+  expand blue-ruled evidence boxes, `Show query` toggles `<pre>` query blocks,
+  and the Ledger shows the flagged conflict row within the initial 3 rows before
+  `Show full ledger` expands all entries.
+- **Honest scope fallback (`D007`):** Unmatched free-form prompts return
+  `status: "unsupported"` with `lede: null`, `dispatches: []`, `artifact_ids: []`,
+  and a structured scope sheet card naming the authored scenarios without
+  fabricating market claims.
+
+## Accessibility, Contrast, and Reduced Motion
+
+- **Contrast tokens (`contrast-tokens.test.ts`):** Every foreground/background
+  text pair from `docs/provenance/DESIGN.md` (including alpha-composited dissent
+  tints) is verified `>= 4.5:1`; the non-text `watching` indicator meets
+  `>= 3.0:1` (WCAG 1.4.11).
+- **Automated WCAG 2.2 AA (`@axe-core/playwright`):** Runs tags `wcag2a`,
+  `wcag2aa`, `wcag21a`, `wcag21aa`, and `wcag22aa` with `0` violations across
+  desktop ready, expanded disclosures + filtered roster, re-briefed comparison
+  drawer, honest scope sheet, and mobile `390×844` states.
+- **Keyboard & focus preservation:** Tab traversal verifies `>= 2px` visible
+  focus rings on the skip link, roster buttons, ask input (`/`), submit button,
+  and mandate select, and proves focus is preserved across roster filters,
+  `Escape` reset, and live mandate re-briefing updates.
+- **Reduced motion (`prefers-reduced-motion: reduce`):** Verifies dispatch
+  filing animations, blur-in filters, transitions, smooth scrolling, and mandate
+  status flash animations are suppressed.

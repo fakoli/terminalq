@@ -106,3 +106,11 @@
   --nw-mark-size-mobile: 24px;
   --nw-dot-size: 6px;
 }
+
+/* Preserve foundation shell <=1120px column-width tokens when Night Wire styles co-load. */
+@media (max-width: 1120px) {
+  :root {
+    --nw-col-desk: 204px;
+    --nw-col-side: 262px;
+  }
+}

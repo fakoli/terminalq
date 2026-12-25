@@ -62,11 +62,29 @@ function matchVerdictForBriefing(
   briefing: WireBriefingArtifact,
   verdicts: readonly WireVerdictArtifact[],
 ): WireVerdictArtifact | null {
-  const exact = verdicts.find(
+  if (briefing.artifact_id.startsWith("brief_")) {
+    const pairedVerdictId = `verdict_${briefing.artifact_id.slice("brief_".length)}`;
+    const byId = verdicts.find(
+      (verdict) => verdict.artifact_id === pairedVerdictId && verdict.status === briefing.status,
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+  const byTimestamp = verdicts.find(
+    (verdict) =>
+      verdict.status === briefing.status &&
+      verdict.revision === briefing.revision &&
+      verdict.created_at === briefing.created_at,
+  );
+  if (byTimestamp) {
+    return byTimestamp;
+  }
+  const byRevision = verdicts.filter(
     (verdict) => verdict.status === briefing.status && verdict.revision === briefing.revision,
   );
-  if (exact) {
-    return exact;
+  if (byRevision.length === 1) {
+    return byRevision[0]!;
   }
   if (briefing.status === "current") {
     return verdicts.find((verdict) => verdict.status === "current") ?? null;
