@@ -9,6 +9,9 @@
 
 pub mod cap_policy;
 pub mod drift;
+pub mod ledger;
+pub mod preset;
+pub mod scenarios;
 pub mod valuation;
 
 use thiserror::Error;
@@ -66,6 +69,36 @@ pub enum FinanceError {
 
     #[error("unknown mandate coverage: {0}")]
     UnknownCoverage(String),
+
+    #[error("required field must not be empty: {field}")]
+    EmptyField { field: &'static str },
+
+    #[error("participant activity for {agent} is {len} chars (max {max})")]
+    ActivityTooLong {
+        agent: String,
+        len: usize,
+        max: usize,
+    },
+
+    #[error("unknown synthetic scenario: {0}")]
+    UnknownScenario(String),
+
+    #[error("unknown Night Wire specialist agent: {0}")]
+    UnknownAgent(String),
+
+    #[error(
+        "provenance ledger has {count} flagged conflict rows, exceeding top-{max} visibility cap"
+    )]
+    TooManyFlaggedLedgerEntries { count: usize, max: usize },
+
+    #[error("invalid provenance ledger entry '{entry_id}': {reason}")]
+    InvalidLedgerEntry {
+        entry_id: String,
+        reason: &'static str,
+    },
+
+    #[error("fixture integrity violation: {detail}")]
+    FixtureIntegrity { detail: String },
 }
 
 pub use cap_policy::{
@@ -76,6 +109,24 @@ pub use drift::{
     Coverage, CoverageOption, DEMO_MEGACAP_SYMBOLS, Horizon, HorizonOption, MandateConfig,
     MandateOptions, MegacapCluster, PortfolioDrift, RiskBandOption, TargetMix,
     compute_demo_megacap_cluster, compute_megacap_cluster, compute_portfolio_drift,
+};
+pub use ledger::{
+    DegradedBookFixture, DegradedFailureFixture, LedgerEntry, ProvenanceLedger,
+    ProvenanceLedgerEntry, ProvenanceStatus, TOP_LEDGER_VISIBLE_ROWS, build_missing_quote_fixture,
+    build_provenance_ledger, coverage_ledger_note, missing_quote_demo_holdings,
+    provider_timeout_failure_fixture, secondary_cap_breach_entries,
+};
+pub use preset::{
+    MAX_ACTIVITY_CHARS, NIGHT_WIRE_PROFILE_ID, NightWireAgent, ParticipantActivityStatus,
+    RoomPresetParticipant, RoomProfilePreset, ScenarioStarter, SpecialistRemit,
+    instantiate_night_wire_preset, night_wire_specialist_remits, night_wire_starters,
+    validate_activity_len,
+};
+pub use scenarios::{
+    DispatchStance, DissentLabel, EvidenceSourceKind, LinkedDissent, ParticipantActivity,
+    PromptResolution, ResolvedDispatch, ResolvedLede, ResolvedScenario, ScenarioId, ScopeFallback,
+    SourceRef, VerdictStrip, build_scope_fallback, match_synthetic_prompt, resolve_all_nine_cells,
+    resolve_prompt, resolve_scenario,
 };
 pub use valuation::{
     AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, demo_holdings, format_approx_usd_50,

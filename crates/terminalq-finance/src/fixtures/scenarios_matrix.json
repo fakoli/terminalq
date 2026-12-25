@@ -1,0 +1,951 @@
+{
+  "schema_version": 1,
+  "horizon_framing": {
+    "5y": "5Y horizon narrows drawdown recovery time, keeping concentration discipline tight ahead of binary catalysts.",
+    "10y": "10Y horizon allows compounding through routine volatility once single-name and asset-mix limits are respected.",
+    "20y": "15Y+ horizon tolerates cycle drawdowns, shifting focus from single-quarter prints to structural sizing."
+  },
+  "coverage_framing": {
+    "us": "US-only coverage benchmarks concentration strictly against domestic equity and US aggregate bonds.",
+    "usdm": "US + developed coverage keeps VXUS alongside US core equity as the international diversification sleeve.",
+    "global": "Global coverage highlights that non-US exposure sits at {{vxus_weight}} (VXUS) with zero dedicated EM sleeve."
+  },
+  "scenarios": [
+    {
+      "scenario_id": "str_aapl_earnings",
+      "label": "AAPL · earnings",
+      "slot": "AAPL INTO EARNINGS",
+      "prompt": "How exposed am I to AAPL into the earnings print?",
+      "filed_at": "2026-12-22T22:42:11Z",
+      "convened_ms": 69000,
+      "source_count": 12,
+      "lede_sources": [
+        {
+          "evidence_id": "evd_local_positions",
+          "source_kind": "portfolio",
+          "label": "LOCAL · POSITIONS",
+          "title": "Portfolio holdings snapshot",
+          "locator": "synthetic://positions/2026-12-22-close",
+          "detail": "portfolio-holdings · 22 Dec 2026 16:00 ET close. AAPL 120 sh at $224.18 = {{aapl_value}} ({{aapl_weight}} of {{total_value_display}}).",
+          "observation_time": "2026-12-22T21:00:00Z"
+        },
+        {
+          "evidence_id": "evd_finnhub_quote",
+          "source_kind": "market_data",
+          "label": "FINNHUB · QUOTE",
+          "title": "AAPL quote",
+          "locator": "synthetic://finnhub/quote/AAPL",
+          "detail": "AAPL last 224.18, +0.84% on the day; quote stamped 21:59 UTC.",
+          "observation_time": "2026-12-22T21:59:00Z"
+        },
+        {
+          "evidence_id": "evd_fred_dgs10",
+          "source_kind": "market_data",
+          "label": "FRED · DGS10",
+          "title": "10-year Treasury yield",
+          "locator": "synthetic://fred/series/DGS10",
+          "detail": "10-year Treasury 4.02%, −8 bp on the week; series DGS10, daily.",
+          "observation_time": "2026-12-19T21:00:00Z"
+        }
+      ],
+      "base_ledger_entries": [
+        {
+          "entry_id": "prov_finnhub_eps_conflict",
+          "tag": "FINNHUB",
+          "text": "EPS differs $0.04",
+          "status": "flag",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": ["evd_finnhub_consensus"]
+        },
+        {
+          "entry_id": "prov_local_positions",
+          "tag": "LOCAL",
+          "text": "positions · 22 Dec close",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_positions"]
+        },
+        {
+          "entry_id": "prov_finnhub_quotes",
+          "tag": "FINNHUB",
+          "text": "quotes · 21:59 UTC",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": ["evd_finnhub_quote"]
+        },
+        {
+          "entry_id": "prov_sec_aapl_10k",
+          "tag": "SEC",
+          "text": "10-K FY2025 · filing 0000320193",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:50:00Z",
+          "evidence_ids": ["evd_sec_aapl_10k"]
+        },
+        {
+          "entry_id": "prov_fred_rates",
+          "tag": "FRED",
+          "text": "DGS10, DFF, DTWEXBGS · 19 Dec",
+          "status": "ok",
+          "recorded_at": "2026-12-19T21:00:00Z",
+          "evidence_ids": ["evd_fred_dgs10", "evd_fred_dff", "evd_fred_dtwexbgs"]
+        },
+        {
+          "entry_id": "prov_yahoo_vol",
+          "tag": "YAHOO",
+          "text": "1y daily · split-adjusted",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_yahoo_aapl_vol"]
+        },
+        {
+          "entry_id": "prov_local_targets",
+          "tag": "LOCAL",
+          "text": "targets · 84 / 15 / 1",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_targets"]
+        },
+        {
+          "entry_id": "prov_ledger_session",
+          "tag": "LEDGER",
+          "text": "12 source records audited",
+          "status": "ok",
+          "recorded_at": "2026-12-22T22:42:03Z",
+          "evidence_ids": ["evd_ledger_aapl"]
+        }
+      ],
+      "bands": {
+        "conservative": {
+          "headline": "The position is the risk; the print is only the trigger.",
+          "body": "Apple is {{aapl_weight}} of the book — {{over_pts}} over the {{cap_pct}}% single-name cap this mandate sets — and nine sessions from the 06 Jan print. The desk's read: cap the position before results. Sell down to {{cap_pct}}% ({{approx_trim}}), park the proceeds in BND or cash, and revisit the thesis once the guide is out. {{secondary_breach_clause}}{{horizon_note}} {{coverage_note}}",
+          "verdict_code": "cap_now",
+          "stance_label": "CAP NOW",
+          "move_summary": "{{trim_move_summary}}",
+          "window_label": "before 06 Jan print",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · filings FY2025 · {{mandate_summary}} · high confidence",
+          "vigil_activity": "over cap {{signed_over_pts}}",
+          "dissent_position": "{{aapl_weight}} weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book, and MSFT at {{msft_weight}} also breaches the {{cap_pct}}% cap.",
+          "dissent_rationale": "Trim both breaching single-name equities back inside the {{cap_pct}}% cap immediately rather than staging around earnings."
+        },
+        "balanced": {
+          "headline": "The position is the risk; the print is only the trigger.",
+          "body": "Apple is {{aapl_weight}} of the book — {{over_pts}} over the {{cap_pct}}% single-name cap you set — and nine sessions from the 06 Jan print. The print is not the main exposure; the sizing is. Trim back to the cap ({{approx_trim}}) into any strength, keep the long thesis, and put the stop on the thesis, not the price. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "hold_and_trim",
+          "stance_label": "HOLD & TRIM",
+          "move_summary": "{{trim_move_summary}}",
+          "window_label": "into strength, before 06 Jan",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · filings FY2025 · {{mandate_summary}} · high confidence",
+          "vigil_activity": "over cap {{signed_over_pts}}",
+          "dissent_position": "{{aapl_weight}} weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book.",
+          "dissent_rationale": "A cap shift changes the arithmetic, not the single-thesis risk."
+        },
+        "active": {
+          "headline": "The position is the risk; the print is only the trigger.",
+          "body": "Apple is {{aapl_weight}} of the book — {{over_pts}} over a {{cap_pct}}% single-name cap, inside the 0.5 pt forced-trim tolerance band — and nine sessions from the 06 Jan print. The desk's read: no forced trade. Sit through results and let the 30-day volatility decide; re-check the weight on 07 Jan, once the reaction has priced. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "hold_through",
+          "stance_label": "HOLD THROUGH",
+          "move_summary": "{{trim_move_summary}}",
+          "window_label": "re-check 07 Jan",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · filings FY2025 · {{mandate_summary}} · high confidence",
+          "vigil_activity": "over cap {{signed_over_pts}}",
+          "dissent_position": "{{aapl_weight}} weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book even under a {{cap_pct}}% active cap.",
+          "dissent_rationale": "A cap shift changes the arithmetic, not the single-thesis risk."
+        }
+      },
+      "activities": {
+        "ATLAS": "wrote the lede",
+        "MARA": "3 FRED series",
+        "QUILL": "10-K p.14",
+        "LEDGER": "12 sources"
+      },
+      "dispatches": [
+        {
+          "dispatch_id": "dsp_aapl_mara",
+          "agent": "MARA",
+          "filed_at": "2026-12-22T22:41:26Z",
+          "latency_ms": 14000,
+          "latency_display": "14s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Rates are not the headwind; the dollar is the quiet one.",
+          "summary": "10Y Treasury at 4.02% (−8 bp w/w); watch DXY above 104 for Services translation.",
+          "body": "The 10-year sits at 4.02%, down 8 bp on the week, and the desk's policy odds price no move at the January meeting. In this regime the multiple is stable; the line that historically bites Apple is the dollar's translation of Services revenue. Watch DXY above 104 — the one macro signal that would change the desk's mind.",
+          "query": "provider: fred · series: [DGS10, DFF, DTWEXBGS] · window: 2026-12-05..2026-12-19 · cache: miss",
+          "sources": [
+            {
+              "evidence_id": "evd_fred_dgs10",
+              "source_kind": "market_data",
+              "label": "FRED · DGS10",
+              "title": "10-year Treasury yield",
+              "locator": "synthetic://fred/series/DGS10",
+              "detail": "10-year Treasury yield 4.02% on 19 Dec 2026, −8 bp week over week.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_fred_dff",
+              "source_kind": "market_data",
+              "label": "FRED · DFF",
+              "title": "Effective federal funds rate",
+              "locator": "synthetic://fred/series/DFF",
+              "detail": "Effective fed funds 3.87%; implied January hold 82%.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_fred_dtwexbgs",
+              "source_kind": "market_data",
+              "label": "FRED · DTWEXBGS",
+              "title": "Nominal broad US dollar index",
+              "locator": "synthetic://fred/series/DTWEXBGS",
+              "detail": "Broad dollar index 103.84; 30-day change +1.1%.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_aapl_vigil",
+          "agent": "VIGIL",
+          "filed_at": "2026-12-22T22:41:38Z",
+          "latency_ms": 11000,
+          "latency_display": "11s",
+          "stance": "challenges",
+          "dissent": true,
+          "title": "{{aapl_weight}} is not a position size; it is a thesis with no brake.",
+          "summary": "{{risk_label}} cap is {{cap_pct}}%, AAPL is {{over_pts}} over; 2σ month is ≈ 3.1% of the book.",
+          "body": "The {{risk_label}} mandate cap is {{cap_pct}}%, and Apple is {{over_pts}} above it ({{trim_move_summary}}). At {{aapl_weight}} weight and 24.6% 30-day realized vol, a 2σ month is ≈ 3.1% of the whole book. {{secondary_breach_clause}}Trimming to the cap is not a view on the print; it is the only behaviour consistent with the mandate. I dissent from any lede that treats the earnings date as the risk.",
+          "query": "provider: yahoo · ticker: AAPL · range: 1y · interval: 1d → realized_vol(window=30d) · cap_policy({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_local_positions",
+              "source_kind": "portfolio",
+              "label": "LOCAL · POSITIONS",
+              "title": "Portfolio holdings snapshot",
+              "locator": "synthetic://positions/2026-12-22-close",
+              "detail": "AAPL weight {{aapl_weight}} of {{total_value_display}} (cap_eligible: true); cap {{cap_pct}}% ({{signed_over_pts}}).",
+              "observation_time": "2026-12-22T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_yahoo_aapl_vol",
+              "source_kind": "calculation",
+              "label": "YAHOO · 1Y OHLCV",
+              "title": "AAPL 30-day realized volatility",
+              "locator": "synthetic://yahoo/ohlcv/AAPL/1y",
+              "detail": "Daily adjusted closes through 22 Dec; 2-for-1 split adjusted; 30-day realized vol 24.6%.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_aapl_quill",
+          "agent": "QUILL",
+          "filed_at": "2026-12-22T22:41:52Z",
+          "latency_ms": 22000,
+          "latency_display": "22s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "The line to re-read before the call is on page 14.",
+          "summary": "Services is 24.1% of FY2025 revenue (+12.4% YoY); 10-K p.14 flags display concentration.",
+          "body": "Services is 24.1% of FY2025 revenue and grew 12.4% year over year; Greater China is 17.9% of the total. The 10-K supply-chain note flags a single-source display component for the next product cycle — the sentence on page 14. Consensus puts Services growth at 10.1%, so the print turns on Services mix, not iPhone units.",
+          "query": "provider: edgar · form: 10-K · accession: 0000320193-25-000121 · sections: [revenue, risk-factors, segment]",
+          "sources": [
+            {
+              "evidence_id": "evd_sec_aapl_10k",
+              "source_kind": "filing",
+              "label": "SEC · 10-K FY2025",
+              "title": "Apple Inc. Form 10-K FY2025",
+              "locator": "synthetic://sec/edgar/0000320193-25-000121",
+              "detail": "Accession 0000320193-25-000121, p.14 supply-chain concentration; p.21 segment revenue.",
+              "observation_time": "2025-11-01T00:00:00Z"
+            },
+            {
+              "evidence_id": "evd_finnhub_consensus",
+              "source_kind": "market_data",
+              "label": "FINNHUB · CONSENSUS",
+              "title": "AAPL EPS consensus comparison",
+              "locator": "synthetic://finnhub/consensus/AAPL",
+              "detail": "12 analysts; FY2026 Services growth estimate 10.1%; EPS consensus differs by $0.04 across providers.",
+              "observation_time": "2026-12-22T21:59:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_aapl_ledger",
+          "agent": "LEDGER",
+          "filed_at": "2026-12-22T22:42:03Z",
+          "latency_ms": 9000,
+          "latency_display": "9s",
+          "stance": "neutral",
+          "dissent": false,
+          "title": "What the desk trusts, and what it hedged.",
+          "summary": "12 sources verified; {{conflict_label}} flagged in top ledger rows.",
+          "body": "Quotes were stamped 21:59 UTC by Finnhub, 42 minutes before this thread was filed. Fundamentals come from the FY2025 10-K; the volatility estimate uses 1 year of daily prices with the 2-for-1 split adjusted. Confidence is high for positions, quotes and filings; moderate for consensus, where two providers returned EPS estimates differing by $0.04. {{secondary_breach_clause}}Total flagged ledger rows: {{conflict_count}}.",
+          "query": "provider: ledger · sources: 12 · stale: 0 · conflicts: {{conflict_count}} · mandate: {{risk_band}}",
+          "sources": [
+            {
+              "evidence_id": "evd_ledger_aapl",
+              "source_kind": "document",
+              "label": "LEDGER · 12 SOURCES",
+              "title": "Night Wire provenance ledger audit",
+              "locator": "synthetic://ledger/aapl-earnings",
+              "detail": "positions 1 · quotes 2 · filings 2 · macro 3 · consensus 2 · news 2. Flagged conflicts: {{conflict_count}}.",
+              "observation_time": "2026-12-22T22:42:03Z"
+            },
+            {
+              "evidence_id": "evd_finnhub_consensus",
+              "source_kind": "market_data",
+              "label": "FINNHUB · CONSENSUS",
+              "title": "AAPL EPS consensus comparison",
+              "locator": "synthetic://finnhub/consensus/AAPL",
+              "detail": "Two providers returned AAPL EPS estimates differing by $0.04 (flagged).",
+              "observation_time": "2026-12-22T21:59:00Z"
+            },
+            {
+              "evidence_id": "evd_local_targets",
+              "source_kind": "document",
+              "label": "LOCAL · TARGETS",
+              "title": "Mandate target asset mix",
+              "locator": "synthetic://targets/84-15-1",
+              "detail": "{{target_mix_display}}.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_aapl_atlas",
+          "agent": "ATLAS",
+          "filed_at": "2026-12-22T22:42:11Z",
+          "latency_ms": 8000,
+          "latency_display": "8s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Why not sell all of it?",
+          "summary": "Separate sizing from thesis under {{mandate_summary}} without forcing a full exit.",
+          "body": "Because the thesis is intact — services mix, buybacks and the next refresh cycle — and selling the whole position pays a capital-gains bill to avoid a drawdown you can size away. Under {{mandate_summary}}, the sizing rule is {{trim_move_summary}}; the hold is the thesis decision. Keep them separate and the print stops being a coin flip on the whole book.",
+          "query": "derived: lede · inputs: [positions, quote, 10-K, consensus] · policy: mandate({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_sec_aapl_10k",
+              "source_kind": "filing",
+              "label": "SEC · 10-K FY2025",
+              "title": "Apple Inc. Form 10-K FY2025",
+              "locator": "synthetic://sec/edgar/0000320193-25-000121",
+              "detail": "Services revenue mix 24.1%; buybacks $96.2B in FY2025.",
+              "observation_time": "2025-11-01T00:00:00Z"
+            },
+            {
+              "evidence_id": "evd_local_positions",
+              "source_kind": "portfolio",
+              "label": "LOCAL · POSITIONS",
+              "title": "Portfolio holdings snapshot",
+              "locator": "synthetic://positions/2026-12-22-close",
+              "detail": "AAPL {{aapl_weight}} of {{total_value_display}}; single-name cap {{cap_pct}}%.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "scenario_id": "str_portfolio_drift",
+      "label": "Portfolio drift",
+      "slot": "PORTFOLIO DRIFT",
+      "prompt": "Where has the book drifted from the mandate?",
+      "filed_at": "2026-12-22T22:44:09Z",
+      "convened_ms": 57000,
+      "source_count": 12,
+      "lede_sources": [
+        {
+          "evidence_id": "evd_local_positions",
+          "source_kind": "portfolio",
+          "label": "LOCAL · POSITIONS",
+          "title": "Portfolio asset-mix valuation",
+          "locator": "synthetic://positions/2026-12-22-close",
+          "detail": "equity {{equity_value}} = {{equity_pct}}; BND {{bnd_value}} = {{bnd_weight}}; cash {{cash_weight}}; total {{total_value_display}}.",
+          "observation_time": "2026-12-22T21:00:00Z"
+        },
+        {
+          "evidence_id": "evd_local_targets",
+          "source_kind": "document",
+          "label": "LOCAL · TARGETS",
+          "title": "Mandate target asset mix",
+          "locator": "synthetic://targets/84-15-1",
+          "detail": "{{target_mix_display}}; equity drift {{signed_drift_pts}} ({{approx_transfer}}).",
+          "observation_time": "2026-12-22T21:00:00Z"
+        },
+        {
+          "evidence_id": "evd_finnhub_bnd_quote",
+          "source_kind": "market_data",
+          "label": "FINNHUB · QUOTE",
+          "title": "BND quote",
+          "locator": "synthetic://finnhub/quote/BND",
+          "detail": "BND last 73.85; 30-day average volume 4.1M; quote 21:59 UTC.",
+          "observation_time": "2026-12-22T21:59:00Z"
+        }
+      ],
+      "base_ledger_entries": [
+        {
+          "entry_id": "prov_drift_equity_warn",
+          "tag": "DRIFT",
+          "text": "equity {{equity_pct}} vs {{target_equity_pct}}% target ({{signed_drift_pts}})",
+          "status": "warn",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_positions", "evd_local_targets"]
+        },
+        {
+          "entry_id": "prov_local_positions",
+          "tag": "LOCAL",
+          "text": "positions · 22 Dec close",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_positions"]
+        },
+        {
+          "entry_id": "prov_local_targets",
+          "tag": "LOCAL",
+          "text": "targets · 84 / 15 / 1",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_targets"]
+        },
+        {
+          "entry_id": "prov_finnhub_quotes",
+          "tag": "FINNHUB",
+          "text": "quotes · 21:59 UTC",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": ["evd_finnhub_bnd_quote"]
+        },
+        {
+          "entry_id": "prov_fred_rates",
+          "tag": "FRED",
+          "text": "DGS10, DFF · 19 Dec",
+          "status": "ok",
+          "recorded_at": "2026-12-19T21:00:00Z",
+          "evidence_ids": ["evd_fred_dgs10", "evd_fred_dff"]
+        },
+        {
+          "entry_id": "prov_yahoo_beta",
+          "tag": "YAHOO",
+          "text": "1y daily · proxy beta 1.04",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_yahoo_portfolio_beta"]
+        },
+        {
+          "entry_id": "prov_sec_master_bnd",
+          "tag": "MASTER",
+          "text": "BND duration 6.1y · yield 4.31%",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_sec_master_bnd"]
+        },
+        {
+          "entry_id": "prov_ledger_session",
+          "tag": "LEDGER",
+          "text": "12 source records audited",
+          "status": "ok",
+          "recorded_at": "2026-12-22T22:44:04Z",
+          "evidence_ids": ["evd_ledger_drift"]
+        }
+      ],
+      "bands": {
+        "conservative": {
+          "headline": "Cap the single name first; then bring equity back to the band.",
+          "body": "Equity is {{equity_pct}} of the book against the {{target_equity_pct}}% target — {{drift_pts}} heavy ({{approx_transfer}}) — and Apple sits {{over_pts}} over the {{cap_pct}}% single-name cap. The desk's read: cap single-name exposure first, then move {{approx_transfer}} from US equity into BND over the next two contributions. {{secondary_breach_clause}}{{horizon_note}} {{coverage_note}}",
+          "verdict_code": "cap_then_rebalance",
+          "stance_label": "CAP, THEN REBALANCE",
+          "move_summary": "{{approx_transfer}} to BND + cap at {{cap_pct}}%",
+          "window_label": "over two contributions",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · weights 22 Dec close · {{target_mix_display}} · {{mandate_summary}} · high confidence",
+          "vigil_activity": "2 caps breached",
+          "dissent_position": "Both AAPL ({{aapl_weight}}) and MSFT ({{msft_weight}}) breach the {{cap_pct}}% cap; close single-name breaches before staging BND transfers.",
+          "dissent_rationale": "Asset-mix rebalancing into BND leaves single-issuer concentration intact until AAPL and MSFT are capped."
+        },
+        "balanced": {
+          "headline": "Equity is {{drift_pts}} heavy; the fix is a transfer, not an idea.",
+          "body": "The book carries {{equity_pct}} equity against an {{target_equity_pct}}% target — {{approx_transfer}} too much — driven by VTI and Apple. The desk's read: shift {{approx_transfer}} from VTI into BND over the next two contributions (or redirect new contributions to BND until the band closes), pause new US equity purchases, and keep the Apple cap trim a separate decision. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "rebalance",
+          "stance_label": "REBALANCE",
+          "move_summary": "{{neg_drift_pts}} · {{approx_transfer}} to BND",
+          "window_label": "next two contributions, 02–16 Jan",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · weights 22 Dec close · {{target_mix_display}} · {{mandate_summary}} · high confidence",
+          "vigil_activity": "deferred cap",
+          "dissent_position": "The band plan defers the live single-name breach: Apple is {{over_pts}} over the {{cap_pct}}% cap.",
+          "dissent_rationale": "Cap Apple now, redirect the next two contributions to BND, and leave VTI alone."
+        },
+        "active": {
+          "headline": "The drift is real; it is not yet expensive to carry.",
+          "body": "Equity is {{equity_pct}} against an {{target_equity_pct}}% target ({{signed_drift_pts}}, {{approx_transfer}}). The desk's read: allow the band to run while momentum holds, trim only above 96% equity, and send the next two contributions to BND. Single-name AAPL sits at {{aapl_weight}} ({{over_pts}} over the {{cap_pct}}% active cap, within tolerance), so Apple stays the one line to watch. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "tolerate_drift",
+          "stance_label": "TOLERATE DRIFT",
+          "move_summary": "trim only above 96%",
+          "window_label": "re-check 02 Jan",
+          "confidence_label": "High confidence",
+          "foot_note": "12 sources · weights 22 Dec close · {{target_mix_display}} · {{mandate_summary}} · high confidence",
+          "vigil_activity": "drift {{signed_drift_pts}}",
+          "dissent_position": "Equity beta to SPY is 1.04 at {{equity_pct}} equity while AAPL sits at {{aapl_weight}} ({{signed_over_pts}} vs {{cap_pct}}% cap).",
+          "dissent_rationale": "Tolerating {{signed_drift_pts}} of equity drift compounds drawdown sensitivity when megacap concentration is already {{megacap_total_pct}}."
+        }
+      },
+      "activities": {
+        "ATLAS": "wrote the lede",
+        "MARA": "rates + duration",
+        "QUILL": "BND duration 6.1y",
+        "LEDGER": "weights vs targets"
+      },
+      "dispatches": [
+        {
+          "dispatch_id": "dsp_drift_mara",
+          "agent": "MARA",
+          "filed_at": "2026-12-22T22:43:31Z",
+          "latency_ms": 12000,
+          "latency_display": "12s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Duration is a rate bet; keep it small.",
+          "summary": "10Y at 4.02%; BND carries 6.1y duration, so stage {{approx_transfer}} across two contributions.",
+          "body": "The 10-year is 4.02% and the desk's policy odds price no January move. Aggregate bonds still carry 6.1 years of duration, so a +50 bp move in yields is about −3.1% on the sleeve. Adding {{approx_transfer}} to BND is not free; spread it over the next two contributions so you are not making a single-day rate call with the whole transfer.",
+          "query": "provider: fred · series: [DGS10, DFF] · window: 30d · duration(BND): 6.1y",
+          "sources": [
+            {
+              "evidence_id": "evd_fred_dgs10",
+              "source_kind": "market_data",
+              "label": "FRED · DGS10",
+              "title": "10-year Treasury yield",
+              "locator": "synthetic://fred/series/DGS10",
+              "detail": "10-year Treasury 4.02%, −8 bp on the week.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_fred_dff",
+              "source_kind": "market_data",
+              "label": "FRED · DFF",
+              "title": "Effective federal funds rate",
+              "locator": "synthetic://fred/series/DFF",
+              "detail": "Effective fed funds 3.87%; January hold implied 82%.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_drift_vigil",
+          "agent": "VIGIL",
+          "filed_at": "2026-12-22T22:43:44Z",
+          "latency_ms": 13000,
+          "latency_display": "13s",
+          "stance": "challenges",
+          "dissent": true,
+          "title": "The plan fixes a label, not the exposure.",
+          "summary": "Beta to SPY is 1.04; AAPL is {{aapl_weight}} ({{over_pts}} over {{cap_pct}}% cap).",
+          "body": "Equity beta to SPY is 1.04, and Apple alone is {{aapl_weight}} of the book — {{over_pts}} over the {{cap_pct}}% {{risk_label}} cap. {{secondary_breach_clause}}Rebalancing into BND does not touch single-issuer concentration. I dissent from deferring the Apple cap decision: enforce single-name limits first, redirect the next two contributions to BND, and leave VTI alone.",
+          "query": "provider: yahoo · tickers: [VTI, VXUS, BND, AAPL, MSFT, NVDA] · range: 1y → beta(proxy, SPY) · cap_policy({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_local_positions",
+              "source_kind": "portfolio",
+              "label": "LOCAL · POSITIONS",
+              "title": "Portfolio holdings snapshot",
+              "locator": "synthetic://positions/2026-12-22-close",
+              "detail": "AAPL {{aapl_weight}} (cap_eligible: true) vs {{cap_pct}}% cap; VTI {{vti_weight}} excluded as broad ETF.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_yahoo_portfolio_beta",
+              "source_kind": "calculation",
+              "label": "YAHOO · 1Y OHLCV",
+              "title": "Portfolio proxy beta to SPY",
+              "locator": "synthetic://yahoo/beta/portfolio-spy-1y",
+              "detail": "Portfolio proxy beta to SPY 1.04 over the trailing year.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_drift_quill",
+          "agent": "QUILL",
+          "filed_at": "2026-12-22T22:43:56Z",
+          "latency_ms": 19000,
+          "latency_display": "19s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "BND's duration is 6.1 years; adding it is not free.",
+          "summary": "BND yields 4.31% with 6.1y duration; keep concentration caps separate from asset mix.",
+          "body": "The aggregate sleeve yields 4.31% with 6.1 years of duration. Trimming VTI and buying BND moves the book from a growth tilt to a duration tilt; the historical drawdown of that trade is the bond side, not the equity side. Keep the Apple single-name cap separate from the {{target_mix_display}} band: one is concentration, the other is asset mix.",
+          "query": "provider: local_security_master · symbol: BND · fields: [asset_class, region, sub_class, duration]",
+          "sources": [
+            {
+              "evidence_id": "evd_sec_master_bnd",
+              "source_kind": "document",
+              "label": "SECURITY MASTER · BND",
+              "title": "BND security classification",
+              "locator": "synthetic://security-master/BND",
+              "detail": "asset class Fixed Income ETF (cap_eligible: false) · region US · duration 6.1y · SEC yield 4.31%.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_drift_ledger",
+          "agent": "LEDGER",
+          "filed_at": "2026-12-22T22:44:04Z",
+          "latency_ms": 7000,
+          "latency_display": "7s",
+          "stance": "neutral",
+          "dissent": false,
+          "title": "How the drift was measured.",
+          "summary": "Equity {{equity_pct}} vs {{target_equity_pct}}% target ({{signed_drift_pts}}, {{approx_transfer}}); {{conflict_label}}.",
+          "body": "Weights come from the 22 Dec close ({{total_value_display}}); {{target_mix_display}} comes from the server mandate targets. Cash ({{cash_weight}}) is included in total value. Equity drift is {{signed_drift_pts}} ({{approx_transfer}}); the primary single-name breach is AAPL at {{over_pts}} over the {{cap_pct}}% {{risk_label}} cap. {{secondary_breach_clause}}Confidence: high; targets are user-authored.",
+          "query": "derived: allocation · weights: local · targets: 84/15/1 · rounding: 1dp · conflicts: {{conflict_count}}",
+          "sources": [
+            {
+              "evidence_id": "evd_ledger_drift",
+              "source_kind": "calculation",
+              "label": "LEDGER · 12 SOURCES",
+              "title": "Portfolio drift and cap audit",
+              "locator": "synthetic://ledger/portfolio-drift",
+              "detail": "positions 1 · targets 1 · quotes 5 · macro 2 · security master 1 · beta 1 · ledger 1. Flagged conflicts: {{conflict_count}}.",
+              "observation_time": "2026-12-22T22:44:04Z"
+            },
+            {
+              "evidence_id": "evd_local_targets",
+              "source_kind": "document",
+              "label": "LOCAL · TARGETS",
+              "title": "Mandate target asset mix",
+              "locator": "synthetic://targets/84-15-1",
+              "detail": "{{target_mix_display}}; equity {{equity_pct}} minus {{target_equity_pct}}.0% = {{signed_drift_pts}}.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_drift_atlas",
+          "agent": "ATLAS",
+          "filed_at": "2026-12-22T22:44:09Z",
+          "latency_ms": 6000,
+          "latency_display": "6s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Why not sell Apple to close the gap?",
+          "summary": "Keep concentration caps and asset-mix bands separate under {{mandate_summary}}.",
+          "body": "Because conflating the two pays long-term gains on a single name to solve a portfolio-wide band question. The {{cap_pct}}% cap is a single-name concentration rule; the {{target_mix_display}} target is an asset-mix rule. Use fresh contributions and the bond sleeve to close the {{drift_pts}} band while keeping the Apple trim anchored to {{mandate_summary}}.",
+          "query": "derived: lede · inputs: [positions, targets, tax_lots] · policy: mandate({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_local_positions",
+              "source_kind": "portfolio",
+              "label": "LOCAL · POSITIONS",
+              "title": "Portfolio holdings snapshot",
+              "locator": "synthetic://positions/2026-12-22-close",
+              "detail": "AAPL {{aapl_weight}} ({{aapl_value}}); equity {{equity_pct}} vs {{target_equity_pct}}% target.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "scenario_id": "str_nvda_print",
+      "label": "NVDA · the print",
+      "slot": "NVDA · THE PRINT",
+      "prompt": "How exposed am I to NVDA into the print?",
+      "filed_at": "2026-12-22T22:45:04Z",
+      "convened_ms": 70000,
+      "source_count": 12,
+      "lede_sources": [
+        {
+          "evidence_id": "evd_finnhub_nvda_consensus",
+          "source_kind": "market_data",
+          "label": "FINNHUB · CONSENSUS",
+          "title": "NVDA quarterly consensus",
+          "locator": "synthetic://finnhub/consensus/NVDA",
+          "detail": "14 analysts; revenue $54.1B, EPS $1.28; two estimates older than 30 days.",
+          "observation_time": "2026-12-22T21:59:00Z"
+        },
+        {
+          "evidence_id": "evd_sec_nvda_10q",
+          "source_kind": "filing",
+          "label": "SEC · 10-Q Q3 FY2027",
+          "title": "NVIDIA Corp. Form 10-Q Q3 FY2027",
+          "locator": "synthetic://sec/edgar/0001045810-26-000209",
+          "detail": "Data-centre revenue 87% of total; inventory +21% q/q; purchase commitments $32.1B.",
+          "observation_time": "2026-11-24T00:00:00Z"
+        },
+        {
+          "evidence_id": "evd_local_positions",
+          "source_kind": "portfolio",
+          "label": "LOCAL · POSITIONS",
+          "title": "NVDA holding valuation",
+          "locator": "synthetic://positions/2026-12-22-close#NVDA",
+          "detail": "NVDA 55 sh at $178.40 = {{nvda_value}} ({{nvda_weight}} of {{total_value_display}}); megacap cluster {{megacap_breakdown}}.",
+          "observation_time": "2026-12-22T21:00:00Z"
+        }
+      ],
+      "base_ledger_entries": [
+        {
+          "entry_id": "prov_finnhub_nvda_stale",
+          "tag": "FINNHUB",
+          "text": "2 of 14 NVDA estimates > 30d old",
+          "status": "warn",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": ["evd_finnhub_nvda_consensus"]
+        },
+        {
+          "entry_id": "prov_local_positions",
+          "tag": "LOCAL",
+          "text": "positions · 22 Dec close",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_positions"]
+        },
+        {
+          "entry_id": "prov_sec_nvda_10q",
+          "tag": "SEC",
+          "text": "10-Q Q3 FY2027 · filing 0001045810",
+          "status": "ok",
+          "recorded_at": "2026-11-24T00:00:00Z",
+          "evidence_ids": ["evd_sec_nvda_10q"]
+        },
+        {
+          "entry_id": "prov_finnhub_quotes",
+          "tag": "FINNHUB",
+          "text": "quotes · 21:59 UTC",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": ["evd_finnhub_nvda_consensus"]
+        },
+        {
+          "entry_id": "prov_fred_rates",
+          "tag": "FRED",
+          "text": "DGS10, DFF · 19 Dec",
+          "status": "ok",
+          "recorded_at": "2026-12-19T21:00:00Z",
+          "evidence_ids": ["evd_fred_dgs10", "evd_fred_dff"]
+        },
+        {
+          "entry_id": "prov_yahoo_corr",
+          "tag": "YAHOO",
+          "text": "1y daily · β 1.72, corr 0.68 MSFT",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_yahoo_nvda_corr"]
+        },
+        {
+          "entry_id": "prov_local_targets",
+          "tag": "LOCAL",
+          "text": "targets · 84 / 15 / 1",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": ["evd_local_targets"]
+        },
+        {
+          "entry_id": "prov_ledger_session",
+          "tag": "LEDGER",
+          "text": "12 source records audited",
+          "status": "ok",
+          "recorded_at": "2026-12-22T22:44:56Z",
+          "evidence_ids": ["evd_ledger_nvda"]
+        }
+      ],
+      "bands": {
+        "conservative": {
+          "headline": "The bar moved; the guide is the only line that matters.",
+          "body": "Nvidia reports Thursday after the close. Consensus sits at $54.1B revenue and $1.28 EPS, a 62% step year over year; options price a ±7.4% move. At {{nvda_weight}} of the book — inside your {{cap_pct}}% cap — the desk's read: hold through the print, add nothing. The {{megacap_total_pct}} megacap cluster ({{megacap_breakdown}}) is the line a conservative mandate addresses, not this single position. {{secondary_breach_clause}}{{horizon_note}} {{coverage_note}}",
+          "verdict_code": "hold_no_add",
+          "stance_label": "HOLD · NO ADD",
+          "move_summary": "no change · {{nvda_weight}} weight",
+          "window_label": "through the print",
+          "confidence_label": "Moderate confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · 10-Q Q3 FY2027 · {{mandate_summary}} · moderate confidence on consensus",
+          "vigil_activity": "megacap {{megacap_total_pct}} · 2 caps",
+          "dissent_position": "NVDA is {{nvda_weight}} of the book, but the megacap cluster is {{megacap_breakdown}} while AAPL and MSFT already breach the {{cap_pct}}% cap.",
+          "dissent_rationale": "Cap the megacap cluster and existing single-name breaches rather than adding risk into a ±7.4% print."
+        },
+        "balanced": {
+          "headline": "The bar moved; the guide is the only line that matters.",
+          "body": "Nvidia reports Thursday after the close. Consensus sits at $54.1B revenue and $1.28 EPS, a 62% year-over-year step, and options price a ±7.4% move. At {{nvda_weight}} of the book the position is sized for the event — no trim, no add into the print. Hold, and let the guide re-quote the multiple; the {{megacap_total_pct}} megacap cluster ({{megacap_breakdown}}) is the longer conversation. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "hold_through_print",
+          "stance_label": "HOLD THROUGH PRINT",
+          "move_summary": "no change · {{nvda_weight}} weight",
+          "window_label": "re-check after the guide",
+          "confidence_label": "Moderate confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · 10-Q Q3 FY2027 · {{mandate_summary}} · moderate confidence on consensus",
+          "vigil_activity": "megacap cluster {{megacap_total_pct}}",
+          "dissent_position": "The position is small; the correlation is not. NVDA is {{nvda_weight}}, while {{megacap_breakdown}}.",
+          "dissent_rationale": "Adding after the guide would grow the megacap cluster, not diversify it."
+        },
+        "active": {
+          "headline": "Hold the size; the payout is in the guide.",
+          "body": "Nvidia prints Thursday after the close against a $54.1B revenue, $1.28 EPS consensus and a ±7.4% implied move. At {{nvda_weight}} of the book the line is well inside the {{cap_pct}}% active cap. The desk's read: hold the current size into the print and add only after the guide confirms the data-centre run-rate, capped at 12% of the book. {{horizon_note}} {{coverage_note}}",
+          "verdict_code": "hold_add_after",
+          "stance_label": "HOLD · ADD AFTER",
+          "move_summary": "add only after guide · max 12%",
+          "window_label": "after the print",
+          "confidence_label": "Moderate confidence",
+          "foot_note": "12 sources · quotes 21:59 UTC · 10-Q Q3 FY2027 · {{mandate_summary}} · moderate confidence on consensus",
+          "vigil_activity": "megacap cluster {{megacap_total_pct}}",
+          "dissent_position": "The position is small; the correlation is not. NVDA is {{nvda_weight}}, while {{megacap_breakdown}}.",
+          "dissent_rationale": "Adding after the guide toward 12% would push the megacap cluster near half the book."
+        }
+      },
+      "activities": {
+        "ATLAS": "wrote the lede",
+        "MARA": "capex + rates",
+        "QUILL": "read the 10-Q",
+        "LEDGER": "consensus fresh"
+      },
+      "dispatches": [
+        {
+          "dispatch_id": "dsp_nvda_mara",
+          "agent": "MARA",
+          "filed_at": "2026-12-22T22:44:22Z",
+          "latency_ms": 13000,
+          "latency_display": "13s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Capex is not rate-hostile; it is rate-sensitive.",
+          "summary": "10Y Treasury at 4.02%; watch DGS10 above 4.40% for hyperscaler capex revisions.",
+          "body": "The 10-year is 4.02% and the desk's odds price no January move, so the discount rate is stable for the print. What matters is the read-through: if yields break above 4.4% before the next hyperscaler guidance round, capex revisions tend to follow a quarter later. Watch the 10-year, not the day's tape, for the second-order risk.",
+          "query": "provider: fred · series: [DGS10, DFF] · threshold: DGS10 > 4.40 · memo: capex_revision_lag",
+          "sources": [
+            {
+              "evidence_id": "evd_fred_dgs10",
+              "source_kind": "market_data",
+              "label": "FRED · DGS10",
+              "title": "10-year Treasury yield",
+              "locator": "synthetic://fred/series/DGS10",
+              "detail": "10-year Treasury 4.02%, −8 bp on the week.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_fred_dff",
+              "source_kind": "market_data",
+              "label": "FRED · DFF",
+              "title": "Effective federal funds rate",
+              "locator": "synthetic://fred/series/DFF",
+              "detail": "Effective fed funds 3.87%; January hold implied 82%.",
+              "observation_time": "2026-12-19T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_nvda_quill",
+          "agent": "QUILL",
+          "filed_at": "2026-12-22T22:44:34Z",
+          "latency_ms": 24000,
+          "latency_display": "24s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Three numbers from the 10-Q that argue with the consensus.",
+          "summary": "Data-centre 87% of revenue (+58% YoY); inventory +21% q/q; commitments $32.1B.",
+          "body": "Data-centre revenue is 87% of the total and up 58% year over year; inventory rose 21% quarter over quarter; purchase commitments sit at $32.1B. The inventory build is either a supply hedge for the next platform or a demand signal that is softening; the 10-Q does not resolve it. Consensus assumes the former, so the guide's margin line is the tell.",
+          "query": "provider: edgar · form: 10-Q · period: Q3-FY2027 · sections: [revenue, inventory, commitments]",
+          "sources": [
+            {
+              "evidence_id": "evd_sec_nvda_10q",
+              "source_kind": "filing",
+              "label": "SEC · 10-Q Q3 FY2027",
+              "title": "NVIDIA Corp. Form 10-Q Q3 FY2027",
+              "locator": "synthetic://sec/edgar/0001045810-26-000209",
+              "detail": "p.9 revenue disaggregation; p.17 inventory (+21% q/q); p.24 purchase commitments ($32.1B).",
+              "observation_time": "2026-11-24T00:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_nvda_vigil",
+          "agent": "VIGIL",
+          "filed_at": "2026-12-22T22:44:47Z",
+          "latency_ms": 15000,
+          "latency_display": "15s",
+          "stance": "challenges",
+          "dissent": true,
+          "title": "The position is small; the correlation isn't.",
+          "summary": "NVDA is {{nvda_weight}} (β 1.72), but megacap cluster is {{megacap_breakdown}}.",
+          "body": "NVDA beta is 1.72, with 0.68 correlation to MSFT and 0.74 to VTI. The implied ±7.4% move on an {{nvda_weight}} position is only 0.6% of the book — that is not the risk. {{megacap_breakdown}} of the book; adding to NVDA after a beat grows the cluster that moves first in a risk-off week. {{secondary_breach_clause}}Cap the cluster, not the line.",
+          "query": "provider: yahoo · tickers: [NVDA, MSFT, VTI, SPY] · range: 1y → beta, corr · cluster_weight(local) · cap_policy({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_yahoo_nvda_corr",
+              "source_kind": "calculation",
+              "label": "YAHOO · 1Y OHLCV",
+              "title": "NVDA beta and cross-holding correlation",
+              "locator": "synthetic://yahoo/corr/NVDA-MSFT-VTI-SPY",
+              "detail": "β 1.72 vs SPY; correlation 0.68 with MSFT, 0.74 with VTI (daily returns, 1y).",
+              "observation_time": "2026-12-22T21:00:00Z"
+            },
+            {
+              "evidence_id": "evd_local_positions",
+              "source_kind": "portfolio",
+              "label": "LOCAL · POSITIONS",
+              "title": "Megacap cluster concentration",
+              "locator": "synthetic://positions/2026-12-22-close#megacap",
+              "detail": "megacap cluster {{megacap_breakdown}} of {{total_value_display}}.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_nvda_ledger",
+          "agent": "LEDGER",
+          "filed_at": "2026-12-22T22:44:56Z",
+          "latency_ms": 10000,
+          "latency_display": "10s",
+          "stance": "neutral",
+          "dissent": false,
+          "title": "What the desk has, and what it does not.",
+          "summary": "12 sources audited; 2 stale consensus estimates flagged warn, {{conflict_label}}.",
+          "body": "Consensus comes from one provider: 14 estimates, two older than 30 days. The options-implied move is computed from a synthetic chain in this mode, not live quotes. Filings are the FY2027 Q3 10-Q. Confidence is high for the filing and the position; moderate for consensus and the implied move. {{secondary_breach_clause}}Flagged ledger conflicts: {{conflict_count}}.",
+          "query": "provider: ledger · sources: 12 · stale: 2 · conflicts: {{conflict_count}} · mandate: {{risk_band}}",
+          "sources": [
+            {
+              "evidence_id": "evd_ledger_nvda",
+              "source_kind": "document",
+              "label": "LEDGER · 12 SOURCES",
+              "title": "NVDA provenance ledger audit",
+              "locator": "synthetic://ledger/nvda-print",
+              "detail": "positions 1 · quotes 3 · filings 2 · macro 2 · consensus 2 · options 1 · news 1. Stale: 2 estimates. Flagged conflicts: {{conflict_count}}.",
+              "observation_time": "2026-12-22T22:44:56Z"
+            },
+            {
+              "evidence_id": "evd_local_targets",
+              "source_kind": "document",
+              "label": "LOCAL · TARGETS",
+              "title": "Mandate target asset mix",
+              "locator": "synthetic://targets/84-15-1",
+              "detail": "{{target_mix_display}}.",
+              "observation_time": "2026-12-22T21:00:00Z"
+            }
+          ]
+        },
+        {
+          "dispatch_id": "dsp_nvda_atlas",
+          "agent": "ATLAS",
+          "filed_at": "2026-12-22T22:45:04Z",
+          "latency_ms": 8000,
+          "latency_display": "8s",
+          "stance": "supports",
+          "dissent": false,
+          "title": "Why not trim into a beat?",
+          "summary": "NVDA is {{nvda_weight}} inside the {{cap_pct}}% cap; let the guide set the next step.",
+          "body": "Because the position is {{nvda_weight}} of the book (inside the {{cap_pct}}% {{risk_label}} cap) and the thesis is the data-centre run-rate, not the quarter. Trimming the top performer after every beat sells your winners and keeps your losers; if the {{megacap_total_pct}} cluster is the worry, the risk officer's answer is to cap the cluster, not to trade the print.",
+          "query": "derived: lede · inputs: [position, 10-Q, consensus, mandate] · policy: mandate({{risk_band}})",
+          "sources": [
+            {
+              "evidence_id": "evd_sec_nvda_10q",
+              "source_kind": "filing",
+              "label": "SEC · 10-Q Q3 FY2027",
+              "title": "NVIDIA Corp. Form 10-Q Q3 FY2027",
+              "locator": "synthetic://sec/edgar/0001045810-26-000209",
+              "detail": "Data-centre revenue mix 87%; gross margin 71.2%.",
+              "observation_time": "2026-11-24T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
