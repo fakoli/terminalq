@@ -137,6 +137,46 @@ async fn provisioning_rejects_symlink_and_hardlink_targets_before_any_write() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_provisioning_rejects_linked_shm_before_creating_store() {
+    use std::os::unix::fs::symlink;
+
+    for link_kind in ["symlink", "hardlink"] {
+        let root = scratch_root(&format!("fresh-shm-{link_kind}"));
+        let synthetic_root = root.join("synthetic");
+        let store = synthetic_root.join("store.sqlite3");
+        let shm = PathBuf::from(sidecar_bytes(&store, "-shm"));
+        let external = root.join("external-shm.bin");
+        create_private_dir(&synthetic_root);
+        std::fs::write(&external, b"external-shm-target").expect("write external SHM alias target");
+        match link_kind {
+            "symlink" => symlink(&external, &shm).expect("create SHM symlink"),
+            "hardlink" => std::fs::hard_link(&external, &shm).expect("create SHM hard link"),
+            _ => unreachable!(),
+        }
+
+        provision_night_wire_store(&store)
+            .await
+            .expect_err("linked SHM sidecar must fail fresh provisioning");
+
+        assert!(
+            !store.exists(),
+            "{link_kind}: rejected fresh provisioning must not create the store"
+        );
+        assert_eq!(
+            std::fs::read(&external).expect("read external SHM alias target"),
+            b"external-shm-target",
+            "{link_kind}: provisioning must not overwrite the unrelated SHM alias target"
+        );
+        assert!(
+            std::fs::symlink_metadata(&shm).is_ok(),
+            "{link_kind}: rejected provisioning must leave the pre-existing SHM entry intact"
+        );
+        std::fs::remove_dir_all(root).expect("remove scratch root");
+    }
+}
+
 #[tokio::test]
 async fn stale_unlocked_provision_file_is_recovered_after_a_crash() {
     let root = scratch_root("stale-lock");

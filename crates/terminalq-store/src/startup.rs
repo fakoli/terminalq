@@ -174,6 +174,15 @@ fn open_private_store_file(path: &Path) -> Result<File, io::Error> {
 /// Synthetic startup also seeds the deterministic owner and Night Wire room used
 /// by the local browser contract.
 pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool, sqlx::Error> {
+    // Validate the SHM sidecar before opening or tightening the real database:
+    // SQLite would otherwise follow a pre-existing symlink/hardlink alias when
+    // it creates or maps the shared-memory index.
+    validate_store_sidecar(
+        path,
+        "-shm",
+        "store recovery sidecars must be regular files",
+    )
+    .map_err(sqlx::Error::Io)?;
     drop(open_private_store_file(path).map_err(sqlx::Error::Io)?);
 
     // Inspect a private copy before enabling WAL or running a migration.
@@ -304,10 +313,13 @@ fn create_private_inspection_directory() -> io::Result<PathBuf> {
 
 fn copy_store_files(source: &Path, destination: &Path) -> io::Result<()> {
     copy_regular_file(source, destination, "synthetic store")?;
-    for suffix in ["-wal", "-journal"] {
+    for suffix in ["-wal", "-journal", "-shm"] {
         let source_sidecar = appended_path(source, suffix);
         match std::fs::symlink_metadata(&source_sidecar) {
             Ok(metadata) => {
+                if sidecar_unlinked(&metadata) {
+                    continue;
+                }
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(unsafe_path("store recovery sidecars must be regular files"));
                 }
@@ -383,6 +395,67 @@ fn validate_regular_single_link(
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_store_sidecar(
+    path: &Path,
+    suffix: &str,
+    message: &'static str,
+) -> io::Result<()> {
+    let sidecar = appended_path(path, suffix);
+    let before = match std::fs::symlink_metadata(&sidecar) {
+        Ok(metadata) if sidecar_unlinked(&metadata) => return Ok(()),
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    validate_regular_single_link(&before, message)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    configure_private_nofollow(&mut options);
+    let file = match options.open(&sidecar) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let opened = file.metadata()?;
+    let current = match std::fs::symlink_metadata(&sidecar) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if sidecar_unlinked(&opened) || sidecar_unlinked(&current) {
+        return Ok(());
+    }
+    validate_regular_single_link(&opened, message)?;
+    validate_regular_single_link(&current, message)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != opened.dev()
+            || before.ino() != opened.ino()
+            || before.dev() != current.dev()
+            || before.ino() != current.ino()
+        {
+            return Err(unsafe_path(message));
+        }
+    }
+    Ok(())
+}
+
+/// A concurrent SQLite connection close may unlink a sidecar while path
+/// metadata is being read; `nlink == 0` means the entry is already gone.
+fn sidecar_unlinked(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 async fn inspect_store_before_open(path: &Path) -> Result<StoreOpenPlan, sqlx::Error> {

@@ -50,6 +50,66 @@ async fn local_store_open_rejects_symlinks_and_tightens_existing_permissions() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_store_open_rejects_linked_shm_sidecar_and_preserves_alias_target() {
+    use std::os::unix::fs::symlink;
+
+    for link_kind in ["symlink", "hardlink"] {
+        for existing_store in [false, true] {
+            let root = scratch(&format!("shm-{link_kind}-{existing_store}"));
+            let store = root.join("store.sqlite3");
+            let shm = PathBuf::from(format!("{}-shm", store.display()));
+            let external = root.join("external-shm.bin");
+            std::fs::write(&external, b"external-shm-target")
+                .expect("write external SHM alias target");
+            let original_store = if existing_store {
+                let pool = terminalq_store::startup::open_local(&store, true)
+                    .await
+                    .expect("initialize valid local store");
+                pool.close().await;
+                let _ = std::fs::remove_file(&shm);
+                let _ = std::fs::remove_file(format!("{}-wal", store.display()));
+                Some(std::fs::read(&store).expect("read valid store image"))
+            } else {
+                None
+            };
+            match link_kind {
+                "symlink" => symlink(&external, &shm).expect("create SHM symlink"),
+                "hardlink" => std::fs::hard_link(&external, &shm).expect("create SHM hard link"),
+                _ => unreachable!(),
+            }
+
+            terminalq_store::startup::open_local(&store, true)
+                .await
+                .expect_err("startup must reject a linked SHM sidecar");
+
+            assert_eq!(
+                std::fs::read(&external).expect("read external SHM alias target"),
+                b"external-shm-target",
+                "{link_kind}/{existing_store}: startup must not overwrite the unrelated SHM alias target"
+            );
+            assert!(
+                std::fs::symlink_metadata(&shm).is_ok(),
+                "{link_kind}/{existing_store}: rejected startup must leave the pre-existing SHM entry intact"
+            );
+            if let Some(original_store) = original_store {
+                assert_eq!(
+                    std::fs::read(&store).expect("read preserved store image"),
+                    original_store,
+                    "{link_kind}: rejected startup must not mutate the existing store image"
+                );
+            } else {
+                assert!(
+                    !store.exists(),
+                    "{link_kind}: rejected startup must not create a missing store"
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
 #[tokio::test]
 async fn unknown_or_partial_schema_is_rejected_without_mutating_the_database() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};

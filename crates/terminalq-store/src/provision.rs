@@ -64,6 +64,12 @@ fn map_ownership_error(error: crate::startup::StoreOwnershipError) -> sqlx::Erro
 
 fn open_validated_store(path: &Path) -> std::io::Result<ValidatedStoreFile> {
     validated_store_parent(path)?;
+    // Validate the SHM sidecar before touching or creating the real database.
+    crate::startup::validate_store_sidecar(
+        path,
+        "-shm",
+        "synthetic store SHM sidecar must be a single-link regular file",
+    )?;
     match std::fs::symlink_metadata(path) {
         Ok(before) => {
             validate_private_single_link_store(&before)?;
@@ -204,8 +210,8 @@ fn configure_private_nofollow(options: &mut OpenOptions) {
 async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
     let wal_path = sidecar_path(path, "-wal");
     let shm_path = sidecar_path(path, "-shm");
-    let wal_preexisting = wal_path.exists();
-    let shm_preexisting = shm_path.exists();
+    let wal_preexisting = std::fs::symlink_metadata(&wal_path).is_ok();
+    let shm_preexisting = std::fs::symlink_metadata(&shm_path).is_ok();
     let pool = crate::startup::open_local(path, true).await?;
     let checkpoint_result: Result<(i64, i64, i64), sqlx::Error> =
         sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -234,18 +240,24 @@ async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
     // must be self-contained: remove sidecars that did not exist before this
     // provisioning once the WAL proves fully checkpointed.
     if !wal_preexisting {
-        match std::fs::metadata(&wal_path) {
+        match std::fs::symlink_metadata(&wal_path) {
             Ok(metadata) => {
-                if metadata.len() != 0 {
-                    return Err(sqlx::Error::Protocol(format!(
-                        "synthetic store WAL retained {} uncheckpointed bytes",
-                        metadata.len()
-                    )));
-                }
-                match std::fs::remove_file(&wal_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(sqlx::Error::Io(error)),
+                if !already_unlinked(&metadata) {
+                    validate_regular_single_link(
+                        &metadata,
+                        "synthetic store WAL sidecar must be a single-link regular file",
+                    )?;
+                    if metadata.len() != 0 {
+                        return Err(sqlx::Error::Protocol(format!(
+                            "synthetic store WAL retained {} uncheckpointed bytes",
+                            metadata.len()
+                        )));
+                    }
+                    match std::fs::remove_file(&wal_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(sqlx::Error::Io(error)),
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -253,8 +265,20 @@ async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
         }
     }
     if !shm_preexisting {
-        match std::fs::remove_file(&shm_path) {
-            Ok(()) => {}
+        match std::fs::symlink_metadata(&shm_path) {
+            Ok(metadata) => {
+                if !already_unlinked(&metadata) {
+                    validate_regular_single_link(
+                        &metadata,
+                        "synthetic store SHM sidecar must be a single-link regular file",
+                    )?;
+                    match std::fs::remove_file(&shm_path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(sqlx::Error::Io(error)),
+                    }
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(sqlx::Error::Io(error)),
         }
@@ -358,9 +382,40 @@ fn set_private_file_permissions(file: &File) -> std::io::Result<()> {
 }
 
 fn cleanup_store(path: &Path) {
+    remove_owned_regular_file(path);
+    remove_owned_regular_file(&sidecar_path(path, "-wal"));
+    remove_owned_regular_file(&sidecar_path(path, "-shm"));
+}
+
+fn remove_owned_regular_file(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if already_unlinked(&metadata)
+        || validate_regular_single_link(
+            &metadata,
+            "store cleanup target must be a single-link regular file",
+        )
+        .is_err()
+    {
+        return;
+    }
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(sidecar_path(path, "-wal"));
-    let _ = std::fs::remove_file(sidecar_path(path, "-shm"));
+}
+
+/// A concurrent SQLite connection close may unlink a sidecar while path
+/// metadata is being read; `nlink == 0` means the entry is already gone.
+fn already_unlinked(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 fn unsafe_path(message: &'static str) -> std::io::Error {
