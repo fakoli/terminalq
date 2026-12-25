@@ -1,0 +1,1565 @@
+{
+  "schema_version": 1,
+  "scenario_id": "night-wire-standard",
+  "title": "Night Wire deterministic filing, runtime dispatch and tool brokerage",
+  "family": "night_wire",
+  "description": "Exercises fresh SQLite migrations, synthetic principal authentication, preferences update, scripted SyntheticRuntime dispatch with live SSE, authorized scripted tool brokerage, Night Wire REST submission, authoritative snapshot, SSE replay and deterministic heartbeat.",
+  "reviewed_by": "terminalq-qualification-review",
+  "reviewed_at": "2026-12-25T11:00:00Z",
+  "initial_state": {
+    "principals": [
+      {
+        "principal_id": "prn_owner_human",
+        "kind": "human",
+        "display_name": "Demo Owner",
+        "role": "owner",
+        "owner_principal_id": null
+      },
+      {
+        "principal_id": "prn_collaborator_human",
+        "kind": "human",
+        "display_name": "Synthetic Analyst",
+        "role": "member",
+        "owner_principal_id": null
+      },
+      {
+        "principal_id": "prn_outsider_human",
+        "kind": "human",
+        "display_name": "Synthetic Outsider",
+        "role": "member",
+        "owner_principal_id": null
+      },
+      {
+        "principal_id": "prn_wire_bot",
+        "kind": "bot",
+        "display_name": "Desk Wire",
+        "role": "bot",
+        "owner_principal_id": "prn_owner_human"
+      },
+      {
+        "principal_id": "prn_risk_bot",
+        "kind": "bot",
+        "display_name": "Risk Desk",
+        "role": "bot",
+        "owner_principal_id": "prn_owner_human"
+      }
+    ],
+    "rooms": [
+      {
+        "room_id": "room_night_wire",
+        "title": "Night Wire",
+        "owner_principal_id": "prn_owner_human",
+        "member_principal_ids": [
+          "prn_collaborator_human",
+          "prn_wire_bot",
+          "prn_risk_bot"
+        ],
+        "created_at": "2026-01-10T09:00:00Z"
+      },
+      {
+        "room_id": "room_synthetic_scripted",
+        "title": "Synthetic Scripted Qualification",
+        "owner_principal_id": "prn_owner_human",
+        "member_principal_ids": [
+          "prn_collaborator_human",
+          "prn_wire_bot"
+        ],
+        "created_at": "2026-01-10T09:00:00Z"
+      },
+      {
+        "room_id": "room_qualification_secondary",
+        "title": "Qualification Secondary Room",
+        "owner_principal_id": "prn_owner_human",
+        "member_principal_ids": [
+          "prn_collaborator_human"
+        ],
+        "created_at": "2026-01-10T09:00:00Z"
+      }
+    ],
+    "actor_principal_id": "prn_owner_human"
+  },
+  "inputs": {
+    "preference_room_id": "room_night_wire",
+    "runtime_plan": {
+      "room_id": "room_synthetic_scripted",
+      "actor_principal_id": "prn_owner_human",
+      "jobs": [
+        {
+          "key": "publish_briefing",
+          "event_type": "artifact.published"
+        },
+        {
+          "key": "file_submission",
+          "event_type": "submission.filing"
+        },
+        {
+          "key": "publish_dispatch",
+          "event_type": "contribution.created"
+        }
+      ]
+    },
+    "tool_requests": [
+      {
+        "tool_name": "synthetic_book.read_positions",
+        "room_id": "room_night_wire",
+        "actor_principal_id": "prn_owner_human",
+        "resource_id": "res_book_snapshot_001",
+        "arguments": {
+          "as_of": "2026-01-15",
+          "book_id": "book_synthetic_demo"
+        }
+      },
+      {
+        "tool_name": "mandate_policy.check_caps",
+        "room_id": "room_night_wire",
+        "actor_principal_id": "prn_wire_bot",
+        "resource_id": "res_mandate_check_001",
+        "arguments": {
+          "mandate_id": "mandate_demo_v1",
+          "symbol": "ARCA"
+        }
+      }
+    ],
+    "night_wire_submission": {
+      "room_id": "room_night_wire",
+      "prompt": "Review the synthetic book against the mandate and highlight dissent.",
+      "idempotency_key": "qual-night-wire:0001",
+      "expected_revision": 0
+    }
+  },
+  "execution_controls": {
+    "submission_schedule": "immediate",
+    "completion_order": [
+      "file_submission",
+      "publish_dispatch",
+      "publish_briefing"
+    ],
+    "runtime_timestamps": [
+      "2026-01-15T14:29:00Z",
+      "2026-01-15T14:29:20Z",
+      "2026-01-15T14:30:00Z",
+      "2026-01-15T14:30:00Z"
+    ],
+    "runtime_identifiers": {
+      "resources": [
+        "submission_synthetic_001",
+        "contribution_synthetic_001",
+        "briefing_synthetic_001"
+      ],
+      "events": [
+        "evt_synthetic.0001",
+        "evt_synthetic.0002",
+        "evt_synthetic.0003"
+      ],
+      "idempotency_keys": [
+        "synthetic:0001",
+        "synthetic:0002",
+        "synthetic:0003"
+      ]
+    },
+    "runtime_adapter_responses": [
+      {
+        "job_key": "file_submission",
+        "output": {
+          "label": "Routing to attributed contributors",
+          "status": "complete",
+          "step_id": "step_route_001"
+        }
+      },
+      {
+        "job_key": "publish_dispatch",
+        "output": {
+          "author": {
+            "display_name": "Desk Wire",
+            "handle": "@wire",
+            "kind": "bot",
+            "principal_id": "prn_wire_bot"
+          },
+          "contribution_kind": "dispatch",
+          "order": 2,
+          "stance": "supports",
+          "status": "filed",
+          "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+          "title": "Synthetic filing pulse"
+        }
+      },
+      {
+        "job_key": "publish_briefing",
+        "output": {
+          "artifact_kind": "briefing",
+          "revision": 1,
+          "status": "current",
+          "version": 1
+        }
+      }
+    ],
+    "tool_responses": [
+      {
+        "tool_name": "synthetic_book.read_positions",
+        "output": {
+          "book_id": "book_synthetic_demo",
+          "positions": [
+            {
+              "cap_bps": 2000,
+              "symbol": "ARCA",
+              "weight_bps": 1850
+            }
+          ],
+          "synthetic": true
+        }
+      },
+      {
+        "tool_name": "mandate_policy.check_caps",
+        "output": {
+          "headroom_bps": 150,
+          "mandate_id": "mandate_demo_v1",
+          "synthetic": true,
+          "within_cap": true
+        }
+      }
+    ],
+    "tool_invocation_ids": [
+      "tool_inv_0001",
+      "tool_inv_0002"
+    ],
+    "tool_timestamps": [
+      "2026-01-15T14:29:15Z",
+      "2026-01-15T14:29:25Z"
+    ],
+    "heartbeat_timestamp": "2026-01-15T14:30:00Z",
+    "heartbeat_interval_ms": 50,
+    "sse_timeout_ms": 5000
+  },
+  "expected_transitions": [
+    {
+      "room_id": "room_synthetic_scripted",
+      "room_seq": 1,
+      "event_id": "evt_synthetic.0001",
+      "event_type": "submission.filing",
+      "entity_id": "submission_synthetic_001",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:00Z"
+    },
+    {
+      "room_id": "room_synthetic_scripted",
+      "room_seq": 2,
+      "event_id": "evt_synthetic.0002",
+      "event_type": "contribution.created",
+      "entity_id": "contribution_synthetic_001",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:20Z"
+    },
+    {
+      "room_id": "room_synthetic_scripted",
+      "room_seq": 3,
+      "event_id": "evt_synthetic.0003",
+      "event_type": "artifact.published",
+      "entity_id": "briefing_synthetic_001",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:30:00Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 1,
+      "event_id": "evt_b510c25c4875e7d0.0001",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:00Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 2,
+      "event_id": "evt_b510c25c4875e7d0.0002",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:02Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 3,
+      "event_id": "evt_b510c25c4875e7d0.0003",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:10Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 4,
+      "event_id": "evt_b510c25c4875e7d0.0004",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:10Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 5,
+      "event_id": "evt_b510c25c4875e7d0.0005",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:12Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 6,
+      "event_id": "evt_b510c25c4875e7d0.0006",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:30Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 7,
+      "event_id": "evt_b510c25c4875e7d0.0007",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:30Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 8,
+      "event_id": "evt_b510c25c4875e7d0.0008",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:29:40Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 9,
+      "event_id": "evt_b510c25c4875e7d0.0009",
+      "event_type": "submission.filing",
+      "entity_id": "sub_b510c25c4875e7d0",
+      "entity_revision": 2,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:30:00Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 10,
+      "event_id": "evt_b510c25c4875e7d0.0010",
+      "event_type": "contribution.created",
+      "entity_id": "ctb_b510c25c4875e7d0",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:30:00Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 11,
+      "event_id": "evt_b510c25c4875e7d0.0011",
+      "event_type": "artifact.published",
+      "entity_id": "brief_b510c25c4875e7d0",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:30:00Z"
+    },
+    {
+      "room_id": "room_night_wire",
+      "room_seq": 12,
+      "event_id": "evt_b510c25c4875e7d0.0012",
+      "event_type": "artifact.published",
+      "entity_id": "verdict_b510c25c4875e7d0",
+      "entity_revision": 1,
+      "cause_kind": "mutation",
+      "actor_principal_id": "prn_owner_human",
+      "occurred_at": "2026-01-15T14:30:00Z"
+    }
+  ],
+  "expected_outcome": {
+    "store_schema_version": 3,
+    "api_snapshots": {
+      "health": {
+        "application_version": "0.1.0",
+        "domain_model_version": 1,
+        "mode": "synthetic",
+        "remediation": null,
+        "schema_version": 3,
+        "status": "ready",
+        "store_configured": true,
+        "synthetic_isolated": true
+      },
+      "authenticated_principal": {
+        "mode": "synthetic",
+        "principal": {
+          "display_name": "Demo Owner",
+          "kind": "human",
+          "owner_principal_id": null,
+          "principal_id": "prn_owner_human",
+          "role": "owner"
+        }
+      },
+      "preferences": {
+        "last_selected_room_id": "room_night_wire",
+        "last_selected_status": "available",
+        "principal_id": "prn_owner_human",
+        "revision": 1,
+        "unavailable_notice": null
+      },
+      "night_wire_submission": {
+        "artifact_ids": [
+          "brief_b510c25c4875e7d0",
+          "verdict_b510c25c4875e7d0"
+        ],
+        "dispatches": [
+          {
+            "author": {
+              "display_name": "Desk Wire",
+              "handle": "@wire",
+              "kind": "bot",
+              "principal_id": "prn_wire_bot"
+            },
+            "contribution_id": "ctb_b510c25c4875e7d0",
+            "stance": "supports",
+            "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "title": "Synthetic filing pulse"
+          }
+        ],
+        "filing": {
+          "completed_at": "2026-01-15T14:30:00Z",
+          "room_id": "room_night_wire",
+          "scope_explanation": null,
+          "started_at": "2026-01-15T14:29:00Z",
+          "status": "filed",
+          "steps": [
+            {
+              "completed_at": "2026-01-15T14:29:10Z",
+              "label": "Routing to attributed contributors",
+              "started_at": "2026-01-15T14:29:00Z",
+              "status": "complete",
+              "step_id": "step_route_b510c25c4875e7d0"
+            },
+            {
+              "completed_at": "2026-01-15T14:29:30Z",
+              "label": "Linking synthetic evidence",
+              "started_at": "2026-01-15T14:29:10Z",
+              "status": "complete",
+              "step_id": "step_evidence_b510c25c4875e7d0"
+            },
+            {
+              "completed_at": "2026-01-15T14:30:00Z",
+              "label": "Publishing briefing",
+              "started_at": "2026-01-15T14:29:30Z",
+              "status": "complete",
+              "step_id": "step_publish_b510c25c4875e7d0"
+            }
+          ],
+          "submission_id": "sub_b510c25c4875e7d0"
+        },
+        "generated_at": "2026-01-15T14:30:00Z",
+        "lede": "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
+        "revision": 5,
+        "room_id": "room_night_wire",
+        "scope_explanation": null,
+        "status": "filed",
+        "submission_id": "sub_b510c25c4875e7d0"
+      },
+      "night_wire_room_snapshot": {
+        "artifacts": [
+          {
+            "artifact_id": "brief_b510c25c4875e7d0",
+            "contribution_ids": [
+              "ctb_b510c25c4875e7d0"
+            ],
+            "created_at": "2026-01-15T14:30:00Z",
+            "evidence_ids": [
+              "evd_b510c25c4875e7d0"
+            ],
+            "kind": "briefing",
+            "lede": "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
+            "revision": 1,
+            "room_id": "room_night_wire",
+            "status": "current",
+            "supersedes": null,
+            "title": "Night Wire synthetic briefing",
+            "version": 1
+          },
+          {
+            "artifact_id": "verdict_b510c25c4875e7d0",
+            "confidence_label": "demonstration only",
+            "created_at": "2026-01-15T14:30:00Z",
+            "dissent": [
+              {
+                "contributor": {
+                  "display_name": "Risk Desk",
+                  "handle": "@risk",
+                  "kind": "bot",
+                  "principal_id": "prn_risk_bot"
+                },
+                "dissent_id": "dissent_b510c25c4875e7d0",
+                "evidence_ids": [
+                  "evd_b510c25c4875e7d0"
+                ],
+                "label": "challenge",
+                "position": "Review the cap before increasing the synthetic position.",
+                "rationale": "The demonstration position is within the cap but has limited headroom."
+              }
+            ],
+            "kind": "verdict",
+            "revision": 1,
+            "room_id": "room_night_wire",
+            "status": "current",
+            "verdict": "Maintain a measured watch posture in the synthetic demonstration.",
+            "verdict_code": "watch"
+          }
+        ],
+        "contributions": [
+          {
+            "author": {
+              "display_name": "Desk Wire",
+              "handle": "@wire",
+              "kind": "bot",
+              "principal_id": "prn_wire_bot"
+            },
+            "body": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "contribution_id": "ctb_b510c25c4875e7d0",
+            "created_at": "2026-01-15T14:30:00Z",
+            "evidence_ids": [
+              "evd_b510c25c4875e7d0"
+            ],
+            "kind": "dispatch",
+            "order": 2,
+            "revision": 1,
+            "room_id": "room_night_wire",
+            "stance": "supports",
+            "status": "filed",
+            "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "title": "Synthetic filing pulse"
+          }
+        ],
+        "counts": {
+          "bot_participants": 2,
+          "contributions": 1,
+          "dispatches": 1,
+          "dissent_items": 1,
+          "evidence_items": 1,
+          "human_participants": 2,
+          "messages": 0,
+          "participants": 4,
+          "syntheses": 0
+        },
+        "evidence": [
+          {
+            "evidence_id": "evd_b510c25c4875e7d0",
+            "excerpt": "Deterministic fixture excerpt showing stable synthetic revenue and margins.",
+            "locator": "synthetic://filings/arcadia/2026-q1",
+            "observation_time": "2026-01-15T14:20:00Z",
+            "retrieved_at": "2026-01-15T14:29:30Z",
+            "room_id": "room_night_wire",
+            "source_kind": "filing",
+            "source_name": "Synthetic filing index",
+            "title": "Arcadia Systems demonstration filing"
+          }
+        ],
+        "filing": {
+          "completed_at": "2026-01-15T14:30:00Z",
+          "room_id": "room_night_wire",
+          "scope_explanation": null,
+          "started_at": "2026-01-15T14:29:00Z",
+          "status": "filed",
+          "steps": [
+            {
+              "completed_at": "2026-01-15T14:29:10Z",
+              "label": "Routing to attributed contributors",
+              "started_at": "2026-01-15T14:29:00Z",
+              "status": "complete",
+              "step_id": "step_route_b510c25c4875e7d0"
+            },
+            {
+              "completed_at": "2026-01-15T14:29:30Z",
+              "label": "Linking synthetic evidence",
+              "started_at": "2026-01-15T14:29:10Z",
+              "status": "complete",
+              "step_id": "step_evidence_b510c25c4875e7d0"
+            },
+            {
+              "completed_at": "2026-01-15T14:30:00Z",
+              "label": "Publishing briefing",
+              "started_at": "2026-01-15T14:29:30Z",
+              "status": "complete",
+              "step_id": "step_publish_b510c25c4875e7d0"
+            }
+          ],
+          "submission_id": "sub_b510c25c4875e7d0"
+        },
+        "generated_at": "2026-01-15T14:30:00Z",
+        "mode": "synthetic",
+        "participants": [
+          {
+            "display_name": "Demo Owner",
+            "joined_at": "2026-01-10T09:00:00Z",
+            "kind": "human",
+            "principal_id": "prn_owner_human",
+            "role": "owner",
+            "specialty": null,
+            "status": "active"
+          },
+          {
+            "display_name": "Synthetic Analyst",
+            "joined_at": "2026-01-10T09:00:00Z",
+            "kind": "human",
+            "principal_id": "prn_collaborator_human",
+            "role": "member",
+            "specialty": null,
+            "status": "active"
+          },
+          {
+            "display_name": "Risk Desk",
+            "joined_at": "2026-01-10T09:00:00Z",
+            "kind": "bot",
+            "principal_id": "prn_risk_bot",
+            "role": "member",
+            "specialty": null,
+            "status": "active"
+          },
+          {
+            "display_name": "Desk Wire",
+            "joined_at": "2026-01-10T09:00:00Z",
+            "kind": "bot",
+            "principal_id": "prn_wire_bot",
+            "role": "member",
+            "specialty": null,
+            "status": "active"
+          }
+        ],
+        "revision": 5,
+        "room": {
+          "created_at": "2026-01-10T09:00:00Z",
+          "owner_principal_id": "prn_owner_human",
+          "profile": "night_wire",
+          "revision": 5,
+          "room_id": "room_night_wire",
+          "title": "Night Wire"
+        },
+        "synthetic": true,
+        "watermark": {
+          "captured_at": "2026-01-15T14:30:00Z",
+          "event_seq": 12
+        }
+      },
+      "scripted_room_snapshot": {
+        "captured_at": "2026-01-15T14:30:00Z",
+        "resources": [
+          {
+            "resource_id": "submission_synthetic_001",
+            "revision": 1,
+            "state": {
+              "event_type": "submission.filing",
+              "job_key": "file_submission",
+              "occurred_at": "2026-01-15T14:29:00Z",
+              "output": {
+                "label": "Routing to attributed contributors",
+                "status": "complete",
+                "step_id": "step_route_001"
+              },
+              "synthetic": true
+            }
+          },
+          {
+            "resource_id": "contribution_synthetic_001",
+            "revision": 1,
+            "state": {
+              "event_type": "contribution.created",
+              "job_key": "publish_dispatch",
+              "occurred_at": "2026-01-15T14:29:20Z",
+              "output": {
+                "author": {
+                  "display_name": "Desk Wire",
+                  "handle": "@wire",
+                  "kind": "bot",
+                  "principal_id": "prn_wire_bot"
+                },
+                "contribution_kind": "dispatch",
+                "order": 2,
+                "stance": "supports",
+                "status": "filed",
+                "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+                "title": "Synthetic filing pulse"
+              },
+              "synthetic": true
+            }
+          },
+          {
+            "resource_id": "briefing_synthetic_001",
+            "revision": 1,
+            "state": {
+              "event_type": "artifact.published",
+              "job_key": "publish_briefing",
+              "occurred_at": "2026-01-15T14:30:00Z",
+              "output": {
+                "artifact_kind": "briefing",
+                "revision": 1,
+                "status": "current",
+                "version": 1
+              },
+              "synthetic": true
+            }
+          }
+        ],
+        "revision": 3,
+        "room_id": "room_synthetic_scripted",
+        "watermark": 3
+      }
+    },
+    "durable_events": {
+      "scripted_room": [
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "submission_synthetic_001",
+          "entity_revision": 1,
+          "event_id": "evt_synthetic.0001",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:00Z",
+          "payload": {
+            "label": "Routing to attributed contributors",
+            "status": "complete",
+            "step_id": "step_route_001",
+            "submission_id": "submission_synthetic_001"
+          },
+          "room_id": "room_synthetic_scripted",
+          "room_seq": 1
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "contribution_synthetic_001",
+          "entity_revision": 1,
+          "event_id": "evt_synthetic.0002",
+          "event_type": "contribution.created",
+          "occurred_at": "2026-01-15T14:29:20Z",
+          "payload": {
+            "author": {
+              "display_name": "Desk Wire",
+              "handle": "@wire",
+              "kind": "bot",
+              "principal_id": "prn_wire_bot"
+            },
+            "contribution_id": "contribution_synthetic_001",
+            "contribution_kind": "dispatch",
+            "order": 2,
+            "stance": "supports",
+            "status": "filed",
+            "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "title": "Synthetic filing pulse"
+          },
+          "room_id": "room_synthetic_scripted",
+          "room_seq": 2
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "briefing_synthetic_001",
+          "entity_revision": 1,
+          "event_id": "evt_synthetic.0003",
+          "event_type": "artifact.published",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "payload": {
+            "artifact_id": "briefing_synthetic_001",
+            "artifact_kind": "briefing",
+            "revision": 1,
+            "status": "current",
+            "version": 1
+          },
+          "room_id": "room_synthetic_scripted",
+          "room_seq": 3
+        }
+      ],
+      "scripted_room_sse": [
+        {
+          "id": 1,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "submission_synthetic_001",
+            "entity_revision": 1,
+            "event_id": "evt_synthetic.0001",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:00Z",
+            "payload": {
+              "label": "Routing to attributed contributors",
+              "status": "complete",
+              "step_id": "step_route_001",
+              "submission_id": "submission_synthetic_001"
+            },
+            "room_id": "room_synthetic_scripted",
+            "room_seq": 1
+          }
+        },
+        {
+          "id": 2,
+          "event": "contribution.created",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "contribution_synthetic_001",
+            "entity_revision": 1,
+            "event_id": "evt_synthetic.0002",
+            "event_type": "contribution.created",
+            "occurred_at": "2026-01-15T14:29:20Z",
+            "payload": {
+              "author": {
+                "display_name": "Desk Wire",
+                "handle": "@wire",
+                "kind": "bot",
+                "principal_id": "prn_wire_bot"
+              },
+              "contribution_id": "contribution_synthetic_001",
+              "contribution_kind": "dispatch",
+              "order": 2,
+              "stance": "supports",
+              "status": "filed",
+              "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+              "title": "Synthetic filing pulse"
+            },
+            "room_id": "room_synthetic_scripted",
+            "room_seq": 2
+          }
+        },
+        {
+          "id": 3,
+          "event": "artifact.published",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "briefing_synthetic_001",
+            "entity_revision": 1,
+            "event_id": "evt_synthetic.0003",
+            "event_type": "artifact.published",
+            "occurred_at": "2026-01-15T14:30:00Z",
+            "payload": {
+              "artifact_id": "briefing_synthetic_001",
+              "artifact_kind": "briefing",
+              "revision": 1,
+              "status": "current",
+              "version": 1
+            },
+            "room_id": "room_synthetic_scripted",
+            "room_seq": 3
+          }
+        }
+      ],
+      "night_wire": [
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 1,
+          "event_id": "evt_b510c25c4875e7d0.0001",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:00Z",
+          "payload": {
+            "label": "Routing to attributed contributors",
+            "status": "pending",
+            "step_id": "step_route_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 1
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 1,
+          "event_id": "evt_b510c25c4875e7d0.0002",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:02Z",
+          "payload": {
+            "label": "Routing to attributed contributors",
+            "status": "active",
+            "step_id": "step_route_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 2
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0003",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:10Z",
+          "payload": {
+            "label": "Routing to attributed contributors",
+            "status": "complete",
+            "step_id": "step_route_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 3
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0004",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:10Z",
+          "payload": {
+            "label": "Linking synthetic evidence",
+            "status": "pending",
+            "step_id": "step_evidence_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 4
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0005",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:12Z",
+          "payload": {
+            "label": "Linking synthetic evidence",
+            "status": "active",
+            "step_id": "step_evidence_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 5
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0006",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:30Z",
+          "payload": {
+            "label": "Linking synthetic evidence",
+            "status": "complete",
+            "step_id": "step_evidence_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 6
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0007",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:30Z",
+          "payload": {
+            "label": "Publishing briefing",
+            "status": "pending",
+            "step_id": "step_publish_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 7
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0008",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:29:40Z",
+          "payload": {
+            "label": "Publishing briefing",
+            "status": "active",
+            "step_id": "step_publish_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 8
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "sub_b510c25c4875e7d0",
+          "entity_revision": 2,
+          "event_id": "evt_b510c25c4875e7d0.0009",
+          "event_type": "submission.filing",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "payload": {
+            "label": "Publishing briefing",
+            "status": "complete",
+            "step_id": "step_publish_b510c25c4875e7d0",
+            "submission_id": "sub_b510c25c4875e7d0"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 9
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "ctb_b510c25c4875e7d0",
+          "entity_revision": 1,
+          "event_id": "evt_b510c25c4875e7d0.0010",
+          "event_type": "contribution.created",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "payload": {
+            "author": {
+              "display_name": "Desk Wire",
+              "handle": "@wire",
+              "kind": "bot",
+              "principal_id": "prn_wire_bot"
+            },
+            "contribution_id": "ctb_b510c25c4875e7d0",
+            "contribution_kind": "dispatch",
+            "order": 2,
+            "stance": "supports",
+            "status": "filed",
+            "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "title": "Synthetic filing pulse"
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 10
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "brief_b510c25c4875e7d0",
+          "entity_revision": 1,
+          "event_id": "evt_b510c25c4875e7d0.0011",
+          "event_type": "artifact.published",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "payload": {
+            "artifact_id": "brief_b510c25c4875e7d0",
+            "artifact_kind": "briefing",
+            "revision": 1,
+            "status": "current",
+            "version": 1
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 11
+        },
+        {
+          "cause": {
+            "actor_principal_id": "prn_owner_human",
+            "kind": "mutation",
+            "request_id": null
+          },
+          "entity_id": "verdict_b510c25c4875e7d0",
+          "entity_revision": 1,
+          "event_id": "evt_b510c25c4875e7d0.0012",
+          "event_type": "artifact.published",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "payload": {
+            "artifact_id": "verdict_b510c25c4875e7d0",
+            "artifact_kind": "verdict",
+            "revision": 1,
+            "status": "current",
+            "version": 1
+          },
+          "room_id": "room_night_wire",
+          "room_seq": 12
+        }
+      ],
+      "night_wire_sse": [
+        {
+          "id": 1,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 1,
+            "event_id": "evt_b510c25c4875e7d0.0001",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:00Z",
+            "payload": {
+              "label": "Routing to attributed contributors",
+              "status": "pending",
+              "step_id": "step_route_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 1
+          }
+        },
+        {
+          "id": 2,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 1,
+            "event_id": "evt_b510c25c4875e7d0.0002",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:02Z",
+            "payload": {
+              "label": "Routing to attributed contributors",
+              "status": "active",
+              "step_id": "step_route_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 2
+          }
+        },
+        {
+          "id": 3,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0003",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:10Z",
+            "payload": {
+              "label": "Routing to attributed contributors",
+              "status": "complete",
+              "step_id": "step_route_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 3
+          }
+        },
+        {
+          "id": 4,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0004",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:10Z",
+            "payload": {
+              "label": "Linking synthetic evidence",
+              "status": "pending",
+              "step_id": "step_evidence_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 4
+          }
+        },
+        {
+          "id": 5,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0005",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:12Z",
+            "payload": {
+              "label": "Linking synthetic evidence",
+              "status": "active",
+              "step_id": "step_evidence_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 5
+          }
+        },
+        {
+          "id": 6,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0006",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:30Z",
+            "payload": {
+              "label": "Linking synthetic evidence",
+              "status": "complete",
+              "step_id": "step_evidence_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 6
+          }
+        },
+        {
+          "id": 7,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0007",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:30Z",
+            "payload": {
+              "label": "Publishing briefing",
+              "status": "pending",
+              "step_id": "step_publish_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 7
+          }
+        },
+        {
+          "id": 8,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0008",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:29:40Z",
+            "payload": {
+              "label": "Publishing briefing",
+              "status": "active",
+              "step_id": "step_publish_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 8
+          }
+        },
+        {
+          "id": 9,
+          "event": "submission.filing",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "sub_b510c25c4875e7d0",
+            "entity_revision": 2,
+            "event_id": "evt_b510c25c4875e7d0.0009",
+            "event_type": "submission.filing",
+            "occurred_at": "2026-01-15T14:30:00Z",
+            "payload": {
+              "label": "Publishing briefing",
+              "status": "complete",
+              "step_id": "step_publish_b510c25c4875e7d0",
+              "submission_id": "sub_b510c25c4875e7d0"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 9
+          }
+        },
+        {
+          "id": 10,
+          "event": "contribution.created",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "ctb_b510c25c4875e7d0",
+            "entity_revision": 1,
+            "event_id": "evt_b510c25c4875e7d0.0010",
+            "event_type": "contribution.created",
+            "occurred_at": "2026-01-15T14:30:00Z",
+            "payload": {
+              "author": {
+                "display_name": "Desk Wire",
+                "handle": "@wire",
+                "kind": "bot",
+                "principal_id": "prn_wire_bot"
+              },
+              "contribution_id": "ctb_b510c25c4875e7d0",
+              "contribution_kind": "dispatch",
+              "order": 2,
+              "stance": "supports",
+              "status": "filed",
+              "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+              "title": "Synthetic filing pulse"
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 10
+          }
+        },
+        {
+          "id": 11,
+          "event": "artifact.published",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "brief_b510c25c4875e7d0",
+            "entity_revision": 1,
+            "event_id": "evt_b510c25c4875e7d0.0011",
+            "event_type": "artifact.published",
+            "occurred_at": "2026-01-15T14:30:00Z",
+            "payload": {
+              "artifact_id": "brief_b510c25c4875e7d0",
+              "artifact_kind": "briefing",
+              "revision": 1,
+              "status": "current",
+              "version": 1
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 11
+          }
+        },
+        {
+          "id": 12,
+          "event": "artifact.published",
+          "data": {
+            "cause": {
+              "actor_principal_id": "prn_owner_human",
+              "kind": "mutation",
+              "request_id": null
+            },
+            "entity_id": "verdict_b510c25c4875e7d0",
+            "entity_revision": 1,
+            "event_id": "evt_b510c25c4875e7d0.0012",
+            "event_type": "artifact.published",
+            "occurred_at": "2026-01-15T14:30:00Z",
+            "payload": {
+              "artifact_id": "verdict_b510c25c4875e7d0",
+              "artifact_kind": "verdict",
+              "revision": 1,
+              "status": "current",
+              "version": 1
+            },
+            "room_id": "room_night_wire",
+            "room_seq": 12
+          }
+        }
+      ],
+      "night_wire_heartbeat": {
+        "id": null,
+        "event": "heartbeat",
+        "data": {
+          "at": "2026-01-15T14:30:00Z",
+          "room_id": "room_night_wire"
+        }
+      }
+    },
+    "adapter_invocations": {
+      "runtime": [
+        {
+          "order": 1,
+          "job_key": "file_submission",
+          "event_type": "submission.filing",
+          "resource_id": "submission_synthetic_001",
+          "event_id": "evt_synthetic.0001",
+          "room_sequence": 1,
+          "entity_revision": 1,
+          "actor_principal_id": "prn_owner_human",
+          "occurred_at": "2026-01-15T14:29:00Z",
+          "output": {
+            "label": "Routing to attributed contributors",
+            "status": "complete",
+            "step_id": "step_route_001"
+          }
+        },
+        {
+          "order": 2,
+          "job_key": "publish_dispatch",
+          "event_type": "contribution.created",
+          "resource_id": "contribution_synthetic_001",
+          "event_id": "evt_synthetic.0002",
+          "room_sequence": 2,
+          "entity_revision": 1,
+          "actor_principal_id": "prn_owner_human",
+          "occurred_at": "2026-01-15T14:29:20Z",
+          "output": {
+            "author": {
+              "display_name": "Desk Wire",
+              "handle": "@wire",
+              "kind": "bot",
+              "principal_id": "prn_wire_bot"
+            },
+            "contribution_kind": "dispatch",
+            "order": 2,
+            "stance": "supports",
+            "status": "filed",
+            "summary": "The demonstration filing shows stable operating momentum in the synthetic dataset.",
+            "title": "Synthetic filing pulse"
+          }
+        },
+        {
+          "order": 3,
+          "job_key": "publish_briefing",
+          "event_type": "artifact.published",
+          "resource_id": "briefing_synthetic_001",
+          "event_id": "evt_synthetic.0003",
+          "room_sequence": 3,
+          "entity_revision": 1,
+          "actor_principal_id": "prn_owner_human",
+          "occurred_at": "2026-01-15T14:30:00Z",
+          "output": {
+            "artifact_kind": "briefing",
+            "revision": 1,
+            "status": "current",
+            "version": 1
+          }
+        }
+      ],
+      "tools": [
+        {
+          "invocation_id": "tool_inv_0001",
+          "tool_name": "synthetic_book.read_positions",
+          "room_id": "room_night_wire",
+          "actor_principal_id": "prn_owner_human",
+          "resource_id": "res_book_snapshot_001",
+          "arguments": {
+            "as_of": "2026-01-15",
+            "book_id": "book_synthetic_demo"
+          },
+          "authorized": true,
+          "status": "completed",
+          "output": {
+            "book_id": "book_synthetic_demo",
+            "positions": [
+              {
+                "cap_bps": 2000,
+                "symbol": "ARCA",
+                "weight_bps": 1850
+              }
+            ],
+            "synthetic": true
+          },
+          "occurred_at": "2026-01-15T14:29:15Z"
+        },
+        {
+          "invocation_id": "tool_inv_0002",
+          "tool_name": "mandate_policy.check_caps",
+          "room_id": "room_night_wire",
+          "actor_principal_id": "prn_wire_bot",
+          "resource_id": "res_mandate_check_001",
+          "arguments": {
+            "mandate_id": "mandate_demo_v1",
+            "symbol": "ARCA"
+          },
+          "authorized": true,
+          "status": "completed",
+          "output": {
+            "headroom_bps": 150,
+            "mandate_id": "mandate_demo_v1",
+            "synthetic": true,
+            "within_cap": true
+          },
+          "occurred_at": "2026-01-15T14:29:25Z"
+        }
+      ]
+    }
+  }
+}
