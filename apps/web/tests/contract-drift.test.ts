@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,12 +15,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
+  ApiPayloadError,
   createApiClient,
   type Artifact,
   type Health,
   type Preferences,
   type PreferencesUpdate,
   type Problem,
+  type RoomEvent,
+  type RoomEventType,
   type RoomList,
   type RoomProfile,
   type RoomRole,
@@ -28,11 +39,46 @@ import type { components, operations, paths } from "../src/api/schema";
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = resolve(WEB_ROOT, "../..");
 const OPENAPI_PATH = resolve(REPO_ROOT, "contracts/openapi.yaml");
+const EVENTS_CONTRACT_PATH = resolve(REPO_ROOT, "contracts/events.yaml");
+const V1_BASELINE_PATH = resolve(REPO_ROOT, "contracts/v1-baseline.json");
+const CONTRACT_MATRIX_PATH = resolve(REPO_ROOT, "contracts/contract-matrix.md");
+const TRACEABILITY_SCOPE_PATH = resolve(REPO_ROOT, "contracts/traceability-scope.yaml");
+const EXAMPLES_DIR = resolve(REPO_ROOT, "contracts/examples");
 const SCHEMA_PATH = resolve(WEB_ROOT, "src/api/schema.d.ts");
 const PACKAGE_JSON_PATH = resolve(WEB_ROOT, "package.json");
 const CI_WORKFLOW_PATH = resolve(REPO_ROOT, ".github/workflows/ci.yml");
-const ROOMS_EXAMPLE_PATH = resolve(REPO_ROOT, "contracts/examples/rooms.json");
+const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
+
+const EXPECTED_GOLDEN_FIXTURES = [
+  "events.stream.txt",
+  "health.json",
+  "preferences.json",
+  "problem.json",
+  "room-snapshot.json",
+  "rooms.json",
+  "session.json",
+  "submission.json",
+] as const;
+
+const REQUIRED_CONTRACT_SCRIPTS = [
+  "./scripts/validate-contracts",
+  "./scripts/check-contract-compat",
+  "./scripts/check-traceability",
+  "./scripts/verify-design-provenance",
+  "./scripts/test-contract-tools",
+] as const;
+
+const DURABLE_SSE_EVENT_TYPES: readonly RoomEventType[] = [
+  "submission.filing",
+  "contribution.created",
+  "artifact.published",
+];
+
+const EXIT_SUPPRESSION_PATTERN =
+  /\|\|\s*(?:true\b|:(?=$|[\s;&|)]))|;\s*(?:true\b|:(?=$|[\s;&|)]))|\bset\s+\+e\b/u;
+
+const YAML_BLOCK_SCALAR_HEADER = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?$/u;
 
 type ExactKeys<Actual extends PropertyKey, Expected extends PropertyKey> =
   Exclude<Actual, Expected> extends never
@@ -118,6 +164,133 @@ function withTempDir<T>(callback: (dir: string) => T): T {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+interface ParsedWorkflow {
+  readonly activeLines: readonly string[];
+  readonly jobs: ReadonlyMap<string, readonly string[]>;
+}
+
+function parseCiWorkflow(workflowText: string): ParsedWorkflow {
+  const rawLines = workflowText.split(/\r?\n/u);
+  const activeLines: string[] = [];
+  const jobs = new Map<string, string[]>();
+
+  let inJobs = false;
+  let currentJob: string | null = null;
+  let blockRunIndent: number | null = null;
+  let blockRunLines: string[] = [];
+
+  const flushBlockRun = (): void => {
+    if (blockRunIndent !== null && currentJob !== null) {
+      const command = blockRunLines.join("\n").trim();
+      if (command.length > 0) {
+        jobs.get(currentJob)?.push(command);
+      }
+    }
+    blockRunIndent = null;
+    blockRunLines = [];
+  };
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    const indent = rawLine.length - rawLine.trimStart().length;
+
+    if (blockRunIndent !== null) {
+      if (trimmed.length === 0 || indent > blockRunIndent) {
+        blockRunLines.push(rawLine.slice(blockRunIndent + 1));
+        continue;
+      }
+      flushBlockRun();
+    }
+
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    const active = rawLine.replace(/\s+#.*$/u, "").trim();
+    activeLines.push(active);
+
+    if (indent === 0) {
+      inJobs = active === "jobs:";
+      currentJob = null;
+      continue;
+    }
+
+    if (!inJobs) {
+      continue;
+    }
+
+    if (indent === 2 && /^[A-Za-z0-9_-]+:\s*$/u.test(active)) {
+      currentJob = active.slice(0, -1);
+      jobs.set(currentJob, []);
+      continue;
+    }
+
+    if (currentJob !== null) {
+      const runMatch = /^(?:-\s+)?run:\s*(.*)$/u.exec(active);
+      if (runMatch) {
+        const value = (runMatch[1] ?? "").trim();
+        if (YAML_BLOCK_SCALAR_HEADER.test(value)) {
+          blockRunIndent = indent;
+          blockRunLines = [];
+        } else if (value.length > 0) {
+          jobs.get(currentJob)?.push(value);
+        }
+      }
+    }
+  }
+
+  flushBlockRun();
+  return { activeLines, jobs };
+}
+
+interface ParsedSseFrame {
+  readonly id?: string;
+  readonly event: string;
+  readonly data: Record<string, unknown>;
+}
+
+function parseSseTranscript(transcript: string): ParsedSseFrame[] {
+  const frames: ParsedSseFrame[] = [];
+  for (const rawBlock of transcript.trim().split(/\r?\n\r?\n/u)) {
+    const lines = rawBlock
+      .split(/\r?\n/u)
+      .filter((line) => line.length > 0 && !line.startsWith(":"));
+    if (lines.length === 0) {
+      continue;
+    }
+    let id: string | undefined;
+    let event: string | undefined;
+    let dataLine: string | undefined;
+    for (const line of lines) {
+      if (line.startsWith("id: ")) {
+        expect(id, `duplicate id line in SSE block:\n${rawBlock}`).toBeUndefined();
+        id = line.slice(4);
+      } else if (line.startsWith("event: ")) {
+        expect(event, `duplicate event line in SSE block:\n${rawBlock}`).toBeUndefined();
+        event = line.slice(7);
+      } else if (line.startsWith("data: ")) {
+        expect(dataLine, `duplicate data line in SSE block:\n${rawBlock}`).toBeUndefined();
+        dataLine = line.slice(6);
+      } else {
+        throw new Error(`unexpected SSE line in block: ${line}`);
+      }
+    }
+    expect(event, `missing event line in SSE block:\n${rawBlock}`).toBeDefined();
+    expect(dataLine, `missing data line in SSE block:\n${rawBlock}`).toBeDefined();
+    const parsedData: unknown = JSON.parse(dataLine!);
+    expect(
+      typeof parsedData === "object" && parsedData !== null && !Array.isArray(parsedData),
+      `SSE data payload must be a JSON object:\n${rawBlock}`,
+    ).toBe(true);
+    frames.push({
+      ...(id !== undefined ? { id } : {}),
+      event: event!,
+      data: parsedData as Record<string, unknown>,
+    });
+  }
+  return frames;
 }
 
 describe("OpenAPI browser type generation and contract drift gates", () => {
@@ -226,7 +399,143 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(parsed.rooms[0]?.room_id).toBe("room_night_wire");
   });
 
-  it("wires package scripts and CI workflow to reject contract, fixture, type, and traceability drift", () => {
+  it("fails closed when the golden rooms.json fixture drifts from the browser contract", async () => {
+    const goldenRooms = JSON.parse(readFileSync(ROOMS_EXAMPLE_PATH, "utf8")) as {
+      rooms: Array<Record<string, unknown>>;
+    };
+    const baseRoom = goldenRooms.rooms[0];
+    expect(baseRoom).toBeDefined();
+
+    const { contribution_count: _omitted, ...missingRequiredField } = baseRoom!;
+    void _omitted;
+
+    const driftedPayloads = [
+      {
+        label: "missing required field",
+        body: JSON.stringify({ rooms: [missingRequiredField] }),
+      },
+      {
+        label: "unexpected extra field",
+        body: JSON.stringify({ rooms: [{ ...baseRoom, stale_extra_field: true }] }),
+      },
+      {
+        label: "incompatible field type",
+        body: JSON.stringify({ rooms: [{ ...baseRoom, revision: "7" }] }),
+      },
+    ];
+
+    for (const driftCase of driftedPayloads) {
+      const client = createApiClient({
+        baseUrl: "http://127.0.0.1:7313/api/v1",
+        fetchImplementation: async () =>
+          new Response(driftCase.body, {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      });
+
+      await expect(client.listRooms(), driftCase.label).rejects.toBeInstanceOf(ApiPayloadError);
+    }
+  });
+
+  it("keeps committed golden fixtures, SSE transcript, and traceability artifacts aligned with browser types", () => {
+    for (const artifactPath of [
+      OPENAPI_PATH,
+      EVENTS_CONTRACT_PATH,
+      V1_BASELINE_PATH,
+      CONTRACT_MATRIX_PATH,
+      TRACEABILITY_SCOPE_PATH,
+    ]) {
+      expect(existsSync(artifactPath), `missing contract artifact ${artifactPath}`).toBe(true);
+    }
+
+    const actualFixtures = readdirSync(EXAMPLES_DIR).sort();
+    expect(actualFixtures).toEqual([...EXPECTED_GOLDEN_FIXTURES]);
+
+    const contractMatrix = readFileSync(CONTRACT_MATRIX_PATH, "utf8");
+    for (const fixtureName of EXPECTED_GOLDEN_FIXTURES) {
+      expect(contractMatrix).toContain(`contracts/examples/${fixtureName}`);
+    }
+
+    const health = JSON.parse(readFileSync(resolve(EXAMPLES_DIR, "health.json"), "utf8")) as Health;
+    const session = JSON.parse(readFileSync(resolve(EXAMPLES_DIR, "session.json"), "utf8")) as Session;
+    const rooms = JSON.parse(readFileSync(resolve(EXAMPLES_DIR, "rooms.json"), "utf8")) as RoomList;
+    const snapshot = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "room-snapshot.json"), "utf8"),
+    ) as RoomSnapshot;
+    const submission = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "submission.json"), "utf8"),
+    ) as SubmissionResult;
+    const preferences = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "preferences.json"), "utf8"),
+    ) as Preferences;
+    const problem = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "problem.json"), "utf8"),
+    ) as ValidationProblem;
+
+    expect(health.status).toBe("ok");
+    expect(health.mode).toBe("synthetic");
+    expect(session.principal.principal_id).toBe(preferences.principal_id);
+    expect(preferences.last_selected_room_id).toBe(snapshot.room.room_id);
+
+    const nightWireSummary = rooms.rooms.find((room) => room.room_id === snapshot.room.room_id);
+    expect(nightWireSummary).toBeDefined();
+    expect(nightWireSummary?.revision).toBe(snapshot.revision);
+    expect(nightWireSummary?.participant_count).toBe(snapshot.counts.participants);
+    expect(nightWireSummary?.contribution_count).toBe(snapshot.counts.contributions);
+
+    expect(submission.room_id).toBe(snapshot.room.room_id);
+    expect(submission.revision).toBe(snapshot.revision);
+    expect(submission.submission_id).toBe(snapshot.filing?.submission_id);
+    for (const artifactId of submission.artifact_ids) {
+      expect(snapshot.artifacts.some((artifact) => artifact.artifact_id === artifactId)).toBe(true);
+    }
+
+    expect(problem.status).toBe(400);
+    expect(problem.code).toBe("validation_error");
+    expect(problem.errors.length).toBeGreaterThan(0);
+
+    const sseFrames = parseSseTranscript(
+      readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),
+    );
+    const durableFrames = sseFrames.filter((frame) =>
+      (DURABLE_SSE_EVENT_TYPES as readonly string[]).includes(frame.event),
+    );
+    const controlFrames = sseFrames.filter(
+      (frame) => frame.event === "heartbeat" || frame.event === "reset",
+    );
+
+    expect(durableFrames.length + controlFrames.length).toBe(sseFrames.length);
+    for (const expectedEventType of DURABLE_SSE_EVENT_TYPES) {
+      expect(durableFrames.some((frame) => frame.event === expectedEventType)).toBe(true);
+    }
+    expect(controlFrames.some((frame) => frame.event === "heartbeat")).toBe(true);
+    expect(controlFrames.some((frame) => frame.event === "reset")).toBe(true);
+
+    let previousSeq = 0;
+    for (const frame of durableFrames) {
+      const event = frame.data as unknown as RoomEvent;
+      expect(frame.id).toBe(String(event.room_seq));
+      expect(event.event_type).toBe(frame.event);
+      expect(event.room_id).toBe(snapshot.room.room_id);
+      expect(event.room_seq).toBeGreaterThan(previousSeq);
+      previousSeq = event.room_seq;
+    }
+    expect(previousSeq).toBe(snapshot.watermark.event_seq);
+
+    for (const frame of controlFrames) {
+      expect(frame.id).toBeUndefined();
+      if (frame.event === "heartbeat") {
+        expect(frame.data.room_id).toBe(snapshot.room.room_id);
+        expect(typeof frame.data.at).toBe("string");
+      } else {
+        expect(frame.data.required).toBe(true);
+        expect(frame.data.snapshot_url).toBe(`/api/v1/rooms/${snapshot.room.room_id}/snapshot`);
+      }
+    }
+  });
+
+  it("wires package scripts and CI workflow to fail closed on contract, compatibility, fixture, type, provenance, and traceability drift", () => {
     const packageManifest = JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8")) as {
       scripts?: Record<string, string>;
       devDependencies?: Record<string, string>;
@@ -241,24 +550,46 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(scripts["check:types"]).toBe(
       "openapi-typescript ../../contracts/openapi.yaml --output src/api/schema.d.ts --check",
     );
+    expect(scripts["pretypecheck"]).toBe("npm run prepare:deps");
+    expect(scripts["pretest"]).toBe("npm run prepare:deps");
 
-    const ciWorkflow = readFileSync(CI_WORKFLOW_PATH, "utf8");
-    const activeLines = ciWorkflow
-      .split(/\r?\n/u)
-      .map((line) => line.replace(/#.*$/u, "").trim())
-      .filter((line) => line.length > 0);
-    const runCommands = activeLines
-      .filter((line) => /^run:\s+/u.test(line))
-      .map((line) => line.replace(/^run:\s+/u, "").trim());
+    const workflow = parseCiWorkflow(readFileSync(CI_WORKFLOW_PATH, "utf8"));
 
-    expect(activeLines.some((line) => /^continue-on-error:\s*true$/iu.test(line))).toBe(false);
-    expect(runCommands).toContain("./scripts/validate-contracts");
-    expect(runCommands).toContain("./scripts/check-traceability");
-    expect(runCommands).toContain("./scripts/test-contract-tools");
-    expect(runCommands).toContain("npm --prefix apps/web run check:types");
-    expect(runCommands).toContain("npm --prefix apps/web run typecheck");
-    expect(runCommands).toContain("npm --prefix apps/web test");
-    expect(runCommands).toContain("npm --prefix apps/web run build");
-    expect(runCommands).toContain("npm --prefix apps/web audit --audit-level=low");
+    expect(workflow.activeLines).toContain("push:");
+    expect(workflow.activeLines).toContain("pull_request:");
+    expect(workflow.activeLines.some((line) => /^(?:-\s+)?continue-on-error\s*:/iu.test(line))).toBe(
+      false,
+    );
+
+    expect("./scripts/validate-contracts || :").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts || true").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts; :").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts; true").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("set +e\n./scripts/validate-contracts").toMatch(EXIT_SUPPRESSION_PATTERN);
+
+    const allRunCommands = [...workflow.jobs.values()].flat();
+    for (const command of allRunCommands) {
+      expect(command).not.toMatch(EXIT_SUPPRESSION_PATTERN);
+    }
+
+    const contractJobCommands = workflow.jobs.get("contracts") ?? [];
+    for (const scriptCommand of REQUIRED_CONTRACT_SCRIPTS) {
+      expect(contractJobCommands).toContain(scriptCommand);
+      const scriptPath = resolve(REPO_ROOT, scriptCommand.replace(/^\.\//u, ""));
+      expect(existsSync(scriptPath), `missing CI gate script ${scriptCommand}`).toBe(true);
+      if (process.platform !== "win32") {
+        expect(statSync(scriptPath).mode & 0o111, `non-executable ${scriptCommand}`).not.toBe(0);
+      }
+    }
+
+    const rustJobCommands = workflow.jobs.get("rust") ?? [];
+    expect(rustJobCommands).toContain("cargo test --locked --workspace");
+
+    const webJobCommands = workflow.jobs.get("web") ?? [];
+    expect(webJobCommands).toContain("npm --prefix apps/web run check:types");
+    expect(webJobCommands).toContain("npm --prefix apps/web run typecheck");
+    expect(webJobCommands).toContain("npm --prefix apps/web test");
+    expect(webJobCommands).toContain("npm --prefix apps/web run build");
+    expect(webJobCommands).toContain("npm --prefix apps/web audit --audit-level=low");
   });
 });
