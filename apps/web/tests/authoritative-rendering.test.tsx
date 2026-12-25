@@ -81,6 +81,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
             notice: null,
           }}
           panelErrors={desk.panelErrors}
+          retryingPanels={desk.retryingPanels}
           onRetry={desk.retry}
           onRetryPanel={desk.retryPanel}
         />
@@ -444,11 +445,13 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     render(
       <EvidencePanel
         evidence={evidence}
-        citedEvidenceIds={["evd_filing_001", "evd_absent_002"]}
+        citedEvidenceIds={["evd_filing_001", "evd_absent_002", "evd_absent_002"]}
         roomEvidenceCount={5}
       />,
     );
 
+    const serverCountNode = document.querySelector("[data-server-evidence-count]");
+    expect(serverCountNode?.getAttribute("data-server-evidence-count")).toBe("5");
     expect(screen.getByText("1 cited · 5 room total")).toBeTruthy();
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
     expect(screen.getByText("filing")).toBeTruthy();
@@ -669,5 +672,237 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     });
     await waitFor(() => expect(result.current.status).toBe("ready"));
     expect(result.current.snapshot?.room.room_id).toBe("room_night_wire");
+  });
+
+  it("fails closed in retryPanel on 401/403/404 and schema rejection instead of retaining stale protected snapshots (F1)", async () => {
+    for (const [label, failResponse, expectedStatus] of [
+      ["401 unauthorized", jsonResponse({ code: "unauthorized" }, 401), "unauthorized"],
+      ["403 forbidden", jsonResponse({ code: "forbidden" }, 403), "unavailable"],
+      ["404 not found", jsonResponse({ code: "room_not_found" }, 404), "unavailable"],
+      ["schema mismatch", jsonResponse({ ...snapshotFixture, revision: "bad" }), "unavailable"],
+    ] as const) {
+      const fetchMock = stubFetch(jsonResponse(snapshotFixture), failResponse);
+      const { result, unmount } = renderHook(() =>
+        useDeskSnapshot({ roomId: "room_night_wire" }),
+      );
+
+      await waitFor(() => expect(result.current.status).toBe("ready"));
+      expect(result.current.snapshot?.room.room_id).toBe("room_night_wire");
+
+      act(() => {
+        result.current.retryPanel("book");
+      });
+
+      await waitFor(() => expect(result.current.status).toBe(expectedStatus));
+      expect(result.current.snapshot, label).toBeNull();
+      expect(result.current.panelErrors, label).toEqual({});
+      expect(result.current.retryingPanels, label).toEqual({});
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      unmount();
+    }
+  });
+
+  it("enforces monotonic watermark/revision across concurrent retryPanel calls and keeps missing-panel retries out of panelErrors (F2/F10)", async () => {
+    const baseSnapshot: RoomSnapshot = {
+      ...structuredClone(snapshotFixture),
+      revision: 7,
+      watermark: { event_seq: 42, captured_at: "2026-01-15T14:30:00Z" },
+      artifacts: snapshotFixture.artifacts.filter(
+        (artifact) => artifact.kind !== "watchlist" && artifact.kind !== "book",
+      ),
+    };
+    const newerSnapshot: RoomSnapshot = {
+      ...structuredClone(snapshotFixture),
+      revision: 9,
+      watermark: { event_seq: 50, captured_at: "2026-01-15T14:35:00Z" },
+    };
+    const staleSnapshot: RoomSnapshot = {
+      ...structuredClone(snapshotFixture),
+      revision: 8,
+      watermark: { event_seq: 45, captured_at: "2026-01-15T14:32:00Z" },
+      artifacts: snapshotFixture.artifacts.filter((artifact) => artifact.kind !== "watchlist"),
+    };
+
+    let resolveStale!: (response: Response) => void;
+    let resolveNewer!: (response: Response) => void;
+    const stalePromise = new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    });
+    const newerPromise = new Promise<Response>((resolve) => {
+      resolveNewer = resolve;
+    });
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(baseSnapshot))
+      .mockReturnValueOnce(stalePromise)
+      .mockReturnValueOnce(newerPromise);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() => useDeskSnapshot({ roomId: "room_night_wire" }));
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+
+    act(() => {
+      result.current.retryPanel("watchlist");
+      result.current.retryPanel("book");
+    });
+
+    // F10: Retrying missing panels sets retryingPanels without fabricating panelErrors
+    expect(result.current.retryingPanels.watchlist).toBe(true);
+    expect(result.current.retryingPanels.book).toBe(true);
+    expect(result.current.panelErrors).toEqual({});
+
+    // Newer response resolves first
+    await act(async () => {
+      resolveNewer(jsonResponse(newerSnapshot));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.snapshot?.revision).toBe(9));
+
+    // Slower stale response resolves second — must NOT regress snapshot revision/watermark
+    await act(async () => {
+      resolveStale(jsonResponse(staleSnapshot));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.retryingPanels.watchlist).toBeUndefined());
+    expect(result.current.snapshot?.revision).toBe(9);
+    expect(result.current.snapshot?.watermark.event_seq).toBe(50);
+    expect(result.current.snapshot?.artifacts.some((a) => a.kind === "watchlist")).toBe(true);
+  });
+
+  it("rejects duplicate JSON keys, deeply nested payloads, oversized bodies, and unsafe integer lexemes in useDeskSnapshot (F3)", async () => {
+    const duplicateKeyJson = JSON.stringify(snapshotFixture).replace(
+      '"revision":7',
+      '"revision":7,"revision":8',
+    );
+    const unsafeIntJson = JSON.stringify(snapshotFixture).replace(
+      '"revision":7',
+      '"revision":9007199254740993',
+    );
+    const deepPayload = `${'{"a":'.repeat(70)}1${"}".repeat(70)}`;
+    const oversizedPayload = JSON.stringify({
+      ...snapshotFixture,
+      room: { ...snapshotFixture.room, title: "é".repeat(500_005) },
+    });
+
+    for (const rawBody of [duplicateKeyJson, unsafeIntJson, deepPayload, oversizedPayload]) {
+      stubFetch(
+        new Response(rawBody, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      const { result, unmount } = renderHook(() =>
+        useDeskSnapshot({ roomId: "room_night_wire" }),
+      );
+      await waitFor(() => expect(result.current.status).toBe("unavailable"));
+      expect(result.current.snapshot).toBeNull();
+      unmount();
+    }
+  });
+
+  it("resets participant filter and evidence highlight when roomId changes in NightWireShell (F4)", () => {
+    const secondRoomSnapshot = {
+      ...structuredClone(rawSnapshot),
+      room: { ...rawSnapshot.room, room_id: "room_second", title: "Second Wire" },
+      contributions: rawSnapshot.contributions.map((c) => ({ ...c, room_id: "room_second" })),
+      artifacts: rawSnapshot.artifacts.map((a) => ({ ...a, room_id: "room_second" })),
+      evidence: rawSnapshot.evidence.map((e) => ({ ...e, room_id: "room_second" })),
+    };
+
+    const { rerender } = render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: rawSnapshot,
+          notice: null,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Desk Wire/i }));
+    expect(screen.getByText("Participant filter · Desk Wire")).toBeTruthy();
+
+    const sourceChip = screen.getByRole("button", { name: "Source · Synthetic filing index" });
+    fireEvent.click(sourceChip);
+    expect(
+      document
+        .querySelector('[data-evidence-id="evd_filing_001"]')
+        ?.classList.contains("nw-evidence-item-highlighted"),
+    ).toBe(true);
+
+    // Switch rooms — both filter and evidence highlight reset immediately
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_second",
+          snapshot: secondRoomSnapshot,
+          notice: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(
+      document
+        .querySelector('[data-evidence-id="evd_filing_001"]')
+        ?.classList.contains("nw-evidence-item-highlighted"),
+    ).toBe(false);
+  });
+
+  it("clears highlight on DispatchCard collapse, closes orphaned provenance on update, deduplicates evidence chips, and guards EvidencePanel prototype keys (F5/F6/F8)", () => {
+    const onInspect = vi.fn();
+    const contributionWithDupes: Contribution = {
+      ...snapshotFixture.contributions[1]!,
+      evidence_ids: ["evd_filing_001", "evd_filing_001"],
+    };
+
+    const { rerender } = render(
+      <DispatchCard
+        contribution={contributionWithDupes}
+        evidenceItems={snapshotFixture.evidence}
+        onInspectEvidence={onInspect}
+      />,
+    );
+
+    // F8: Duplicate evidence_ids collapse into a single source chip
+    const chips = screen.getAllByRole("button", { name: "Source · Synthetic filing index" });
+    expect(chips).toHaveLength(1);
+
+    // F5: Expanding calls onInspect("evd_filing_001"); collapsing calls onInspect(null)
+    fireEvent.click(chips[0]!);
+    expect(onInspect).toHaveBeenNthCalledWith(1, "evd_filing_001");
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).not.toBeNull();
+
+    fireEvent.click(chips[0]!);
+    expect(onInspect).toHaveBeenNthCalledWith(2, null);
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
+
+    // Re-expand, then update contribution removing evd_filing_001 — provenance box must close
+    fireEvent.click(chips[0]!);
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).not.toBeNull();
+    rerender(
+      <DispatchCard
+        contribution={{ ...contributionWithDupes, evidence_ids: [] }}
+        evidenceItems={snapshotFixture.evidence}
+        onInspectEvidence={onInspect}
+      />,
+    );
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
+
+    cleanup();
+
+    // F6: Prototype keys like "toString" / "constructor" must not auto-expand in EvidencePanel
+    const protoEvidence: EvidenceItem[] = [
+      { ...snapshotFixture.evidence[0]!, evidence_id: "toString" },
+      { ...snapshotFixture.evidence[0]!, evidence_id: "constructor" },
+    ];
+    render(<EvidencePanel evidence={protoEvidence} roomEvidenceCount={2} />);
+    expect(document.querySelector('[data-evidence-detail="toString"]')).toBeNull();
+    expect(document.querySelector('[data-evidence-detail="constructor"]')).toBeNull();
   });
 });

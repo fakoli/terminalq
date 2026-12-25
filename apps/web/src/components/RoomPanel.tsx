@@ -114,6 +114,7 @@ export interface RoomPanelError {
 }
 
 export type RoomPanelErrors = Partial<Record<RoomPanelKey, RoomPanelError>>;
+export type RoomRetryingPanels = Partial<Record<RoomPanelKey, boolean>>;
 
 function pad2(value: number): string {
   return value < 10 ? `0${value}` : String(value);
@@ -168,6 +169,7 @@ export interface VerdictStripProps {
   readonly verdict?: VerdictPanelData;
   readonly hasSnapshot: boolean;
   readonly error?: RoomPanelError;
+  readonly retrying?: boolean;
   readonly onRetry?: () => void;
 }
 
@@ -175,6 +177,7 @@ export function VerdictStrip({
   verdict,
   hasSnapshot,
   error,
+  retrying = false,
   onRetry,
 }: VerdictStripProps) {
   if (error) {
@@ -184,7 +187,7 @@ export function VerdictStrip({
         title={error.title}
         detail={error.detail}
         code={error.code}
-        retrying={error.retrying}
+        retrying={Boolean(error.retrying || retrying)}
         onRetry={onRetry}
       />
     );
@@ -201,6 +204,7 @@ export function VerdictStrip({
           title="Verdict missing"
           detail="No current verdict artifact was returned in this room snapshot."
           code="PANEL MISSING"
+          retrying={retrying}
           onRetry={onRetry}
         />
       );
@@ -259,6 +263,7 @@ export interface RoomPanelProps {
   readonly hasSnapshot: boolean;
   readonly synthetic?: boolean;
   readonly panelErrors?: RoomPanelErrors;
+  readonly retryingPanels?: RoomRetryingPanels;
   readonly onRetryPanel?: (panel: RoomPanelKey) => void;
 }
 
@@ -271,6 +276,7 @@ export function RoomPanel({
   hasSnapshot,
   synthetic = false,
   panelErrors,
+  retryingPanels,
   onRetryPanel,
 }: RoomPanelProps) {
   const mandateError = hasSnapshot ? panelErrors?.mandate : undefined;
@@ -367,6 +373,7 @@ export function RoomPanel({
             title="Mandate missing"
             detail="No current mandate artifact was returned in this room snapshot."
             code="PANEL MISSING"
+            retrying={Boolean(retryingPanels?.mandate)}
             onRetry={() => onRetryPanel("mandate")}
           />
         ) : (
@@ -473,6 +480,7 @@ export function RoomPanel({
             title="Book missing"
             detail="No current book artifact was returned in this room snapshot."
             code="PANEL MISSING"
+            retrying={Boolean(retryingPanels?.book)}
             onRetry={() => onRetryPanel("book")}
           />
         ) : (
@@ -555,6 +563,7 @@ export function RoomPanel({
             title="Watchlist missing"
             detail="No current watchlist artifact was returned in this room snapshot."
             code="PANEL MISSING"
+            retrying={Boolean(retryingPanels?.watchlist)}
             onRetry={() => onRetryPanel("watchlist")}
           />
         ) : (
@@ -622,6 +631,7 @@ export function RoomPanel({
             title="Ledger missing"
             detail="No current ledger artifact was returned in this room snapshot."
             code="PANEL MISSING"
+            retrying={Boolean(retryingPanels?.ledger)}
             onRetry={() => onRetryPanel("ledger")}
           />
         ) : (

@@ -39,7 +39,7 @@ export interface EvidencePanelViewProps {
   readonly citedEvidenceIds?: readonly string[];
   readonly roomEvidenceCount?: number | null;
   readonly highlightedEvidenceId?: string | null;
-  readonly expandedIds: Readonly<Record<string, boolean>>;
+  readonly expandedIds: ReadonlySet<string>;
   readonly onToggleDetails: (evidenceId: string) => void;
   readonly emptyMessage?: string;
 }
@@ -60,7 +60,7 @@ export function EvidencePanelView({
 
   const presentIds = new Set(evidence.map((item) => item.evidence_id));
   const missingCitedIds = citedEvidenceIds
-    ? citedEvidenceIds.filter((id) => !presentIds.has(id))
+    ? Array.from(new Set(citedEvidenceIds.filter((id) => !presentIds.has(id))))
     : [];
 
   return (
@@ -72,7 +72,10 @@ export function EvidencePanelView({
         <h3 id="saved-evidence-heading" className="nw-section-heading">
           Evidence
         </h3>
-        <span className="nw-micro" data-server-count="evidence_items">
+        <span
+          className="nw-micro"
+          data-server-evidence-count={roomEvidenceCount ?? undefined}
+        >
           {citedEvidenceIds !== undefined
             ? `${visibleEvidence.length} cited${
                 roomEvidenceCount !== null ? ` · ${roomEvidenceCount} room total` : ""
@@ -88,7 +91,7 @@ export function EvidencePanelView({
       ) : (
         <ul className="nw-evidence-list">
           {visibleEvidence.map((item) => {
-            const isExpanded = Boolean(expandedIds[item.evidence_id]);
+            const isExpanded = expandedIds.has(item.evidence_id);
             const isHighlighted = highlightedEvidenceId === item.evidence_id;
 
             return (
@@ -166,13 +169,18 @@ export function EvidencePanel({
   highlightedEvidenceId = null,
   emptyMessage = "No saved evidence is available.",
 }: EvidencePanelProps) {
-  const [expandedIds, setExpandedIds] = useState<Readonly<Record<string, boolean>>>({});
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const toggleDetails = (evidenceId: string) => {
-    setExpandedIds((current) => ({
-      ...current,
-      [evidenceId]: !current[evidenceId],
-    }));
+    setExpandedIds((current) => {
+      const next = new Set(current);
+      if (next.has(evidenceId)) {
+        next.delete(evidenceId);
+      } else {
+        next.add(evidenceId);
+      }
+      return next;
+    });
   };
 
   return (

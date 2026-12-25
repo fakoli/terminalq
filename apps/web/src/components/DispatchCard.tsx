@@ -90,16 +90,19 @@ export function DispatchCardView({
     contribution.summary !== contribution.body &&
     contribution.summary !== suppressDuplicateSummary;
 
+  const uniqueEvidenceIds = Array.from(new Set(contribution.evidence_ids));
+  const activeExpandedId =
+    expandedEvidenceId !== null && uniqueEvidenceIds.includes(expandedEvidenceId)
+      ? expandedEvidenceId
+      : null;
+
   const evidenceLookup = new Map<string, DispatchEvidence>();
   for (const item of evidenceItems) {
     evidenceLookup.set(item.evidence_id, item);
   }
 
-  const expandedEvidence = expandedEvidenceId
-    ? evidenceLookup.get(expandedEvidenceId) ?? null
-    : null;
-  const expandedMissingId =
-    expandedEvidenceId && !expandedEvidence ? expandedEvidenceId : null;
+  const expandedEvidence = activeExpandedId ? evidenceLookup.get(activeExpandedId) ?? null : null;
+  const expandedMissingId = activeExpandedId && !expandedEvidence ? activeExpandedId : null;
 
   return (
     <article
@@ -155,11 +158,11 @@ export function DispatchCardView({
 
       <p className="nw-dispatch-body">{contribution.body}</p>
 
-      {contribution.evidence_ids.length > 0 ? (
+      {uniqueEvidenceIds.length > 0 ? (
         <div className="nw-source-chips" aria-label="Linked sources">
-          {contribution.evidence_ids.map((evidenceId) => {
+          {uniqueEvidenceIds.map((evidenceId) => {
             const matched = evidenceLookup.get(evidenceId);
-            const isExpanded = expandedEvidenceId === evidenceId;
+            const isExpanded = activeExpandedId === evidenceId;
             return (
               <button
                 key={evidenceId}
@@ -213,7 +216,7 @@ export interface DispatchCardProps {
   readonly contribution: DispatchContribution;
   readonly evidenceItems?: readonly DispatchEvidence[];
   readonly suppressDuplicateSummary?: string | null;
-  readonly onInspectEvidence?: (evidenceId: string) => void;
+  readonly onInspectEvidence?: (evidenceId: string | null) => void;
 }
 
 export function DispatchCard({
@@ -225,8 +228,9 @@ export function DispatchCard({
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
 
   const handleToggleEvidence = (evidenceId: string) => {
-    setExpandedEvidenceId((current) => (current === evidenceId ? null : evidenceId));
-    onInspectEvidence?.(evidenceId);
+    const nextId = expandedEvidenceId === evidenceId ? null : evidenceId;
+    setExpandedEvidenceId(nextId);
+    onInspectEvidence?.(nextId);
   };
 
   return (

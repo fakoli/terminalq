@@ -184,11 +184,13 @@ export interface DeskPanelError {
 }
 
 export type DeskPanelErrors = Partial<Record<DeskPanelKey, DeskPanelError>>;
+export type DeskRetryingPanels = Partial<Record<DeskPanelKey, boolean>>;
 
 export type DeskSnapshotStatus = "idle" | "loading" | "ready" | "unavailable" | "unauthorized" | "error";
 
 interface DeskSnapshotControls {
   readonly panelErrors: DeskPanelErrors;
+  readonly retryingPanels: DeskRetryingPanels;
   readonly retry: () => void;
   readonly retryPanel: (panel: DeskPanelKey) => void;
 }
@@ -208,6 +210,31 @@ type JsonObject = Record<string, unknown>;
 
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
+const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
+const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
+const MAX_JSON_SCAN_DEPTH = 64;
+const MAX_INTEGER_TOKEN_LENGTH = 64;
+const MAX_SAFE_INTEGER_BIGINT = 9007199254740991n;
+const UTF8_ENCODER = new TextEncoder();
+const STRICT_INTEGER_KEYS: ReadonlySet<string> = new Set([
+  "revision",
+  "event_seq",
+  "order",
+  "version",
+  "position_count",
+]);
+const COUNTS_INTEGER_KEYS: ReadonlySet<string> = new Set([
+  "participants",
+  "human_participants",
+  "bot_participants",
+  "contributions",
+  "messages",
+  "dispatches",
+  "syntheses",
+  "evidence_items",
+  "dissent_items",
+]);
+
 const UNAVAILABLE_NOTICE = "The saved room is no longer available.";
 const UNAUTHORIZED_NOTICE = "Sign in to reopen your saved room.";
 const ERROR_NOTICE = "The room snapshot could not be loaded.";
@@ -219,6 +246,7 @@ const PANEL_LABELS: Readonly<Record<DeskPanelKey, string>> = {
   watchlist: "Watchlist",
 };
 const EMPTY_PANEL_ERRORS: DeskPanelErrors = {};
+const EMPTY_RETRYING_PANELS: DeskRetryingPanels = {};
 
 interface InternalDeskState {
   readonly status: DeskSnapshotStatus;
@@ -226,6 +254,7 @@ interface InternalDeskState {
   readonly snapshot: DeskRoomSnapshot | null;
   readonly notice: string | null;
   readonly panelErrors: DeskPanelErrors;
+  readonly retryingPanels: DeskRetryingPanels;
 }
 
 type FetchOutcome =
@@ -253,6 +282,164 @@ function isTs(v: unknown): v is string {
   const leap = y! % 4 === 0 && (y! % 100 !== 0 || y! % 400 === 0);
   const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return mo! >= 1 && mo! <= 12 && d! >= 1 && d! <= (dim[mo! - 1] ?? 0) && h! <= 23 && mi! <= 59 && s! <= 59;
+}
+
+function isExactSafeIntegerLexeme(token: string): boolean {
+  if (token.length > MAX_INTEGER_TOKEN_LENGTH) return false;
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(token);
+  if (!match) return false;
+  const [, sign, intDigits, fracDigits = "", expText = "0"] = match;
+  const exp = Number(expText);
+  if (!Number.isSafeInteger(exp)) return false;
+  const digits = `${intDigits}${fracDigits}`;
+  if (/^0+$/u.test(digits)) return true;
+  if (sign === "-") return false;
+  const scale = exp - fracDigits.length;
+  if (scale > 20 || scale < -MAX_INTEGER_TOKEN_LENGTH) return false;
+  let value = BigInt(digits);
+  if (scale > 0) {
+    value *= 10n ** BigInt(scale);
+  } else if (scale < 0) {
+    const divisor = 10n ** BigInt(-scale);
+    if (value % divisor !== 0n) return false;
+    value /= divisor;
+  }
+  return value >= 0n && value <= MAX_SAFE_INTEGER_BIGINT;
+}
+
+function scanStrictJsonPayload(raw: string): boolean {
+  let cursor = 0;
+
+  function skipWs(): void {
+    while (cursor < raw.length && /\s/u.test(raw[cursor] ?? "")) cursor += 1;
+  }
+
+  function parseString(): string | null {
+    skipWs();
+    if (raw[cursor] !== '"') return null;
+    const start = cursor;
+    cursor += 1;
+    let escaped = false;
+    while (cursor < raw.length) {
+      const ch = raw[cursor];
+      cursor += 1;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        try {
+          const parsed: unknown = JSON.parse(raw.slice(start, cursor));
+          return typeof parsed === "string" ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseNumber(requireExactSafeInteger: boolean): boolean {
+    skipWs();
+    const token = JSON_NUMBER_PATTERN.exec(raw.slice(cursor))?.[0] ?? null;
+    if (!token) return false;
+    cursor += token.length;
+    return requireExactSafeInteger ? isExactSafeIntegerLexeme(token) : true;
+  }
+
+  function scanValue(depth: number, requireExactSafeInteger: boolean, inCountsObject: boolean): boolean {
+    if (depth > MAX_JSON_SCAN_DEPTH) return false;
+    skipWs();
+    const ch = raw[cursor];
+    if (ch === '"') return !requireExactSafeInteger && parseString() !== null;
+    if (ch === "{") {
+      if (requireExactSafeInteger) return false;
+      cursor += 1;
+      skipWs();
+      if (raw[cursor] === "}") {
+        cursor += 1;
+        return true;
+      }
+      const keys = new Set<string>();
+      while (true) {
+        const key = parseString();
+        if (key === null || keys.has(key)) return false;
+        keys.add(key);
+        skipWs();
+        if (raw[cursor] !== ":") return false;
+        cursor += 1;
+        const requireInt =
+          STRICT_INTEGER_KEYS.has(key) || (inCountsObject && COUNTS_INTEGER_KEYS.has(key));
+        if (!scanValue(depth + 1, requireInt, depth === 0 && key === "counts")) return false;
+        skipWs();
+        if (raw[cursor] === "}") {
+          cursor += 1;
+          return true;
+        }
+        if (raw[cursor] !== ",") return false;
+        cursor += 1;
+      }
+    }
+    if (ch === "[") {
+      if (requireExactSafeInteger) return false;
+      cursor += 1;
+      skipWs();
+      if (raw[cursor] === "]") {
+        cursor += 1;
+        return true;
+      }
+      while (true) {
+        if (!scanValue(depth + 1, false, false)) return false;
+        skipWs();
+        if (raw[cursor] === "]") {
+          cursor += 1;
+          return true;
+        }
+        if (raw[cursor] !== ",") return false;
+        cursor += 1;
+      }
+    }
+    for (const literal of ["true", "false", "null"]) {
+      if (raw.startsWith(literal, cursor)) {
+        if (requireExactSafeInteger) return false;
+        cursor += literal.length;
+        return true;
+      }
+    }
+    return parseNumber(requireExactSafeInteger);
+  }
+
+  if (!scanValue(0, false, false)) return false;
+  skipWs();
+  return cursor === raw.length;
+}
+
+async function readBoundedBodyText(response: Response): Promise<string | null> {
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_JSON_PAYLOAD_BYTES) {
+        try {
+          void Promise.resolve(reader.cancel()).catch(() => undefined);
+        } catch {
+          // Ignore cancellation errors when failing closed on oversized payloads.
+        }
+        return null;
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
+  }
+  const raw = await response.text();
+  return UTF8_ENCODER.encode(raw).byteLength <= MAX_JSON_PAYLOAD_BYTES ? raw : null;
 }
 
 function isPrincipal(v: unknown): boolean {
@@ -398,6 +585,13 @@ function isRoomSnapshot(v: unknown, roomId: string): v is DeskRoomSnapshot {
   );
 }
 
+function isSnapshotAtLeastAsFresh(candidate: DeskRoomSnapshot, current: DeskRoomSnapshot): boolean {
+  return (
+    candidate.watermark.event_seq >= current.watermark.event_seq &&
+    candidate.revision >= current.revision
+  );
+}
+
 async function fetchDeskSnapshot(baseUrl: string, roomId: string, signal: AbortSignal): Promise<FetchOutcome> {
   if (!isId(roomId)) {
     return { ok: false, status: "unavailable", notice: UNAVAILABLE_NOTICE };
@@ -412,7 +606,16 @@ async function fetchDeskSnapshot(baseUrl: string, roomId: string, signal: AbortS
     if (response.status === 401) return { ok: false, status: "unauthorized", notice: UNAUTHORIZED_NOTICE };
     if (response.status === 403 || response.status === 404) return { ok: false, status: "unavailable", notice: UNAVAILABLE_NOTICE };
     if (!response.ok) return { ok: false, status: "error", notice: ERROR_NOTICE };
-    const payload: unknown = await response.json();
+    const rawBody = await readBoundedBodyText(response);
+    if (rawBody === null || !scanStrictJsonPayload(rawBody)) {
+      return { ok: false, status: "unavailable", notice: UNAVAILABLE_NOTICE };
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch {
+      return { ok: false, status: "unavailable", notice: UNAVAILABLE_NOTICE };
+    }
     if (!isRoomSnapshot(payload, roomId)) return { ok: false, status: "unavailable", notice: UNAVAILABLE_NOTICE };
     return { ok: true, snapshot: payload };
   } catch {
@@ -422,8 +625,8 @@ async function fetchDeskSnapshot(baseUrl: string, roomId: string, signal: AbortS
 
 function initialInternalState(roomId: string | null): InternalDeskState {
   return roomId === null
-    ? { status: "idle", roomId: null, snapshot: null, notice: null, panelErrors: EMPTY_PANEL_ERRORS }
-    : { status: "loading", roomId, snapshot: null, notice: null, panelErrors: EMPTY_PANEL_ERRORS };
+    ? { status: "idle", roomId: null, snapshot: null, notice: null, panelErrors: EMPTY_PANEL_ERRORS, retryingPanels: EMPTY_RETRYING_PANELS }
+    : { status: "loading", roomId, snapshot: null, notice: null, panelErrors: EMPTY_PANEL_ERRORS, retryingPanels: EMPTY_RETRYING_PANELS };
 }
 
 function omitPanelError(errors: DeskPanelErrors, panel: DeskPanelKey): DeskPanelErrors {
@@ -433,12 +636,34 @@ function omitPanelError(errors: DeskPanelErrors, panel: DeskPanelKey): DeskPanel
   return next;
 }
 
+function omitRetryingPanel(retrying: DeskRetryingPanels, panel: DeskPanelKey): DeskRetryingPanels {
+  if (!Object.prototype.hasOwnProperty.call(retrying, panel)) return retrying;
+  const next: Partial<Record<DeskPanelKey, boolean>> = { ...retrying };
+  delete next[panel];
+  return next;
+}
+
+function clearRecoveredPanelErrors(errors: DeskPanelErrors, panel: DeskPanelKey, snapshot: DeskRoomSnapshot): DeskPanelErrors {
+  const presentKinds = new Set(
+    snapshot.artifacts.filter((artifact) => artifact.status === "current").map((artifact) => artifact.kind),
+  );
+  let next = omitPanelError(errors, panel);
+  for (const key of ["mandate", "book", "ledger", "verdict", "watchlist"] as const) {
+    if (Object.prototype.hasOwnProperty.call(next, key) && presentKinds.has(key)) {
+      next = omitPanelError(next, key);
+    }
+  }
+  return next;
+}
+
 export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshotOptions): DeskSnapshotState {
   const [state, setState] = useState<InternalDeskState>(() => initialInternalState(roomId));
   const [reloadNonce, setReloadNonce] = useState(0);
   const activeRoomIdRef = useRef<string | null>(roomId);
+  const statusRef = useRef<DeskSnapshotStatus>(state.status);
   const panelControllersRef = useRef<Map<DeskPanelKey, AbortController>>(new Map());
   activeRoomIdRef.current = roomId;
+  statusRef.current = state.roomId === roomId ? state.status : initialInternalState(roomId).status;
 
   useEffect(() => {
     const controllers = panelControllersRef.current;
@@ -458,8 +683,8 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
       if (!active || controller.signal.aborted) return;
       setState(
         outcome.ok
-          ? { status: "ready", roomId, snapshot: outcome.snapshot, notice: null, panelErrors: EMPTY_PANEL_ERRORS }
-          : { status: outcome.status, roomId, snapshot: null, notice: outcome.notice, panelErrors: EMPTY_PANEL_ERRORS },
+          ? { status: "ready", roomId, snapshot: outcome.snapshot, notice: null, panelErrors: EMPTY_PANEL_ERRORS, retryingPanels: EMPTY_RETRYING_PANELS }
+          : { status: outcome.status, roomId, snapshot: null, notice: outcome.notice, panelErrors: EMPTY_PANEL_ERRORS, retryingPanels: EMPTY_RETRYING_PANELS },
       );
     });
 
@@ -478,7 +703,7 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
   const retryPanel = useCallback(
     (panel: DeskPanelKey) => {
       const targetRoomId = activeRoomIdRef.current;
-      if (targetRoomId === null) return;
+      if (targetRoomId === null || statusRef.current !== "ready") return;
 
       panelControllersRef.current.get(panel)?.abort();
       const controller = new AbortController();
@@ -487,18 +712,13 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
       const panelLabel = PANEL_LABELS[panel];
       setState((current) => {
         if (current.roomId !== targetRoomId || current.status !== "ready") return current;
-        const existing = current.panelErrors[panel];
+        const existingError = current.panelErrors[panel];
         return {
           ...current,
-          panelErrors: {
-            ...current.panelErrors,
-            [panel]: {
-              title: existing?.title ?? `${panelLabel} unavailable`,
-              detail: existing?.detail ?? `Refreshing ${panelLabel.toLowerCase()} from server.`,
-              code: existing?.code ?? "PANEL RETRYING",
-              retrying: true,
-            },
-          },
+          retryingPanels: { ...current.retryingPanels, [panel]: true },
+          panelErrors: existingError
+            ? { ...current.panelErrors, [panel]: { ...existingError, retrying: true } }
+            : current.panelErrors,
         };
       });
 
@@ -506,10 +726,46 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
         if (controller.signal.aborted || activeRoomIdRef.current !== targetRoomId) return;
         panelControllersRef.current.delete(panel);
         if (outcome.ok) {
+          setState((current) => {
+            if (current.roomId !== targetRoomId || current.status !== "ready" || current.snapshot === null) {
+              return current;
+            }
+            const nextRetrying = omitRetryingPanel(current.retryingPanels, panel);
+            if (!isSnapshotAtLeastAsFresh(outcome.snapshot, current.snapshot)) {
+              const existingError = current.panelErrors[panel];
+              return {
+                ...current,
+                retryingPanels: nextRetrying,
+                panelErrors: existingError
+                  ? { ...current.panelErrors, [panel]: { ...existingError, retrying: false } }
+                  : current.panelErrors,
+              };
+            }
+            return {
+              status: "ready",
+              roomId: targetRoomId,
+              snapshot: outcome.snapshot,
+              notice: null,
+              panelErrors: clearRecoveredPanelErrors(current.panelErrors, panel, outcome.snapshot),
+              retryingPanels: nextRetrying,
+            };
+          });
+          return;
+        }
+        if (outcome.status === "unauthorized" || outcome.status === "unavailable") {
+          for (const other of panelControllersRef.current.values()) other.abort();
+          panelControllersRef.current.clear();
           setState((current) =>
             current.roomId !== targetRoomId
               ? current
-              : { status: "ready", roomId: targetRoomId, snapshot: outcome.snapshot, notice: null, panelErrors: omitPanelError(current.panelErrors, panel) },
+              : {
+                  status: outcome.status,
+                  roomId: targetRoomId,
+                  snapshot: null,
+                  notice: outcome.notice,
+                  panelErrors: EMPTY_PANEL_ERRORS,
+                  retryingPanels: EMPTY_RETRYING_PANELS,
+                },
           );
           return;
         }
@@ -517,12 +773,13 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
           if (current.roomId !== targetRoomId || current.status !== "ready") return current;
           return {
             ...current,
+            retryingPanels: omitRetryingPanel(current.retryingPanels, panel),
             panelErrors: {
               ...current.panelErrors,
               [panel]: {
                 title: `${panelLabel} unavailable`,
                 detail: outcome.notice,
-                code: outcome.status === "unauthorized" ? "UNAUTHORIZED" : "PANEL UNAVAILABLE",
+                code: "PANEL UNAVAILABLE",
                 retrying: false,
               },
             },
@@ -535,13 +792,13 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
 
   const effective = state.roomId === roomId ? state : initialInternalState(roomId);
   if (effective.status === "idle") {
-    return { status: "idle", roomId: null, snapshot: null, notice: null, panelErrors: effective.panelErrors, retry, retryPanel };
+    return { status: "idle", roomId: null, snapshot: null, notice: null, panelErrors: effective.panelErrors, retryingPanels: effective.retryingPanels, retry, retryPanel };
   }
   if (effective.status === "loading") {
-    return { status: "loading", roomId: effective.roomId ?? "", snapshot: null, notice: null, panelErrors: effective.panelErrors, retry, retryPanel };
+    return { status: "loading", roomId: effective.roomId ?? "", snapshot: null, notice: null, panelErrors: effective.panelErrors, retryingPanels: effective.retryingPanels, retry, retryPanel };
   }
   if (effective.status === "ready" && effective.snapshot !== null) {
-    return { status: "ready", roomId: effective.roomId ?? effective.snapshot.room.room_id, snapshot: effective.snapshot, notice: null, panelErrors: effective.panelErrors, retry, retryPanel };
+    return { status: "ready", roomId: effective.roomId ?? effective.snapshot.room.room_id, snapshot: effective.snapshot, notice: null, panelErrors: effective.panelErrors, retryingPanels: effective.retryingPanels, retry, retryPanel };
   }
   return {
     status: effective.status === "ready" ? "error" : effective.status,
@@ -549,6 +806,7 @@ export function useDeskSnapshot({ roomId, baseUrl = "/api/v1" }: UseDeskSnapshot
     snapshot: null,
     notice: effective.notice ?? ERROR_NOTICE,
     panelErrors: effective.panelErrors,
+    retryingPanels: effective.retryingPanels,
     retry,
     retryPanel,
   };

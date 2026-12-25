@@ -17,6 +17,7 @@ import type {
   RoomPanelError,
   RoomPanelErrors,
   RoomPanelKey,
+  RoomRetryingPanels,
   VerdictPanelData,
   WatchlistPanelData,
 } from "./RoomPanel";
@@ -26,6 +27,7 @@ import type { RosterParticipant } from "./Roster";
 export type OptionalPanelKey = RoomPanelKey;
 export type PanelErrorDescriptor = RoomPanelError;
 export type OptionalPanelErrors = RoomPanelErrors;
+export type OptionalRetryingPanels = RoomRetryingPanels;
 
 interface ShellCounts {
   readonly participants: number;
@@ -91,7 +93,7 @@ function finiteNumber(value: unknown): number | null {
 }
 
 function integer(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) ? value : null;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
 function record(value: unknown): JsonRecord | null {
@@ -271,6 +273,27 @@ function toCounts(value: unknown): ShellCounts | null {
   };
 }
 
+interface BriefingPanelData {
+  readonly artifact_id: string;
+  readonly title: string;
+  readonly lede: string;
+  readonly evidence_ids: readonly string[];
+}
+
+function toBriefingArtifact(value: JsonRecord | undefined): BriefingPanelData | undefined {
+  if (!value || value.kind !== "briefing") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  const title = text(value.title);
+  const lede = text(value.lede);
+  const evidenceIds = stringList(value.evidence_ids);
+  if (!artifactId || title === null || lede === null || !evidenceIds) {
+    return undefined;
+  }
+  return { artifact_id: artifactId, title, lede, evidence_ids: evidenceIds };
+}
+
 function toMandateArtifact(value: JsonRecord | undefined): MandatePanelData | undefined {
   if (!value || value.kind !== "mandate") {
     return undefined;
@@ -431,12 +454,15 @@ export interface NightWireShellViewProps {
   readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
   readonly panelErrors?: OptionalPanelErrors;
+  readonly retryingPanels?: OptionalRetryingPanels;
   readonly selectedPrincipalId: string | null;
+  readonly selectedPrincipalRoomId?: string | null;
   readonly highlightedEvidenceId?: string | null;
+  readonly highlightedEvidenceRoomId?: string | null;
   readonly dismissedAssetKey: string | null;
   readonly onAskInputElement: (element: HTMLInputElement | null) => void;
   readonly onSelectPrincipal: (principalId: string | null) => void;
-  readonly onInspectEvidence?: (evidenceId: string) => void;
+  readonly onInspectEvidence?: (evidenceId: string | null) => void;
   readonly onDismissAssetNotice: (assetKey: string) => void;
   readonly onShellKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onRetry?: () => void;
@@ -448,8 +474,11 @@ export function NightWireShellView({
   state,
   assetState,
   panelErrors,
+  retryingPanels,
   selectedPrincipalId,
+  selectedPrincipalRoomId,
   highlightedEvidenceId = null,
+  highlightedEvidenceRoomId,
   dismissedAssetKey,
   onAskInputElement,
   onSelectPrincipal,
@@ -475,7 +504,7 @@ export function NightWireShellView({
   const anyPanelRetrying = failedPanelKeys.some((key) => Boolean(panelErrors?.[key]?.retrying));
   const roomStateAttr = isPartial ? "partial" : state.status;
 
-  const briefing = snapshot ? selectCurrentArtifact(snapshot.artifacts, "briefing") : undefined;
+  const briefing = snapshot ? toBriefingArtifact(selectCurrentArtifact(snapshot.artifacts, "briefing")) : undefined;
   const mandate = snapshot ? toMandateArtifact(selectCurrentArtifact(snapshot.artifacts, "mandate")) : undefined;
   const book = snapshot ? toBookArtifact(selectCurrentArtifact(snapshot.artifacts, "book")) : undefined;
   const ledger = snapshot ? toLedgerArtifact(selectCurrentArtifact(snapshot.artifacts, "ledger")) : undefined;
@@ -496,16 +525,24 @@ export function NightWireShellView({
     : [];
   const counts = snapshot ? toCounts(snapshot.counts) : null;
 
-  const briefingId = text(briefing?.artifact_id);
-  const briefingLede = text(briefing?.lede);
-  const briefingEvidenceIds = Array.isArray(briefing?.evidence_ids)
-    ? briefing.evidence_ids.filter((id): id is string => typeof id === "string")
-    : [];
+  const briefingId = briefing?.artifact_id ?? null;
+  const briefingLede = briefing?.lede ?? null;
+  const briefingEvidenceIds = briefing?.evidence_ids ?? [];
 
-  const activeParticipant = selectedPrincipalId
-    ? participants.find((p) => p.principal_id === selectedPrincipalId) ?? null
+  const currentRoomId = state.status === "ready" ? state.roomId : null;
+  const scopedSelectedPrincipalId =
+    selectedPrincipalRoomId === undefined || selectedPrincipalRoomId === currentRoomId
+      ? selectedPrincipalId
+      : null;
+  const scopedHighlightedEvidenceId =
+    highlightedEvidenceRoomId === undefined || highlightedEvidenceRoomId === currentRoomId
+      ? highlightedEvidenceId
+      : null;
+
+  const activeParticipant = scopedSelectedPrincipalId
+    ? participants.find((p) => p.principal_id === scopedSelectedPrincipalId) ?? null
     : null;
-  const activeFilterPrincipalId = activeParticipant ? selectedPrincipalId : null;
+  const activeFilterPrincipalId = activeParticipant ? scopedSelectedPrincipalId : null;
   const activeFilterName = activeParticipant ? activeParticipant.display_name : null;
 
   const visibleContributions = activeFilterPrincipalId
@@ -683,7 +720,7 @@ export function NightWireShellView({
 
                   {briefing ? (
                     <article data-artifact-id={briefingId ?? undefined}>
-                      <h4 className="nw-lede-headline">{text(briefing.title)}</h4>
+                      <h4 className="nw-lede-headline">{briefing.title}</h4>
                       <p className="nw-lede-body">{briefingLede}</p>
                     </article>
                   ) : (
@@ -694,6 +731,7 @@ export function NightWireShellView({
                     verdict={verdict}
                     hasSnapshot={snapshot !== null}
                     error={panelErrors?.verdict}
+                    retrying={Boolean(retryingPanels?.verdict)}
                     onRetry={onRetryPanel ? () => onRetryPanel("verdict") : undefined}
                   />
                 </section>
@@ -732,7 +770,7 @@ export function NightWireShellView({
                   evidence={evidenceItems}
                   citedEvidenceIds={briefingEvidenceIds}
                   roomEvidenceCount={roomEvidenceCount}
-                  highlightedEvidenceId={highlightedEvidenceId}
+                  highlightedEvidenceId={scopedHighlightedEvidenceId}
                 />
               </>
             )}
@@ -780,6 +818,7 @@ export function NightWireShellView({
           hasSnapshot={snapshot !== null}
           synthetic={snapshot ? snapshot.synthetic : false}
           panelErrors={panelErrors}
+          retryingPanels={retryingPanels}
           onRetryPanel={onRetryPanel}
         />
       </div>
@@ -792,6 +831,7 @@ export interface NightWireShellProps {
   readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
   readonly panelErrors?: OptionalPanelErrors;
+  readonly retryingPanels?: OptionalRetryingPanels;
   readonly onRetry?: () => void;
   readonly onRetryPanel?: (panel: OptionalPanelKey) => void;
 }
@@ -801,13 +841,33 @@ export function NightWireShell({
   state,
   assetState,
   panelErrors,
+  retryingPanels,
   onRetry,
   onRetryPanel,
 }: NightWireShellProps) {
+  const currentRoomId = state.status === "ready" ? state.roomId : null;
   const [selectedPrincipalId, setSelectedPrincipalId] = useState<string | null>(null);
+  const [selectedPrincipalRoomId, setSelectedPrincipalRoomId] = useState<string | null>(null);
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
+  const [highlightedEvidenceRoomId, setHighlightedEvidenceRoomId] = useState<string | null>(null);
   const [dismissedAssetKey, setDismissedAssetKey] = useState<string | null>(null);
   const askInputRef = useRef<HTMLInputElement>(null);
+
+  const handleSelectPrincipal = useCallback(
+    (principalId: string | null) => {
+      setSelectedPrincipalRoomId(currentRoomId);
+      setSelectedPrincipalId(principalId);
+    },
+    [currentRoomId],
+  );
+
+  const handleInspectEvidence = useCallback(
+    (evidenceId: string | null) => {
+      setHighlightedEvidenceRoomId(currentRoomId);
+      setHighlightedEvidenceId(evidenceId);
+    },
+    [currentRoomId],
+  );
 
   const handleAskInputElement = useCallback((element: HTMLInputElement | null) => {
     askInputRef.current = element;
@@ -820,16 +880,16 @@ export function NightWireShell({
       tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable);
 
     const hasActiveFilter =
+      selectedPrincipalRoomId === currentRoomId &&
       selectedPrincipalId !== null &&
       state.status === "ready" &&
-      state.snapshot.participants.some((participant) => {
-        const entry = record(participant);
-        return text(entry?.principal_id) === selectedPrincipalId;
-      });
+      state.snapshot.participants.some(
+        (participant) => toParticipant(participant)?.principal_id === selectedPrincipalId,
+      );
 
     if (event.key === "Escape" && hasActiveFilter) {
       event.preventDefault();
-      setSelectedPrincipalId(null);
+      handleSelectPrincipal(null);
       return;
     }
 
@@ -848,12 +908,15 @@ export function NightWireShell({
       state={state}
       assetState={assetState}
       panelErrors={panelErrors}
+      retryingPanels={retryingPanels}
       selectedPrincipalId={selectedPrincipalId}
+      selectedPrincipalRoomId={selectedPrincipalRoomId}
       highlightedEvidenceId={highlightedEvidenceId}
+      highlightedEvidenceRoomId={highlightedEvidenceRoomId}
       dismissedAssetKey={dismissedAssetKey}
       onAskInputElement={handleAskInputElement}
-      onSelectPrincipal={setSelectedPrincipalId}
-      onInspectEvidence={setHighlightedEvidenceId}
+      onSelectPrincipal={handleSelectPrincipal}
+      onInspectEvidence={handleInspectEvidence}
       onDismissAssetNotice={setDismissedAssetKey}
       onShellKeyDown={handleShellKeyDown}
       onRetry={onRetry}
