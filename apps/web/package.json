@@ -14,6 +14,8 @@
     "check:types": "openapi-typescript ../../contracts/openapi.yaml --output src/api/schema.d.ts --check",
     "pretest": "npm run prepare:deps",
     "test": "vitest run",
+    "pretest:e2e": "npm run prepare:deps",
+    "test:e2e": "playwright test",
     "pretypecheck": "npm run prepare:deps",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json",
     "preview": "vite preview"
@@ -23,6 +25,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
     "@types/react": "^19.0.0",

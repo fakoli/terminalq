@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Run Playwright browser journeys against the built web app served by real
+# authenticated synthetic `tq` backends on ephemeral 127.0.0.1 loopback ports.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+npm --prefix "${repo_root}/apps/web" run prepare:deps
+npm --prefix "${repo_root}/apps/web" run build
+
+if [[ -z "${TERMINALQ_TQ_BIN:-}" ]]; then
+  cargo build --manifest-path "${repo_root}/Cargo.toml" --locked --offline --bin tq
+  target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
+  export TERMINALQ_TQ_BIN="${target_dir}/debug/tq"
+fi
+
+if [[ ! -x "${TERMINALQ_TQ_BIN}" ]]; then
+  echo "error: built tq binary is missing or not executable at ${TERMINALQ_TQ_BIN}" >&2
+  exit 1
+fi
+
+tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/terminalq-e2e-run-XXXXXX")"
+pids=()
+
+cleanup() {
+  local pid
+  for pid in "${pids[@]:-}"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+  rm -rf "${tmp_root}"
+}
+trap cleanup EXIT
+
+capture_script="${tmp_root}/capture-browser.sh"
+cat > "${capture_script}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+tmp="${TERMINALQ_CAPTURE_HANDOFF}.tmp.$$"
+cp "$1" "${tmp}"
+mv "${tmp}" "${TERMINALQ_CAPTURE_HANDOFF}"
+EOF
+chmod 0700 "${capture_script}"
+
+start_tq() {
+  local home_dir="$1"
+  local label="$2"
+  local handoff_file="${tmp_root}/${label}-handoff.html"
+  local stdout_file="${tmp_root}/${label}-stdout.log"
+  local stderr_file="${tmp_root}/${label}-stderr.log"
+
+  TERMINALQ_BROWSER="${capture_script}" \
+  TERMINALQ_CAPTURE_HANDOFF="${handoff_file}" \
+    "${TERMINALQ_TQ_BIN}" start --home "${home_dir}" --mode synthetic --port 0 \
+    > "${stdout_file}" 2> "${stderr_file}" &
+  local pid=$!
+  pids+=("${pid}")
+
+  local i
+  for i in $(seq 1 150); do
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "error: tq (${label}) exited prematurely" >&2
+      cat "${stdout_file}" >&2 || true
+      cat "${stderr_file}" >&2 || true
+      return 1
+    fi
+    if [[ -s "${stdout_file}" && -s "${handoff_file}" ]] && \
+       grep -qE 'TerminalQ ready: http://127\.0\.0\.1:[0-9]+ mode=synthetic status=ready' "${stdout_file}"; then
+      break
+    fi
+    sleep 0.1
+  done
+
+  if ! grep -qE 'TerminalQ ready: http://127\.0\.0\.1:[0-9]+ mode=synthetic status=ready' "${stdout_file}"; then
+    echo "error: timed out waiting for tq (${label}) readiness" >&2
+    cat "${stdout_file}" >&2 || true
+    cat "${stderr_file}" >&2 || true
+    return 1
+  fi
+
+  LAST_PID="${pid}"
+  LAST_ORIGIN="$(grep -oE 'http://127\.0\.0\.1:[0-9]+' "${stdout_file}" | head -n 1)"
+  LAST_HANDOFF_FILE="${handoff_file}"
+  LAST_SECRET="$(grep -oE 'bootstrapSecret="[0-9a-f]{64}"' "${handoff_file}" | sed -E 's/bootstrapSecret="([0-9a-f]{64})"/\1/')"
+}
+
+# Resolve Chromium executable if Playwright's default browser revision is absent locally.
+if [[ -z "${TERMINALQ_CHROMIUM_EXECUTABLE:-}" ]]; then
+  resolved_chrome="$(
+    node -e '
+      const fs = require("node:fs");
+      const os = require("node:os");
+      const path = require("node:path");
+      try {
+        const { chromium } = require(path.resolve(process.argv[1], "apps/web/node_modules/@playwright/test"));
+        const managed = chromium.executablePath();
+        if (managed && fs.existsSync(managed)) process.exit(0);
+      } catch {}
+      const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright")].filter(Boolean);
+      for (const root of roots) {
+        if (!fs.existsSync(root)) continue;
+        const dirs = fs.readdirSync(root).filter((n) => /^chromium-\d+$/.test(n))
+          .sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)));
+        for (const d of dirs) {
+          for (const rel of ["chrome-linux64/chrome", "chrome-linux/chrome"]) {
+            const p = path.join(root, d, rel);
+            if (fs.existsSync(p)) { process.stdout.write(p); process.exit(0); }
+          }
+        }
+      }
+      for (const sys of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"]) {
+        if (fs.existsSync(sys)) { process.stdout.write(sys); process.exit(0); }
+      }
+    ' "${repo_root}"
+  )"
+  if [[ -n "${resolved_chrome}" ]]; then
+    export TERMINALQ_CHROMIUM_EXECUTABLE="${resolved_chrome}"
+  fi
+fi
+
+# 1. Start primary fresh isolated synthetic backend for full end-to-end journeys.
+start_tq "${tmp_root}/home-main" "main"
+export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
+export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
+
+# 2. Seed a separate isolated home, stop tq cleanly, and restart tq on the same SQLite home
+#    to verify durable restart recovery in the browser.
+restart_home="${tmp_root}/home-restart"
+start_tq "${restart_home}" "restart-seed"
+seed_pid="${LAST_PID}"
+seed_origin="${LAST_ORIGIN}"
+seed_secret="${LAST_SECRET}"
+seed_cookies="${tmp_root}/restart-seed.cookies"
+
+curl -fsS -c "${seed_cookies}" \
+  -H "Origin: ${seed_origin}" \
+  -H "Content-Type: application/json" \
+  -d "{\"secret\":\"${seed_secret}\"}" \
+  "${seed_origin}/api/v1/session/bootstrap" > /dev/null
+
+curl -fsS -b "${seed_cookies}" \
+  -H "Origin: ${seed_origin}" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Review the synthetic book against the mandate and highlight dissent.","idempotency_key":"e2e-restart-seed-1","expected_revision":0}' \
+  "${seed_origin}/api/v1/rooms/room_night_wire/submissions" > /dev/null
+
+curl -fsS -b "${seed_cookies}" \
+  -X PUT \
+  -H "Origin: ${seed_origin}" \
+  -H "Content-Type: application/json" \
+  -d '{"last_selected_room_id":"room_night_wire","expected_revision":0}' \
+  "${seed_origin}/api/v1/preferences" > /dev/null
+
+kill "${seed_pid}" 2>/dev/null || true
+wait "${seed_pid}" 2>/dev/null || true
+
+start_tq "${restart_home}" "restart-reopen"
+export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
+export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+export TERMINALQ_E2E_ARTIFACT_DIR="${TERMINALQ_E2E_ARTIFACT_DIR:-${TMPDIR:-/tmp}/terminalq-e2e-results}"
+
+npm --prefix "${repo_root}/apps/web" run test:e2e -- "$@"
