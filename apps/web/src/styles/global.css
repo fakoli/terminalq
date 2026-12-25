@@ -967,8 +967,119 @@ body,
   transition: background-color 0.15s ease;
 }
 
-.nw-button-secondary:hover {
+.nw-button-secondary:hover:not(:disabled) {
   background-color: var(--nw-agent-selected-bg);
+}
+
+.nw-button-secondary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.nw-button-quiet {
+  min-height: 32px;
+  padding: 6px 12px;
+  background-color: transparent;
+  color: var(--nw-dim);
+  border: 1px solid var(--nw-hairline);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nw-button-quiet:hover:not(:disabled) {
+  background-color: var(--nw-hover-bg);
+  border-color: var(--nw-amber);
+  color: var(--nw-bone);
+}
+
+.nw-button-quiet:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.nw-state-guidance {
+  margin: 0;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  line-height: 1.45;
+  color: var(--nw-micro);
+}
+
+/* Partial load strip inside wire (non-blocking, AC 2) */
+.nw-partial-notice {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nw-space-md);
+  padding: 8px 20px;
+  background-color: var(--nw-panel-bg);
+  color: var(--nw-bone);
+  border-bottom: 1px solid var(--nw-hairline-amber);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  line-height: 1.4;
+}
+
+.nw-partial-notice-body {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nw-partial-retry {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 10px;
+}
+
+/* Panel-scoped error card (optional side-rail panels, AC 2) */
+.nw-panel-error {
+  padding: 10px;
+  background-color: var(--nw-dissent-tint);
+  border: 1px solid var(--nw-dissent-red);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.nw-panel-error-title {
+  margin: 0;
+  font-family: var(--nw-font-editorial);
+  font-size: var(--nw-size-ui-base);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--nw-bone);
+}
+
+.nw-panel-error-detail {
+  margin: 0;
+  font-family: var(--nw-font-ui);
+  font-size: var(--nw-size-note);
+  line-height: 1.45;
+  color: var(--nw-dissent-ink);
+}
+
+.nw-panel-retry {
+  min-height: 28px;
+  padding: 4px 10px;
+}
+
+.nw-side-meta-error {
+  color: var(--nw-dissent-red);
+}
+
+.nw-loading-wire {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
 }
 
 /* Sticky ask zone at bottom of wire */
@@ -1362,7 +1473,8 @@ body,
   .nw-detent,
   .nw-file-button,
   .nw-asset-dismiss,
-  .nw-button-secondary {
+  .nw-button-secondary,
+  .nw-button-quiet {
     transition: none;
   }
 }
