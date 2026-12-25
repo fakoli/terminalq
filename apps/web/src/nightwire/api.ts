@@ -637,6 +637,27 @@ function scanStrictJsonObject(
   return cursor === raw.length ? rootIntegers : null;
 }
 
+function parseStrictJsonPayload(
+  rawPayload: string,
+  maxBytes: number,
+  scanOptions: StrictJsonScanOptions,
+): { readonly parsed: unknown; readonly exactIntegers: ReadonlyMap<string, number> } {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > maxBytes) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanStrictJsonObject(rawPayload, scanOptions);
+  if (!exactIntegers) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  return { parsed, exactIntegers };
+}
+
 function isValidProblemInstance(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -650,26 +671,14 @@ export function parseNightWireProblemText(
   rawPayload: string,
   expectedHttpStatus: number,
 ): NightWireKnownProblem {
-  if (
-    !Number.isInteger(expectedHttpStatus) ||
-    expectedHttpStatus < 400 ||
-    expectedHttpStatus > 599 ||
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_PROBLEM_PAYLOAD_BYTES
-  ) {
+  if (!Number.isInteger(expectedHttpStatus) || expectedHttpStatus < 400 || expectedHttpStatus > 599) {
     throw new ApiPayloadError();
   }
 
-  const exactIntegers = scanStrictJsonObject(rawPayload, {
+  const { parsed, exactIntegers } = parseStrictJsonPayload(rawPayload, MAX_PROBLEM_PAYLOAD_BYTES, {
     integerKeys: problemStatusIntegerKeys,
   });
-  if (!exactIntegers || exactIntegers.get("status") !== expectedHttpStatus) {
-    throw new ApiPayloadError();
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawPayload);
-  } catch {
+  if (exactIntegers.get("status") !== expectedHttpStatus) {
     throw new ApiPayloadError();
   }
 
@@ -1484,21 +1493,12 @@ export function parseNightWireSnapshotText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): RoomSnapshot {
-  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
-    throw new ApiPayloadError();
-  }
-  const exactIntegers = scanStrictJsonObject(rawPayload, {
+  const { parsed, exactIntegers } = parseStrictJsonPayload(rawPayload, MAX_JSON_PAYLOAD_BYTES, {
     integerKeys: snapshotIntegerKeys,
     nullableIntegerKeys: snapshotNullableIntegerKeys,
     countsIntegerKeys: snapshotCountsIntegerKeys,
   });
-  if (!exactIntegers || exactIntegers.get("revision") === undefined) {
-    throw new ApiPayloadError();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawPayload);
-  } catch {
+  if (exactIntegers.get("revision") === undefined) {
     throw new ApiPayloadError();
   }
   if (!isValidNightWireSnapshot(parsed, expectedRoomId)) {
@@ -1523,20 +1523,11 @@ export function parseNightWireSubmissionResultText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): SubmissionResult {
-  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
-    throw new ApiPayloadError();
-  }
-  const exactIntegers = scanStrictJsonObject(rawPayload, {
+  const { parsed, exactIntegers } = parseStrictJsonPayload(rawPayload, MAX_JSON_PAYLOAD_BYTES, {
     integerKeys: submissionResultIntegerKeys,
     nullableIntegerKeys: submissionResultNullableIntegerKeys,
   });
-  if (!exactIntegers || exactIntegers.get("revision") === undefined) {
-    throw new ApiPayloadError();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawPayload);
-  } catch {
+  if (exactIntegers.get("revision") === undefined) {
     throw new ApiPayloadError();
   }
   if (
@@ -1603,19 +1594,10 @@ export function parseNightWireMandateUpdateResultText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): MandateUpdateResult {
-  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
-    throw new ApiPayloadError();
-  }
-  const exactIntegers = scanStrictJsonObject(rawPayload, {
+  const { parsed, exactIntegers } = parseStrictJsonPayload(rawPayload, MAX_JSON_PAYLOAD_BYTES, {
     integerKeys: mandateUpdateIntegerKeys,
   });
-  if (!exactIntegers || exactIntegers.get("room_revision") === undefined) {
-    throw new ApiPayloadError();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawPayload);
-  } catch {
+  if (exactIntegers.get("room_revision") === undefined) {
     throw new ApiPayloadError();
   }
   if (
@@ -1694,18 +1676,9 @@ function isValidSessionPrincipal(value: unknown): value is Principal {
 }
 
 export function parseNightWireSessionText(rawPayload: string): Session {
-  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
-    throw new ApiPayloadError();
-  }
-  if (!scanStrictJsonObject(rawPayload, { integerKeys: noIntegerKeys })) {
-    throw new ApiPayloadError();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawPayload);
-  } catch {
-    throw new ApiPayloadError();
-  }
+  const { parsed } = parseStrictJsonPayload(rawPayload, MAX_JSON_PAYLOAD_BYTES, {
+    integerKeys: noIntegerKeys,
+  });
   if (
     !isRecord(parsed) ||
     !hasExactKeys(parsed, ["session_id", "principal", "mode", "issued_at", "expires_at"]) ||

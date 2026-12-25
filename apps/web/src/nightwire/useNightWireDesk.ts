@@ -319,7 +319,13 @@ function hasMandateEventConverged(
   }
   if (pending.briefingId !== null) {
     return snapshot.artifacts.some(
-      (artifact) => artifact.kind === "briefing" && artifact.artifact_id === pending.briefingId,
+      (artifact) =>
+        artifact.kind === "briefing" &&
+        artifact.status === "current" &&
+        (artifact.artifact_id === pending.briefingId ||
+          (pending.priorBriefingId !== null &&
+            artifact.artifact_id !== pending.priorBriefingId &&
+            artifact.version > pending.priorBriefingVersion)),
     );
   }
   if (pending.requiresBriefingPublication) {
@@ -439,7 +445,7 @@ export function useNightWireDesk({
       readonly briefingId: Identifier | null;
       readonly eventSeq: number;
       readonly requiresBriefingPublication: boolean;
-    }) => void;
+    }) => boolean;
     readonly hasPendingRebrief: () => boolean;
     readonly scheduleRebriefRetry: () => void;
     readonly applyAuthLoss: (
@@ -460,7 +466,7 @@ export function useNightWireDesk({
     epoch: 0,
     isActive: () => false,
     fetchSnapshotNow: async () => null,
-    beginRebrief: () => undefined,
+    beginRebrief: () => false,
     hasPendingRebrief: () => false,
     scheduleRebriefRetry: () => undefined,
     applyAuthLoss: () => undefined,
@@ -494,7 +500,7 @@ export function useNightWireDesk({
         epoch: nextEpoch,
         isActive: () => false,
         fetchSnapshotNow: async () => null,
-        beginRebrief: () => undefined,
+        beginRebrief: () => false,
         hasPendingRebrief: () => false,
         scheduleRebriefRetry: () => undefined,
         applyAuthLoss: () => undefined,
@@ -517,7 +523,7 @@ export function useNightWireDesk({
         epoch: nextEpoch,
         isActive: () => false,
         fetchSnapshotNow: async () => null,
-        beginRebrief: () => undefined,
+        beginRebrief: () => false,
         hasPendingRebrief: () => false,
         scheduleRebriefRetry: () => undefined,
         applyAuthLoss: () => undefined,
@@ -637,29 +643,77 @@ export function useNightWireDesk({
       readonly briefingId: Identifier | null;
       readonly eventSeq: number;
       readonly requiresBriefingPublication: boolean;
-    }): void {
+    }): boolean {
       const currentBriefing = currentSnapshot
         ? selectCurrentArtifact(currentSnapshot.artifacts, "briefing")
         : null;
-      const priorBriefingId =
-        pendingRebrief?.priorBriefingId ?? currentBriefing?.artifact_id ?? null;
-      const priorBriefingVersion =
-        pendingRebrief?.priorBriefingVersion ?? currentBriefing?.version ?? 0;
+      const currentMandate = currentSnapshot
+        ? selectCurrentArtifact(currentSnapshot.artifacts, "mandate")
+        : null;
 
-      pendingRebrief = {
-        mandateId: params.mandateId ?? pendingRebrief?.mandateId ?? null,
-        mandateRevision: Math.max(
-          params.mandateRevision,
-          pendingRebrief?.mandateRevision ?? 0,
-        ),
-        briefingId: params.briefingId ?? pendingRebrief?.briefingId ?? null,
-        priorBriefingId,
-        priorBriefingVersion,
-        eventSeq: Math.max(params.eventSeq, pendingRebrief?.eventSeq ?? 0),
-        requiresBriefingPublication:
-          params.requiresBriefingPublication ||
-          (pendingRebrief?.requiresBriefingPublication ?? false),
+      if (pendingRebrief !== null) {
+        if (params.mandateRevision < pendingRebrief.mandateRevision) {
+          return false;
+        }
+        if (params.mandateRevision === pendingRebrief.mandateRevision) {
+          if (
+            params.mandateId !== null &&
+            pendingRebrief.mandateId !== null &&
+            params.mandateId !== pendingRebrief.mandateId
+          ) {
+            return false;
+          }
+          pendingRebrief = {
+            mandateId: pendingRebrief.mandateId ?? params.mandateId,
+            mandateRevision: pendingRebrief.mandateRevision,
+            briefingId: params.briefingId ?? pendingRebrief.briefingId,
+            priorBriefingId: pendingRebrief.priorBriefingId,
+            priorBriefingVersion: pendingRebrief.priorBriefingVersion,
+            eventSeq: Math.max(pendingRebrief.eventSeq, params.eventSeq),
+            requiresBriefingPublication:
+              params.requiresBriefingPublication || pendingRebrief.requiresBriefingPublication,
+          };
+          return true;
+        }
+        // Strictly newer mandate revision replaces revision-bound fields atomically
+        // while preserving the pre-rebrief baseline briefing reference.
+        pendingRebrief = {
+          mandateId: params.mandateId,
+          mandateRevision: params.mandateRevision,
+          briefingId: params.briefingId,
+          priorBriefingId: pendingRebrief.priorBriefingId,
+          priorBriefingVersion: pendingRebrief.priorBriefingVersion,
+          eventSeq: Math.max(pendingRebrief.eventSeq, params.eventSeq),
+          requiresBriefingPublication: params.requiresBriefingPublication,
+        };
+        return true;
+      }
+
+      if (currentMandate !== null && params.mandateRevision < currentMandate.revision) {
+        return false;
+      }
+
+      const candidate: PendingRebriefState = {
+        mandateId: params.mandateId,
+        mandateRevision: params.mandateRevision,
+        briefingId: params.briefingId,
+        priorBriefingId: currentBriefing?.artifact_id ?? null,
+        priorBriefingVersion: currentBriefing?.version ?? 0,
+        eventSeq: params.eventSeq,
+        requiresBriefingPublication: params.requiresBriefingPublication,
       };
+
+      if (
+        currentSnapshot !== null &&
+        currentMandate !== null &&
+        params.mandateRevision === currentMandate.revision &&
+        hasMandateEventConverged(currentSnapshot, candidate)
+      ) {
+        return false;
+      }
+
+      pendingRebrief = candidate;
+      return true;
     }
 
     function schedulePendingRebriefRetry(): void {
@@ -1086,7 +1140,12 @@ export function useNightWireDesk({
               } else if (
                 event.event_type === "artifact.published" &&
                 event.payload.artifact_kind === "briefing" &&
-                pendingRebrief !== null
+                pendingRebrief !== null &&
+                event.payload.status === "current" &&
+                event.payload.artifact_id !== pendingRebrief.priorBriefingId &&
+                (event.payload.version === undefined ||
+                  event.payload.version === null ||
+                  event.payload.version > pendingRebrief.priorBriefingVersion)
               ) {
                 pendingRebrief = {
                   ...pendingRebrief,
@@ -1191,13 +1250,16 @@ export function useNightWireDesk({
       fetchSnapshotNow: fetchSnapshotImperative,
       beginRebrief(params) {
         if (!active || stoppedByAuth) {
-          return;
+          return false;
         }
-        beginRebriefState(params);
-        setState((current) => ({
-          ...current,
-          isRebriefing: true,
-        }));
+        const started = beginRebriefState(params);
+        if (started) {
+          setState((current) => ({
+            ...current,
+            isRebriefing: true,
+          }));
+        }
+        return started;
       },
       hasPendingRebrief: () => pendingRebrief !== null,
       scheduleRebriefRetry: schedulePendingRebriefRetry,
@@ -1225,6 +1287,9 @@ export function useNightWireDesk({
           }
           if (!response.ok) {
             const problem = await parseNightWireProblemResponse(response);
+            if (!active || stoppedByAuth || activeSessionController !== sessionController) {
+              return;
+            }
             const authReason = authLossReasonFromError(problem);
             if (authReason !== null) {
               handleAuthorizationLoss(authReason, null, problem.message);
@@ -1438,7 +1503,7 @@ export function useNightWireDesk({
 
         if (activeScopeRef.current.epoch === myEpoch && scope.isActive()) {
           const isLatest = myAttempt === scope.latestMandateAttemptSeq;
-          if (result.changed) {
+          if (result.changed && isLatest) {
             scope.beginRebrief({
               mandateId: result.mandate.artifact_id,
               mandateRevision: result.mandate.revision,
@@ -1453,7 +1518,7 @@ export function useNightWireDesk({
               ...current,
               lastMandateResult: result,
               mandateProblem: null,
-              isRebriefing: result.changed ? true : scope.hasPendingRebrief(),
+              isRebriefing: scope.hasPendingRebrief(),
             }));
           }
 

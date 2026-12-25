@@ -1488,4 +1488,265 @@ describe("useNightWireDesk transport, monotonic convergence, PATCH /mandate, SSE
     });
     expect(onRoomsRefreshed).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores out-of-order lower-revision mandate updates and superseded briefing events during queued re-briefs", async () => {
+    const snapshotV8 = loadGoldenSnapshot();
+    const mandateUpdateV2 = loadGoldenMandateUpdate();
+
+    const mandateV3 = structuredClone(mandateUpdateV2.mandate);
+    mandateV3.artifact_id = "mandate_nw_0003";
+    mandateV3.revision = 3;
+    mandateV3.risk_band = "active";
+
+    // Snapshot with mandate_nw_0003 + OLD brief_nw_0001 (queued re-brief still pending)
+    const snapshotV10MandateOnly = cloneSnapshot(snapshotV8);
+    snapshotV10MandateOnly.revision = 10;
+    snapshotV10MandateOnly.room.revision = 10;
+    snapshotV10MandateOnly.watermark.event_seq = 50;
+    const oldMandateA = snapshotV10MandateOnly.artifacts.find((a) => a.kind === "mandate");
+    if (oldMandateA && oldMandateA.kind === "mandate") {
+      oldMandateA.status = "superseded";
+    }
+    snapshotV10MandateOnly.artifacts.push(mandateV3);
+
+    // Snapshot with mandate_nw_0003 + NEW brief_nw_0003 (re-brief complete)
+    const snapshotV11Briefed = cloneSnapshot(snapshotV10MandateOnly);
+    snapshotV11Briefed.revision = 11;
+    snapshotV11Briefed.room.revision = 11;
+    snapshotV11Briefed.watermark.event_seq = 51;
+    const oldBriefingB = snapshotV11Briefed.artifacts.find((a) => a.kind === "briefing");
+    if (oldBriefingB && oldBriefingB.kind === "briefing") {
+      oldBriefingB.status = "superseded";
+    }
+    snapshotV11Briefed.artifacts.push({
+      artifact_id: "brief_nw_0003",
+      room_id: "room_night_wire",
+      kind: "briefing",
+      revision: 3,
+      created_at: "2026-12-22T22:46:01Z",
+      title: "Active re-brief.",
+      lede: "Active band hold through print.",
+      version: 3,
+      status: "current",
+      supersedes: "brief_nw_0001",
+      contribution_ids: ["ctb_nw_0002"],
+      evidence_ids: ["evd_local_positions"],
+    });
+
+    let resolveOlderPatch!: (response: Response) => void;
+    let snapshotToReturn: RoomSnapshot = snapshotV10MandateOnly;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/rooms/room_night_wire/mandate")) {
+        return new Promise<Response>((resolveResponse) => {
+          resolveOlderPatch = resolveResponse;
+        });
+      }
+      if (url.endsWith("/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(snapshotToReturn);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const { transport, connections } = createControlledStreamTransport();
+
+    const hook = renderDeskHook({
+      roomId: "room_night_wire",
+      principalId: "prn_owner_human",
+      initialSnapshot: snapshotV8,
+      fetchImplementation: fetchMock,
+      streamTransport: transport,
+    });
+
+    act(() => {
+      connections[0]!.handlers.onOpen();
+    });
+
+    // 1. Start an older PATCH (which will return rev 2 mandate_nw_0002)
+    let olderPatchPromise!: Promise<MandateUpdateResult>;
+    act(() => {
+      olderPatchPromise = hook.getState().updateMandate({
+        risk_band: "conservative",
+        expected_revision: 8,
+      });
+    });
+
+    // 2. Before older PATCH resolves, SSE delivers a NEWER rev 3 mandate.updated (queued, briefing_artifact_id: null)
+    act(() => {
+      connections[0]!.handlers.onEvent({
+        event_id: "evt_nw_0049",
+        room_id: "room_night_wire",
+        room_seq: 49,
+        event_type: "mandate.updated",
+        entity_id: "mandate_nw_0003",
+        entity_revision: 3,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_r3" },
+        occurred_at: "2026-12-22T22:45:30Z",
+        payload: {
+          artifact_id: "mandate_nw_0003",
+          revision: 3,
+          risk_band: "active",
+          horizon: "10y",
+          coverage: "usdm",
+          summary: "Active · 22% cap · 10Y · US+DM",
+          rebrief_status: "queued",
+          superseded_artifact_id: "mandate_nw_0001",
+          briefing_artifact_id: null,
+        },
+      });
+    });
+    expect(hook.getState().isRebriefing).toBe(true);
+
+    // 3. Now older PATCH (rev 2 mandate_nw_0002) resolves out of order -> must NOT corrupt pendingRebrief
+    await act(async () => {
+      resolveOlderPatch(jsonResponse(mandateUpdateV2));
+      await olderPatchPromise;
+    });
+    expect(hook.getState().isRebriefing).toBe(true);
+
+    // 4. SSE emits a `superseded` artifact.published for the OLD briefing brief_nw_0001 -> must NOT clear isRebriefing
+    act(() => {
+      connections[0]!.handlers.onEvent({
+        event_id: "evt_nw_0050",
+        room_id: "room_night_wire",
+        room_seq: 50,
+        event_type: "artifact.published",
+        entity_id: "brief_nw_0001",
+        entity_revision: 1,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_r3" },
+        occurred_at: "2026-12-22T22:45:40Z",
+        payload: {
+          artifact_id: "brief_nw_0001",
+          artifact_kind: "briefing",
+          revision: 1,
+          version: 1,
+          status: "superseded",
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(hook.getState().watermark).toBe(50);
+    });
+    expect(hook.getState().isRebriefing).toBe(true);
+
+    // 5. SSE emits `current` brief_nw_0003 (version 3) and snapshot converges cleanly onto rev 3 + brief_nw_0003
+    snapshotToReturn = snapshotV11Briefed;
+    act(() => {
+      connections[0]!.handlers.onEvent({
+        event_id: "evt_nw_0051",
+        room_id: "room_night_wire",
+        room_seq: 51,
+        event_type: "artifact.published",
+        entity_id: "brief_nw_0003",
+        entity_revision: 3,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_r3" },
+        occurred_at: "2026-12-22T22:46:01Z",
+        payload: {
+          artifact_id: "brief_nw_0003",
+          artifact_kind: "briefing",
+          revision: 3,
+          version: 3,
+          status: "current",
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(hook.getState().watermark).toBe(51);
+      expect(hook.getState().currentBriefing?.artifact_id).toBe("brief_nw_0003");
+    });
+    expect(hook.getState().isRebriefing).toBe(false);
+  });
+
+  it("ignores stale loadSession error responses that finish parsing after scope switch", async () => {
+    const snapshotV8 = loadGoldenSnapshot();
+    const otherSnapshot = cloneSnapshot(snapshotV8);
+    otherSnapshot.room.room_id = "room_other";
+
+    let resolveErrorBody!: (body: string) => void;
+    const deferred503Response = {
+      ok: false,
+      status: 503,
+      headers: new Headers({ "Content-Type": "application/problem+json" }),
+      body: null,
+      text: () =>
+        new Promise<string>((resolveText) => {
+          resolveErrorBody = resolveText;
+        }),
+    } as unknown as Response;
+
+    let sessionCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/session")) {
+        sessionCalls += 1;
+        if (sessionCalls === 1) {
+          return deferred503Response;
+        }
+        return jsonResponse({
+          session_id: "ses_nw_new",
+          principal: {
+            principal_id: "prn_owner_human",
+            kind: "human",
+            display_name: "Demo Owner",
+            role: "owner",
+            owner_principal_id: null,
+          },
+          mode: "synthetic",
+          issued_at: "2026-12-22T22:41:00Z",
+          expires_at: "2026-12-23T22:41:00Z",
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const { transport } = createControlledStreamTransport();
+
+    const hook = renderDeskHook({
+      roomId: "room_night_wire",
+      principalId: "prn_owner_human",
+      initialSnapshot: snapshotV8,
+      fetchImplementation: fetchMock,
+      streamTransport: transport,
+      loadSession: true,
+    });
+
+    await waitFor(() => {
+      expect(sessionCalls).toBe(1);
+    });
+
+    // Switch room BEFORE the first /session 503 problem body finishes reading
+    hook.rerenderHook({
+      roomId: "room_other",
+      principalId: "prn_owner_human",
+      initialSnapshot: otherSnapshot,
+      fetchImplementation: fetchMock,
+      streamTransport: transport,
+      loadSession: true,
+    });
+
+    await waitFor(() => {
+      expect(hook.getState().session?.session_id).toBe("ses_nw_new");
+    });
+
+    // Now resolve the stale 503 body from the previous scope -> must NOT overwrite sessionError
+    await act(async () => {
+      resolveErrorBody(
+        JSON.stringify({
+          type: "https://terminalq.local/problems/unavailable",
+          title: "Service unavailable",
+          status: 503,
+          detail: "The store is temporarily unavailable.",
+          code: "store_unavailable",
+          instance: "/api/v1/session",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(hook.getState().sessionError).toBeNull();
+    expect(hook.getState().session?.session_id).toBe("ses_nw_new");
+  });
 });
