@@ -15,13 +15,6 @@ const RESPONSIVE_VIEWPORTS: ReadonlyArray<{
   { width: 390, height: 844, layout: "stacked" },
 ];
 
-const VOLATILE_TIMESTAMP_SELECTORS = [
-  ".nw-mast-clock",
-  ".nw-question-meta",
-  ".nw-dispatch-meta",
-  ".nw-evidence-meta",
-] as const;
-
 test.describe("TerminalQ responsive visual and reflow qualification", () => {
   for (const viewport of RESPONSIVE_VIEWPORTS) {
     test(`matches visual baseline within 0.5% perceptual diff at ${viewport.width}px CSS width`, async ({
@@ -79,13 +72,10 @@ test.describe("TerminalQ responsive visual and reflow qualification", () => {
           expect(geometry.mastheadSubDisplay).toBe("none");
         }
 
-        const mask = VOLATILE_TIMESTAMP_SELECTORS.map((selector) => page.locator(selector));
         await expect(page).toHaveScreenshot(`night-wire-${viewport.width}.png`, {
           maxDiffPixelRatio: MAX_PERCEPTUAL_DIFF_PIXEL_RATIO,
           animations: "disabled",
           caret: "hide",
-          mask,
-          maskColor: "#161208",
         });
       } finally {
         await context.close();

@@ -251,7 +251,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
         function parseColor(value: string): Rgba {
           const match = value.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
           if (!match) {
-            return { r: 0, g: 0, b: 0, a: 1 };
+            throw new Error(`Unsupported computed color format: ${value}`);
           }
           return {
             r: Number(match[1]),

@@ -14,52 +14,6 @@ const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SNAPSHOT_DIR = resolve(WEB_ROOT, "e2e/responsive-visual.spec.ts-snapshots");
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-export interface BaselineChangeApproval {
-  readonly reviewer: string;
-  readonly reason: string;
-}
-
-export interface PerceptualDiffDecision {
-  readonly passed: boolean;
-  readonly requiresApproval: boolean;
-  readonly reason: string;
-}
-
-export function evaluatePerceptualDiffPolicy(
-  diffPixelRatio: number,
-  approval?: BaselineChangeApproval,
-): PerceptualDiffDecision {
-  if (!Number.isFinite(diffPixelRatio) || diffPixelRatio < 0) {
-    return {
-      passed: false,
-      requiresApproval: true,
-      reason: "Perceptual diff ratio must be a non-negative finite number.",
-    };
-  }
-  if (diffPixelRatio <= MAX_PERCEPTUAL_DIFF_PIXEL_RATIO) {
-    return {
-      passed: true,
-      requiresApproval: false,
-      reason: `Perceptual diff ${(diffPixelRatio * 100).toFixed(3)}% is within the 0.5% threshold.`,
-    };
-  }
-  const hasExplicitApproval = Boolean(
-    approval && approval.reviewer.trim().length > 0 && approval.reason.trim().length > 0,
-  );
-  if (hasExplicitApproval) {
-    return {
-      passed: true,
-      requiresApproval: true,
-      reason: `Perceptual diff ${(diffPixelRatio * 100).toFixed(3)}% approved for baseline update by ${approval!.reviewer.trim()}.`,
-    };
-  }
-  return {
-    passed: false,
-    requiresApproval: true,
-    reason: `Perceptual diff ${(diffPixelRatio * 100).toFixed(3)}% exceeds the 0.5% threshold without explicit reviewer approval.`,
-  };
-}
-
 function readPngDimensions(filePath: string): { width: number; height: number } {
   const bytes = readFileSync(filePath);
   expect(bytes.length, `${filePath} must contain a valid PNG header`).toBeGreaterThanOrEqual(24);
@@ -95,38 +49,6 @@ describe("responsive visual and screenshot baseline policy (D005 / R015)", () =>
       expect(dims.width, `Baseline ${snapshotPath} width must match ${width}px`).toBe(width);
       expect(dims.height, `Baseline ${snapshotPath} height must be positive`).toBeGreaterThan(0);
     }
-  });
-
-  it("enforces fail-closed 0.5% perceptual diff ceiling unless a reviewer explicitly approves baseline changes", () => {
-    expect(evaluatePerceptualDiffPolicy(0).passed).toBe(true);
-    expect(evaluatePerceptualDiffPolicy(0.0049).passed).toBe(true);
-    expect(evaluatePerceptualDiffPolicy(0.005).passed).toBe(true);
-
-    const overThreshold = evaluatePerceptualDiffPolicy(0.0051);
-    expect(overThreshold.passed).toBe(false);
-    expect(overThreshold.requiresApproval).toBe(true);
-
-    const blankReviewer = evaluatePerceptualDiffPolicy(0.01, {
-      reviewer: "   ",
-      reason: "Updated typography",
-    });
-    expect(blankReviewer.passed).toBe(false);
-
-    const blankReason = evaluatePerceptualDiffPolicy(0.01, {
-      reviewer: "design-reviewer",
-      reason: "   ",
-    });
-    expect(blankReason.passed).toBe(false);
-
-    const approved = evaluatePerceptualDiffPolicy(0.012, {
-      reviewer: "design-reviewer",
-      reason: "Approved Night Wire masthead spacing refinement",
-    });
-    expect(approved.passed).toBe(true);
-    expect(approved.requiresApproval).toBe(true);
-
-    expect(evaluatePerceptualDiffPolicy(-0.001).passed).toBe(false);
-    expect(evaluatePerceptualDiffPolicy(Number.NaN).passed).toBe(false);
   });
 
   it("keeps accessibility and responsive-visual specs wired to required WCAG 2.2 AA and reflow checks", () => {

@@ -195,24 +195,69 @@ curl -fsS -b "${seed_cookies}" \
 kill "${seed_pid}" 2>/dev/null || true
 wait "${seed_pid}" 2>/dev/null || true
 
-# 2. Launch live synthetic backends right before Playwright runs.
-#    - main: fresh empty home for full lifecycle journeys (unauth -> empty -> seed -> happy -> error)
-#    - restart-reopen: seeded home restarted across SQLite for restart recovery verification
-#    - qualification: isolated copy of the seeded home for accessibility & responsive visual suites
+# 2. Launch each backend group immediately before its consuming Playwright suite
+#    so no one-time 60s bootstrap handoff ages while an earlier suite runs.
 qual_home="${tmp_root}/home-qualification"
 cp -a "${restart_home}" "${qual_home}"
 
-start_tq "${tmp_root}/home-main" "main"
-export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
-export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
-export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
+has_targeted_selection=0
+for arg in "$@"; do
+  case "${arg}" in
+    -g|--grep|--grep=*|--grep-invert|--grep-invert=*|--last-failed|--only-changed)
+      has_targeted_selection=1
+      break
+      ;;
+    -*)
+      ;;
+    *)
+      has_targeted_selection=1
+      break
+      ;;
+  esac
+done
 
-start_tq "${restart_home}" "restart-reopen"
-export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
-export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+stop_pid() {
+  local pid="$1"
+  if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+  fi
+}
 
-start_tq "${qual_home}" "qualification"
-export TERMINALQ_E2E_QUALIFICATION_ORIGIN="${LAST_ORIGIN}"
-export TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+if [[ "${has_targeted_selection}" -eq 1 ]]; then
+  start_tq "${tmp_root}/home-main" "main"
+  export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+  export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
 
-(cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+  start_tq "${restart_home}" "restart-reopen"
+  export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+  start_tq "${qual_home}" "qualification"
+  export TERMINALQ_E2E_QUALIFICATION_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+else
+  start_tq "${tmp_root}/home-main" "main"
+  main_pid="${LAST_PID}"
+  export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+  export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
+
+  start_tq "${restart_home}" "restart-reopen"
+  restart_pid="${LAST_PID}"
+  export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test e2e/synthetic-journeys.spec.ts "$@")
+  stop_pid "${main_pid}"
+  stop_pid "${restart_pid}"
+
+  start_tq "${qual_home}" "qualification"
+  export TERMINALQ_E2E_QUALIFICATION_ORIGIN="${LAST_ORIGIN}"
+  export TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts "$@")
+fi
