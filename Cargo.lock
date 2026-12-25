@@ -1511,9 +1511,20 @@ dependencies = [
 name = "terminalq-qualification"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "chrono",
+ "getrandom",
+ "http-body-util",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
+ "terminalq-api",
+ "terminalq-domain",
+ "terminalq-runtime",
+ "terminalq-store",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
