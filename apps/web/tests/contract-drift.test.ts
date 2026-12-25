@@ -56,8 +56,10 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "mandate-update.json",
   "memories.json",
   "night-wire-snapshot.json",
+  "portfolio-import.json",
   "preferences.json",
   "problem.json",
+  "provider-status.json",
   "room-detail.json",
   "room-snapshot.json",
   "room-turn.json",
@@ -180,7 +182,10 @@ type ExpectedOperationIds =
   | "privacyExportCreate"
   | "deletionsList"
   | "roomPrivacyPolicyGet"
-  | "roomPrivacyPolicyUpdate";
+  | "roomPrivacyPolicyUpdate"
+  | "portfolioImportCreate"
+  | "portfolioImportLatestGet"
+  | "liveProvidersStatusGet";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -240,7 +245,10 @@ type ExpectedApiPaths =
   | "/api/v1/memories/{memory_id}/correct"
   | "/api/v1/me/exports"
   | "/api/v1/me/deletions"
-  | "/api/v1/rooms/{room_id}/privacy-policy";
+  | "/api/v1/rooms/{room_id}/privacy-policy"
+  | "/api/v1/portfolio/imports"
+  | "/api/v1/portfolio/imports/latest"
+  | "/api/v1/live/providers/status";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactKeys<keyof operations, ExpectedOperationIds>>,
@@ -285,6 +293,46 @@ type _ContractTypeAssertions = [
       | "visibility"
       | "confirmation_status"
       | "idempotency_key"
+    >
+  >,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["PortfolioImportRequest"],
+      | "source_format"
+      | "account_label"
+      | "as_of"
+      | "currency"
+      | "holdings"
+      | "holdings_csv"
+      | "target_mix"
+      | "watchlist"
+      | "room_id"
+      | "provider_binding_id"
+      | "expected_revision"
+      | "idempotency_key"
+    >
+  >,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["ProviderHealthSummary"],
+      | "provider_id"
+      | "provider_kind"
+      | "display_name"
+      | "status"
+      | "freshness_status"
+      | "cache_status"
+      | "read_only"
+      | "configured"
+      | "provider_binding_id"
+      | "vault_ref"
+      | "endpoint_kind"
+      | "last_observation_at"
+      | "last_success_at"
+      | "checked_at"
+      | "staleness_seconds"
+      | "conflict_count"
+      | "diagnostic_code"
+      | "diagnostic_summary"
     >
   >,
 ];
@@ -909,6 +957,12 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const memories = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "memories.json"), "utf8"),
     ) as components["schemas"]["MemoryList"];
+    const portfolioImport = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "portfolio-import.json"), "utf8"),
+    ) as components["schemas"]["PortfolioImportRecord"];
+    const providerStatus = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "provider-status.json"), "utf8"),
+    ) as components["schemas"]["LiveProvidersStatus"];
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -1052,6 +1106,30 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(inferredBotMem?.confirmation_status).toBe("inferred");
     expect(inferredBotMem?.room_id).toBe(snapshot.room.room_id);
     expect(inferredBotMem?.bot_id).toBe("bot_risk_desk");
+
+    expect(portfolioImport.owner_principal_id).toBe(session.principal.principal_id);
+    expect(portfolioImport.mode).toBe("live");
+    expect(portfolioImport.read_only).toBe(true);
+    expect(portfolioImport.auto_granted_bot_count).toBe(0);
+    expect(portfolioImport.vault_ref.startsWith("vlt_")).toBe(true);
+    expect(portfolioImport.holding_count).toBe(portfolioImport.holdings.length);
+    expect(portfolioImport.cap_eligible_count).toBe(
+      portfolioImport.holdings.filter((holding) => holding.cap_eligible).length,
+    );
+    expect(portfolioImport.watchlist_count).toBe(portfolioImport.watchlist_symbols.length);
+    expect(portfolioImport.cap_status.status).toBe("over");
+
+    expect(providerStatus.mode).toBe("live");
+    expect(providerStatus.synthetic_fallback_allowed).toBe(false);
+    expect(providerStatus.paid_api_disabled).toBe(true);
+    expect(providerStatus.portfolio_configured).toBe(true);
+    expect(providerStatus.providers.every((provider) => provider.read_only === true)).toBe(true);
+    expect(providerStatus.conflict_count).toBe(
+      providerStatus.providers.reduce((sum, provider) => sum + (provider.conflict_count ?? 0), 0),
+    );
+    const secProvider = providerStatus.providers.find((provider) => provider.provider_id === "sec_edgar");
+    expect(secProvider?.status).toBe("stale");
+    expect(secProvider?.freshness_status).toBe("stale");
 
     const sseFrames = parseSseTranscript(
       readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),

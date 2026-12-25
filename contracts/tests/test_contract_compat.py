@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 366
+EXPECTED_REPO_ADDITIVE_COUNT = 397
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:
@@ -157,6 +157,10 @@ def test_repository_baseline_is_compatible_and_additive() -> None:
     assert "sse:event:disclosure.resolved" in targets
     assert "sse:event:memory.updated" in targets
     assert "sse:event:deletion.progressed" in targets
+    assert "portfolioImportCreate" in targets
+    assert "portfolioImportLatestGet" in targets
+    assert "liveProvidersStatusGet" in targets
+    assert "sse:event:portfolio.imported" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -1251,6 +1255,104 @@ def test_privacy_contract_guardrails_fail_closed(tmp_path: Path) -> None:
     services_path.write_text(json.dumps(services_doc, indent=2) + "\n", encoding="utf-8")
     errors, _ = validate.validate_contracts(root_revoked)
     assert any("services.json" in err and "revoked_at" in err for err in errors), errors
+
+
+def test_live_intelligence_contract_guardrails_fail_closed(tmp_path: Path) -> None:
+    # 1. Missing additionalProperties: false on an additive live schema fails closed.
+    root_open = _make_fixture_repo(tmp_path / "live-open")
+    openapi_doc = _load_openapi(root_open)
+    openapi_doc["components"]["schemas"]["ProviderHealthSummary"].pop("additionalProperties")
+    _save_openapi(root_open, openapi_doc)
+    errors, _ = validate.validate_contracts(root_open)
+    assert any(
+        "ProviderHealthSummary" in err and "additionalProperties: false" in err for err in errors
+    ), errors
+
+    # 2. Credential-like field name on ProviderHealthSummary (instead of vault_ref) fails closed.
+    root_cred = _make_fixture_repo(tmp_path / "live-cred")
+    openapi_doc = _load_openapi(root_cred)
+    openapi_doc["components"]["schemas"]["ProviderHealthSummary"]["properties"]["secret_ref"] = {
+        "type": "string"
+    }
+    _save_openapi(root_cred, openapi_doc)
+    errors, _ = validate.validate_contracts(root_cred)
+    assert any(
+        "ProviderHealthSummary" in err and "secret_ref" in err for err in errors
+    ), errors
+
+    # 3. Underscore SSE event name for portfolio import fails closed.
+    root_event = _make_fixture_repo(tmp_path / "live-event")
+    events_doc = _load_events(root_event)
+    events_doc["events"].append(
+        {
+            "name": "portfolio_import.created",
+            "durable": True,
+            "description": "Invalid underscore event name.",
+            "payload_schema": {
+                "type": "object",
+                "required": ["import_id"],
+                "properties": {
+                    "import_id": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                    }
+                },
+                "additionalProperties": False,
+            },
+        }
+    )
+    _save_events(root_event, events_doc)
+    errors, _ = validate.validate_contracts(root_event)
+    assert any("invalid event name 'portfolio_import.created'" in err for err in errors), errors
+
+    # 4. Non-RE2 lookahead pattern on LiveProviderId fails closed.
+    root_re2 = _make_fixture_repo(tmp_path / "live-re2")
+    openapi_doc = _load_openapi(root_re2)
+    openapi_doc["components"]["schemas"]["LiveProviderId"]["pattern"] = "^(?!bad)[a-z]+$"
+    _save_openapi(root_re2, openapi_doc)
+    errors, _ = validate.validate_contracts(root_re2)
+    assert any("LiveProviderId" in err and "non-RE2" in err for err in errors), errors
+
+    # 5. Widening frozen Health.mode enum fails closed.
+    root_enum = _make_fixture_repo(tmp_path / "live-enum")
+    openapi_doc = _load_openapi(root_enum)
+    openapi_doc["components"]["schemas"]["Health"]["properties"]["mode"]["enum"].append("hybrid")
+    _save_openapi(root_enum, openapi_doc)
+    errors, _ = validate.validate_contracts(root_enum)
+    assert any("Health" in err and "mode" in err for err in errors), errors
+
+    # 6. Cap-eligibility mismatch on PortfolioImportedHolding fails closed against portfolio-import.json.
+    root_cap = _make_fixture_repo(tmp_path / "live-cap-mismatch")
+    import_path = root_cap / "contracts" / "examples" / "portfolio-import.json"
+    import_path.parent.mkdir(parents=True, exist_ok=True)
+    import_doc = json.loads(
+        (REPOSITORY_ROOT / "contracts" / "examples" / "portfolio-import.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    bad_etf = dict(import_doc["holdings"][1])
+    bad_etf["cap_eligible"] = True
+    import_doc["holdings"][1] = bad_etf
+    import_path.write_text(json.dumps(import_doc, indent=2) + "\n", encoding="utf-8")
+    errors, _ = validate.validate_contracts(root_cap)
+    assert any("portfolio-import.json" in err and "cap_eligible" in err for err in errors), errors
+
+    # 7. Unconfigured provider claiming configured=true fails closed against provider-status.json.
+    root_prov = _make_fixture_repo(tmp_path / "live-unconfigured-provider")
+    status_path = root_prov / "contracts" / "examples" / "provider-status.json"
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    status_doc = json.loads(
+        (REPOSITORY_ROOT / "contracts" / "examples" / "provider-status.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    bad_provider = dict(status_doc["providers"][0])
+    bad_provider["status"] = "unconfigured"
+    bad_provider["configured"] = True
+    status_doc["providers"][0] = bad_provider
+    status_path.write_text(json.dumps(status_doc, indent=2) + "\n", encoding="utf-8")
+    errors, _ = validate.validate_contracts(root_prov)
+    assert any("provider-status.json" in err and "configured" in err for err in errors), errors
 
 
 if __name__ == "__main__":

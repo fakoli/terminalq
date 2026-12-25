@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 79 OpenAPI operations and all 27 SSE frame types declared in
+All 82 OpenAPI operations and all 28 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
 Operations and additive SSE events without a dedicated golden payload or
 transcript frame yet are explicitly marked as schema-validated only until their
@@ -129,9 +129,13 @@ route/parser consumer tasks land:
 | OpenAPI operation | `deletionsList` (`GET /api/v1/me/deletions`) | Schema-validated in `contracts/openapi.yaml` (`DeletionStatusList`; API-test validated in `T410`) |
 | OpenAPI operation | `roomPrivacyPolicyGet` (`GET /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
 | OpenAPI operation | `roomPrivacyPolicyUpdate` (`PUT /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
+| OpenAPI operation | `portfolioImportCreate` (`POST /api/v1/portfolio/imports`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
+| OpenAPI operation | `portfolioImportLatestGet` (`GET /api/v1/portfolio/imports/latest`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
+| OpenAPI operation | `liveProvidersStatusGet` (`GET /api/v1/live/providers/status`) | `contracts/examples/provider-status.json` (`LiveProvidersStatus`) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | OpenAPI problem response | `PrivacyConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
+| OpenAPI problem response | `PortfolioImportConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
@@ -157,5 +161,6 @@ route/parser consumer tasks land:
 | SSE durable event | `disclosure.resolved` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `memory.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `deletion.progressed` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `portfolio.imported` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

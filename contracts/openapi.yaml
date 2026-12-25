@@ -77,6 +77,10 @@ tags:
   description: Four-scope saved memory, explicit suggestions, versioned corrections and forgetting.
 - name: privacy
   description: Room privacy policies, portable memory exports and tracked cross-surface deletion status.
+- name: portfolio
+  description: Owner-scoped local live portfolio, target-mix and watchlist ingestion.
+- name: live
+  description: Live read-only financial data and local Anvil inference provider readiness.
 paths:
   /api/v1/health:
     get:
@@ -3754,6 +3758,139 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/portfolio/imports:
+    post:
+      operationId: portfolioImportCreate
+      tags: [portfolio]
+      summary: Validate and persist a local live portfolio, target-mix and watchlist import.
+      description: |
+        Ingests a schema-validated local CSV or JSON holdings book (plus
+        optional target-mix and watchlist) into the isolated `live/` SQLite
+        store and associates it with an owner-scoped read-only `ServiceBinding`
+        referenced by `provider_binding_id` and `vault_ref` with zero automatic
+        bot or room grants. Fails closed with HTTP `400` (`ValidationProblem`,
+        never `422`) on malformed CSV/JSON, mixed currencies, invalid or future
+        `as_of` dates or target sums outside `100.0 +/- 0.1`, and HTTP `409`
+        (`PortfolioImportConflictProblem`) on conflicting `idempotency_key`
+        reuse, stale revisions, synthetic-mode invocation or revoked bindings.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioImportRequest'
+      responses:
+        '201':
+          description: Committed local live portfolio import metadata and server-computed holdings summary.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioImportRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/PortfolioImportConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/portfolio/imports/latest:
+    get:
+      operationId: portfolioImportLatestGet
+      tags: [portfolio]
+      summary: Read the authenticated owner's latest committed live portfolio import.
+      description: |
+        Returns the latest owner-scoped portfolio import committed to the
+        isolated `live/` SQLite store along with its linked read-only
+        `provider_binding_id` and opaque `vault_ref`. Never falls back to
+        synthetic demo holdings; returns HTTP `404` when no live book has been
+        imported.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: provider_binding_id
+        in: query
+        required: false
+        description: Optional owner-scoped ServiceBinding identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Latest committed live portfolio import for the authenticated owner.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioImportRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/live/providers/status:
+    get:
+      operationId: liveProvidersStatusGet
+      tags: [live]
+      summary: Report credential-free readiness, freshness and conflict status for live providers.
+      description: |
+        Synthesizes operational readiness across the local portfolio store,
+        read-only Market Quotes/OHLCV, Macro (FRED), SEC EDGAR and local Anvil
+        inference providers. Exposes only opaque `provider_binding_id` /
+        `vault_ref` handles and redacted diagnostic categories; never returns
+        credentials, raw upstream payloads or private holdings.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: provider_kind
+        in: query
+        required: false
+        description: Optional filter narrowing results to one live provider category.
+        schema:
+          $ref: '#/components/schemas/LiveProviderKind'
+      - name: status
+        in: query
+        required: false
+        description: Optional filter narrowing results to one operational provider status.
+        schema:
+          $ref: '#/components/schemas/LiveProviderStatus'
+      responses:
+        '200':
+          description: Credential-free live provider readiness and conflict report.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LiveProvidersStatus'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     cookieAuth:
@@ -3848,6 +3985,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/PrivacyConflictProblem'
+    PortfolioImportConflict:
+      description: Portfolio import idempotency, revision, mode or revoked-binding conflict (HTTP 409).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/PortfolioImportConflictProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -4218,6 +4364,29 @@ components:
         not:
           required:
           - errors
+    PortfolioImportConflictProblem:
+      description: RFC 9457 portfolio import idempotency, revision, mode or revoked-binding conflict (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum:
+            - conflicting_idempotency_key
+            - stale_revision
+            - mode_conflict
+            - binding_revoked
+          detail:
+            const: The portfolio import could not be completed because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/portfolio-import-conflict
+        not:
+          required:
+          - errors
     InternalProblem:
       description: RFC 9457 safe internal failure (HTTP 500).
       allOf:
@@ -4299,6 +4468,11 @@ components:
             type: string
         generated_at:
           $ref: '#/components/schemas/Timestamp'
+        live_providers:
+          type: array
+          description: Optional additive readiness summaries for configured live read-only financial data and local Anvil inference providers; omitted in synthetic mode.
+          items:
+            $ref: '#/components/schemas/ProviderHealthSummary'
       additionalProperties: false
     BootstrapRequest:
       type: object
@@ -4651,6 +4825,19 @@ components:
           minLength: 1
           maxLength: 160
           description: Optional safe redaction reason when private or removed evidence details are withheld from restricted readers.
+        freshness_status:
+          $ref: '#/components/schemas/EvidenceFreshnessStatus'
+          description: Optional additive freshness state (`fresh`, `stale`, `unavailable`) for live or cached financial observations.
+        cache_status:
+          $ref: '#/components/schemas/EvidenceCacheStatus'
+          description: Optional additive cache provenance (`live_fetch`, `cache_hit`, `stale_cache`, `not_applicable`) for live provider observations.
+        provider_id:
+          $ref: '#/components/schemas/LiveProviderId'
+          description: Optional additive stable live provider identifier (for example `market_quotes`, `fred_macro`, `sec_edgar`, `local_portfolio`).
+        conflict_group_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional additive conflict-group identifier linking cross-provider evidence observations that disagree on a metric.
       additionalProperties: false
     FilingStep:
       type: object
@@ -10924,3 +11111,585 @@ components:
           type: boolean
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
+    EvidenceFreshnessStatus:
+      type: string
+      enum: [fresh, stale, unavailable]
+      description: Freshness classification for a live or cached financial evidence observation.
+    EvidenceCacheStatus:
+      type: string
+      enum: [live_fetch, cache_hit, stale_cache, not_applicable]
+      description: Cache provenance status indicating whether an observation was fetched live, served from fresh cache, served from stale cache or not cached.
+    LiveProviderId:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z][a-z0-9_.-]{0,63}$'
+      description: Stable lowercase identifier for a read-only live financial data or local inference provider.
+      example: sec_edgar
+    LiveProviderKind:
+      type: string
+      enum: [local_portfolio, market_quotes, macro_fred, sec_edgar, local_anvil]
+      description: Category of read-only live financial data adapter or local Anvil inference provider.
+    LiveProviderStatus:
+      type: string
+      enum: [healthy, stale, degraded, unconfigured, unavailable]
+      description: Operational readiness state of a live read-only provider.
+    LiveProviderEndpointKind:
+      type: string
+      enum: [local_store, loopback_local, external_readonly]
+      description: Transport boundary classification for a live provider.
+    ProviderHealthSummary:
+      type: object
+      additionalProperties: false
+      description: Credential-free operational readiness summary for a live read-only provider shared by Health.live_providers and GET /api/v1/live/providers/status.
+      required:
+      - provider_id
+      - provider_kind
+      - display_name
+      - status
+      - freshness_status
+      - cache_status
+      - read_only
+      - configured
+      - checked_at
+      properties:
+        provider_id:
+          $ref: '#/components/schemas/LiveProviderId'
+        provider_kind:
+          $ref: '#/components/schemas/LiveProviderKind'
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Safe human-readable provider label.
+        status:
+          $ref: '#/components/schemas/LiveProviderStatus'
+        freshness_status:
+          $ref: '#/components/schemas/EvidenceFreshnessStatus'
+        cache_status:
+          $ref: '#/components/schemas/EvidenceCacheStatus'
+        read_only:
+          type: boolean
+          const: true
+          description: Live providers in v1 are strictly read-only with zero brokerage or write access.
+        configured:
+          type: boolean
+          description: True when required local book, binding or loopback endpoint configuration is present.
+        provider_binding_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional owner-scoped ServiceBinding identifier associated with this provider.
+        vault_ref:
+          type: [string, 'null']
+          pattern: '^vlt_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional opaque credential-broker vault handle; never a raw key or secret.
+        endpoint_kind:
+          $ref: '#/components/schemas/LiveProviderEndpointKind'
+        last_observation_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Timestamp of the most recent valid observation retrieved from this provider, or null when never observed.
+        last_success_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Timestamp of the most recent successful probe or read, or null if none succeeded.
+        checked_at:
+          $ref: '#/components/schemas/Timestamp'
+        staleness_seconds:
+          type: [integer, 'null']
+          minimum: 0
+          description: Age in seconds of the latest observation relative to checked_at, or null when unavailable.
+        conflict_count:
+          type: integer
+          minimum: 0
+          description: Count of active cross-provider conflict rows involving this provider.
+        diagnostic_code:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.]*$'
+          maxLength: 64
+          description: Redacted machine-readable failure or degradation category; never raw upstream payloads.
+        diagnostic_summary:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 240
+          description: Safe redacted status explanation free of holdings, prompts and credentials.
+      allOf:
+      - if:
+          properties:
+            status:
+              const: unconfigured
+          required: [status]
+        then:
+          properties:
+            configured:
+              const: false
+            freshness_status:
+              const: unavailable
+            last_observation_at:
+              type: 'null'
+            last_success_at:
+              type: 'null'
+            staleness_seconds:
+              type: 'null'
+      - if:
+          properties:
+            status:
+              const: healthy
+          required: [status]
+        then:
+          properties:
+            configured:
+              const: true
+            freshness_status:
+              const: fresh
+      - if:
+          properties:
+            status:
+              const: stale
+          required: [status]
+        then:
+          properties:
+            configured:
+              const: true
+            freshness_status:
+              const: stale
+      - if:
+          properties:
+            status:
+              const: unavailable
+          required: [status]
+        then:
+          properties:
+            freshness_status:
+              const: unavailable
+    LiveProvidersStatus:
+      type: object
+      additionalProperties: false
+      description: Credential-free live provider readiness, freshness and conflict overview for the authenticated principal.
+      required:
+      - mode
+      - synthetic_fallback_allowed
+      - overall_status
+      - portfolio_configured
+      - paid_api_disabled
+      - conflict_count
+      - providers
+      - remediation
+      - generated_at
+      properties:
+        mode:
+          type: string
+          enum: [synthetic, live]
+          description: Active operating mode reported by the server.
+        synthetic_fallback_allowed:
+          type: boolean
+          const: false
+          description: Always false; live mode never silently falls back to synthetic demo holdings or fixtures.
+        overall_status:
+          type: string
+          enum: [ok, degraded, unconfigured]
+          description: Aggregate readiness across configured live providers.
+        portfolio_configured:
+          type: boolean
+          description: True only when an owner-scoped local portfolio import exists in the isolated live store.
+        paid_api_disabled:
+          type: boolean
+          const: true
+          description: Always true by default; paid external AI/data APIs are disabled in v1.
+        conflict_count:
+          type: integer
+          minimum: 0
+          description: Total active cross-provider conflict count across live providers.
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderHealthSummary'
+        remediation:
+          type: array
+          description: Safe actionable remediation steps when live providers or local book are unconfigured or degraded.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 240
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+    PortfolioImportSourceFormat:
+      type: string
+      enum: [json, csv]
+      description: Input serialization format for a local live portfolio import request.
+    PortfolioAssetClass:
+      type: string
+      enum: [single_name_equity, equity_etf, fixed_income_etf, bond, cash]
+      description: 'Explicit holding asset class controlling deterministic single-name concentration cap eligibility (`single_name_equity` -> `cap_eligible: true`; ETFs, bonds and cash -> `cap_eligible: false`).'
+    PortfolioCurrency:
+      type: string
+      pattern: '^[A-Z]{3}$'
+      description: Three-letter uppercase ISO 4217 currency code shared across all holdings in one imported book.
+      example: USD
+    PortfolioDate:
+      type: string
+      format: date
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+      description: Non-future ISO calendar date (`YYYY-MM-DD`) representing the valuation date of an imported local book.
+      example: '2026-12-20'
+    PortfolioSymbol:
+      type: string
+      minLength: 1
+      maxLength: 16
+      pattern: '^[A-Z][A-Z0-9._-]{0,15}$'
+      description: Uppercase ticker or cash symbol in an imported local portfolio or watchlist.
+      example: MSFT
+    PortfolioHoldingInput:
+      type: object
+      additionalProperties: false
+      description: Single validated holding entry supplied in a structured JSON portfolio import.
+      required: [symbol, name, asset_class, quantity, market_value, currency]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        asset_class:
+          $ref: '#/components/schemas/PortfolioAssetClass'
+        quantity:
+          type: number
+          minimum: 0
+        market_value:
+          type: number
+          minimum: 0
+        currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        cost_basis:
+          type: [number, 'null']
+          minimum: 0
+        sector:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 80
+    PortfolioTargetMixInput:
+      type: object
+      additionalProperties: false
+      description: Target asset-allocation weights whose components must sum to 100.0 within +/- 0.1 percentage points.
+      required: [equity_pct, fixed_income_pct, cash_pct]
+      properties:
+        equity_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        fixed_income_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        cash_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        single_name_cap_pct:
+          type: [number, 'null']
+          minimum: 1
+          maximum: 100
+    PortfolioTargetMixSummary:
+      type: object
+      additionalProperties: false
+      description: Server-validated portfolio target allocation summary persisted with a live portfolio import.
+      required: [equity_pct, fixed_income_pct, cash_pct, total_pct, display]
+      properties:
+        equity_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        fixed_income_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        cash_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        total_pct:
+          type: number
+          minimum: 99.9
+          maximum: 100.1
+        single_name_cap_pct:
+          type: [number, 'null']
+          minimum: 1
+          maximum: 100
+        display:
+          type: string
+          minLength: 1
+          maxLength: 160
+    PortfolioWatchlistInputItem:
+      type: object
+      additionalProperties: false
+      description: Optional watchlist symbol imported alongside a local portfolio book.
+      required: [symbol, label]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        note:
+          type: [string, 'null']
+          maxLength: 240
+    PortfolioImportRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-scoped local live portfolio import payload supporting structured JSON holdings or bounded RFC 4180 CSV content. Fails closed with HTTP 400 on validation errors and HTTP 409 on idempotency, revision, mode or revoked-binding conflicts.
+      required: [source_format, account_label, as_of, currency]
+      properties:
+        source_format:
+          $ref: '#/components/schemas/PortfolioImportSourceFormat'
+        account_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Human-readable safe display label for the imported local portfolio book.
+        as_of:
+          $ref: '#/components/schemas/PortfolioDate'
+        currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        holdings:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: Structured holdings list required when `source_format` is `json`.
+          items:
+            $ref: '#/components/schemas/PortfolioHoldingInput'
+        holdings_csv:
+          type: string
+          minLength: 1
+          maxLength: 262144
+          description: Bounded RFC 4180 CSV payload required when `source_format` is `csv` (JSON Schema `maxLength` bounds Unicode characters; server-side ingestion enforces the 256 KiB UTF-8 byte cap).
+        target_mix:
+          $ref: '#/components/schemas/PortfolioTargetMixInput'
+        watchlist:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/PortfolioWatchlistInputItem'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional authorized room identifier to emit the durable `portfolio.imported` notification into.
+        provider_binding_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional existing owner-scoped read-only ServiceBinding identifier to refresh rather than creating a new binding.
+        expected_revision:
+          type: [integer, 'null']
+          minimum: 0
+          description: Optional optimistic-concurrency revision of the latest live portfolio import.
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            source_format:
+              const: json
+          required: [source_format]
+        then:
+          required: [holdings]
+          not:
+            required: [holdings_csv]
+      - if:
+          properties:
+            source_format:
+              const: csv
+          required: [source_format]
+        then:
+          required: [holdings_csv]
+          not:
+            required: [holdings]
+    PortfolioImportedHolding:
+      type: object
+      additionalProperties: false
+      description: Server-validated holding with deterministic `terminalq-finance` weight and cap-eligibility computation.
+      required:
+      - symbol
+      - name
+      - asset_class
+      - cap_eligible
+      - quantity
+      - market_value
+      - market_value_display
+      - weight_pct
+      - weight_display
+      - currency
+      - flags
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        asset_class:
+          $ref: '#/components/schemas/PortfolioAssetClass'
+        cap_eligible:
+          type: boolean
+          description: Deterministic single-name concentration cap eligibility (`true` for `single_name_equity`, `false` for ETFs, bonds and cash).
+        quantity:
+          type: number
+          minimum: 0
+        market_value:
+          type: number
+          minimum: 0
+        market_value_display:
+          type: string
+          minLength: 1
+          maxLength: 64
+        weight_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        weight_display:
+          type: string
+          minLength: 1
+          maxLength: 32
+        currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        cost_basis:
+          type: [number, 'null']
+          minimum: 0
+        sector:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 80
+        flags:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 32
+      allOf:
+      - if:
+          properties:
+            asset_class:
+              const: single_name_equity
+          required: [asset_class]
+        then:
+          properties:
+            cap_eligible:
+              const: true
+      - if:
+          properties:
+            asset_class:
+              enum: [equity_etf, fixed_income_etf, bond, cash]
+          required: [asset_class]
+        then:
+          properties:
+            cap_eligible:
+              const: false
+    PortfolioImportRecord:
+      type: object
+      additionalProperties: false
+      description: Owner-scoped committed local live portfolio import linked to a read-only ServiceBinding with zero automatic bot grants.
+      required:
+      - import_id
+      - owner_principal_id
+      - provider_binding_id
+      - vault_ref
+      - mode
+      - source_format
+      - account_label
+      - as_of
+      - currency
+      - revision
+      - content_sha256
+      - holding_count
+      - cap_eligible_count
+      - watchlist_count
+      - total_market_value
+      - total_market_value_display
+      - read_only
+      - auto_granted_bot_count
+      - cap_status
+      - holdings
+      - watchlist_symbols
+      - warnings
+      - imported_at
+      properties:
+        import_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        provider_binding_id:
+          $ref: '#/components/schemas/Identifier'
+        vault_ref:
+          $ref: '#/components/schemas/VaultRef'
+        mode:
+          type: string
+          const: live
+          description: Portfolio imports commit exclusively to the isolated live SQLite store.
+        source_format:
+          $ref: '#/components/schemas/PortfolioImportSourceFormat'
+        account_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        as_of:
+          $ref: '#/components/schemas/PortfolioDate'
+        currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        revision:
+          type: integer
+          minimum: 1
+        content_sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        holding_count:
+          type: integer
+          minimum: 1
+        cap_eligible_count:
+          type: integer
+          minimum: 0
+        watchlist_count:
+          type: integer
+          minimum: 0
+        total_market_value:
+          type: number
+          minimum: 0
+        total_market_value_display:
+          type: string
+          minLength: 1
+          maxLength: 64
+        read_only:
+          type: boolean
+          const: true
+        auto_granted_bot_count:
+          type: integer
+          const: 0
+          description: Importing a local book grants zero automatic bot or room access; owners grant read scopes explicitly.
+        target_mix:
+          $ref: '#/components/schemas/PortfolioTargetMixSummary'
+        cap_status:
+          $ref: '#/components/schemas/BookCapStatus'
+        holdings:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/PortfolioImportedHolding'
+        watchlist_symbols:
+          type: array
+          maxItems: 200
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/PortfolioSymbol'
+        warnings:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 240
+        imported_at:
+          $ref: '#/components/schemas/Timestamp'
+        idempotency_replayed:
+          type: boolean
+          description: True when an identical idempotency_key replay returned the already-committed import record.

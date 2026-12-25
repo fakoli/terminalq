@@ -187,6 +187,17 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
         False,
         None,
     ),
+    "PortfolioImportConflictProblem": (
+        409,
+        {
+            "conflicting_idempotency_key",
+            "stale_revision",
+            "mode_conflict",
+            "binding_revoked",
+        },
+        False,
+        None,
+    ),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -202,6 +213,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "RoomConflictProblem": "The room operation could not be completed because of a conflict.",
     "RuntimeConflictProblem": "The runtime operation could not be completed because of a conflict.",
     "PrivacyConflictProblem": "The privacy operation could not be completed because of a conflict.",
+    "PortfolioImportConflictProblem": "The portfolio import could not be completed because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -217,6 +229,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "RoomConflictProblem": "https://terminalq.local/problems/room-conflict",
     "RuntimeConflictProblem": "https://terminalq.local/problems/runtime-conflict",
     "PrivacyConflictProblem": "https://terminalq.local/problems/privacy-conflict",
+    "PortfolioImportConflictProblem": "https://terminalq.local/problems/portfolio-import-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -232,6 +245,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "RoomConflictProblem": "Conflict",
     "RuntimeConflictProblem": "Conflict",
     "PrivacyConflictProblem": "Conflict",
+    "PortfolioImportConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -278,6 +292,7 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "memorySuggestionDecide": {"PrivacyConflictProblem"},
     "privacyExportCreate": {"PrivacyConflictProblem"},
     "roomPrivacyPolicyUpdate": {"PrivacyConflictProblem"},
+    "portfolioImportCreate": {"PortfolioImportConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -384,6 +399,8 @@ EXAMPLE_SCHEMA_MAP = {
     "runtime-approvals": "ApprovalList",
     "services": "ServiceBindingList",
     "memories": "MemoryList",
+    "portfolio-import": "PortfolioImportRecord",
+    "provider-status": "LiveProvidersStatus",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [
