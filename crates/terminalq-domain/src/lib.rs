@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approval;
 pub mod authorization;
+pub mod bot;
+pub mod bot_run;
 pub mod identity;
 pub mod ids;
 pub mod room;
@@ -17,6 +20,22 @@ pub const DOMAIN_MODEL_VERSION: u32 = 1;
 
 /// Short identifier of the domain crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-domain";
+
+/// Maximum ASCII byte length of validated runtime domain identifiers.
+pub(crate) const MAX_IDENTIFIER_LEN: usize = 128;
+
+/// Validates `^[a-z][a-z0-9._-]{0,127}$` for runtime domain identifiers.
+pub(crate) fn validate_lowercase_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if bytes.len() > MAX_IDENTIFIER_LEN || !first.is_ascii_lowercase() {
+        return false;
+    }
+    rest.iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 #[cfg(test)]
 mod tests {
