@@ -27,9 +27,11 @@
 //!   `artifact.published`, and `contribution.created` durable events in one
 //!   transaction.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,12 @@ pub const DEFAULT_MANDATE_TIMESTAMP: &str = "2026-12-22T22:45:00Z";
 const MAX_UNGUARDED_CAS_RETRIES: usize = 8;
 const PROBE_RESOURCE_ID: &str = "mandate_nw_preflight";
 const PROBE_EVENT_ID: &str = "evt_nw_preflight.0001";
+static AUTO_IDEMPOTENCY_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Canonical RFC 9457 `instance` URI path for room mandate problem responses.
+pub fn mandate_problem_instance(room_id: &str) -> String {
+    format!("/api/v1/rooms/{room_id}/mandate")
+}
 
 /// Machine-readable RFC 9457 conflict code for `MandateConflictProblem`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,16 +97,18 @@ pub struct MandateConflictProblem {
     pub status: u16,
     pub detail: String,
     pub code: MandateConflictCode,
+    pub instance: String,
 }
 
 impl MandateConflictProblem {
-    pub fn new(code: MandateConflictCode) -> Self {
+    pub fn new(code: MandateConflictCode, instance: impl Into<String>) -> Self {
         Self {
             problem_type: MANDATE_CONFLICT_TYPE.to_string(),
             title: MANDATE_CONFLICT_TITLE.to_string(),
             status: 409,
             detail: MANDATE_CONFLICT_DETAIL.to_string(),
             code,
+            instance: instance.into(),
         }
     }
 }
@@ -128,9 +138,12 @@ pub enum MandateError {
 
 impl MandateError {
     /// Converts a conflict error into the exact RFC 9457 `409 MandateConflictProblem` payload.
-    pub fn to_conflict_problem(&self) -> Option<MandateConflictProblem> {
+    pub fn to_conflict_problem(
+        &self,
+        instance: impl Into<String>,
+    ) -> Option<MandateConflictProblem> {
         match self {
-            Self::Conflict { code, .. } => Some(MandateConflictProblem::new(*code)),
+            Self::Conflict { code, .. } => Some(MandateConflictProblem::new(*code, instance)),
             _ => None,
         }
     }
@@ -171,16 +184,6 @@ pub enum RebriefStatus {
     Queued,
     Completed,
     Unchanged,
-}
-
-impl RebriefStatus {
-    const fn as_event_str(self) -> Option<&'static str> {
-        match self {
-            Self::Queued => Some("queued"),
-            Self::Completed => Some("completed"),
-            Self::Unchanged => None,
-        }
-    }
 }
 
 /// Exact model for `components.schemas.MandateCap`.
@@ -397,7 +400,11 @@ pub struct RebriefContribution {
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_display: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_optional_bool"
+    )]
     pub dissent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
@@ -1167,12 +1174,11 @@ impl NightWireMandateCoordinator {
             MANDATE_SEED_OPERATION,
             &parsed_key,
             &fingerprint,
-            Some(current_rev),
+            current_rev,
             &ctx,
             &bundle,
             &parsed_resources,
         )?;
-        let lead_resource_id = lead_create.resource_id.clone();
         let (final_revision, replayed) = self
             .store
             .commit_creates_and_updates_atomically(lead_create, updates, trailing_creates)
@@ -1191,8 +1197,14 @@ impl NightWireMandateCoordinator {
                 )
                 .await;
         }
-        self.load_committed_result(&lead_resource_id, final_revision.get())
-            .await
+        Ok(MandateUpdateResult {
+            mandate: bundle.mandate,
+            room_revision: final_revision.get(),
+            changed: true,
+            rebrief_status: RebriefStatus::Completed,
+            superseded_artifact_id: ctx.prior_mandate_id,
+            briefing_artifact_id: Some(bundle.briefing.artifact_id),
+        })
     }
 
     /// Processes a versioned Night Wire mandate update with strict validation,
@@ -1291,7 +1303,7 @@ impl NightWireMandateCoordinator {
                     &validated.actor_principal_id,
                     current_room_revision,
                     room_state.next_mandate_version(),
-                    target_config,
+                    &fingerprint,
                     &occurred_at,
                 )?,
             };
@@ -1328,12 +1340,11 @@ impl NightWireMandateCoordinator {
                 MANDATE_UPDATE_OPERATION,
                 &effective_key,
                 &fingerprint,
-                Some(cas_revision),
+                cas_revision,
                 &ctx,
                 &bundle,
                 &parsed_resources,
             )?;
-            let lead_resource_id = lead_create.resource_id.clone();
 
             match self
                 .store
@@ -1353,9 +1364,14 @@ impl NightWireMandateCoordinator {
                             )
                             .await;
                     }
-                    return self
-                        .load_committed_result(&lead_resource_id, final_revision.get())
-                        .await;
+                    return Ok(MandateUpdateResult {
+                        mandate: bundle.mandate,
+                        room_revision: final_revision.get(),
+                        changed: true,
+                        rebrief_status: RebriefStatus::Completed,
+                        superseded_artifact_id: ctx.prior_mandate_id,
+                        briefing_artifact_id: Some(bundle.briefing.artifact_id),
+                    });
                 }
                 Err(MutationError::StaleRevision { .. })
                     if validated.expected_revision.is_none() && attempt + 1 < max_attempts =>
@@ -1471,21 +1487,6 @@ impl NightWireMandateCoordinator {
                 "replayed mandate idempotency record disappeared".to_string(),
             )
         })
-    }
-
-    async fn load_committed_result(
-        &self,
-        resource_id: &ResourceId,
-        expected_room_revision: u64,
-    ) -> Result<MandateUpdateResult, MandateError> {
-        let result = self.load_committed_result_any_revision(resource_id).await?;
-        if result.room_revision != expected_room_revision {
-            return Err(MandateError::CorruptState(format!(
-                "committed mandate room_revision {} does not match receipt {}",
-                result.room_revision, expected_room_revision
-            )));
-        }
-        Ok(result)
     }
 
     async fn load_committed_result_any_revision(
@@ -1997,13 +1998,97 @@ fn build_preflight_probe(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_superseded_update(
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    artifact_id: &str,
+    artifact_kind: &str,
+    next_entity_revision: u64,
+    version: u64,
+    state: &DurableMandateResource,
+    occurred_at: &str,
+    event_id: EventId,
+) -> Result<UpdateResourceMutation, MandateError> {
+    let event = NewEvent::new(
+        event_id,
+        "artifact.published",
+        json!({
+            "artifact_id": artifact_id,
+            "artifact_kind": artifact_kind,
+            "revision": next_entity_revision,
+            "version": version,
+            "status": "superseded",
+        })
+        .to_string(),
+        occurred_at,
+    )
+    .map_err(map_mutation_error)?;
+    Ok(UpdateResourceMutation {
+        actor_principal_id: actor_principal_id.clone(),
+        room_id: room_id.clone(),
+        resource_id: parse_resource_id(artifact_id)?,
+        expected_room_revision: None,
+        final_room_revision_json_pointer: None,
+        state_json: serde_json::to_string(state)
+            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
+        occurred_at: occurred_at.to_string(),
+        events: vec![event],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_artifact_trailing_create(
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    operation: String,
+    idempotency_key: &IdempotencyKey,
+    fingerprint: &RequestFingerprint,
+    artifact_id: &str,
+    artifact_kind: &str,
+    version: u64,
+    state: &DurableMandateResource,
+    occurred_at: &str,
+    event_id: EventId,
+) -> Result<CreateResourceMutation, MandateError> {
+    let event = NewEvent::new(
+        event_id,
+        "artifact.published",
+        json!({
+            "artifact_id": artifact_id,
+            "artifact_kind": artifact_kind,
+            "revision": 1,
+            "version": version,
+            "status": "current",
+        })
+        .to_string(),
+        occurred_at,
+    )
+    .map_err(map_mutation_error)?;
+    Ok(CreateResourceMutation {
+        actor_principal_id: actor_principal_id.clone(),
+        operation,
+        idempotency_key: idempotency_key.clone(),
+        request_fingerprint: fingerprint.clone(),
+        room_id: room_id.clone(),
+        resource_id: parse_resource_id(artifact_id)?,
+        expected_room_revision: None,
+        unmatchable_expected_room_revision: None,
+        final_room_revision_json_pointer: None,
+        state_json: serde_json::to_string(state)
+            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
+        occurred_at: occurred_at.to_string(),
+        events: vec![event],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_atomic_batch(
     room_id: &RoomId,
     actor_principal_id: &PrincipalId,
     lead_operation: &str,
     idempotency_key: &IdempotencyKey,
     fingerprint: &RequestFingerprint,
-    expected_room_revision: Option<Revision>,
+    expected_room_revision: Revision,
     ctx: &RebriefContext,
     bundle: &GeneratedRebriefBundle,
     parsed: &ParsedMandateResources,
@@ -2023,12 +2108,11 @@ fn build_atomic_batch(
         })
     };
 
-    let rebrief_status = RebriefStatus::Completed;
     let committed_result = MandateUpdateResult {
         mandate: bundle.mandate.clone(),
         room_revision: 0, // Materialized atomically inside SQLite transaction.
         changed: true,
-        rebrief_status,
+        rebrief_status: RebriefStatus::Completed,
         superseded_artifact_id: ctx.prior_mandate_id.clone(),
         briefing_artifact_id: Some(bundle.briefing.artifact_id.clone()),
     };
@@ -2045,7 +2129,7 @@ fn build_atomic_batch(
             "horizon": bundle.mandate.horizon.as_deref().unwrap_or(ctx.mandate.horizon.value()),
             "coverage": bundle.mandate.coverage.as_deref().unwrap_or(ctx.mandate.coverage.value()),
             "summary": bundle.mandate.summary.as_deref().unwrap_or(&ctx.mandate.summary()),
-            "rebrief_status": rebrief_status.as_event_str().unwrap_or("completed"),
+            "rebrief_status": "completed",
             "superseded_artifact_id": ctx.prior_mandate_id,
             "briefing_artifact_id": Some(&bundle.briefing.artifact_id),
         })
@@ -2081,7 +2165,7 @@ fn build_atomic_batch(
         request_fingerprint: fingerprint.clone(),
         room_id: room_id.clone(),
         resource_id: mandate_resource_id,
-        expected_room_revision,
+        expected_room_revision: Some(expected_room_revision),
         unmatchable_expected_room_revision: None,
         final_room_revision_json_pointer: Some("/committed_result/room_revision".to_string()),
         state_json: serde_json::to_string(&lead_state)
@@ -2103,41 +2187,26 @@ fn build_atomic_batch(
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
             .get();
-        let mut superseded_mandate = prior_mandate.mandate.clone();
-        superseded_mandate.status = "superseded".to_string();
-        superseded_mandate.revision = next_rev;
-
+        let mut superseded = prior_mandate.mandate.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
         let state = DurableMandateResource::Mandate {
             version: prior_mandate.version,
             supersedes: prior_mandate.supersedes.clone(),
-            mandate: Box::new(superseded_mandate),
+            mandate: Box::new(superseded),
             committed_result: prior_committed_result.clone(),
         };
-        let event = NewEvent::new(
-            next_event_id()?,
-            "artifact.published",
-            json!({
-                "artifact_id": prior_mandate.mandate.artifact_id,
-                "artifact_kind": "mandate",
-                "revision": next_rev,
-                "version": prior_mandate.version,
-                "status": "superseded",
-            })
-            .to_string(),
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_mandate.mandate.artifact_id,
+            "mandate",
+            next_rev,
+            prior_mandate.version,
+            &state,
             &ctx.occurred_at,
-        )
-        .map_err(map_mutation_error)?;
-        updates.push(UpdateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            room_id: room_id.clone(),
-            resource_id: parse_resource_id(&prior_mandate.mandate.artifact_id)?,
-            expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: serde_json::to_string(&state)
-                .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-            occurred_at: ctx.occurred_at.clone(),
-            events: vec![event],
-        });
+            next_event_id()?,
+        )?);
     }
 
     let current_briefing = parsed
@@ -2150,38 +2219,24 @@ fn build_atomic_batch(
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
             .get();
-        let mut superseded_briefing = prior_briefing.clone();
-        superseded_briefing.status = "superseded".to_string();
-        superseded_briefing.revision = next_rev;
+        let mut superseded = prior_briefing.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
         let state = DurableMandateResource::Briefing {
-            briefing: Box::new(superseded_briefing),
+            briefing: Box::new(superseded),
             evidence: prior_evidence.clone(),
         };
-        let event = NewEvent::new(
-            next_event_id()?,
-            "artifact.published",
-            json!({
-                "artifact_id": prior_briefing.artifact_id,
-                "artifact_kind": "briefing",
-                "revision": next_rev,
-                "version": prior_briefing.version,
-                "status": "superseded",
-            })
-            .to_string(),
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_briefing.artifact_id,
+            "briefing",
+            next_rev,
+            prior_briefing.version,
+            &state,
             &ctx.occurred_at,
-        )
-        .map_err(map_mutation_error)?;
-        updates.push(UpdateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            room_id: room_id.clone(),
-            resource_id: parse_resource_id(&prior_briefing.artifact_id)?,
-            expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: serde_json::to_string(&state)
-                .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-            occurred_at: ctx.occurred_at.clone(),
-            events: vec![event],
-        });
+            next_event_id()?,
+        )?);
     }
 
     let current_book = parsed
@@ -2194,39 +2249,25 @@ fn build_atomic_batch(
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
             .get();
-        let mut superseded_book = prior_book.clone();
-        superseded_book.status = "superseded".to_string();
-        superseded_book.revision = next_rev;
+        let mut superseded = prior_book.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
         let state = DurableMandateResource::Book {
             version: *prior_version,
             supersedes: prior_supersedes.clone(),
-            book: Box::new(superseded_book),
+            book: Box::new(superseded),
         };
-        let event = NewEvent::new(
-            next_event_id()?,
-            "artifact.published",
-            json!({
-                "artifact_id": prior_book.artifact_id,
-                "artifact_kind": "book",
-                "revision": next_rev,
-                "version": *prior_version,
-                "status": "superseded",
-            })
-            .to_string(),
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_book.artifact_id,
+            "book",
+            next_rev,
+            *prior_version,
+            &state,
             &ctx.occurred_at,
-        )
-        .map_err(map_mutation_error)?;
-        updates.push(UpdateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            room_id: room_id.clone(),
-            resource_id: parse_resource_id(&prior_book.artifact_id)?,
-            expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: serde_json::to_string(&state)
-                .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-            occurred_at: ctx.occurred_at.clone(),
-            events: vec![event],
-        });
+            next_event_id()?,
+        )?);
     }
 
     let current_verdict = parsed
@@ -2241,39 +2282,25 @@ fn build_atomic_batch(
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
             .get();
-        let mut superseded_verdict = prior_verdict.clone();
-        superseded_verdict.status = "superseded".to_string();
-        superseded_verdict.revision = next_rev;
+        let mut superseded = prior_verdict.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
         let state = DurableMandateResource::Verdict {
             version: *prior_version,
             supersedes: prior_supersedes.clone(),
-            verdict: Box::new(superseded_verdict),
+            verdict: Box::new(superseded),
         };
-        let event = NewEvent::new(
-            next_event_id()?,
-            "artifact.published",
-            json!({
-                "artifact_id": prior_verdict.artifact_id,
-                "artifact_kind": "verdict",
-                "revision": next_rev,
-                "version": *prior_version,
-                "status": "superseded",
-            })
-            .to_string(),
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_verdict.artifact_id,
+            "verdict",
+            next_rev,
+            *prior_version,
+            &state,
             &ctx.occurred_at,
-        )
-        .map_err(map_mutation_error)?;
-        updates.push(UpdateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            room_id: room_id.clone(),
-            resource_id: parse_resource_id(&prior_verdict.artifact_id)?,
-            expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: serde_json::to_string(&state)
-                .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-            occurred_at: ctx.occurred_at.clone(),
-            events: vec![event],
-        });
+            next_event_id()?,
+        )?);
     }
 
     let current_ledger = parsed
@@ -2287,39 +2314,25 @@ fn build_atomic_batch(
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
             .get();
-        let mut superseded_ledger = prior_ledger.clone();
-        superseded_ledger.status = "superseded".to_string();
-        superseded_ledger.revision = next_rev;
+        let mut superseded = prior_ledger.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
         let state = DurableMandateResource::Ledger {
             version: *prior_version,
             supersedes: prior_supersedes.clone(),
-            ledger: Box::new(superseded_ledger),
+            ledger: Box::new(superseded),
         };
-        let event = NewEvent::new(
-            next_event_id()?,
-            "artifact.published",
-            json!({
-                "artifact_id": prior_ledger.artifact_id,
-                "artifact_kind": "ledger",
-                "revision": next_rev,
-                "version": *prior_version,
-                "status": "superseded",
-            })
-            .to_string(),
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_ledger.artifact_id,
+            "ledger",
+            next_rev,
+            *prior_version,
+            &state,
             &ctx.occurred_at,
-        )
-        .map_err(map_mutation_error)?;
-        updates.push(UpdateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            room_id: room_id.clone(),
-            resource_id: parse_resource_id(&prior_ledger.artifact_id)?,
-            expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: serde_json::to_string(&state)
-                .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-            occurred_at: ctx.occurred_at.clone(),
-            events: vec![event],
-        });
+            next_event_id()?,
+        )?);
     }
 
     // 3. Trailing creates: recomputed Book, re-filed Dispatches, linked Briefing, Verdict, Ledger.
@@ -2330,35 +2343,19 @@ fn build_atomic_batch(
         supersedes: current_book.map(|(b, _, _, _)| b.artifact_id.clone()),
         book: Box::new(bundle.book.clone()),
     };
-    let book_event = NewEvent::new(
-        next_event_id()?,
-        "artifact.published",
-        json!({
-            "artifact_id": bundle.book.artifact_id,
-            "artifact_kind": "book",
-            "revision": 1,
-            "version": ctx.mandate_version,
-            "status": "current",
-        })
-        .to_string(),
+    trailing_creates.push(build_artifact_trailing_create(
+        room_id,
+        actor_principal_id,
+        format!("{lead_operation}.book"),
+        idempotency_key,
+        fingerprint,
+        &bundle.book.artifact_id,
+        "book",
+        ctx.mandate_version,
+        &book_state,
         &ctx.occurred_at,
-    )
-    .map_err(map_mutation_error)?;
-    trailing_creates.push(CreateResourceMutation {
-        actor_principal_id: actor_principal_id.clone(),
-        operation: format!("{lead_operation}.book"),
-        idempotency_key: idempotency_key.clone(),
-        request_fingerprint: fingerprint.clone(),
-        room_id: room_id.clone(),
-        resource_id: parse_resource_id(&bundle.book.artifact_id)?,
-        expected_room_revision: None,
-        unmatchable_expected_room_revision: None,
-        final_room_revision_json_pointer: None,
-        state_json: serde_json::to_string(&book_state)
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        occurred_at: ctx.occurred_at.clone(),
-        events: vec![book_event],
-    });
+        next_event_id()?,
+    )?);
 
     for (index, contribution) in bundle.contributions.iter().enumerate() {
         let dispatch_state = DurableMandateResource::Dispatch {
@@ -2413,105 +2410,57 @@ fn build_atomic_batch(
         briefing: Box::new(bundle.briefing.clone()),
         evidence: bundle.evidence.clone(),
     };
-    let briefing_event = NewEvent::new(
-        next_event_id()?,
-        "artifact.published",
-        json!({
-            "artifact_id": bundle.briefing.artifact_id,
-            "artifact_kind": "briefing",
-            "revision": 1,
-            "version": bundle.briefing.version,
-            "status": "current",
-        })
-        .to_string(),
+    trailing_creates.push(build_artifact_trailing_create(
+        room_id,
+        actor_principal_id,
+        format!("{lead_operation}.briefing"),
+        idempotency_key,
+        fingerprint,
+        &bundle.briefing.artifact_id,
+        "briefing",
+        bundle.briefing.version,
+        &briefing_state,
         &ctx.occurred_at,
-    )
-    .map_err(map_mutation_error)?;
-    trailing_creates.push(CreateResourceMutation {
-        actor_principal_id: actor_principal_id.clone(),
-        operation: format!("{lead_operation}.briefing"),
-        idempotency_key: idempotency_key.clone(),
-        request_fingerprint: fingerprint.clone(),
-        room_id: room_id.clone(),
-        resource_id: parse_resource_id(&bundle.briefing.artifact_id)?,
-        expected_room_revision: None,
-        unmatchable_expected_room_revision: None,
-        final_room_revision_json_pointer: None,
-        state_json: serde_json::to_string(&briefing_state)
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        occurred_at: ctx.occurred_at.clone(),
-        events: vec![briefing_event],
-    });
+        next_event_id()?,
+    )?);
 
     let verdict_state = DurableMandateResource::Verdict {
         version: ctx.briefing_version,
         supersedes: current_verdict.map(|(v, _, _, _)| v.artifact_id.clone()),
         verdict: Box::new(bundle.verdict.clone()),
     };
-    let verdict_event = NewEvent::new(
-        next_event_id()?,
-        "artifact.published",
-        json!({
-            "artifact_id": bundle.verdict.artifact_id,
-            "artifact_kind": "verdict",
-            "revision": 1,
-            "version": ctx.briefing_version,
-            "status": "current",
-        })
-        .to_string(),
+    trailing_creates.push(build_artifact_trailing_create(
+        room_id,
+        actor_principal_id,
+        format!("{lead_operation}.verdict"),
+        idempotency_key,
+        fingerprint,
+        &bundle.verdict.artifact_id,
+        "verdict",
+        ctx.briefing_version,
+        &verdict_state,
         &ctx.occurred_at,
-    )
-    .map_err(map_mutation_error)?;
-    trailing_creates.push(CreateResourceMutation {
-        actor_principal_id: actor_principal_id.clone(),
-        operation: format!("{lead_operation}.verdict"),
-        idempotency_key: idempotency_key.clone(),
-        request_fingerprint: fingerprint.clone(),
-        room_id: room_id.clone(),
-        resource_id: parse_resource_id(&bundle.verdict.artifact_id)?,
-        expected_room_revision: None,
-        unmatchable_expected_room_revision: None,
-        final_room_revision_json_pointer: None,
-        state_json: serde_json::to_string(&verdict_state)
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        occurred_at: ctx.occurred_at.clone(),
-        events: vec![verdict_event],
-    });
+        next_event_id()?,
+    )?);
 
     let ledger_state = DurableMandateResource::Ledger {
         version: ctx.briefing_version,
         supersedes: current_ledger.map(|(l, _, _, _)| l.artifact_id.clone()),
         ledger: Box::new(bundle.ledger.clone()),
     };
-    let ledger_event = NewEvent::new(
-        next_event_id()?,
-        "artifact.published",
-        json!({
-            "artifact_id": bundle.ledger.artifact_id,
-            "artifact_kind": "ledger",
-            "revision": 1,
-            "version": ctx.briefing_version,
-            "status": "current",
-        })
-        .to_string(),
+    trailing_creates.push(build_artifact_trailing_create(
+        room_id,
+        actor_principal_id,
+        format!("{lead_operation}.ledger"),
+        idempotency_key,
+        fingerprint,
+        &bundle.ledger.artifact_id,
+        "ledger",
+        ctx.briefing_version,
+        &ledger_state,
         &ctx.occurred_at,
-    )
-    .map_err(map_mutation_error)?;
-    trailing_creates.push(CreateResourceMutation {
-        actor_principal_id: actor_principal_id.clone(),
-        operation: format!("{lead_operation}.ledger"),
-        idempotency_key: idempotency_key.clone(),
-        request_fingerprint: fingerprint.clone(),
-        room_id: room_id.clone(),
-        resource_id: parse_resource_id(&bundle.ledger.artifact_id)?,
-        expected_room_revision: None,
-        unmatchable_expected_room_revision: None,
-        final_room_revision_json_pointer: None,
-        state_json: serde_json::to_string(&ledger_state)
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        occurred_at: ctx.occurred_at.clone(),
-        events: vec![ledger_event],
-    });
+        next_event_id()?,
+    )?);
 
     Ok((lead_create, updates, trailing_creates))
 }
@@ -2525,9 +2474,14 @@ fn validate_generated_bundle(
             "generated mandate must have kind=mandate and status=current".to_string(),
         ));
     }
-    if bundle.mandate.room_id != ctx.room_id {
+    if bundle.mandate.room_id != ctx.room_id
+        || bundle.book.room_id != ctx.room_id
+        || bundle.briefing.room_id != ctx.room_id
+        || bundle.verdict.room_id != ctx.room_id
+        || bundle.ledger.room_id != ctx.room_id
+    {
         return Err(MandateError::CorruptState(
-            "generated mandate room_id does not match context".to_string(),
+            "generated bundle artifact room_id does not match context".to_string(),
         ));
     }
     if bundle.mandate.risk_band != ctx.mandate.risk_band.value()
@@ -2558,6 +2512,58 @@ fn validate_generated_bundle(
             "generated re-briefing artifacts must have valid kinds and status=current".to_string(),
         ));
     }
+
+    if bundle.contributions.is_empty() {
+        return Err(MandateError::CorruptState(
+            "generated re-briefing bundle must include at least one contribution".to_string(),
+        ));
+    }
+    let mut seen_contribution_ids = BTreeSet::new();
+    let mut min_order = ctx.next_contribution_order.max(1);
+    for contribution in &bundle.contributions {
+        if contribution.room_id != ctx.room_id {
+            return Err(MandateError::CorruptState(
+                "generated contribution room_id does not match context".to_string(),
+            ));
+        }
+        if !seen_contribution_ids.insert(contribution.contribution_id.as_str()) {
+            return Err(MandateError::CorruptState(
+                "generated bundle contains duplicate contribution_id".to_string(),
+            ));
+        }
+        if contribution.order < min_order {
+            return Err(MandateError::CorruptState(
+                "generated contribution order must be strictly monotonic".to_string(),
+            ));
+        }
+        min_order = contribution.order.saturating_add(1);
+    }
+
+    let mut seen_evidence_ids = BTreeSet::new();
+    for item in &bundle.evidence {
+        if item.room_id != ctx.room_id {
+            return Err(MandateError::CorruptState(
+                "generated evidence room_id does not match context".to_string(),
+            ));
+        }
+        seen_evidence_ids.insert(item.evidence_id.as_str());
+    }
+
+    for cid in &bundle.briefing.contribution_ids {
+        if !seen_contribution_ids.contains(cid.as_str()) {
+            return Err(MandateError::CorruptState(format!(
+                "generated briefing references unknown contribution_id {cid}"
+            )));
+        }
+    }
+    for eid in &bundle.briefing.evidence_ids {
+        if !seen_evidence_ids.contains(eid.as_str()) {
+            return Err(MandateError::CorruptState(format!(
+                "generated briefing references unknown evidence_id {eid}"
+            )));
+        }
+    }
+
     if let Some(entries) = bundle.ledger.provenance_entries.as_ref() {
         let flagged = entries
             .iter()
@@ -2781,23 +2787,22 @@ fn synthesize_auto_idempotency_key(
     actor_principal_id: &PrincipalId,
     room_revision: u64,
     next_version: u64,
-    target: MandateConfig,
+    fingerprint: &RequestFingerprint,
     occurred_at: &str,
 ) -> Result<IdempotencyKey, MandateError> {
-    let digest = Sha256::digest(
-        format!(
-            "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
-            room_id.as_str(),
-            actor_principal_id.as_str(),
-            room_revision,
-            next_version,
-            target.risk_band.value(),
-            target.horizon.value(),
-            target.coverage.value(),
-            occurred_at
-        )
-        .as_bytes(),
-    );
+    let nonce = AUTO_IDEMPOTENCY_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(room_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(actor_principal_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(room_revision.to_le_bytes());
+    hasher.update(next_version.to_le_bytes());
+    hasher.update(nonce.to_le_bytes());
+    hasher.update(fingerprint.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(occurred_at.as_bytes());
+    let digest = hasher.finalize();
     let hex: String = digest[..10]
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -2805,6 +2810,13 @@ fn synthesize_auto_idempotency_key(
     IdempotencyKey::parse(format!("auto-mandate-{hex}")).map_err(|_| {
         MandateError::CorruptState("synthesized auto idempotency key is invalid".to_string())
     })
+}
+
+fn deserialize_non_null_optional_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn parse_resource_id(value: &str) -> Result<ResourceId, MandateError> {

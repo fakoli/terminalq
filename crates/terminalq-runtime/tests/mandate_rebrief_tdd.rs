@@ -7,8 +7,10 @@ use terminalq_domain::ids::EventId;
 use terminalq_domain::room::RoomId;
 use terminalq_finance::{Coverage, Horizon, MandateConfig, RiskBand};
 use terminalq_runtime::night_wire_mandate::{
-    MANDATE_CONFLICT_DETAIL, MANDATE_CONFLICT_TITLE, MANDATE_CONFLICT_TYPE, MandateConflictCode,
-    MandateError, MandateUpdateCommand, NightWireMandateCoordinator, RebriefStatus,
+    FinanceRebriefGenerator, GeneratedRebriefBundle, MANDATE_CONFLICT_DETAIL,
+    MANDATE_CONFLICT_TITLE, MANDATE_CONFLICT_TYPE, MandateConflictCode, MandateConflictProblem,
+    MandateError, MandateUpdateCommand, NightWireMandateCoordinator, RebriefContext,
+    RebriefContribution, RebriefGenerator, RebriefStatus, mandate_problem_instance,
 };
 use terminalq_store::tx::{AtomicMutationStore, MutationError, NewEvent};
 
@@ -486,6 +488,8 @@ async fn stale_expected_revision_fails_closed_with_409_conflict_without_mutating
         .await
         .expect("events before");
 
+    let expected_instance = mandate_problem_instance("room_night_wire");
+    assert_eq!(expected_instance, "/api/v1/rooms/room_night_wire/mandate");
     for stale_rev in [0, v1.room_revision - 1, v1.room_revision + 5, u64::MAX] {
         let err = harness
             .coordinator
@@ -499,16 +503,21 @@ async fn stale_expected_revision_fails_closed_with_409_conflict_without_mutating
             .await
             .expect_err("stale expected_revision must fail closed");
         let problem = err
-            .to_conflict_problem()
+            .to_conflict_problem(&expected_instance)
             .expect("conflict must convert to MandateConflictProblem");
         assert_eq!(problem.status, 409);
         assert_eq!(problem.problem_type, MANDATE_CONFLICT_TYPE);
         assert_eq!(problem.title, MANDATE_CONFLICT_TITLE);
         assert_eq!(problem.detail, MANDATE_CONFLICT_DETAIL);
         assert_eq!(problem.code, MandateConflictCode::StaleRevision);
+        assert_eq!(problem.instance, expected_instance);
 
         let serialized = serde_json::to_value(&problem).expect("serialize conflict problem");
+        assert_eq!(serialized["instance"], expected_instance);
         assert!(serialized.get("errors").is_none());
+        let roundtrip: MandateConflictProblem =
+            serde_json::from_value(serialized).expect("roundtrip conflict problem with instance");
+        assert_eq!(roundtrip, problem);
     }
 
     // Even a no-op payload with a stale expected_revision must fail closed with 409.
@@ -518,7 +527,9 @@ async fn stale_expected_revision_fails_closed_with_409_conflict_without_mutating
         .await
         .expect_err("stale no-op must fail closed");
     assert_eq!(
-        noop_stale.to_conflict_problem().map(|p| p.code),
+        noop_stale
+            .to_conflict_problem(&expected_instance)
+            .map(|p| p.code),
         Some(MandateConflictCode::StaleRevision)
     );
 
@@ -605,8 +616,9 @@ async fn idempotency_key_replay_returns_original_result_and_conflict_fails_close
         ))
         .await
         .expect_err("reusing key with different risk_band must fail");
+    let instance = mandate_problem_instance("room_night_wire");
     assert_eq!(
-        conflict_band.to_conflict_problem().map(|p| p.code),
+        conflict_band.to_conflict_problem(&instance).map(|p| p.code),
         Some(MandateConflictCode::ConflictingIdempotencyKey)
     );
 
@@ -622,7 +634,9 @@ async fn idempotency_key_replay_returns_original_result_and_conflict_fails_close
         .await
         .expect_err("reusing key with extra field must fail even if target matches active");
     assert_eq!(
-        conflict_extra_field.to_conflict_problem().map(|p| p.code),
+        conflict_extra_field
+            .to_conflict_problem(&instance)
+            .map(|p| p.code),
         Some(MandateConflictCode::ConflictingIdempotencyKey)
     );
 
@@ -891,7 +905,9 @@ async fn concurrent_mandate_updates_serialize_cleanly() {
         (Err(e1), Err(e2)) => panic!("expected one winner, got errors: {e1}; {e2}"),
     };
     assert_eq!(
-        loser.to_conflict_problem().map(|p| p.code),
+        loser
+            .to_conflict_problem(mandate_problem_instance("room_night_wire"))
+            .map(|p| p.code),
         Some(MandateConflictCode::StaleRevision)
     );
     assert!(winner.changed);
@@ -1165,4 +1181,146 @@ fn mandate_updated_event_contract_validation_fails_closed() {
         bad_superseded,
         Err(MutationError::InvalidMutation(_))
     ));
+}
+
+#[tokio::test]
+async fn concurrent_unkeyed_requests_with_same_resolved_target_never_collide_on_auto_key() {
+    let harness = setup_harness("auto-key-concurrency").await;
+    let v1 = harness
+        .coordinator
+        .seed_initial_mandate(
+            "room_night_wire",
+            "prn_owner_human",
+            MandateConfig::default(),
+            "seed-autokey-v1-0001",
+        )
+        .await
+        .expect("seed v1");
+
+    // Two concurrent requests with `idempotency_key: None` from the same actor that have
+    // different raw payloads (`(Some("conservative"), None, None)` vs
+    // `(Some("conservative"), Some("10y"), None)`) yet resolve to the exact same target mandate.
+    let c1 = harness.coordinator.clone();
+    let c2 = harness.coordinator.clone();
+    let (r1, r2) = tokio::join!(
+        c1.update_mandate(update_cmd(Some("conservative"), None, None, None, None)),
+        c2.update_mandate(update_cmd(
+            Some("conservative"),
+            Some("10y"),
+            None,
+            None,
+            None,
+        )),
+    );
+    let r1 = r1.expect("first unkeyed concurrent call must not hit ConflictingIdempotencyKey");
+    let r2 = r2.expect("second unkeyed concurrent call must not hit ConflictingIdempotencyKey");
+    assert_ne!(
+        r1.changed, r2.changed,
+        "one concurrent call must commit v2 and the other must short-circuit as unchanged no-op"
+    );
+
+    // Concurrent unkeyed requests differing only in `expected_revision` (Some(cur) vs None)
+    // must never collide with ConflictingIdempotencyKey.
+    let latest_rev = r1.room_revision.max(r2.room_revision);
+    assert!(latest_rev > v1.room_revision);
+    let c3 = harness.coordinator.clone();
+    let c4 = harness.coordinator.clone();
+    let (r3, r4) = tokio::join!(
+        c3.update_mandate(update_cmd(
+            Some("active"),
+            None,
+            None,
+            Some(latest_rev),
+            None,
+        )),
+        c4.update_mandate(update_cmd(Some("active"), None, None, None, None)),
+    );
+    for outcome in [&r3, &r4] {
+        if let Err(err) = outcome {
+            assert_eq!(
+                err.to_conflict_problem(mandate_problem_instance("room_night_wire"))
+                    .map(|p| p.code),
+                Some(MandateConflictCode::StaleRevision),
+                "guarded loser may only see StaleRevision, never ConflictingIdempotencyKey"
+            );
+        }
+    }
+    assert!(
+        r3.is_ok() || r4.is_ok(),
+        "at least one concurrent active-mandate writer must succeed"
+    );
+}
+
+#[derive(Debug)]
+struct CrossRoomCorruptGenerator;
+
+impl RebriefGenerator for CrossRoomCorruptGenerator {
+    fn generate(&self, ctx: &RebriefContext) -> Result<GeneratedRebriefBundle, MandateError> {
+        let mut bundle = FinanceRebriefGenerator.generate(ctx)?;
+        bundle.book.room_id = "room_other".to_string();
+        Ok(bundle)
+    }
+}
+
+#[tokio::test]
+async fn custom_generator_bundle_integrity_and_non_null_dissent_deserialization_fail_closed() {
+    let harness = setup_harness("bundle-validation").await;
+    let corrupt_coord = harness
+        .coordinator
+        .clone()
+        .with_generator(std::sync::Arc::new(CrossRoomCorruptGenerator));
+    let err = corrupt_coord
+        .update_mandate(update_cmd(Some("conservative"), None, None, Some(0), None))
+        .await
+        .expect_err("cross-room book in generated bundle must fail closed");
+    assert!(matches!(err, MandateError::CorruptState(_)));
+
+    let room = RoomId::parse("room_night_wire").expect("room");
+    assert!(
+        harness
+            .store
+            .committed_events(&room, 0)
+            .await
+            .expect("events")
+            .is_empty(),
+        "failed bundle validation must persist zero events"
+    );
+
+    // RebriefContribution.dissent rejects explicit JSON `null`, accepts omitted/true/false.
+    let base_contribution = serde_json::json!({
+        "contribution_id": "ctb_nw_test",
+        "room_id": "room_night_wire",
+        "order": 1,
+        "author": {
+            "principal_id": "prn_vigil_bot",
+            "kind": "bot",
+            "display_name": "Vigil",
+            "handle": "@risk"
+        },
+        "kind": "dispatch",
+        "title": "Cap audit",
+        "summary": "Summary",
+        "body": "Body",
+        "status": "filed",
+        "stance": "challenges",
+        "revision": 1,
+        "created_at": "2026-12-22T22:45:00Z",
+        "evidence_ids": ["evd_local_positions"]
+    });
+    let omitted: RebriefContribution =
+        serde_json::from_value(base_contribution.clone()).expect("omitted dissent allowed");
+    assert_eq!(omitted.dissent, None);
+
+    let mut with_true = base_contribution.clone();
+    with_true["dissent"] = serde_json::json!(true);
+    let parsed_true: RebriefContribution =
+        serde_json::from_value(with_true).expect("boolean dissent allowed");
+    assert_eq!(parsed_true.dissent, Some(true));
+
+    let mut with_null = base_contribution;
+    with_null["dissent"] = serde_json::Value::Null;
+    assert!(
+        serde_json::from_value::<RebriefContribution>(with_null).is_err(),
+        "explicit JSON null for non-nullable dissent field must fail closed"
+    );
 }
