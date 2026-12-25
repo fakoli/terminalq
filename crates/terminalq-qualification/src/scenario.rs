@@ -8,7 +8,7 @@
 use crate::canonical::{
     CanonicalAdapterInvocations, CanonicalApiSnapshots, CanonicalComparisonError,
     CanonicalDiffReport, CanonicalDurableEvents, CanonicalOutcome, RuntimeAdapterInvocationRecord,
-    compare_canonical_outcomes,
+    canonicalize_sse_frame, compare_canonical_outcomes,
 };
 use crate::fixtures::{
     COLLABORATOR_PRINCIPAL, FixedUtcClock, FixtureError, NightWireSubmissionInput,
@@ -18,12 +18,12 @@ use crate::fixtures::{
     validate_offline_value,
 };
 use crate::harness::{
-    HarnessConfig, HarnessError, ParsedSseFrame, SubmissionSchedule, SyntheticQualificationHarness,
-    parse_sse_frame,
+    HarnessConfig, HarnessError, SubmissionSchedule, SyntheticQualificationHarness, parse_sse_frame,
 };
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -114,6 +114,7 @@ pub struct ScenarioSubmissionInput {
 pub struct ScenarioInputs {
     pub preference_room_id: Option<String>,
     pub runtime_plan: ScenarioRuntimePlan,
+    #[serde(deserialize_with = "deserialize_strict_tool_requests")]
     pub tool_requests: Vec<ToolCallRequest>,
     pub night_wire_submission: ScenarioSubmissionInput,
 }
@@ -295,10 +296,11 @@ impl From<FixtureError> for ScenarioError {
 }
 
 impl QualificationScenario {
-    /// Parses and validates a scenario from JSON text, rejecting credentials,
-    /// external URLs, unknown fields and fixture/domain disagreements up front.
+    /// Parses and validates a scenario from JSON text, rejecting duplicate
+    /// object keys, credentials, external URLs, unknown fields and
+    /// fixture/domain disagreements up front.
     pub fn from_json_str(raw: &str) -> Result<Self, ScenarioError> {
-        let value: Value = serde_json::from_str(raw)
+        let value = parse_strict_json_value(raw)
             .map_err(|error| ScenarioError::Parse(format!("invalid JSON: {error}")))?;
         validate_offline_value(&value)
             .map_err(|error| ScenarioError::InvalidScenario(error.to_string()))?;
@@ -317,6 +319,12 @@ impl QualificationScenario {
     /// Validates scenario metadata, execution controls, offline hygiene and
     /// domain consistency of declared initial state.
     pub fn validate(&self) -> Result<(), ScenarioError> {
+        let serialized = serde_json::to_value(self).map_err(|error| {
+            ScenarioError::InvalidScenario(format!("failed to serialize scenario: {error}"))
+        })?;
+        validate_offline_value(&serialized)
+            .map_err(|error| ScenarioError::InvalidScenario(error.to_string()))?;
+
         if self.schema_version != SCENARIO_SCHEMA_VERSION {
             return Err(ScenarioError::InvalidScenario(format!(
                 "unsupported scenario schema_version {}, expected {SCENARIO_SCHEMA_VERSION}",
@@ -548,7 +556,7 @@ pub async fn execute_scenario(
     let scripted_room_sse = live_scripted_sse
         .collect_domain_events(expected_scripted_events, sse_timeout)
         .await?
-        .into_iter()
+        .iter()
         .map(canonicalize_sse_frame)
         .collect::<Vec<_>>();
     drop(live_scripted_sse);
@@ -585,26 +593,73 @@ pub async fn execute_scenario(
             let mut gated_sse = actor
                 .open_sse_stream(&fixture.submission.room_id, None)
                 .await?;
-            let pending = actor.spawn_night_wire_submission(
+            let mut pending = actor.spawn_night_wire_submission(
                 fixture.submission.room_id.clone(),
                 fixture.submission.prompt.clone(),
                 fixture.submission.idempotency_key.clone(),
                 fixture.submission.expected_revision,
             );
-            // Observe the first staged progress transition before releasing the gate.
-            let staged_frame = gated_sse.collect_domain_events(1, sse_timeout).await?;
-            observed_gated_staged_events = staged_frame.len();
-            if !harness.release_progress_gate() {
-                return Err(ScenarioError::InvalidScenario(
-                    "gated submission schedule did not initialize a progress gate".to_owned(),
-                ));
+            // Race the first staged SSE event against the spawned submission so
+            // pre-event HTTP errors (e.g. 409 Conflict / 403 Forbidden) surface
+            // immediately instead of blocking until `sse_timeout`.
+            let early_response = tokio::select! {
+                staged_result = gated_sse.collect_domain_events(1, sse_timeout) => {
+                    match staged_result {
+                        Ok(staged_frames) => {
+                            let staged = staged_frames.first().ok_or_else(|| {
+                                pending.abort();
+                                ScenarioError::Harness(HarnessError::Sse(
+                                    "gated submission observed zero staged SSE frames".to_owned(),
+                                ))
+                            })?;
+                            let status = staged.data["payload"]["status"].as_str();
+                            if staged.event != "submission.filing"
+                                || !matches!(status, Some("pending" | "active" | "complete"))
+                            {
+                                pending.abort();
+                                let _ = pending.await;
+                                return Err(ScenarioError::Harness(HarnessError::Sse(format!(
+                                    "expected staged submission.filing progress frame, got event={:?} status={status:?}",
+                                    staged.event
+                                ))));
+                            }
+                            observed_gated_staged_events = staged_frames.len();
+                            if !harness.release_progress_gate() {
+                                pending.abort();
+                                let _ = pending.await;
+                                return Err(ScenarioError::InvalidScenario(
+                                    "gated submission schedule did not initialize a progress gate"
+                                        .to_owned(),
+                                ));
+                            }
+                            drop(gated_sse);
+                            None
+                        }
+                        Err(error) => {
+                            pending.abort();
+                            let _ = pending.await;
+                            return Err(error.into());
+                        }
+                    }
+                }
+                completed = &mut pending => {
+                    drop(gated_sse);
+                    let response = completed.map_err(|error| {
+                        ScenarioError::Harness(HarnessError::Http(format!(
+                            "gated submission task failed: {error}"
+                        )))
+                    })??;
+                    Some(response)
+                }
+            };
+            match early_response {
+                Some(response) => response,
+                None => pending.await.map_err(|error| {
+                    ScenarioError::Harness(HarnessError::Http(format!(
+                        "gated submission task failed: {error}"
+                    )))
+                })??,
             }
-            drop(gated_sse);
-            pending.await.map_err(|error| {
-                ScenarioError::Harness(HarnessError::Http(format!(
-                    "gated submission task failed: {error}"
-                )))
-            })??
         }
     };
     if submission_resp.status != StatusCode::OK {
@@ -644,7 +699,7 @@ pub async fn execute_scenario(
     let night_wire_sse = night_wire_sse_stream
         .collect_domain_events(night_wire_durable.len(), sse_timeout)
         .await?
-        .into_iter()
+        .iter()
         .map(canonicalize_sse_frame)
         .collect::<Vec<_>>();
     drop(night_wire_sse_stream);
@@ -687,6 +742,7 @@ pub async fn execute_scenario(
         ))
     })?;
     let night_wire_heartbeat = parse_sse_frame(trimmed_heartbeat)?
+        .as_ref()
         .map(canonicalize_sse_frame)
         .ok_or_else(|| {
             ScenarioError::Harness(HarnessError::Sse(
@@ -1064,12 +1120,128 @@ fn verify_expected_transitions(
     Ok(())
 }
 
-fn canonicalize_sse_frame(frame: ParsedSseFrame) -> ParsedSseFrame {
-    ParsedSseFrame {
-        id: frame.id,
-        event: frame.event,
-        data: canonicalize_json(&frame.data),
+fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
+    struct StrictValue(Value);
+
+    impl<'de> Deserialize<'de> for StrictValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            struct StrictVisitor;
+
+            impl<'de> Visitor<'de> for StrictVisitor {
+                type Value = Value;
+
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("any valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                    Ok(Value::Bool(value))
+                }
+
+                fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                    Ok(Value::from(value))
+                }
+
+                fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                    Ok(Value::from(value))
+                }
+
+                fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+                where
+                    E: de::Error,
+                {
+                    serde_json::Number::from_f64(value)
+                        .map(Value::Number)
+                        .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(Value::String(value.to_owned()))
+                }
+
+                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(Value::String(value))
+                }
+
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let mut items = Vec::new();
+                    while let Some(StrictValue(element)) = seq.next_element()? {
+                        items.push(element);
+                    }
+                    Ok(Value::Array(items))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut object = Map::new();
+                    while let Some((key, StrictValue(val))) =
+                        map.next_entry::<String, StrictValue>()?
+                    {
+                        if object.contains_key(&key) {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON object key {key:?}"
+                            )));
+                        }
+                        object.insert(key, val);
+                    }
+                    Ok(Value::Object(object))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor).map(StrictValue)
+        }
     }
+
+    let parsed: StrictValue = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    Ok(parsed.0)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictToolCallRequestDto {
+    tool_name: String,
+    room_id: String,
+    actor_principal_id: String,
+    resource_id: String,
+    arguments: Value,
+}
+
+impl From<StrictToolCallRequestDto> for ToolCallRequest {
+    fn from(dto: StrictToolCallRequestDto) -> Self {
+        Self {
+            tool_name: dto.tool_name,
+            room_id: dto.room_id,
+            actor_principal_id: dto.actor_principal_id,
+            resource_id: dto.resource_id,
+            arguments: dto.arguments,
+        }
+    }
+}
+
+fn deserialize_strict_tool_requests<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ToolCallRequest>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<StrictToolCallRequestDto>::deserialize(deserializer)
+        .map(|items| items.into_iter().map(Into::into).collect())
 }
 
 fn canonical_health_snapshot(value: &Value) -> Result<Value, ScenarioError> {

@@ -10,8 +10,9 @@ use crate::fixtures::{
     validate_canonical_utc_timestamp,
 };
 use crate::harness::ParsedSseFrame;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -45,9 +46,12 @@ impl CanonicalApiSnapshots {
 #[serde(deny_unknown_fields)]
 pub struct CanonicalDurableEvents {
     pub scripted_room: Vec<Value>,
+    #[serde(deserialize_with = "deserialize_strict_sse_frames")]
     pub scripted_room_sse: Vec<ParsedSseFrame>,
     pub night_wire: Vec<Value>,
+    #[serde(deserialize_with = "deserialize_strict_sse_frames")]
     pub night_wire_sse: Vec<ParsedSseFrame>,
+    #[serde(deserialize_with = "deserialize_strict_sse_frame")]
     pub night_wire_heartbeat: ParsedSseFrame,
 }
 
@@ -110,6 +114,7 @@ impl RuntimeAdapterInvocationRecord {
 #[serde(deny_unknown_fields)]
 pub struct CanonicalAdapterInvocations {
     pub runtime: Vec<RuntimeAdapterInvocationRecord>,
+    #[serde(deserialize_with = "deserialize_strict_tool_invocations")]
     pub tools: Vec<ToolInvocationRecord>,
 }
 
@@ -166,11 +171,11 @@ impl CanonicalOutcome {
     }
 
     pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        canonical_json_bytes(&self.canonicalized())
+        canonical_json_bytes(self)
     }
 
     pub fn canonical_sha256(&self) -> Result<String, serde_json::Error> {
-        canonical_sha256(&self.canonicalized())
+        canonical_sha256(self)
     }
 
     /// Validates internal structural invariants on identifiers, timestamps,
@@ -352,9 +357,13 @@ impl CanonicalDiffReport {
     }
 
     pub fn has_mismatch_at_prefix(&self, path_prefix: &str) -> bool {
-        self.mismatches
-            .iter()
-            .any(|mismatch| mismatch.path.starts_with(path_prefix))
+        self.mismatches.iter().any(|mismatch| {
+            mismatch.path == path_prefix
+                || mismatch
+                    .path
+                    .strip_prefix(path_prefix)
+                    .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+        })
     }
 }
 
@@ -427,14 +436,11 @@ pub fn compare_canonical_outcomes(
     expected.validate_invariants()?;
     actual.validate_invariants()?;
 
-    let expected_canonical = expected.canonicalized();
-    let actual_canonical = actual.canonicalized();
+    let expected_value = canonicalize_json(&serde_json::to_value(expected)?);
+    let actual_value = canonicalize_json(&serde_json::to_value(actual)?);
 
-    let expected_sha256 = expected_canonical.canonical_sha256()?;
-    let actual_sha256 = actual_canonical.canonical_sha256()?;
-
-    let expected_value = canonicalize_json(&serde_json::to_value(&expected_canonical)?);
-    let actual_value = canonicalize_json(&serde_json::to_value(&actual_canonical)?);
+    let expected_sha256 = sha256_canonical_value(&expected_value)?;
+    let actual_sha256 = sha256_canonical_value(&actual_value)?;
 
     let mut mismatches = Vec::new();
     diff_json("$", &expected_value, &actual_value, &mut mismatches);
@@ -460,12 +466,93 @@ pub fn compare_canonical_outcomes(
     }
 }
 
-fn canonicalize_sse_frame(frame: &ParsedSseFrame) -> ParsedSseFrame {
+fn sha256_canonical_value(value: &Value) -> Result<String, serde_json::Error> {
+    let bytes = serde_json::to_vec(value)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(format!("{digest:x}"))
+}
+
+pub(crate) fn canonicalize_sse_frame(frame: &ParsedSseFrame) -> ParsedSseFrame {
     ParsedSseFrame {
         id: frame.id,
         event: frame.event.clone(),
         data: canonicalize_json(&frame.data),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictSseFrameDto {
+    id: Option<i64>,
+    event: String,
+    data: Value,
+}
+
+impl From<StrictSseFrameDto> for ParsedSseFrame {
+    fn from(dto: StrictSseFrameDto) -> Self {
+        Self {
+            id: dto.id,
+            event: dto.event,
+            data: dto.data,
+        }
+    }
+}
+
+fn deserialize_strict_sse_frame<'de, D>(deserializer: D) -> Result<ParsedSseFrame, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    StrictSseFrameDto::deserialize(deserializer).map(Into::into)
+}
+
+fn deserialize_strict_sse_frames<'de, D>(deserializer: D) -> Result<Vec<ParsedSseFrame>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<StrictSseFrameDto>::deserialize(deserializer)
+        .map(|items| items.into_iter().map(Into::into).collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictToolInvocationDto {
+    invocation_id: String,
+    tool_name: String,
+    room_id: String,
+    actor_principal_id: String,
+    resource_id: String,
+    arguments: Value,
+    authorized: bool,
+    status: String,
+    output: Value,
+    occurred_at: String,
+}
+
+impl From<StrictToolInvocationDto> for ToolInvocationRecord {
+    fn from(dto: StrictToolInvocationDto) -> Self {
+        Self {
+            invocation_id: dto.invocation_id,
+            tool_name: dto.tool_name,
+            room_id: dto.room_id,
+            actor_principal_id: dto.actor_principal_id,
+            resource_id: dto.resource_id,
+            arguments: dto.arguments,
+            authorized: dto.authorized,
+            status: dto.status,
+            output: dto.output,
+            occurred_at: dto.occurred_at,
+        }
+    }
+}
+
+fn deserialize_strict_tool_invocations<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ToolInvocationRecord>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<StrictToolInvocationDto>::deserialize(deserializer)
+        .map(|items| items.into_iter().map(Into::into).collect())
 }
 
 fn validate_room_event_stream(

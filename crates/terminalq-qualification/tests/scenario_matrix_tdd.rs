@@ -121,6 +121,12 @@ async fn canonical_comparison_fails_with_exact_mismatch_for_snapshot_id_timestam
                 ),
                 "expected mismatch path for dissent_items, got: {report}"
             );
+            assert!(
+                !report.has_mismatch_at_prefix(
+                    "$.api_snapshots.night_wire_room_snapshot.counts.dissent"
+                ),
+                "prefix boundary check must not match sibling key dissent_items"
+            );
         }
         other => panic!("expected OutcomeMismatch for snapshot diff, got: {other}"),
     }
@@ -177,6 +183,8 @@ async fn canonical_comparison_fails_with_exact_mismatch_for_snapshot_id_timestam
         json!("prn_collaborator_human");
     expected_cause_outcome.durable_events.night_wire_sse[0].data["cause"]["actor_principal_id"] =
         json!("prn_collaborator_human");
+    expected_cause_outcome.durable_events.night_wire[0]["cause"]["kind"] = json!("replay");
+    expected_cause_outcome.durable_events.night_wire_sse[0].data["cause"]["kind"] = json!("replay");
     let cause_diff =
         compare_canonical_outcomes(&expected_cause_outcome, &baseline.expected_outcome)
             .expect_err("canonical comparison must reject causation drift");
@@ -187,6 +195,10 @@ async fn canonical_comparison_fails_with_exact_mismatch_for_snapshot_id_timestam
                     "$.durable_events.night_wire[0].cause.actor_principal_id"
                 ),
                 "expected cause.actor_principal_id mismatch path, got: {report}"
+            );
+            assert!(
+                report.has_mismatch_at_prefix("$.durable_events.night_wire[0].cause.kind"),
+                "expected cause.kind mismatch path, got: {report}"
             );
         }
         other => panic!("expected Mismatch for causation, got: {other}"),
@@ -340,5 +352,94 @@ async fn scenario_rejects_fixture_and_domain_rule_disagreements() {
     assert!(
         matches!(unknown_err, ScenarioError::Parse(_)),
         "expected Parse error for unknown field, got: {unknown_err}"
+    );
+
+    // 7. Nested DTOs (`ParsedSseFrame`, `ToolCallRequest`, `ToolInvocationRecord`) reject unknown fields.
+    let mut nested_unknown_sse: Value = serde_json::from_str(&raw_json).expect("parse JSON");
+    nested_unknown_sse["expected_outcome"]["durable_events"]["night_wire_heartbeat"]["extra"] =
+        json!("bad");
+    assert!(
+        matches!(
+            QualificationScenario::from_json_str(&nested_unknown_sse.to_string()),
+            Err(ScenarioError::Parse(_))
+        ),
+        "unknown field inside nested SSE frame must be rejected"
+    );
+
+    let mut nested_unknown_req: Value = serde_json::from_str(&raw_json).expect("parse JSON");
+    nested_unknown_req["inputs"]["tool_requests"][0]["extra"] = json!("bad");
+    assert!(
+        matches!(
+            QualificationScenario::from_json_str(&nested_unknown_req.to_string()),
+            Err(ScenarioError::Parse(_))
+        ),
+        "unknown field inside nested ToolCallRequest must be rejected"
+    );
+
+    let mut nested_unknown_inv: Value = serde_json::from_str(&raw_json).expect("parse JSON");
+    nested_unknown_inv["expected_outcome"]["adapter_invocations"]["tools"][0]["extra"] =
+        json!("bad");
+    assert!(
+        matches!(
+            QualificationScenario::from_json_str(&nested_unknown_inv.to_string()),
+            Err(ScenarioError::Parse(_))
+        ),
+        "unknown field inside nested ToolInvocationRecord must be rejected"
+    );
+
+    // 8. Duplicate JSON object keys (including shadowed credential keys) are rejected fail-closed.
+    let duplicate_key_json = r#"{"scenario_id": "dup", "scenario_id": "dup2"}"#;
+    let dup_err = QualificationScenario::from_json_str(duplicate_key_json)
+        .expect_err("duplicate JSON keys must be rejected");
+    assert!(
+        matches!(dup_err, ScenarioError::Parse(ref msg) if msg.contains("duplicate JSON object key")),
+        "expected duplicate-key Parse error, got: {dup_err}"
+    );
+
+    // 9. Direct in-memory struct mutation with credential key or external URL is rejected by validate().
+    let mut in_memory_secret = baseline.clone();
+    in_memory_secret.inputs.tool_requests[0].arguments = json!({"api_key": "sk-in-memory"});
+    assert!(
+        matches!(
+            execute_scenario(&in_memory_secret).await,
+            Err(ScenarioError::InvalidScenario(_))
+        ),
+        "in-memory credential field must be rejected by validate()"
+    );
+
+    let mut in_memory_url = baseline.clone();
+    in_memory_url.description = "Points to https://api.example.test/v1".to_owned();
+    assert!(
+        matches!(
+            execute_scenario(&in_memory_url).await,
+            Err(ScenarioError::InvalidScenario(_))
+        ),
+        "in-memory external URL must be rejected by validate()"
+    );
+
+    // 10. Gated schedule surfaces early HTTP 409 Conflict immediately without waiting for sse_timeout.
+    let mut gated_stale = baseline.clone();
+    gated_stale.execution_controls.submission_schedule = ScenarioSubmissionSchedule::Gated;
+    gated_stale.execution_controls.sse_timeout_ms = 5_000;
+    gated_stale.inputs.night_wire_submission.expected_revision = Some(42);
+    let started = std::time::Instant::now();
+    let gated_stale_err = execute_scenario(&gated_stale)
+        .await
+        .expect_err("gated stale revision must fail immediately with 409 Conflict");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "gated HTTP error must not block for full sse_timeout ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            gated_stale_err,
+            ScenarioError::Harness(HarnessError::UnexpectedStatus {
+                operation: "submit_night_wire",
+                status,
+                ..
+            }) if status == axum::http::StatusCode::CONFLICT
+        ),
+        "expected immediate 409 Conflict in gated mode, got: {gated_stale_err}"
     );
 }
