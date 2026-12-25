@@ -9,6 +9,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -140,15 +141,49 @@ pub enum LivePortfolioStoreError {
 /// deserializing non-winning import records.
 #[derive(Debug, Deserialize)]
 struct KindProbe<'a> {
-    #[serde(default)]
+    #[serde(default, borrow)]
     kind: Option<Cow<'a, str>>,
     #[serde(default)]
     room_revision: Option<u64>,
 }
 
-/// Validates an opaque `vault_ref` handle (`vault://<safe-path>`, max 128 bytes,
-/// no whitespace, no `..`, no query/fragment/credential-shaped delimiters).
-fn validate_vault_ref(raw: &str) -> Result<String, LivePortfolioStoreError> {
+/// Validates that a `PrincipalId` satisfies `terminalq-store`'s contract
+/// identifier pattern (`<prefix>_<suffix>`, lowercase ASCII/digits with `. _ -`
+/// in the suffix) before provisioning a live store room.
+fn validate_contract_principal_id(principal: &PrincipalId) -> Result<(), LivePortfolioStoreError> {
+    let value = principal.as_str();
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return Err(LivePortfolioStoreError::InvalidIdentifier(format!(
+            "owner_principal_id {value:?} must use contract '<prefix>_<suffix>' format"
+        )));
+    };
+    let valid_prefix = prefix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit());
+    let valid_suffix = suffix
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && suffix.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-')
+        });
+    if valid_prefix && valid_suffix {
+        Ok(())
+    } else {
+        Err(LivePortfolioStoreError::InvalidIdentifier(format!(
+            "owner_principal_id {value:?} must match contract identifier pattern"
+        )))
+    }
+}
+
+/// Validates an opaque `vault_ref` handle (`vault://<seg>/<seg>...`, 1..=128
+/// ASCII chars, non-empty path segments, no `.`/`..` segments, no whitespace or
+/// credential-shaped delimiters).
+fn validate_vault_ref(raw: &str) -> Result<(), LivePortfolioStoreError> {
     if raw.is_empty() || raw.len() > 128 {
         return Err(LivePortfolioStoreError::InvalidIdentifier(
             "vault_ref must be 1..=128 ASCII characters".to_string(),
@@ -159,25 +194,71 @@ fn validate_vault_ref(raw: &str) -> Result<String, LivePortfolioStoreError> {
             "vault_ref must start with 'vault://'".to_string(),
         ));
     };
-    if rest.is_empty() || rest.contains("..") || rest.starts_with('/') || rest.ends_with('/') {
+    if rest.is_empty() {
         return Err(LivePortfolioStoreError::InvalidIdentifier(
-            "vault_ref path must be a non-empty opaque handle without '..' or leading/trailing '/'"
-                .to_string(),
+            "vault_ref must include at least one non-empty path segment".to_string(),
         ));
     }
-    let first_ok = rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest_ok = rest
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
-    if !first_ok || !rest_ok {
-        return Err(LivePortfolioStoreError::InvalidIdentifier(
-            "vault_ref must match ^vault://[A-Za-z0-9][A-Za-z0-9._/-]*$".to_string(),
-        ));
+    for segment in rest.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(LivePortfolioStoreError::InvalidIdentifier(
+                "vault_ref segments must be non-empty and must not be '.' or '..'".to_string(),
+            ));
+        }
+        let first_ok = segment
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        let rest_ok = segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !first_ok || !rest_ok {
+            return Err(LivePortfolioStoreError::InvalidIdentifier(
+                "vault_ref segments must be 1..=128 ASCII chars matching [A-Za-z0-9][A-Za-z0-9._-]* (no empty, '.', or '..' segments)".to_string(),
+            ));
+        }
     }
-    Ok(raw.to_string())
+    Ok(())
+}
+
+/// Validates that an existing store file or sidecar is a single-link regular file
+/// (no symlinks, directories, FIFOs, or hard-link aliases).
+fn validate_single_link_regular_file(
+    meta: &std::fs::Metadata,
+    label: &str,
+) -> Result<(), LivePortfolioStoreError> {
+    if !meta.file_type().is_file() {
+        return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{label} must be a regular file"),
+            ),
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{label} must be a single-link regular file"),
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_existing_sidecar(path: &Path, suffix: &str) -> Result<(), LivePortfolioStoreError> {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    let sidecar_path = Path::new(&sidecar);
+    match std::fs::symlink_metadata(sidecar_path) {
+        Ok(meta) => validate_single_link_regular_file(&meta, "live store sidecar"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
+    }
 }
 
 /// Isolated live-mode portfolio store backed by `terminalq-store`'s `AtomicMutationStore`.
@@ -189,33 +270,63 @@ pub struct LivePortfolioStore {
     owner_principal_id: PrincipalId,
 }
 
-/// Inspects an existing SQLite file in strict read-only mode before `open_local`
-/// touches permissions, WAL/SHM sidecars, or migrations, failing closed on
-/// synthetic stores or any read-only inspection error.
+struct DisposableDir(std::path::PathBuf);
+
+impl Drop for DisposableDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Inspects an existing SQLite file (plus any `-wal`/`-shm` sidecars) on a
+/// disposable copy before `open_local` touches permissions, WAL/SHM sidecars,
+/// or migrations, failing closed on synthetic stores, symlink/hardlink sidecars,
+/// or any inspection error without mutating the original files.
 async fn reject_existing_synthetic_store_readonly(
     path: &Path,
 ) -> Result<(), LivePortfolioStoreError> {
+    static NEXT_INSPECT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
     };
-    if !meta.file_type().is_file() {
-        return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "live store path must be a regular file",
-            ),
-        )));
-    }
+    validate_single_link_regular_file(&meta, "live store path")?;
+    validate_existing_sidecar(path, "-wal")?;
+    validate_existing_sidecar(path, "-shm")?;
     if meta.len() == 0 {
         return Ok(());
     }
 
+    let seq = NEXT_INSPECT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let inspect_dir = DisposableDir(std::env::temp_dir().join(format!(
+        "terminalq-live-inspect-{}-{seq}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&inspect_dir.0)
+        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+
+    let copy_db = inspect_dir.0.join("inspect.sqlite3");
+    std::fs::copy(path, &copy_db)
+        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+    for suffix in ["-wal", "-shm"] {
+        let mut src = path.as_os_str().to_os_string();
+        src.push(suffix);
+        let src_path = Path::new(&src);
+        if src_path.exists() {
+            let mut dst = copy_db.as_os_str().to_os_string();
+            dst.push(suffix);
+            std::fs::copy(src_path, Path::new(&dst))
+                .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+        }
+    }
+
+    // Open the disposable copy read-write so SQLite can recover any uncheckpointed
+    // WAL frames without ever touching the original database or its sidecars.
     let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(false)
-        .read_only(true);
+        .filename(&copy_db)
+        .create_if_missing(false);
     let ro_pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -239,6 +350,7 @@ async fn reject_existing_synthetic_store_readonly(
     .await;
 
     ro_pool.close().await;
+    drop(inspect_dir);
 
     let synthetic_room_count = check_result?;
     if synthetic_room_count > 0 {
@@ -263,8 +375,22 @@ impl LivePortfolioStore {
         owner_principal_id: PrincipalId,
         owner_display_name: &str,
     ) -> Result<Self, LivePortfolioStoreError> {
-        // Inspect existing DB read-only first so rejecting a synthetic store
-        // never mutates its permissions, WAL sidecars, or seed rows.
+        validate_contract_principal_id(&owner_principal_id)?;
+
+        // Inspect existing DB read-only first (before taking any lock file in
+        // its parent directory) so rejecting a synthetic store never mutates
+        // its permissions, WAL sidecars, lock files, or seed rows.
+        reject_existing_synthetic_store_readonly(live_db_path).await?;
+
+        // Serialize concurrent in-process first-open schema initialization and
+        // live-room provisioning without creating sidecar lock files.
+        static OPEN_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _open_guard = OPEN_GATE
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        // Re-check under the open gate to close any pre-lock TOCTOU window.
         reject_existing_synthetic_store_readonly(live_db_path).await?;
 
         let room_id = RoomId::parse(LIVE_PORTFOLIO_ROOM_ID)
@@ -314,16 +440,19 @@ impl LivePortfolioStore {
                     .execute(&mut *tx)
                     .await?;
 
-                    // Replace seeded synthetic display name with the live owner display name.
-                    sqlx::query(
-                        "UPDATE principals SET display_name = ? \
-                         WHERE id = ? AND display_name = ?",
-                    )
-                    .bind(owner_display_name)
-                    .bind(owner_principal_id.as_str())
-                    .bind(SEED_OWNER_DISPLAY_NAME)
-                    .execute(&mut *tx)
-                    .await?;
+                    // Replace seeded synthetic display name with the live owner display name
+                    // only for the pre-seeded default owner principal.
+                    if owner_principal_id.as_str() == SEED_OWNER_PRINCIPAL_ID {
+                        sqlx::query(
+                            "UPDATE principals SET display_name = ? \
+                             WHERE id = ? AND display_name = ?",
+                        )
+                        .bind(owner_display_name)
+                        .bind(owner_principal_id.as_str())
+                        .bind(SEED_OWNER_DISPLAY_NAME)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
 
                     sqlx::query(
                         "INSERT INTO rooms (id, owner_principal_id, title, created_at) \
@@ -381,11 +510,10 @@ impl LivePortfolioStore {
         &self,
         mut request: ImportPortfolioRequest,
     ) -> Result<PortfolioImportReceipt, LivePortfolioStoreError> {
-        let validated_vault_ref = request
-            .vault_ref
-            .as_deref()
-            .map(validate_vault_ref)
-            .transpose()?;
+        if let Some(ref vault_ref) = request.vault_ref {
+            validate_vault_ref(vault_ref)?;
+        }
+        let validated_vault_ref = request.vault_ref;
 
         let occurred_at = request.imported_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
 

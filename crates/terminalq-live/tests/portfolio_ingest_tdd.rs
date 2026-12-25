@@ -344,13 +344,19 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         book.watchlist.as_ref().unwrap().content_sha256
     );
 
-    // Invalid vault_ref values must fail closed with InvalidIdentifier (F-004).
+    // Invalid vault_ref values must fail closed with InvalidIdentifier (F-004 / F-005).
+    let oversized_vault_ref = format!("vault://{}", "a".repeat(125));
     for bad_vault_ref in [
         "",
         "   ",
         "not-a-vault-uri",
         "vault://owner/../escape",
+        "vault://owner/./dot",
+        "vault://owner//empty",
+        "vault:///leading-slash",
+        "vault://owner/trailing/",
         "vault://owner/book?token=secret",
+        oversized_vault_ref.as_str(),
     ] {
         let err = store
             .import_book(ImportPortfolioRequest {
@@ -368,6 +374,27 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             "expected InvalidIdentifier for {bad_vault_ref:?}, got {err:?}"
         );
     }
+
+    // Benign filename with consecutive dots (`a..b`) is allowed by segment-based vault_ref validation.
+    let benign_vault_receipt = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: IdempotencyKey::parse("imp_benign_vault_01").unwrap(),
+            source_format: PortfolioIngestFormat::Csv,
+            book: book.clone(),
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 9, 30).unwrap(),
+            vault_ref: Some("vault://local-owner/a..b".to_string()),
+        })
+        .await
+        .expect("benign a..b segment must be accepted");
+    assert_eq!(
+        benign_vault_receipt
+            .record
+            .service_binding
+            .vault_ref
+            .as_deref(),
+        Some("vault://local-owner/a..b")
+    );
 
     // Commit-order test (F-001): a second import in the SAME second AND a third
     // import with a BACKDATED `imported_at` must always win `latest_import` by
@@ -388,10 +415,10 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         })
         .await
         .expect("second import");
-    assert_eq!(receipt2.room_revision, 3);
+    assert_eq!(receipt2.room_revision, 4);
     let latest2 = store.require_latest_import(&owner).await.expect("latest 2");
     assert_eq!(latest2.import_id, receipt2.import_id);
-    assert_eq!(latest2.room_revision, 3);
+    assert_eq!(latest2.room_revision, 4);
 
     let third_book = parse_portfolio_csv(
         "symbol,name,asset_class,market_value,currency,as_of\nNVDA,NVIDIA,single_name_equity,75000.00,USD,2026-12-24\n",
@@ -409,10 +436,10 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         })
         .await
         .expect("third import");
-    assert_eq!(receipt3.room_revision, 4);
+    assert_eq!(receipt3.room_revision, 5);
     let latest3 = store.require_latest_import(&owner).await.expect("latest 3");
     assert_eq!(latest3.import_id, receipt3.import_id);
-    assert_eq!(latest3.room_revision, 4);
+    assert_eq!(latest3.room_revision, 5);
 
     store.close().await;
 }
@@ -771,7 +798,40 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
         Err(LivePortfolioStoreError::Unauthorized)
     ));
 
+    // Verify seeded "Demo Owner" display_name was replaced by "Local Owner" (F-006 / F-008).
+    let snapshot = store
+        .mutations()
+        .authorized_room_snapshot(store.room_id(), &owner)
+        .await
+        .expect("room snapshot");
+    assert_eq!(snapshot.participants()[0].display_name(), "Local Owner");
+
     store.close().await;
+
+    // PrincipalId lacking '_' contract separator fails closed before DB open (F-003).
+    let no_underscore_owner = PrincipalId::parse("alice").unwrap();
+    let bad_owner_err = LivePortfolioStore::open_for_owner(
+        &tmp.path().join("bad-owner.sqlite3"),
+        no_underscore_owner,
+        "Alice",
+    )
+    .await
+    .expect_err("PrincipalId without '_' must fail closed");
+    assert!(matches!(
+        bad_owner_err,
+        LivePortfolioStoreError::InvalidIdentifier(_)
+    ));
+
+    // Concurrent first-open calls on a fresh live DB succeed cleanly without PK race (F-002 / F-008).
+    let concurrent_db = tmp.path().join("concurrent-live.sqlite3");
+    let (res_a, res_b) = tokio::join!(
+        LivePortfolioStore::open(&concurrent_db),
+        LivePortfolioStore::open(&concurrent_db)
+    );
+    let store_a = res_a.expect("first concurrent open");
+    let store_b = res_b.expect("second concurrent open");
+    store_a.close().await;
+    store_b.close().await;
 
     // Opening an existing live DB under a different owner fails closed (F-003).
     let other_owner = PrincipalId::parse("prn_other_human").unwrap();
@@ -783,13 +843,35 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
         LivePortfolioStoreError::Unauthorized
     ));
 
+    // Pointing LivePortfolioStore at a directory or corrupt file fails closed before open_local (F-001 / F-008).
+    assert!(matches!(
+        LivePortfolioStore::open(tmp.path()).await,
+        Err(LivePortfolioStoreError::Storage(_))
+    ));
+    let corrupt_db = tmp.path().join("corrupt.sqlite3");
+    fs::write(&corrupt_db, b"not a sqlite database").expect("write corrupt file");
+    assert!(matches!(
+        LivePortfolioStore::open(&corrupt_db).await,
+        Err(LivePortfolioStoreError::Storage(_))
+    ));
+
     // Pointing LivePortfolioStore at a synthetic Night Wire database fails closed
-    // read-only without mutating the synthetic database file (F-003).
+    // read-only without mutating the synthetic database file or creating sidecars (F-003 / F-008).
     let synthetic_db = tmp.path().join("synthetic.sqlite3");
     let synth_pool = open_local(&synthetic_db, true)
         .await
         .expect("open synthetic db");
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&synth_pool)
+        .await
+        .expect("checkpoint synthetic db");
     synth_pool.close().await;
+    let wal_path = synthetic_db.with_extension("sqlite3-wal");
+    let shm_path = synthetic_db.with_extension("sqlite3-shm");
+    let _ = fs::remove_file(&wal_path);
+    let _ = fs::remove_file(&shm_path);
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
 
     let before_bytes = fs::read(&synthetic_db).expect("read synthetic db bytes");
     let open_err = LivePortfolioStore::open(&synthetic_db)
@@ -801,4 +883,6 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
     ));
     let after_bytes = fs::read(&synthetic_db).expect("re-read synthetic db bytes");
     assert_eq!(before_bytes, after_bytes);
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
 }
