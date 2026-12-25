@@ -1436,7 +1436,7 @@ def _python_reference_parts(
 def _pytest_item_is_active(
     document: dict[str, Any], nodeid: str
 ) -> bool:
-    if document.get("exitstatus") != 0:
+    if document.get("exitstatus") not in {0, 1}:
         return False
     items = document.get("items")
     reports = document.get("reports")
@@ -1745,13 +1745,18 @@ def _run_python_evidence(
     }
     if not nodeids:
         return evidence
-    conftest_files = _python_conftest_paths(root, sorted(set(nodeids.values())))
-    if any(_python_conftest_forbidden(path) for path in conftest_files):
-        return evidence
-    for nodeid in sorted(set(nodeids.values())):
+    allowed_nodeids: dict[str, str] = {}
+    for reference, nodeid in nodeids.items():
         module_path = root / nodeid.split("::", 1)[0]
         if _python_test_module_forbidden(module_path):
-            return evidence
+            continue
+        node_conftests = _python_conftest_paths(root, [nodeid])
+        if any(_python_conftest_forbidden(path) for path in node_conftests):
+            continue
+        allowed_nodeids[reference] = nodeid
+    if not allowed_nodeids:
+        return evidence
+    conftest_files = _python_conftest_paths(root, sorted(set(allowed_nodeids.values())))
     repository_digest = _repository_tree_digest(root)
     if repository_digest is None:
         return evidence
@@ -1780,7 +1785,6 @@ def _run_python_evidence(
 
     report_fd_text = os.environ.pop("TERMINALQ_PYTEST_REPORT_FD", "")
     import pytest
-    from _pytest.outcomes import OutcomeException
     import contracts.pytest_traceability_plugin as gate_plugin
 
     root = Path(sys.argv[1]).resolve()
@@ -1825,81 +1829,7 @@ def _run_python_evidence(
                         objects.update(collect_code_objects(value_code))
         return objects
 
-    gate_fixtures = dict(gate_plugin._GATE_FIXTURE_FUNCTIONS)
-    skip_marks = gate_plugin.evaluate_skip_marks
-    xfail_marks = gate_plugin.evaluate_xfail_marks
-    declared_ignored = gate_plugin._declared_ignored_by_conftest
-    unittest_loadable = gate_plugin._unittest_load_tests_includes
-
-    def gate_fixture_provenance(item):
-        fixtureinfo = getattr(item, "_fixtureinfo", None)
-        name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
-        manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
-        requested = set()
-        get_closest_marker = getattr(item, "get_closest_marker", None)
-        if callable(get_closest_marker):
-            for name in gate_fixtures:
-                try:
-                    marker = get_closest_marker(name)
-                except Exception:
-                    return False
-                if marker is not None:
-                    requested.add(name)
-        fixturenames = getattr(item, "fixturenames", ()) or ()
-        if isinstance(fixturenames, (list, tuple, set, frozenset)):
-            requested.update(name for name in gate_fixtures if name in fixturenames)
-        for name in sorted(requested):
-            definitions = None
-            if isinstance(name2fixturedefs, dict):
-                definitions = name2fixturedefs.get(name)
-            if not definitions:
-                lookup = getattr(manager, "getfixturedefs", None)
-                if callable(lookup):
-                    try:
-                        definitions = lookup(name, item)
-                    except Exception:
-                        definitions = None
-            if not definitions:
-                return False
-            active = definitions[-1]
-            if getattr(active, "func", None) is not gate_fixtures[name]:
-                return False
-            if getattr(active, "params", None) is not None:
-                return False
-        return True
-
-    def gate_item_record(item):
-        try:
-            skipped = skip_marks(item) is not None
-            xfailed = xfail_marks(item) is not None
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except OutcomeException:
-            skipped = True
-            xfailed = True
-        testcase = getattr(item, "_testcase", None)
-        test_object = getattr(item, "obj", None)
-        unittest_objects = [test_object]
-        if isinstance(testcase, unittest.TestCase):
-            unittest_objects.extend([testcase, testcase.__class__])
-        skipped = skipped or any(
-            bool(getattr(value, "__unittest_skip__", False))
-            for value in unittest_objects
-            if value is not None
-        )
-        xfailed = xfailed or any(
-            bool(getattr(value, "__unittest_expecting_failure__", False))
-            for value in unittest_objects
-            if value is not None
-        )
-        return {
-            "nodeid": item.nodeid,
-            "skipped": skipped,
-            "xfailed": xfailed,
-            "ignored_by_conftest": declared_ignored(item.config, item),
-            "unittest_loadable": unittest_loadable(item),
-            "fixture_provenance_valid": gate_fixture_provenance(item),
-        }
+    item_record = gate_plugin._item_record
 
     def relative_source(filename):
         if filename in locations:
@@ -1953,12 +1883,12 @@ def _run_python_evidence(
     sys.settrace(None)
     _captured_session = state["session"]
     items = (
-        [gate_item_record(item) for item in _captured_session.items]
+        [item_record(item) for item in _captured_session.items]
         if _captured_session is not None
         else []
     )
     payload_lines = {path: sorted(lines) for path, lines in executed.items()}
-    signed_payload = {
+    report_payload = {
         "exitstatus": state["exitstatus"] if state["exitstatus"] is not None else int(status),
         "items": items,
         "reports": state["reports"],
@@ -1968,7 +1898,7 @@ def _run_python_evidence(
         report_fd = int(report_fd_text)
     except ValueError:
         raise SystemExit(2)
-    data = json.dumps(signed_payload, sort_keys=True).encode("utf-8")
+    data = json.dumps(report_payload, sort_keys=True).encode("utf-8")
     try:
         written = 0
         while written < len(data):
@@ -1992,7 +1922,6 @@ if __name__ == "__main__":
             "PYTHONINSPECT",
             "PYTHONSTARTUP",
             "PYTHONWARNINGS",
-            "TERMINALQ_PYTEST_REPORT_KEY_FD",
             "TERMINALQ_PYTEST_REPORT_FD",
             "OLDPWD",
         ):
@@ -2000,11 +1929,10 @@ if __name__ == "__main__":
         environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         environment["PYTHONNOUSERSITE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        environment.pop("TERMINALQ_PYTEST_COLLECTION_REPORT", None)
         environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
             controlled_results or {}, sort_keys=True
         )
-        exact_nodeids = sorted(set(nodeids.values()))
+        exact_nodeids = sorted(set(allowed_nodeids.values()))
         environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
             exact_nodeids, sort_keys=True
         )
@@ -2086,7 +2014,7 @@ if __name__ == "__main__":
                     os.close(read_fd)
                 except OSError:
                     pass
-            if returncode != 0:
+            if returncode not in {0, 1}:
                 return None
             raw = b"".join(chunks)
             if not raw:
@@ -2141,8 +2069,8 @@ if __name__ == "__main__":
         observed_lines = authoritative.get("executed_lines")
         if not isinstance(observed_lines, dict):
             return evidence
-        active: dict[str, bool] = {}
-        for reference, nodeid in nodeids.items():
+        active: dict[str, bool] = {reference: False for reference in references}
+        for reference, nodeid in allowed_nodeids.items():
             is_active = _pytest_item_is_active(authoritative, nodeid)
             if is_active and conftest_files:
                 assert conftest_probe is not None
@@ -2150,7 +2078,7 @@ if __name__ == "__main__":
             active[reference] = is_active
         evidence["active"] = active
         evidence["executed_lines"] = observed_lines
-        evidence["nodeids"] = nodeids
+        evidence["nodeids"] = allowed_nodeids
         return evidence
 
 
@@ -2272,28 +2200,98 @@ def _python_assertion_evidence(
     return all_fields, assertions
 
 
+def _assertion_conjuncts(expression: ast.expr) -> list[ast.expr]:
+    """Flatten top-level ``and`` conjuncts without descending into ``or`` branches."""
+    if isinstance(expression, ast.BoolOp) and isinstance(expression.op, ast.And):
+        conjuncts: list[ast.expr] = []
+        for value in expression.values:
+            conjuncts.extend(_assertion_conjuncts(value))
+        return conjuncts
+    return [expression]
+
+
 def _asserts_nonzero_actual_exit(
     assertions: list[tuple[set[str], ast.expr, int]],
     fixture_name: str = "traceability_rejection",
 ) -> bool:
     for _, expression, _ in assertions:
-        if not isinstance(expression, ast.Compare):
-            continue
-        for left, operator, right in zip(
-            [expression.left, *expression.comparators],
-            expression.ops,
-            expression.comparators,
-        ):
-            if not isinstance(operator, (ast.NotEq, ast.Gt, ast.Lt)):
+        for conjunct in _assertion_conjuncts(expression):
+            if not isinstance(conjunct, ast.Compare):
                 continue
-            if (
-                _is_fixture_field_subscript(left, fixture_name, "actual_exit")
-                and _is_zero_int_constant(right)
-            ) or (
-                _is_zero_int_constant(left)
-                and _is_fixture_field_subscript(right, fixture_name, "actual_exit")
+            for left, operator, right in zip(
+                [conjunct.left, *conjunct.comparators],
+                conjunct.ops,
+                conjunct.comparators,
             ):
-                return True
+                if not isinstance(operator, (ast.NotEq, ast.Gt, ast.Lt)):
+                    continue
+                if (
+                    _is_fixture_field_subscript(left, fixture_name, "actual_exit")
+                    and _is_zero_int_constant(right)
+                ) or (
+                    _is_zero_int_constant(left)
+                    and _is_fixture_field_subscript(right, fixture_name, "actual_exit")
+                ):
+                    return True
+    return False
+
+
+def _asserts_linked_exit(
+    assertions: list[tuple[set[str], ast.expr, int]],
+    fixture_name: str = "traceability_rejection",
+) -> bool:
+    for _, expression, _ in assertions:
+        for conjunct in _assertion_conjuncts(expression):
+            if not isinstance(conjunct, ast.Compare):
+                continue
+            for left, operator, right in zip(
+                [conjunct.left, *conjunct.comparators],
+                conjunct.ops,
+                conjunct.comparators,
+            ):
+                if not isinstance(operator, ast.Eq):
+                    continue
+                if (
+                    _is_fixture_field_subscript(left, fixture_name, "actual_exit")
+                    and _is_fixture_field_subscript(right, fixture_name, "expected_exit")
+                ) or (
+                    _is_fixture_field_subscript(left, fixture_name, "expected_exit")
+                    and _is_fixture_field_subscript(right, fixture_name, "actual_exit")
+                ):
+                    return True
+    return False
+
+
+def _asserts_linked_diagnostic(
+    assertions: list[tuple[set[str], ast.expr, int]],
+    fixture_name: str = "traceability_rejection",
+) -> bool:
+    for _, expression, _ in assertions:
+        for conjunct in _assertion_conjuncts(expression):
+            if not isinstance(conjunct, ast.Compare):
+                continue
+            for left, operator, right in zip(
+                [conjunct.left, *conjunct.comparators],
+                conjunct.ops,
+                conjunct.comparators,
+            ):
+                if (
+                    isinstance(operator, ast.In)
+                    and _is_fixture_field_subscript(left, fixture_name, "expected_diagnostic")
+                    and _is_fixture_field_subscript(right, fixture_name, "actual_diagnostic")
+                ):
+                    return True
+                if isinstance(operator, ast.Eq) and (
+                    (
+                        _is_fixture_field_subscript(left, fixture_name, "actual_diagnostic")
+                        and _is_fixture_field_subscript(right, fixture_name, "expected_diagnostic")
+                    )
+                    or (
+                        _is_fixture_field_subscript(left, fixture_name, "expected_diagnostic")
+                        and _is_fixture_field_subscript(right, fixture_name, "actual_diagnostic")
+                    )
+                ):
+                    return True
     return False
 
 
@@ -2414,13 +2412,9 @@ def _python_rejection_test_proves_result(
     executed_fields: set[str] = set()
     for fields, _, _ in executed_assertions:
         executed_fields.update(fields)
-    linked_exit = any(
-        {"actual_exit", "expected_exit"}.issubset(fields)
-        for fields, _, _ in executed_assertions
-    )
-    linked_diagnostic = any(
-        {"actual_diagnostic", "expected_diagnostic"}.issubset(fields)
-        for fields, _, _ in executed_assertions
+    linked_exit = _asserts_linked_exit(executed_assertions, "traceability_rejection")
+    linked_diagnostic = _asserts_linked_diagnostic(
+        executed_assertions, "traceability_rejection"
     )
     return (
         required.issubset(executed_fields)
@@ -2660,6 +2654,158 @@ _SIMPLE_SELF_CLOSING_JSX = re.compile(
     r"(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|\{[^{}]*\}))?)*\s*/>"
 )
 
+_JSX_REGEX_PRECEDING_KEYWORDS = {
+    "return",
+    "throw",
+    "case",
+    "of",
+    "in",
+    "typeof",
+    "void",
+    "delete",
+    "await",
+    "yield",
+    "else",
+    "do",
+}
+
+
+def _replace_self_closing_jsx(text: str) -> str:
+    """Replace self-closing JSX outside strings, templates, comments, and regexes."""
+    output: list[str] = []
+    index = 0
+    length = len(text)
+    expect_regex = True
+
+    while index < length:
+        char = text[index]
+        if char in " \t\r\n":
+            output.append(char)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            end = text.find("\n", index + 2)
+            end = length if end < 0 else end + 1
+            output.append(text[index:end])
+            index = end
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = length if end < 0 else end + 2
+            output.append(text[index:end])
+            index = end
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            cursor = index + 1
+            while cursor < length:
+                if text[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if text[cursor] == quote:
+                    cursor += 1
+                    break
+                cursor += 1
+            output.append(text[index:cursor])
+            index = cursor
+            expect_regex = False
+            continue
+        if char == "`":
+            cursor = index + 1
+            while cursor < length:
+                if text[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if text[cursor] == "`":
+                    cursor += 1
+                    break
+                if text.startswith("${", cursor):
+                    cursor += 2
+                    brace_depth = 1
+                    while cursor < length and brace_depth > 0:
+                        if text[cursor] == "\\":
+                            cursor += 2
+                            continue
+                        if text[cursor] in {"'", '"'}:
+                            inner_quote = text[cursor]
+                            cursor += 1
+                            while cursor < length:
+                                if text[cursor] == "\\":
+                                    cursor += 2
+                                    continue
+                                if text[cursor] == inner_quote:
+                                    cursor += 1
+                                    break
+                                cursor += 1
+                            continue
+                        if text[cursor] == "{":
+                            brace_depth += 1
+                        elif text[cursor] == "}":
+                            brace_depth -= 1
+                        cursor += 1
+                    continue
+                cursor += 1
+            output.append(text[index:cursor])
+            index = cursor
+            expect_regex = False
+            continue
+        if char == "/" and expect_regex:
+            cursor = index + 1
+            in_class = False
+            while cursor < length:
+                if text[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if text[cursor] == "[":
+                    in_class = True
+                elif text[cursor] == "]":
+                    in_class = False
+                elif text[cursor] == "/" and not in_class:
+                    cursor += 1
+                    while cursor < length and text[cursor].isalpha():
+                        cursor += 1
+                    break
+                elif text[cursor] == "\n":
+                    break
+                cursor += 1
+            output.append(text[index:cursor])
+            index = cursor
+            expect_regex = False
+            continue
+        if char == "<":
+            matched = _SIMPLE_SELF_CLOSING_JSX.match(text, index)
+            if matched is not None:
+                output.append("undefined")
+                index = matched.end()
+                expect_regex = False
+                continue
+            output.append(char)
+            index += 1
+            expect_regex = True
+            continue
+        if char.isalpha() or char in {"_", "$"}:
+            end = index + 1
+            while end < length and (text[end].isalnum() or text[end] in {"_", "$"}):
+                end += 1
+            word = text[index:end]
+            output.append(word)
+            index = end
+            expect_regex = word in _JSX_REGEX_PRECEDING_KEYWORDS
+            continue
+        if char.isdigit():
+            end = index + 1
+            while end < length and (text[end].isalnum() or text[end] in {"_", "."}):
+                end += 1
+            output.append(text[index:end])
+            index = end
+            expect_regex = False
+            continue
+        output.append(char)
+        index += 1
+        expect_regex = char in "=([,:;!&|?{}+-*^~%<>\\"
+
+    return "".join(output)
+
 
 def _typescript_parser_output(path: Path, text: str) -> tuple[str | None, str | None]:
     """Validate and normalize JS/TS with Node's built-in TypeScript compiler parser."""
@@ -2673,10 +2819,10 @@ def _typescript_parser_output(path: Path, text: str) -> tuple[str | None, str | 
     parser_input = text
     if extension in {"jsx", "tsx"}:
         # Node's TypeScript transform deliberately excludes JSX.  Replace the
-        # small, side-effect-free self-closing form this strict evidence
-        # subset supports, then let the compiler parser validate everything
-        # else. Unsupported JSX fails closed in the parser below.
-        parser_input = _SIMPLE_SELF_CLOSING_JSX.sub("undefined", parser_input)
+        # small, side-effect-free self-closing form outside string/template/
+        # comment/regex literals, then let the compiler parser validate
+        # everything else. Unsupported JSX fails closed in the parser below.
+        parser_input = _replace_self_closing_jsx(parser_input)
 
     with tempfile.TemporaryDirectory(prefix="terminalq-typescript-parser-") as directory:
         helper = Path(directory) / "parse.mjs"
@@ -2777,6 +2923,61 @@ def _typescript_runner_bindings(
                 suite_bindings.add(binding)
         index = module_index + 1
     return test_bindings, suite_bindings
+
+
+def _typescript_hook_bindings(tokens: list[tuple[str, str]]) -> set[str]:
+    """Return lifecycle hook identifiers imported from a supported JS/TS runner."""
+    hook_bindings: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        if tokens[index] != ("identifier", "import"):
+            index += 1
+            continue
+        from_index: int | None = None
+        cursor = index + 1
+        while cursor < len(tokens):
+            if tokens[cursor] == ("identifier", "import"):
+                break
+            if tokens[cursor] == ("identifier", "from"):
+                from_index = cursor
+                break
+            if tokens[cursor] == ("punctuation", ";"):
+                break
+            cursor += 1
+        if from_index is None or from_index + 1 >= len(tokens):
+            index += 1
+            continue
+        module_index = from_index + 1
+        module_kind, module_name = tokens[module_index]
+        if module_kind != "string" or module_name not in TYPESCRIPT_TEST_RUNNERS:
+            index = module_index + 1
+            continue
+        try:
+            open_brace = tokens.index(("punctuation", "{"), index + 1, from_index)
+            close_brace = tokens.index(("punctuation", "}"), open_brace + 1, from_index)
+        except ValueError:
+            index = module_index + 1
+            continue
+        cursor = open_brace + 1
+        while cursor < close_brace:
+            if tokens[cursor][0] != "identifier":
+                cursor += 1
+                continue
+            imported = tokens[cursor][1]
+            binding = imported
+            if (
+                cursor + 2 < close_brace
+                and tokens[cursor + 1] == ("identifier", "as")
+                and tokens[cursor + 2][0] == "identifier"
+            ):
+                binding = tokens[cursor + 2][1]
+                cursor += 3
+            else:
+                cursor += 1
+            if imported in {"beforeEach", "afterEach", "beforeAll", "afterAll"}:
+                hook_bindings.add(binding)
+        index = module_index + 1
+    return hook_bindings
 
 
 def _typescript_fs_read_bindings(tokens: list[tuple[str, str]]) -> set[str]:
@@ -3154,7 +3355,7 @@ def _typescript_suite_callback_ranges(
 def _typescript_focused_suite_ranges(
     tokens: list[tuple[str, str]], suite_bindings: set[str]
 ) -> list[tuple[int, int]]:
-    """Return collection-time callback ranges selected by ``describe.only``."""
+    """Return active collection-time callback ranges selected by ``describe.only``."""
     callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
     focused: list[tuple[int, int]] = []
     for index, token in enumerate(tokens):
@@ -3162,13 +3363,21 @@ def _typescript_focused_suite_ranges(
             continue
         cursor = index + 1
         has_only = False
+        disabled = False
+        pending_condition: str | None = None
         while cursor < len(tokens):
             if (
                 tokens[cursor] == ("punctuation", ".")
                 and cursor + 1 < len(tokens)
                 and tokens[cursor + 1][0] == "identifier"
             ):
-                has_only = has_only or tokens[cursor + 1][1] == "only"
+                modifier = tokens[cursor + 1][1]
+                if modifier == "only":
+                    has_only = True
+                elif modifier == "skip":
+                    disabled = True
+                elif modifier in {"skipIf", "runIf"}:
+                    pending_condition = modifier
                 cursor += 2
                 continue
             if tokens[cursor] != ("punctuation", "("):
@@ -3176,12 +3385,20 @@ def _typescript_focused_suite_ranges(
             close = _matching_typescript_token(tokens, cursor, "(", ")")
             if close is None:
                 break
-            if has_only:
-                focused.extend(
-                    body_range
-                    for body_range in callback_ranges
-                    if cursor < body_range[0] < body_range[1] < close
+            if pending_condition is not None:
+                condition = tokens[cursor + 1 : close]
+                literal = (
+                    condition[0][1]
+                    if len(condition) == 1 and condition[0][0] == "identifier"
+                    else None
                 )
+                if pending_condition == "skipIf":
+                    disabled = disabled or literal != "false"
+                else:
+                    disabled = disabled or literal != "true"
+                pending_condition = None
+                cursor = close + 1
+                continue
             following = close + 1
             if following < len(tokens) and tokens[following] in {
                 ("punctuation", "."),
@@ -3189,6 +3406,12 @@ def _typescript_focused_suite_ranges(
             }:
                 cursor = following
                 continue
+            if has_only and not disabled:
+                focused.extend(
+                    body_range
+                    for body_range in callback_ranges
+                    if cursor < body_range[0] < body_range[1] < close
+                )
             break
     return list(dict.fromkeys(focused))
 
@@ -3431,17 +3654,54 @@ def _typescript_pure_local_callables(
     return callables
 
 
+def _is_typescript_runner_chain(
+    tokens: list[tuple[str, str]],
+    index: int,
+    runner_bindings: set[str],
+) -> bool:
+    """Verify ``tokens[index]`` is a property call rooted directly on a runner binding."""
+    cursor = index - 1
+    if cursor < 1 or tokens[cursor] != ("punctuation", "."):
+        return False
+    while cursor >= 1 and tokens[cursor] == ("punctuation", "."):
+        cursor -= 1
+        while cursor >= 0 and tokens[cursor] == ("punctuation", ")"):
+            depth = 0
+            opening: int | None = None
+            for scan in range(cursor, -1, -1):
+                if tokens[scan] == ("punctuation", ")"):
+                    depth += 1
+                elif tokens[scan] == ("punctuation", "("):
+                    depth -= 1
+                    if depth == 0:
+                        opening = scan
+                        break
+            if opening is None or opening == 0:
+                return False
+            cursor = opening - 1
+        if cursor < 0 or tokens[cursor][0] != "identifier":
+            return False
+        if tokens[cursor][1] in runner_bindings and (
+            cursor == 0 or tokens[cursor - 1] != ("punctuation", ".")
+        ):
+            return True
+        cursor -= 1
+    return False
+
+
 def _typescript_collection_control_error(
     tokens: list[tuple[str, str]],
     runtime_callable_ranges: set[tuple[int, int]],
     test_bindings: set[str],
     suite_bindings: set[str],
     path: Path,
+    hook_bindings: set[str] | None = None,
 ) -> str | None:
     """Fail closed when static evidence cannot model module collection control."""
     unsupported = {"await", "export", "return", "throw"}
+    hooks = hook_bindings or set()
     pure_local_callables = _typescript_pure_local_callables(
-        tokens, test_bindings | suite_bindings
+        tokens, test_bindings | suite_bindings | hooks
     )
     for index, (kind, value) in enumerate(tokens):
         if any(start < index < end for start, end in runtime_callable_ranges):
@@ -3471,7 +3731,7 @@ def _typescript_collection_control_error(
             and index + 1 < len(tokens)
             and tokens[index + 1] == ("punctuation", "(")
         ):
-            allowed_call = value in test_bindings | suite_bindings | pure_local_callables | {
+            allowed_call = value in test_bindings | suite_bindings | hooks | pure_local_callables | {
                 "catch",
                 "for",
                 "if",
@@ -3482,14 +3742,8 @@ def _typescript_collection_control_error(
                 "identifier",
                 "function",
             )
-            runner_chain = (
-                index >= 2
-                and tokens[index - 1] == ("punctuation", ".")
-                and any(
-                    token[0] == "identifier"
-                    and token[1] in test_bindings | suite_bindings
-                    for token in tokens[max(0, index - 8) : index - 1]
-                )
+            runner_chain = _is_typescript_runner_chain(
+                tokens, index, test_bindings | suite_bindings
             )
             if not (allowed_call or function_declaration or runner_chain):
                 return f"TypeScript collection-time call expression is unsupported for {path.name}"
@@ -3516,11 +3770,13 @@ def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]
     if tokens is None:
         return set(), f"TypeScript tokenization failed for {path.name}"
     test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
+    hook_bindings = _typescript_hook_bindings(tokens)
     shadowed_ranges = _typescript_shadowed_function_ranges(
         tokens, test_bindings | suite_bindings
     )
     test_bindings -= _typescript_shadowed_bindings(tokens, test_bindings)
     suite_bindings -= _typescript_shadowed_bindings(tokens, suite_bindings)
+    hook_bindings -= _typescript_shadowed_bindings(tokens, hook_bindings)
     callable_ranges = _typescript_callable_body_ranges(tokens)
     suite_callback_ranges = set(_typescript_suite_callback_ranges(tokens, suite_bindings))
     runtime_callable_ranges = set(callable_ranges) - suite_callback_ranges
@@ -3530,10 +3786,10 @@ def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]
         test_bindings,
         suite_bindings,
         path,
+        hook_bindings=hook_bindings,
     )
     if collection_control_error is not None:
         return set(), collection_control_error
-    focused_suite_ranges = set(_typescript_focused_suite_ranges(tokens, suite_bindings))
     disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     dead_branch_ranges, control_flow_resolved = _typescript_dead_branch_ranges(
         tokens, runtime_callable_ranges
@@ -3541,6 +3797,14 @@ def _typescript_test_names_resolution(path: Path) -> tuple[set[str], str | None]
     if not control_flow_resolved:
         return set(), f"TypeScript registration control flow is unresolved for {path.name}"
     disabled_ranges.extend(dead_branch_ranges)
+    focused_suite_ranges = {
+        body_range
+        for body_range in _typescript_focused_suite_ranges(tokens, suite_bindings)
+        if not any(
+            d_start <= body_range[0] and body_range[1] <= d_end
+            for d_start, d_end in disabled_ranges
+        )
+    }
     registrations: list[tuple[str, bool]] = []
     index = 0
     while index < len(tokens):
@@ -4276,7 +4540,7 @@ def _test_script_runner_module(script: str) -> str | None:
         return "vitest"
     if executable == "jest" and tokens == ["jest"]:
         return "@jest/globals"
-    if executable in {"node", "tsx"} and tokens == [tokens[0], "--test"]:
+    if executable == "node" and tokens == [tokens[0], "--test"]:
         return "node:test"
     return None
 
@@ -4582,7 +4846,13 @@ function registerTest(name, fn, baseMode) {
   } else if (onlyDepth > 0 && mode === "test") {
     mode = "only";
   }
-  registry.push({ name, fn, mode, fullName: fullName(name) });
+  registry.push({
+    name,
+    fn,
+    mode,
+    fullName: fullName(name),
+    suitePath: [...suiteIds],
+  });
 }
 
 export function test(name, fn) {
@@ -4600,9 +4870,20 @@ test.only = (name, fn) => {
 };
 test.skipIf = (condition) => (condition ? test.skip : test);
 test.runIf = (condition) => (condition ? test : test.skip);
+test.only.skip = test.skip;
+test.skip.only = test.skip;
+test.only.skipIf = (condition) => (condition ? test.skip : test.only);
+test.only.runIf = (condition) => (condition ? test.only : test.skip);
+test.skip.skipIf = () => test.skip;
+test.skip.runIf = () => test.skip;
+
+const suiteIds = (globalThis.__terminalqGateSuiteIds ??= []);
+let nextSuiteId = 1;
 
 function runSuite(name, fn, { skipped = false, focused = false } = {}) {
+  const suiteId = nextSuiteId++;
   suites.push(name);
+  suiteIds.push(suiteId);
   if (skipped) {
     skipDepth += 1;
   }
@@ -4620,6 +4901,7 @@ function runSuite(name, fn, { skipped = false, focused = false } = {}) {
     if (skipped) {
       skipDepth -= 1;
     }
+    suiteIds.pop();
     suites.pop();
   }
 }
@@ -4635,6 +4917,12 @@ describe.only = (name, fn) => {
 };
 describe.skipIf = (condition) => (condition ? describe.skip : describe);
 describe.runIf = (condition) => (condition ? describe : describe.skip);
+describe.only.skip = describe.skip;
+describe.skip.only = describe.skip;
+describe.only.skipIf = (condition) => (condition ? describe.skip : describe.only);
+describe.only.runIf = (condition) => (condition ? describe.only : describe.skip);
+describe.skip.skipIf = () => describe.skip;
+describe.skip.runIf = () => describe.skip;
 
 function failure(message) {
   throw new Error(message);
@@ -4756,22 +5044,34 @@ assert.fail = (message = "assertion failed") => {
 
 export function beforeEach(fn) {
   if (skipDepth === 0) {
-    (globalThis.__terminalqGateBeforeEach ??= []).push(fn);
+    (globalThis.__terminalqGateBeforeEach ??= []).push({
+      fn,
+      suitePath: [...suiteIds],
+    });
   }
 }
 export function afterEach(fn) {
   if (skipDepth === 0) {
-    (globalThis.__terminalqGateAfterEach ??= []).push(fn);
+    (globalThis.__terminalqGateAfterEach ??= []).push({
+      fn,
+      suitePath: [...suiteIds],
+    });
   }
 }
 export function beforeAll(fn) {
   if (skipDepth === 0) {
-    (globalThis.__terminalqGateBeforeAll ??= []).push(fn);
+    (globalThis.__terminalqGateBeforeAll ??= []).push({
+      fn,
+      suitePath: [...suiteIds],
+    });
   }
 }
 export function afterAll(fn) {
   if (skipDepth === 0) {
-    (globalThis.__terminalqGateAfterAll ??= []).push(fn);
+    (globalThis.__terminalqGateAfterAll ??= []).push({
+      fn,
+      suitePath: [...suiteIds],
+    });
   }
 }
 export const jest = {};
@@ -4822,17 +5122,40 @@ if (!importError && activeMatches.length === 1) {
     failureMessage = "selected test is disabled or has no implementation";
   } else {
     try {
-      const beforeEach = globalThis.__terminalqGateBeforeEach ?? [];
-      const afterEach = globalThis.__terminalqGateAfterEach ?? [];
-      for (const hook of beforeEach) {
-        await hook();
-      }
+      const targetSuitePath = Array.isArray(entry.suitePath) ? entry.suitePath : [];
+      const matchesSuite = (hook) => {
+        const hookPath = Array.isArray(hook?.suitePath) ? hook.suitePath : [];
+        return (
+          hookPath.length <= targetSuitePath.length &&
+          hookPath.every((id, index) => targetSuitePath[index] === id)
+        );
+      };
+      const beforeAll = (globalThis.__terminalqGateBeforeAll ?? []).filter(matchesSuite);
+      const afterAll = (globalThis.__terminalqGateAfterAll ?? [])
+        .filter(matchesSuite)
+        .reverse();
+      const beforeEach = (globalThis.__terminalqGateBeforeEach ?? []).filter(matchesSuite);
+      const afterEach = (globalThis.__terminalqGateAfterEach ?? [])
+        .filter(matchesSuite)
+        .reverse();
       try {
-        await entry.fn();
-        passed = true;
+        for (const hook of beforeAll) {
+          await hook.fn();
+        }
+        try {
+          for (const hook of beforeEach) {
+            await hook.fn();
+          }
+          await entry.fn();
+          passed = true;
+        } finally {
+          for (const hook of afterEach) {
+            await hook.fn();
+          }
+        }
       } finally {
-        for (const hook of afterEach) {
-          await hook();
+        for (const hook of afterAll) {
+          await hook.fn();
         }
       }
     } catch (error) {
@@ -6525,13 +6848,16 @@ def check_traceability(
         _ACTIVE_PYTEST_EVIDENCE.reset(evidence_token)
     for prd, requirement in sorted(shipping_requirements):
         if (prd, requirement) not in covered:
-            _error(errors, f"shipping requirement {prd}:{requirement} is missing from contract-matrix.md")
+            _error(
+                errors,
+                f"shipping requirement {prd}:{requirement} is missing from {matrix_path.name}",
+            )
     for prd, task, criterion_index in sorted(shipping_criteria):
         if (prd, task, criterion_index) not in covered_criteria:
             _error(
                 errors,
                 f"shipping acceptance criterion {prd}:{task}:{criterion_index} "
-                "is missing from contract-matrix.md",
+                f"is missing from {matrix_path.name}",
             )
 
     summary = {

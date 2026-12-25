@@ -6482,6 +6482,241 @@ describe("suite", () => {
         self.assertNotIn("NODE_OPTIONS", env)
         self.assertNotIn("NODE_PATH", env)
 
+    def test_tsx_preserves_self_closing_tags_in_test_titles_and_string_literals(self) -> None:
+        self.write_typescript_test_target()
+        tests_dir = self.root / "apps" / "web" / "tests"
+        (tests_dir / "health.test.ts").unlink()
+        (tests_dir / "icon.test.tsx").write_text(
+            """import { expect, test } from "vitest";
+
+const badge = <Icon />;
+void badge;
+test("renders <Icon />", () => {
+  const html = "<br />";
+  const templated = `prefix <Badge /> suffix`;
+  expect(html).toContain("<br />");
+  expect(templated).toContain("<Badge />");
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/icon.test.tsx::renders <Icon /> |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
+    def test_typescript_gate_runs_suite_scoped_hooks_and_isolates_siblings(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        source.write_text(
+            """import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
+
+const events: string[] = [];
+
+describe("unrelated sibling", () => {
+  beforeAll(() => {
+    throw new Error("sibling beforeAll leaked");
+  });
+  beforeEach(() => {
+    throw new Error("sibling beforeEach leaked");
+  });
+  test("sibling test", () => {});
+});
+
+describe("target suite", () => {
+  beforeAll(() => {
+    events.push("beforeAll");
+  });
+  beforeEach(() => {
+    events.push("beforeEach");
+  });
+  afterEach(() => {
+    events.push("afterEach");
+  });
+  afterAll(() => {
+    if (events.join(",") !== "beforeAll,beforeEach,test,afterEach") {
+      throw new Error(`unexpected hook order: ${events.join(",")}`);
+    }
+  });
+  test("health contract", () => {
+    events.push("test");
+    expect(events).toEqual(["beforeAll", "beforeEach", "test"]);
+  });
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
+    def test_typescript_runner_chain_rejects_arbitrary_member_call_after_import(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { test } from "vitest";
+evil.mutate();
+test("health contract", () => {});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript collection-time call expression is unsupported", stderr)
+
+    def test_python_rejection_linkage_rejects_tautology_and_inverted_assertions(self) -> None:
+        def parsed_assertions(source_expr: str) -> list[tuple[set[str], ast.expr, int]]:
+            tree = ast.parse(f"assert {source_expr}")
+            node = tree.body[0]
+            assert isinstance(node, ast.Assert)
+            return [(set(), node.test, node.lineno)]
+
+        self.assertTrue(
+            check_traceability._asserts_linked_exit(
+                parsed_assertions(
+                    'traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]'
+                )
+            )
+        )
+        self.assertTrue(
+            check_traceability._asserts_linked_exit(
+                parsed_assertions(
+                    'traceability_rejection["actual_exit"] != 0 and '
+                    'traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]'
+                )
+            )
+        )
+        for invalid_exit in (
+            '(traceability_rejection["actual_exit"], traceability_rejection["expected_exit"])',
+            'traceability_rejection["actual_exit"] != traceability_rejection["expected_exit"]',
+            'traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"] or True',
+        ):
+            with self.subTest(invalid_exit=invalid_exit):
+                self.assertFalse(
+                    check_traceability._asserts_linked_exit(parsed_assertions(invalid_exit))
+                )
+
+        self.assertTrue(
+            check_traceability._asserts_linked_diagnostic(
+                parsed_assertions(
+                    'traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]'
+                )
+            )
+        )
+        self.assertTrue(
+            check_traceability._asserts_linked_diagnostic(
+                parsed_assertions(
+                    'traceability_rejection["actual_diagnostic"] == traceability_rejection["expected_diagnostic"]'
+                )
+            )
+        )
+        for invalid_diag in (
+            '(traceability_rejection["actual_diagnostic"], traceability_rejection["expected_diagnostic"])',
+            'traceability_rejection["expected_diagnostic"] not in traceability_rejection["actual_diagnostic"]',
+            'traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"] or True',
+        ):
+            with self.subTest(invalid_diag=invalid_diag):
+                self.assertFalse(
+                    check_traceability._asserts_linked_diagnostic(
+                        parsed_assertions(invalid_diag)
+                    )
+                )
+
+    def test_typescript_disabled_focused_suite_does_not_drop_active_sibling_test(self) -> None:
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, expect, test } from "vitest";
+
+describe.only.skip("disabled focused", () => {
+  test("skipped sibling", () => {
+    expect(false).toBe(true);
+  });
+});
+
+test("health contract", () => {
+  expect(true).toBe(true);
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
+    def test_python_batch_evidence_isolates_single_failing_or_forbidden_test(self) -> None:
+        tests_dir = self.root / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (tests_dir / "test_good.py").write_text(
+            "def test_good() -> None:\n    assert True\n", encoding="utf-8"
+        )
+        (tests_dir / "test_bad.py").write_text(
+            "def test_bad() -> None:\n    assert False\n", encoding="utf-8"
+        )
+        (tests_dir / "test_forbidden.py").write_text(
+            "import gc\n\ndef test_forbidden() -> None:\n    assert gc is not None\n",
+            encoding="utf-8",
+        )
+
+        evidence = check_traceability._run_python_evidence(
+            self.root,
+            [
+                "tests/test_good.py::test_good",
+                "tests/test_bad.py::test_bad",
+                "tests/test_forbidden.py::test_forbidden",
+            ],
+        )
+
+        self.assertTrue(evidence["active"]["tests/test_good.py::test_good"])
+        self.assertFalse(evidence["active"]["tests/test_bad.py::test_bad"])
+        self.assertFalse(evidence["active"]["tests/test_forbidden.py::test_forbidden"])
+
+    def test_rejects_tsx_test_script_runner_when_only_node_test_is_supported(self) -> None:
+        self.assertEqual("node:test", check_traceability._test_script_runner_module("node --test"))
+        self.assertIsNone(check_traceability._test_script_runner_module("tsx --test"))
+
+    def test_missing_coverage_diagnostic_names_custom_matrix_file(self) -> None:
+        custom_matrix = self.root / "contracts" / "custom-matrix.md"
+        custom_matrix.write_text(
+            "# Custom Matrix\n\n"
+            "| Requirement | PRD | Acceptance criterion | Contract reference | Fixture scenario | Executable test |\n"
+            "|---|---|---|---|---|---|\n",
+            encoding="utf-8",
+        )
+        errors, _ = check_traceability.check_traceability(
+            self.root, custom_matrix
+        )
+        self.assertTrue(
+            any("is missing from custom-matrix.md" in error for error in errors),
+            errors,
+        )
+        self.assertFalse(
+            any("is missing from contract-matrix.md" in error for error in errors),
+            errors,
+        )
+
 
 def _all_contract_test_nodes(test_file: Path) -> list[str]:
     nodes: list[str] = []
@@ -6509,12 +6744,26 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
     nodes = _all_contract_test_nodes(test_file)
     if not nodes:
         return 1
+    errors: list[str] = []
+    rows = check_traceability.parse_matrix(
+        REPOSITORY_ROOT,
+        REPOSITORY_ROOT / "contracts" / "contract-matrix.md",
+        errors,
+    )
+    if errors:
+        for error in errors:
+            sys.stderr.write(f"contract matrix error: {error}\n")
+        return 1
+    controlled = check_traceability._prepare_controlled_results(REPOSITORY_ROOT, rows)
     # Cargo-backed probes compile isolated fixtures; a bounded pool avoids
     # resource-pressure flakes while keeping the packet's 60-second budget.
     worker_count = min(4, len(nodes))
     groups = [nodes[index::worker_count] for index in range(worker_count)]
     environment = os.environ.copy()
     environment["TERMINALQ_CONTRACT_TOOLS_WORKER"] = "1"
+    environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
+        controlled, sort_keys=True
+    )
     environment.pop("TERMINALQ_PYTEST_TARGET_NODEIDS", None)
     environment.pop("TERMINALQ_PYTEST_COLLECTION_REPORT", None)
 
@@ -6547,20 +6796,24 @@ def _run_pytest_contract_suite(arguments: list[str]) -> int:
     if not arguments and os.environ.get("TERMINALQ_CONTRACT_TOOLS_WORKER") != "1":
         return _run_parallel_contract_suite(test_file)
 
-    errors: list[str] = []
-    rows = check_traceability.parse_matrix(
-        REPOSITORY_ROOT,
-        REPOSITORY_ROOT / "contracts" / "contract-matrix.md",
-        errors,
-    )
-    if errors:
-        for error in errors:
-            sys.stderr.write(f"contract matrix error: {error}\n")
-        return 1
-    controlled = check_traceability._prepare_controlled_results(REPOSITORY_ROOT, rows)
-    os.environ["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
-        controlled, sort_keys=True
-    )
+    if not (
+        os.environ.get("TERMINALQ_CONTRACT_TOOLS_WORKER") == "1"
+        and os.environ.get("TERMINALQ_PYTEST_CONTROLLED_RESULTS")
+    ):
+        errors: list[str] = []
+        rows = check_traceability.parse_matrix(
+            REPOSITORY_ROOT,
+            REPOSITORY_ROOT / "contracts" / "contract-matrix.md",
+            errors,
+        )
+        if errors:
+            for error in errors:
+                sys.stderr.write(f"contract matrix error: {error}\n")
+            return 1
+        controlled = check_traceability._prepare_controlled_results(REPOSITORY_ROOT, rows)
+        os.environ["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
+            controlled, sort_keys=True
+        )
     os.environ.pop("TERMINALQ_PYTEST_TARGET_NODEIDS", None)
 
     options: list[str] = []

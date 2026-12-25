@@ -251,15 +251,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     ]
 
 
-def pytest_collection_finish(session: pytest.Session) -> None:
-    # Collection records are computed by the gate-owned out-of-process runner
-    # from the final session items and written directly to the parent's report
-    # pipe. Keeping them off ``session.config`` prevents a candidate conftest
-    # hook from overwriting authoritative provenance fields.
-    return None
-
-
-
 def _gate_traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
     marker = request.node.get_closest_marker("traceability_scenario")
     if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
