@@ -1,0 +1,6 @@
+version: 1
+candidate: contract-gates-t518
+scope:
+  - prd: terminalq-05-qualification
+    tasks:
+      - T518
