@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 9 OpenAPI operations and all 5 SSE frame types declared in
+All 10 OpenAPI operations and all 6 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for:
 
 | Surface | Identifier | Golden fixture |
@@ -51,7 +51,8 @@ All 9 OpenAPI operations and all 5 SSE frame types declared in
 | OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
 | OpenAPI operation | `sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` |
 | OpenAPI operation | `roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` |
-| OpenAPI operation | `roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json` |
+| OpenAPI operation | `roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json`; `contracts/examples/night-wire-snapshot.json` |
+| OpenAPI operation | `roomMandateUpdate` (`PATCH /api/v1/rooms/{room_id}/mandate`) | `contracts/examples/mandate-update.json` |
 | OpenAPI operation | `roomSubmissionCreate` (`POST /api/v1/rooms/{room_id}/submissions`) | `contracts/examples/submission.json` |
 | OpenAPI operation | `roomEventsStream` (`GET /api/v1/rooms/{room_id}/events`) | `contracts/examples/events.stream.txt` |
 | OpenAPI operation | `preferencesGet` (`GET /api/v1/preferences`) | `contracts/examples/preferences.json` |
@@ -60,5 +61,6 @@ All 9 OpenAPI operations and all 5 SSE frame types declared in
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
+| SSE durable event | `mandate.updated` | `contracts/examples/events.stream.txt` (frame `id: 38`) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

@@ -220,6 +220,61 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/mandate:
+    patch:
+      operationId: roomMandateUpdate
+      tags: [rooms]
+      summary: Update a room's investment mandate and trigger non-destructive re-briefing.
+      description: |
+        Updates the authorized room's mandate (`risk_band`, `horizon`, and/or
+        `coverage`). Identical no-op updates create no new mandate or briefing
+        versions and emit no events (`changed: false`, `rebrief_status:
+        unchanged`). Effective changes atomically commit a new mandate version
+        and linked re-briefing while preserving prior versions. Repeating an
+        identical request with the same principal-scoped `idempotency_key`
+        returns the original result; reusing a key with different input or
+        supplying a stale `expected_revision` fails closed with HTTP `409`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MandateUpdateRequest'
+      responses:
+        '200':
+          description: Updated room mandate and linked re-briefing status.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MandateUpdateResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Stale room revision or conflicting idempotency key on mandate update.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/MandateConflictProblem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/submissions:
     post:
       operationId: roomSubmissionCreate
@@ -744,6 +799,26 @@ components:
         not:
           required:
           - errors
+    MandateConflictProblem:
+      description: RFC 9457 stale room revision or conflicting idempotency key on
+        mandate update (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum: [conflicting_idempotency_key, stale_revision]
+          detail:
+            const: The mandate update could not be accepted because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/mandate-conflict
+        not:
+          required:
+          - errors
     InternalProblem:
       description: RFC 9457 safe internal failure (HTTP 500).
       allOf:
@@ -1014,6 +1089,26 @@ components:
           enum: [active, invited, removed]
         joined_at:
           $ref: '#/components/schemas/Timestamp'
+        callsign:
+          type: string
+          minLength: 1
+          description: Uppercase desk callsign rendered in the Night Wire roster.
+          example: ATLAS
+        mark:
+          type: string
+          minLength: 1
+          maxLength: 4
+          description: Short letter mark rendered in the roster square and dispatch detent.
+          example: A
+        activity:
+          type: [string, 'null']
+          maxLength: 40
+          description: Concise live activity label rendered beside the status indicator.
+          example: wrote the lede
+        activity_status:
+          type: string
+          enum: [ready, reading, dissent, watching, awaiting_approval, paused, unavailable]
+          description: Live desk activity indicator orthogonal to frozen room membership status.
       additionalProperties: false
     Watermark:
       type: object
@@ -1129,6 +1224,14 @@ components:
           type: [string, 'null']
           description: Honest scope explanation for unsupported synthetic 
             prompts; null when filed.
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Matched starter prompt identifier for this filing, or null when unmatched.
+        convened_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Server-recorded total convening duration in milliseconds.
       additionalProperties: false
       allOf:
       - if:
@@ -1215,6 +1318,20 @@ components:
           description: Attributed follow-up or handoff references.
           items:
             $ref: '#/components/schemas/Identifier'
+        latency_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Server-recorded filing latency in milliseconds, or null when unmeasured.
+        latency_display:
+          type: [string, 'null']
+          description: Server-formatted latency label rendered verbatim.
+          example: 14s
+        dissent:
+          type: boolean
+          description: True when this contribution is an explicit dissent dispatch on the Night Wire rail.
+        query:
+          type: [string, 'null']
+          description: Optional provenance query inspection text; null or absent hides the query toggle.
       additionalProperties: false
     BriefingArtifact:
       type: object
@@ -1293,6 +1410,61 @@ components:
         detail:
           type: string
       additionalProperties: false
+    MandateRiskBandOption:
+      type: object
+      additionalProperties: false
+      description: Server-owned risk-band option for the interactive mandate selector.
+      required: [value, label, short, cap_pct]
+      properties:
+        value:
+          type: string
+          minLength: 1
+        label:
+          type: string
+          minLength: 1
+        short:
+          type: string
+          minLength: 1
+        cap_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+    MandateSelectOption:
+      type: object
+      additionalProperties: false
+      description: Server-owned option for a mandate horizon or coverage selector.
+      required: [value, label, short]
+      properties:
+        value:
+          type: string
+          minLength: 1
+        label:
+          type: string
+          minLength: 1
+        short:
+          type: string
+          minLength: 1
+    MandateOptions:
+      type: object
+      additionalProperties: false
+      description: Authoritative dropdown vocabularies for Night Wire mandate controls.
+      required: [risk_bands, horizons, coverages]
+      properties:
+        risk_bands:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/MandateRiskBandOption'
+        horizons:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/MandateSelectOption'
+        coverages:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/MandateSelectOption'
     MandateArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, mandate_text, 
@@ -1323,7 +1495,130 @@ components:
         status:
           type: string
           enum: [current, superseded]
+        horizon:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Server-owned mandate time-horizon code.
+          example: 10y
+        coverage:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Server-owned mandate market-coverage code.
+          example: usdm
+        summary:
+          type: string
+          minLength: 1
+          description: Verbatim server-composed mandate summary line.
+          example: Balanced · 15% cap · 10Y · US+DM
+        options:
+          $ref: '#/components/schemas/MandateOptions'
       additionalProperties: false
+    MandateUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Interactive room mandate update request; unchanged values produce a no-op without new versions or re-briefing.
+      properties:
+        risk_band:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Target risk band value from the room mandate options.
+        horizon:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Target horizon value from the room mandate options.
+        coverage:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Target market coverage value from the room mandate options.
+        expected_revision:
+          type: integer
+          minimum: 0
+          description: Optional compare-and-swap guard against the current room revision.
+        idempotency_key:
+          type: string
+          minLength: 8
+          maxLength: 128
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$'
+          description: Optional principal-scoped idempotency key; identical reuse returns the original result.
+      # Wrapped in allOf so openapi-typescript intersects (& unknown) rather than
+      # widening MandateUpdateRequest to (| unknown).
+      allOf:
+      - anyOf:
+        - required: [risk_band]
+        - required: [horizon]
+        - required: [coverage]
+    MandateUpdateResult:
+      type: object
+      additionalProperties: false
+      description: Authoritative result of a room mandate update and any linked non-destructive re-briefing.
+      required: [mandate, room_revision, changed, rebrief_status]
+      properties:
+        mandate:
+          $ref: '#/components/schemas/MandateArtifact'
+        room_revision:
+          type: integer
+          minimum: 0
+          description: Authoritative room revision after the mandate update.
+        changed:
+          type: boolean
+          description: True when the mandate changed and created a new version; false on no-op saves.
+        rebrief_status:
+          type: string
+          enum: [queued, completed, unchanged]
+          description: Status of the linked re-briefing triggered by an effective mandate change.
+        superseded_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Artifact identifier of the prior mandate superseded by this update, if any.
+        briefing_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Artifact identifier of the newly published linked briefing version, if any.
+      allOf:
+      - if:
+          properties:
+            changed:
+              const: false
+          required:
+          - changed
+        then:
+          properties:
+            rebrief_status:
+              const: unchanged
+            superseded_artifact_id:
+              type: 'null'
+            briefing_artifact_id:
+              type: 'null'
+      - if:
+          properties:
+            changed:
+              const: true
+          required:
+          - changed
+        then:
+          properties:
+            rebrief_status:
+              enum: [queued, completed]
+      - if:
+          properties:
+            changed:
+              const: true
+            rebrief_status:
+              const: completed
+          required:
+          - changed
+          - rebrief_status
+        then:
+          required:
+          - briefing_artifact_id
+          properties:
+            briefing_artifact_id:
+              type: string
     Position:
       type: object
       required: [position_id, symbol, name, weight_pct, weight_display, 
@@ -1345,6 +1640,29 @@ components:
           type: string
         status_label:
           type: string
+        last_price:
+          type: [number, 'null']
+          description: Server-provided last quoted price, or null for cash or missing quotes.
+        last_display:
+          type: string
+          description: Server-formatted last price display rendered verbatim.
+          example: '224.18'
+        change_pct:
+          type: [number, 'null']
+          description: Server-provided percentage change, or null when unavailable.
+        change_display:
+          type: string
+          description: Server-formatted percentage change display rendered verbatim.
+          example: '+0.84'
+        cap_eligible:
+          type: boolean
+          description: Server-owned single-name concentration cap eligibility (true for single-issuer equities; false for diversified ETFs and cash).
+        flags:
+          type: array
+          description: Server-owned position alert flags (for example `cap`).
+          items:
+            type: string
+            minLength: 1
       additionalProperties: false
     BookTotals:
       type: object
@@ -1358,6 +1676,71 @@ components:
           type: integer
           minimum: 0
       additionalProperties: false
+    BookCapStatus:
+      type: object
+      additionalProperties: false
+      description: Server-evaluated primary single-name concentration cap status across cap-eligible holdings.
+      required: [status, text]
+      properties:
+        status:
+          type: string
+          enum: [over, inside, not_evaluated]
+        text:
+          type: string
+          minLength: 1
+        symbol:
+          type: [string, 'null']
+        weight_pct:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 100
+        cap_pct:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 100
+        over_pts:
+          type: [number, 'null']
+          minimum: -100
+          maximum: 100
+      allOf:
+      - if:
+          properties:
+            status:
+              const: not_evaluated
+          required:
+          - status
+        then:
+          properties:
+            symbol:
+              type: 'null'
+            weight_pct:
+              type: 'null'
+            cap_pct:
+              type: 'null'
+            over_pts:
+              type: 'null'
+      - if:
+          properties:
+            status:
+              enum: [over, inside]
+          required:
+          - status
+        then:
+          required:
+          - symbol
+          - weight_pct
+          - cap_pct
+          - over_pts
+          properties:
+            symbol:
+              type: string
+              minLength: 1
+            weight_pct:
+              type: number
+            cap_pct:
+              type: number
+            over_pts:
+              type: number
     BookArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, as_of, 
@@ -1392,6 +1775,12 @@ components:
         status:
           type: string
           enum: [current, superseded]
+        cap_status:
+          $ref: '#/components/schemas/BookCapStatus'
+        target_mix_display:
+          type: string
+          description: Verbatim server-formatted portfolio target mix line.
+          example: Target 84% eq · 15% FI · 1% cash
       additionalProperties: false
     LedgerEntry:
       type: object
@@ -1413,6 +1802,31 @@ components:
         amount_display:
           type: string
       additionalProperties: false
+    ProvenanceLedgerEntry:
+      type: object
+      additionalProperties: false
+      description: One provenance or cross-provider conflict entry in the Night Wire right-rail ledger.
+      required: [entry_id, tag, text, status]
+      properties:
+        entry_id:
+          $ref: '#/components/schemas/Identifier'
+        tag:
+          type: string
+          minLength: 1
+          example: FINNHUB
+        text:
+          type: string
+          minLength: 1
+          example: EPS differs $0.04
+        status:
+          type: string
+          enum: [ok, flag, warn]
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+        evidence_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
     LedgerArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, entries, 
@@ -1437,6 +1851,23 @@ components:
         status:
           type: string
           enum: [current, superseded]
+        source_count:
+          type: integer
+          minimum: 0
+          description: Total server-counted sources backing the Night Wire provenance ledger.
+        conflict_count:
+          type: integer
+          minimum: 0
+          description: Count of flagged conflict rows (`status == "flag"`) in the provenance ledger.
+        provenance_entries:
+          type: array
+          description: 'Conflict-first Night Wire provenance rows (all `status: "flag"` entries placed within the first three rows).'
+          items:
+            $ref: '#/components/schemas/ProvenanceLedgerEntry'
+        note:
+          type: string
+          description: Verbatim rail-bottom provenance note.
+          example: Synthetic demo · not advice.
       additionalProperties: false
     VerdictArtifact:
       type: object
@@ -1471,6 +1902,22 @@ components:
         status:
           type: string
           enum: [current, superseded]
+        stance_label:
+          type: string
+          description: Short server-authored stance headline for the Night Wire verdict strip.
+          example: HOLD & TRIM
+        move_summary:
+          type: string
+          description: Server-authored move summary rendered verbatim, preserving non-breaking spaces.
+          example: "−7.1 pts to 15% · ≈\u00A0$8,650"
+        window_label:
+          type: string
+          description: Server-authored action window label for the Night Wire verdict strip.
+          example: into strength, before 06 Jan
+        foot_note:
+          type: string
+          description: Server-authored provenance and confidence summary rendered at the lede footer.
+          example: 12 sources · quotes 21:59 UTC · filings FY2025 · high confidence
       additionalProperties: false
     WatchlistItem:
       type: object
@@ -1618,7 +2065,29 @@ components:
           description: Most recent scripted filing progress, if any.
         generated_at:
           $ref: '#/components/schemas/Timestamp'
+        starters:
+          type: array
+          maxItems: 6
+          description: Authoritative room starter prompts displayed as quick-file chips.
+          items:
+            $ref: '#/components/schemas/StarterPrompt'
       additionalProperties: false
+    StarterPrompt:
+      type: object
+      additionalProperties: false
+      description: Authoritative starter prompt chip for a room profile.
+      required: [starter_id, label, prompt]
+      properties:
+        starter_id:
+          $ref: '#/components/schemas/Identifier'
+        label:
+          type: string
+          minLength: 1
+          example: AAPL · earnings
+        prompt:
+          type: string
+          minLength: 1
+          example: How exposed am I to AAPL into the earnings print?
     SubmissionRequest:
       type: object
       required: [prompt, idempotency_key]
@@ -1640,6 +2109,16 @@ components:
           minimum: 0
           description: Optional compare-and-swap guard against the room 
             revision.
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional starter prompt identifier when filed from a scenario chip.
+        addressed_principal_ids:
+          type: array
+          uniqueItems: true
+          description: Explicit specialist principal identifiers addressed via `@agent` mentions, independent of display filtering.
+          items:
+            $ref: '#/components/schemas/Identifier'
       additionalProperties: false
     SubmissionResult:
       type: object

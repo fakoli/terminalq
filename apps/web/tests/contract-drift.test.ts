@@ -53,6 +53,8 @@ const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cl
 const EXPECTED_GOLDEN_FIXTURES = [
   "events.stream.txt",
   "health.json",
+  "mandate-update.json",
+  "night-wire-snapshot.json",
   "preferences.json",
   "problem.json",
   "room-snapshot.json",
@@ -73,6 +75,7 @@ const DURABLE_SSE_EVENT_TYPES: readonly RoomEventType[] = [
   "submission.filing",
   "contribution.created",
   "artifact.published",
+  "mandate.updated",
 ];
 
 const EXIT_SUPPRESSION_PATTERN =
@@ -98,6 +101,7 @@ type ExpectedOperationIds =
   | "sessionCurrent"
   | "roomsList"
   | "roomSnapshotGet"
+  | "roomMandateUpdate"
   | "roomSubmissionCreate"
   | "roomEventsStream"
   | "preferencesGet"
@@ -109,6 +113,7 @@ type ExpectedApiPaths =
   | "/api/v1/session"
   | "/api/v1/rooms"
   | "/api/v1/rooms/{room_id}/snapshot"
+  | "/api/v1/rooms/{room_id}/mandate"
   | "/api/v1/rooms/{room_id}/submissions"
   | "/api/v1/rooms/{room_id}/events"
   | "/api/v1/preferences";
@@ -472,6 +477,12 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const problem = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "problem.json"), "utf8"),
     ) as ValidationProblem;
+    const mandateUpdate = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "mandate-update.json"), "utf8"),
+    ) as components["schemas"]["MandateUpdateResult"];
+    const nightWireSnapshot = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "night-wire-snapshot.json"), "utf8"),
+    ) as RoomSnapshot;
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -494,6 +505,28 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(problem.status).toBe(400);
     expect(problem.code).toBe("validation_error");
     expect(problem.errors.length).toBeGreaterThan(0);
+
+    expect(mandateUpdate.changed).toBe(true);
+    expect(mandateUpdate.rebrief_status).toBe("completed");
+    expect(mandateUpdate.mandate.kind).toBe("mandate");
+    expect(mandateUpdate.mandate.options?.risk_bands.length).toBeGreaterThan(0);
+    expect(mandateUpdate.superseded_artifact_id).toBe("mandate_nw_0001");
+    expect(mandateUpdate.briefing_artifact_id).toBe("brief_nw_0002");
+
+    expect(nightWireSnapshot.room.profile).toBe("night_wire");
+    expect(nightWireSnapshot.starters?.length).toBe(3);
+    expect(nightWireSnapshot.counts.participants).toBe(nightWireSnapshot.participants.length);
+    expect(nightWireSnapshot.counts.contributions).toBe(nightWireSnapshot.contributions.length);
+    expect(nightWireSnapshot.counts.evidence_items).toBe(nightWireSnapshot.evidence.length);
+    expect(nightWireSnapshot.filing?.starter_id).toBe("str_aapl_earnings");
+    expect(nightWireSnapshot.filing?.convened_ms).toBe(69000);
+    const nwBook = nightWireSnapshot.artifacts.find((artifact) => artifact.kind === "book");
+    expect(nwBook?.kind === "book" ? nwBook.cap_status?.status : undefined).toBe("over");
+    const nwLedger = nightWireSnapshot.artifacts.find((artifact) => artifact.kind === "ledger");
+    expect(nwLedger?.kind === "ledger" ? nwLedger.entries : undefined).toEqual([]);
+    expect(nwLedger?.kind === "ledger" ? nwLedger.conflict_count : undefined).toBe(1);
+    const nwVerdict = nightWireSnapshot.artifacts.find((artifact) => artifact.kind === "verdict");
+    expect(nwVerdict?.kind === "verdict" ? nwVerdict.stance_label : undefined).toBe("HOLD & TRIM");
 
     const sseFrames = parseSseTranscript(
       readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),

@@ -76,7 +76,11 @@ export type RoomList = Readonly<
   }
 >;
 
-export type RoomEventType = "submission.filing" | "contribution.created" | "artifact.published";
+export type RoomEventType =
+  | "submission.filing"
+  | "contribution.created"
+  | "artifact.published"
+  | "mandate.updated";
 
 export interface RoomEventCause {
   readonly kind: "submission" | "mutation" | "system";
@@ -124,10 +128,27 @@ export interface ArtifactPublishedPayload {
   readonly status: BriefingArtifact["status"];
 }
 
+export interface MandateUpdatedPayload {
+  readonly artifact_id: Identifier;
+  readonly revision: number;
+  readonly risk_band: string;
+  readonly horizon: string;
+  readonly coverage: string;
+  readonly summary: string;
+  readonly rebrief_status: "queued" | "completed";
+  readonly superseded_artifact_id?: Identifier | null;
+  readonly briefing_artifact_id?: Identifier | null;
+}
+
 export type SubmissionFilingEvent = RoomEventEnvelope<"submission.filing", SubmissionFilingPayload>;
 export type ContributionCreatedEvent = RoomEventEnvelope<"contribution.created", ContributionCreatedPayload>;
 export type ArtifactPublishedEvent = RoomEventEnvelope<"artifact.published", ArtifactPublishedPayload>;
-export type RoomEvent = SubmissionFilingEvent | ContributionCreatedEvent | ArtifactPublishedEvent;
+export type MandateUpdatedEvent = RoomEventEnvelope<"mandate.updated", MandateUpdatedPayload>;
+export type RoomEvent =
+  | SubmissionFilingEvent
+  | ContributionCreatedEvent
+  | ArtifactPublishedEvent
+  | MandateUpdatedEvent;
 
 export interface RoomStreamHeartbeat {
   readonly at: Timestamp;

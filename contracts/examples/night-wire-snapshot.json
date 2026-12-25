@@ -1,0 +1,803 @@
+{
+  "room": {
+    "room_id": "room_night_wire",
+    "title": "Night Wire",
+    "profile": "night_wire",
+    "owner_principal_id": "prn_owner_human",
+    "revision": 8,
+    "created_at": "2026-12-22T22:40:00Z"
+  },
+  "mode": "synthetic",
+  "synthetic": true,
+  "revision": 8,
+  "watermark": {
+    "event_seq": 48,
+    "captured_at": "2026-12-22T22:42:11Z"
+  },
+  "participants": [
+    {
+      "principal_id": "prn_owner_human",
+      "kind": "human",
+      "display_name": "Demo Owner",
+      "handle": "@owner",
+      "role": "owner",
+      "specialty": null,
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z"
+    },
+    {
+      "principal_id": "prn_atlas_bot",
+      "kind": "bot",
+      "display_name": "Atlas",
+      "handle": "@atlas",
+      "role": "bot",
+      "specialty": "desk chief",
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z",
+      "callsign": "ATLAS",
+      "mark": "A",
+      "activity": "wrote the lede",
+      "activity_status": "ready"
+    },
+    {
+      "principal_id": "prn_mara_bot",
+      "kind": "bot",
+      "display_name": "Mara",
+      "handle": "@macro",
+      "role": "bot",
+      "specialty": "macro strategist",
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z",
+      "callsign": "MARA",
+      "mark": "M",
+      "activity": "3 FRED series",
+      "activity_status": "ready"
+    },
+    {
+      "principal_id": "prn_vigil_bot",
+      "kind": "bot",
+      "display_name": "Vigil",
+      "handle": "@risk",
+      "role": "bot",
+      "specialty": "risk officer",
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z",
+      "callsign": "VIGIL",
+      "mark": "V",
+      "activity": "over cap +7.1 pts",
+      "activity_status": "dissent"
+    },
+    {
+      "principal_id": "prn_quill_bot",
+      "kind": "bot",
+      "display_name": "Quill",
+      "handle": "@quill",
+      "role": "bot",
+      "specialty": "research analyst",
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z",
+      "callsign": "QUILL",
+      "mark": "Q",
+      "activity": "10-K p.14",
+      "activity_status": "ready"
+    },
+    {
+      "principal_id": "prn_ledger_bot",
+      "kind": "bot",
+      "display_name": "Ledger",
+      "handle": "@ledger",
+      "role": "bot",
+      "specialty": "data steward",
+      "status": "active",
+      "joined_at": "2026-12-22T22:40:00Z",
+      "callsign": "LEDGER",
+      "mark": "L",
+      "activity": "12 sources",
+      "activity_status": "ready"
+    }
+  ],
+  "contributions": [
+    {
+      "contribution_id": "ctb_nw_0001",
+      "room_id": "room_night_wire",
+      "order": 1,
+      "author": {
+        "principal_id": "prn_owner_human",
+        "kind": "human",
+        "display_name": "Demo Owner",
+        "handle": "@owner"
+      },
+      "kind": "message",
+      "title": "AAPL into earnings",
+      "summary": "How exposed am I to AAPL into the earnings print?",
+      "body": "How exposed am I to AAPL into the earnings print?",
+      "status": "filed",
+      "stance": null,
+      "revision": 1,
+      "created_at": "2026-12-22T22:41:02Z",
+      "evidence_ids": [],
+      "linked_contribution_ids": [],
+      "latency_ms": null,
+      "latency_display": null,
+      "dissent": false,
+      "query": null
+    },
+    {
+      "contribution_id": "ctb_nw_0002",
+      "room_id": "room_night_wire",
+      "order": 2,
+      "author": {
+        "principal_id": "prn_mara_bot",
+        "kind": "bot",
+        "display_name": "Mara",
+        "handle": "@macro"
+      },
+      "kind": "dispatch",
+      "title": "Rates are not the headwind; the dollar is the quiet one.",
+      "summary": "10Y Treasury at 4.02% (−8 bp w/w); watch DXY above 104 for Services translation.",
+      "body": "The 10-year sits at 4.02%, down 8 bp on the week, and the desk's policy odds price no move at the January meeting. In this regime the multiple is stable; the line that historically bites Apple is the dollar's translation of Services revenue. Watch DXY above 104 — the one macro signal that would change the desk's mind.",
+      "status": "filed",
+      "stance": "supports",
+      "revision": 1,
+      "created_at": "2026-12-22T22:41:26Z",
+      "evidence_ids": [
+        "evd_fred_dgs10"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0001"
+      ],
+      "latency_ms": 14000,
+      "latency_display": "14s",
+      "dissent": false,
+      "query": "provider: fred · series: [DGS10, DFF, DTWEXBGS] · window: 2026-12-05..2026-12-19 · cache: miss"
+    },
+    {
+      "contribution_id": "ctb_nw_0003",
+      "room_id": "room_night_wire",
+      "order": 3,
+      "author": {
+        "principal_id": "prn_vigil_bot",
+        "kind": "bot",
+        "display_name": "Vigil",
+        "handle": "@risk"
+      },
+      "kind": "dispatch",
+      "title": "22.1% is not a position size; it is a thesis with no brake.",
+      "summary": "Balanced cap is 15%, AAPL is 7.1 pts over; 2σ month is ≈ 3.1% of the book.",
+      "body": "The Balanced mandate cap is 15%, and Apple is 7.1 points above it. At 22.1% weight and 24.6% 30-day realized vol, a 2σ month is ≈ 3.1% of the whole book. Trimming to the cap is not a view on the print; it is the only behaviour consistent with the mandate. I dissent from any lede that treats the earnings date as the risk.",
+      "status": "filed",
+      "stance": "challenges",
+      "revision": 1,
+      "created_at": "2026-12-22T22:41:38Z",
+      "evidence_ids": [
+        "evd_local_positions"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0001"
+      ],
+      "latency_ms": 11000,
+      "latency_display": "11s",
+      "dissent": true,
+      "query": "provider: yahoo · ticker: AAPL · range: 1y · interval: 1d → realized_vol(window=30d) · weight(local)"
+    },
+    {
+      "contribution_id": "ctb_nw_0004",
+      "room_id": "room_night_wire",
+      "order": 4,
+      "author": {
+        "principal_id": "prn_quill_bot",
+        "kind": "bot",
+        "display_name": "Quill",
+        "handle": "@quill"
+      },
+      "kind": "dispatch",
+      "title": "The line to re-read before the call is on page 14.",
+      "summary": "Services is 24.1% of FY2025 revenue (+12.4% YoY); 10-K p.14 flags display concentration.",
+      "body": "Services is 24.1% of FY2025 revenue and grew 12.4% year over year; Greater China is 17.9% of the total. The 10-K supply-chain note flags a single-source display component for the next product cycle — the sentence on page 14. Consensus puts Services growth at 10.1%, so the print turns on Services mix, not iPhone units.",
+      "status": "filed",
+      "stance": "supports",
+      "revision": 1,
+      "created_at": "2026-12-22T22:41:52Z",
+      "evidence_ids": [
+        "evd_sec_10k_fy2025",
+        "evd_finnhub_consensus"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0001"
+      ],
+      "latency_ms": 22000,
+      "latency_display": "22s",
+      "dissent": false,
+      "query": "provider: edgar · form: 10-K · accession: 0000320193-25-000121 · sections: [revenue, risk-factors, segment]"
+    },
+    {
+      "contribution_id": "ctb_nw_0005",
+      "room_id": "room_night_wire",
+      "order": 5,
+      "author": {
+        "principal_id": "prn_ledger_bot",
+        "kind": "bot",
+        "display_name": "Ledger",
+        "handle": "@ledger"
+      },
+      "kind": "dispatch",
+      "title": "What the desk trusts, and what it hedged.",
+      "summary": "12 sources verified; one EPS consensus conflict of $0.04 flagged.",
+      "body": "Quotes were stamped 21:59 UTC by Finnhub, 42 minutes before this thread was filed. Fundamentals come from the FY2025 10-K; the volatility estimate uses 1 year of daily prices with the 2-for-1 split adjusted. Confidence is high for positions, quotes and filings; moderate for consensus, where two providers returned EPS estimates differing by $0.04 (one conflict flagged).",
+      "status": "filed",
+      "stance": "neutral",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:03Z",
+      "evidence_ids": [
+        "evd_finnhub_quote",
+        "evd_finnhub_consensus"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0001"
+      ],
+      "latency_ms": 9000,
+      "latency_display": "9s",
+      "dissent": false,
+      "query": "provider: ledger · session: 04-C7A · stale: 0 · conflicts: 1"
+    },
+    {
+      "contribution_id": "ctb_nw_0006",
+      "room_id": "room_night_wire",
+      "order": 6,
+      "author": {
+        "principal_id": "prn_atlas_bot",
+        "kind": "bot",
+        "display_name": "Atlas",
+        "handle": "@atlas"
+      },
+      "kind": "dispatch",
+      "title": "Why not sell all of it?",
+      "summary": "Separate sizing from thesis: trim to cap into strength without triggering a full exit.",
+      "body": "Because the thesis is intact — services mix, buybacks and the next refresh cycle — and selling the whole position pays a capital-gains bill to avoid a drawdown you can size away. The trim is the risk decision; the hold is the thesis decision. Keep them separate and the print stops being a coin flip on the whole book.",
+      "status": "filed",
+      "stance": "supports",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:11Z",
+      "evidence_ids": [
+        "evd_local_positions",
+        "evd_finnhub_quote",
+        "evd_sec_10k_fy2025"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0001",
+        "ctb_nw_0002",
+        "ctb_nw_0003",
+        "ctb_nw_0004",
+        "ctb_nw_0005"
+      ],
+      "latency_ms": 8000,
+      "latency_display": "8s",
+      "dissent": false,
+      "query": "derived: lede · inputs: [positions, quote, 10-K, consensus] · policy: mandate(balanced)"
+    },
+    {
+      "contribution_id": "ctb_nw_0007",
+      "room_id": "room_night_wire",
+      "order": 7,
+      "author": {
+        "principal_id": "prn_atlas_bot",
+        "kind": "bot",
+        "display_name": "Atlas",
+        "handle": "@atlas"
+      },
+      "kind": "synthesis",
+      "title": "The position is the risk; the print is only the trigger.",
+      "summary": "Apple is 22.1% of the book — 7.1 points over the 15% single-name cap — trim back to cap into strength before 06 Jan.",
+      "body": "Apple is 22.1% of the book — 7.1 points over the 15% single-name cap you set — and nine sessions from the 06 Jan print. The print is not the main exposure; the sizing is. Trim back to the cap into any strength, keep the long thesis, and put the stop on the thesis, not the price.",
+      "status": "filed",
+      "stance": "neutral",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:11Z",
+      "evidence_ids": [
+        "evd_local_positions",
+        "evd_finnhub_quote",
+        "evd_fred_dgs10"
+      ],
+      "linked_contribution_ids": [
+        "ctb_nw_0002",
+        "ctb_nw_0003",
+        "ctb_nw_0004",
+        "ctb_nw_0005",
+        "ctb_nw_0006"
+      ],
+      "latency_ms": 900,
+      "latency_display": "0.9s",
+      "dissent": false,
+      "query": null
+    }
+  ],
+  "artifacts": [
+    {
+      "artifact_id": "brief_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "briefing",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:11Z",
+      "title": "The position is the risk; the print is only the trigger.",
+      "lede": "Apple is 22.1% of the book — 7.1 points over the 15% single-name cap you set — and nine sessions from the 06 Jan print. The print is not the main exposure; the sizing is. Trim back to the cap into any strength, keep the long thesis, and put the stop on the thesis, not the price.",
+      "version": 1,
+      "status": "current",
+      "supersedes": null,
+      "contribution_ids": [
+        "ctb_nw_0002",
+        "ctb_nw_0003",
+        "ctb_nw_0004",
+        "ctb_nw_0005",
+        "ctb_nw_0006",
+        "ctb_nw_0007"
+      ],
+      "evidence_ids": [
+        "evd_local_positions",
+        "evd_finnhub_quote",
+        "evd_fred_dgs10"
+      ]
+    },
+    {
+      "artifact_id": "mandate_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "mandate",
+      "revision": 1,
+      "created_at": "2026-12-22T22:40:00Z",
+      "mandate_text": "Balanced synthetic mandate with a 15% single-name equity cap over a 10-year US + developed horizon.",
+      "risk_band": "balanced",
+      "horizon": "10y",
+      "coverage": "usdm",
+      "summary": "Balanced · 15% cap · 10Y · US+DM",
+      "options": {
+        "risk_bands": [
+          {
+            "value": "conservative",
+            "label": "Conservative",
+            "short": "C",
+            "cap_pct": 10.0
+          },
+          {
+            "value": "balanced",
+            "label": "Balanced",
+            "short": "B",
+            "cap_pct": 15.0
+          },
+          {
+            "value": "active",
+            "label": "Active",
+            "short": "A",
+            "cap_pct": 22.0
+          }
+        ],
+        "horizons": [
+          {
+            "value": "5y",
+            "label": "5 years",
+            "short": "5Y"
+          },
+          {
+            "value": "10y",
+            "label": "10 years",
+            "short": "10Y"
+          },
+          {
+            "value": "20y",
+            "label": "15+ years",
+            "short": "15Y+"
+          }
+        ],
+        "coverages": [
+          {
+            "value": "us",
+            "label": "US only",
+            "short": "US"
+          },
+          {
+            "value": "usdm",
+            "label": "US + developed",
+            "short": "US+DM"
+          },
+          {
+            "value": "global",
+            "label": "Global",
+            "short": "GLOBAL"
+          }
+        ]
+      },
+      "cap": {
+        "max_weight_pct": 15.0,
+        "cap_label": "Single-name cap",
+        "cap_status": "above_cap",
+        "cap_detail": "AAPL 22.1% — 7.1 pts over the 15% single-name cap"
+      },
+      "targets": [
+        {
+          "target_id": "target_equity_001",
+          "label": "Equity",
+          "target_pct": 84.0,
+          "target_display": "84%",
+          "status_label": "Overweight",
+          "detail": "93.2% actual vs 84.0% target (+9.2 pts)."
+        },
+        {
+          "target_id": "target_fi_001",
+          "label": "Fixed income",
+          "target_pct": 15.0,
+          "target_display": "15%",
+          "status_label": "Underweight",
+          "detail": "5.1% actual vs 15.0% target."
+        },
+        {
+          "target_id": "target_cash_001",
+          "label": "Cash",
+          "target_pct": 1.0,
+          "target_display": "1%",
+          "status_label": "On target",
+          "detail": "1.6% actual vs 1.0% target."
+        }
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "book_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "book",
+      "revision": 1,
+      "created_at": "2026-12-22T22:41:00Z",
+      "as_of": "2026-12-22T21:59:00Z",
+      "positions": [
+        {
+          "position_id": "pos_aapl_001",
+          "symbol": "AAPL",
+          "name": "Apple Inc.",
+          "weight_pct": 22.1,
+          "weight_display": "22.1%",
+          "market_value": 26901.6,
+          "market_value_display": "$26,901.60",
+          "status_label": "Over cap",
+          "last_price": 224.18,
+          "last_display": "224.18",
+          "change_pct": 0.84,
+          "change_display": "+0.84",
+          "cap_eligible": true,
+          "flags": [
+            "cap"
+          ]
+        },
+        {
+          "position_id": "pos_msft_001",
+          "symbol": "MSFT",
+          "name": "Microsoft Corp.",
+          "weight_pct": 14.9,
+          "weight_display": "14.9%",
+          "market_value": 18152.2,
+          "market_value_display": "$18,152.20",
+          "status_label": "Within cap",
+          "last_price": 412.55,
+          "last_display": "412.55",
+          "change_pct": -0.42,
+          "change_display": "−0.42",
+          "cap_eligible": true,
+          "flags": []
+        },
+        {
+          "position_id": "pos_vti_001",
+          "symbol": "VTI",
+          "name": "Vanguard Total Stock Market ETF",
+          "weight_pct": 42.4,
+          "weight_display": "42.4%",
+          "market_value": 51696.0,
+          "market_value_display": "$51,696.00",
+          "status_label": "Broad ETF",
+          "last_price": 287.2,
+          "last_display": "287.20",
+          "change_pct": 0.31,
+          "change_display": "+0.31",
+          "cap_eligible": false,
+          "flags": []
+        },
+        {
+          "position_id": "pos_nvda_001",
+          "symbol": "NVDA",
+          "name": "NVIDIA Corp.",
+          "weight_pct": 8.0,
+          "weight_display": "8.0%",
+          "market_value": 9812.0,
+          "market_value_display": "$9,812.00",
+          "status_label": "Within cap",
+          "last_price": 178.4,
+          "last_display": "178.40",
+          "change_pct": 1.92,
+          "change_display": "+1.92",
+          "cap_eligible": true,
+          "flags": []
+        },
+        {
+          "position_id": "pos_vxus_001",
+          "symbol": "VXUS",
+          "name": "Vanguard Total International Stock ETF",
+          "weight_pct": 5.8,
+          "weight_display": "5.8%",
+          "market_value": 7051.0,
+          "market_value_display": "$7,051.00",
+          "status_label": "Broad ETF",
+          "last_price": 64.1,
+          "last_display": "64.10",
+          "change_pct": -0.18,
+          "change_display": "−0.18",
+          "cap_eligible": false,
+          "flags": []
+        },
+        {
+          "position_id": "pos_bnd_001",
+          "symbol": "BND",
+          "name": "Vanguard Total Bond Market ETF",
+          "weight_pct": 5.1,
+          "weight_display": "5.1%",
+          "market_value": 6277.25,
+          "market_value_display": "$6,277.25",
+          "status_label": "Fixed income",
+          "last_price": 73.85,
+          "last_display": "73.85",
+          "change_pct": 0.06,
+          "change_display": "+0.06",
+          "cap_eligible": false,
+          "flags": []
+        },
+        {
+          "position_id": "pos_cash_001",
+          "symbol": "CASH",
+          "name": "Cash",
+          "weight_pct": 1.6,
+          "weight_display": "1.6%",
+          "market_value": 2000.0,
+          "market_value_display": "$2,000.00",
+          "status_label": "Cash",
+          "last_price": null,
+          "last_display": "—",
+          "change_pct": null,
+          "change_display": "—",
+          "cap_eligible": false,
+          "flags": []
+        }
+      ],
+      "totals": {
+        "market_value": 121890.05,
+        "market_value_display": "$121,890.05",
+        "position_count": 7
+      },
+      "warnings": [],
+      "status": "current",
+      "cap_status": {
+        "status": "over",
+        "text": "AAPL 22.1% — 7.1 pts over the 15% single-name cap",
+        "symbol": "AAPL",
+        "weight_pct": 22.1,
+        "cap_pct": 15.0,
+        "over_pts": 7.1
+      },
+      "target_mix_display": "Target 84% eq · 15% FI · 1% cash"
+    },
+    {
+      "artifact_id": "ledger_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "ledger",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:03Z",
+      "entries": [],
+      "status": "current",
+      "source_count": 12,
+      "conflict_count": 1,
+      "provenance_entries": [
+        {
+          "entry_id": "prov_local_001",
+          "tag": "LOCAL",
+          "text": "positions · 22 Dec close",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:00:00Z",
+          "evidence_ids": [
+            "evd_local_positions"
+          ]
+        },
+        {
+          "entry_id": "prov_finnhub_002",
+          "tag": "FINNHUB",
+          "text": "EPS differs $0.04",
+          "status": "flag",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": [
+            "evd_finnhub_consensus"
+          ]
+        },
+        {
+          "entry_id": "prov_finnhub_003",
+          "tag": "FINNHUB",
+          "text": "quotes · 21:59 UTC",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:59:00Z",
+          "evidence_ids": [
+            "evd_finnhub_quote"
+          ]
+        },
+        {
+          "entry_id": "prov_sec_004",
+          "tag": "SEC",
+          "text": "10-K FY2025 · filing 0000320193",
+          "status": "ok",
+          "recorded_at": "2026-12-22T21:50:00Z",
+          "evidence_ids": [
+            "evd_sec_10k_fy2025"
+          ]
+        }
+      ],
+      "note": "Synthetic demo · not advice."
+    },
+    {
+      "artifact_id": "verdict_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "verdict",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:11Z",
+      "verdict": "HOLD & TRIM — −7.1 pts to 15% · ≈\u00a0$8,650 into strength, before 06 Jan.",
+      "verdict_code": "hold_and_trim",
+      "confidence_label": "High confidence",
+      "stance_label": "HOLD & TRIM",
+      "move_summary": "−7.1 pts to 15% · ≈\u00a0$8,650",
+      "window_label": "into strength, before 06 Jan",
+      "foot_note": "12 sources · quotes 21:59 UTC · filings FY2025 · high confidence",
+      "dissent": [
+        {
+          "dissent_id": "dissent_nw_0001",
+          "contributor": {
+            "principal_id": "prn_vigil_bot",
+            "kind": "bot",
+            "display_name": "Vigil",
+            "handle": "@risk"
+          },
+          "label": "objection",
+          "position": "22.1% weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book.",
+          "rationale": "A cap shift changes the arithmetic, not the single-thesis risk.",
+          "evidence_ids": [
+            "evd_local_positions"
+          ]
+        }
+      ],
+      "status": "current"
+    },
+    {
+      "artifact_id": "watchlist_nw_0001",
+      "room_id": "room_night_wire",
+      "kind": "watchlist",
+      "revision": 1,
+      "created_at": "2026-12-22T22:42:11Z",
+      "items": [
+        {
+          "item_id": "watch_aapl_001",
+          "symbol": "AAPL",
+          "label": "Single-name cap breach",
+          "observation_display": "22.1% weight (+7.1 pts)",
+          "status_label": "Over cap",
+          "note": "Trim toward 15% cap before 06 Jan earnings print.",
+          "observation_time": "2026-12-22T21:59:00Z",
+          "evidence_ids": [
+            "evd_local_positions",
+            "evd_finnhub_quote"
+          ]
+        }
+      ],
+      "status": "current"
+    }
+  ],
+  "evidence": [
+    {
+      "evidence_id": "evd_local_positions",
+      "room_id": "room_night_wire",
+      "source_name": "LOCAL · POSITIONS",
+      "source_kind": "portfolio",
+      "title": "Portfolio holdings snapshot",
+      "locator": "synthetic://positions/2026-12-22-close",
+      "excerpt": "portfolio-holdings · 22 Dec 2026 16:00 ET close. AAPL 120 sh at $224.18 = $26,901.60 (22.1% of $121,890.05).",
+      "observation_time": "2026-12-22T21:00:00Z",
+      "retrieved_at": "2026-12-22T22:41:00Z"
+    },
+    {
+      "evidence_id": "evd_finnhub_quote",
+      "room_id": "room_night_wire",
+      "source_name": "FINNHUB · QUOTE",
+      "source_kind": "market_data",
+      "title": "AAPL quote",
+      "locator": "synthetic://finnhub/quote/AAPL",
+      "excerpt": "AAPL last 224.18, +0.84% on the day; quote stamped 21:59 UTC.",
+      "observation_time": "2026-12-22T21:59:00Z",
+      "retrieved_at": "2026-12-22T22:41:01Z"
+    },
+    {
+      "evidence_id": "evd_finnhub_consensus",
+      "room_id": "room_night_wire",
+      "source_name": "FINNHUB · CONSENSUS",
+      "source_kind": "market_data",
+      "title": "AAPL EPS consensus comparison",
+      "locator": "synthetic://finnhub/consensus/AAPL",
+      "excerpt": "12 analysts; FY2026 Services growth estimate 10.1%; EPS consensus differs by $0.04 across providers.",
+      "observation_time": "2026-12-22T21:59:00Z",
+      "retrieved_at": "2026-12-22T22:41:02Z"
+    },
+    {
+      "evidence_id": "evd_fred_dgs10",
+      "room_id": "room_night_wire",
+      "source_name": "FRED · DGS10",
+      "source_kind": "market_data",
+      "title": "10-year Treasury yield",
+      "locator": "synthetic://fred/series/DGS10",
+      "excerpt": "10-year Treasury 4.02%, −8 bp on the week; series DGS10, daily.",
+      "observation_time": "2026-12-19T21:00:00Z",
+      "retrieved_at": "2026-12-22T22:41:12Z"
+    },
+    {
+      "evidence_id": "evd_sec_10k_fy2025",
+      "room_id": "room_night_wire",
+      "source_name": "SEC · 10-K FY2025",
+      "source_kind": "filing",
+      "title": "Apple Inc. Form 10-K FY2025",
+      "locator": "synthetic://sec/edgar/0000320193-25-000121",
+      "excerpt": "Accession 0000320193-25-000121, p.14 supply-chain concentration; p.21 segment revenue.",
+      "observation_time": "2025-11-01T00:00:00Z",
+      "retrieved_at": "2026-12-22T22:41:30Z"
+    }
+  ],
+  "counts": {
+    "participants": 6,
+    "human_participants": 1,
+    "bot_participants": 5,
+    "contributions": 7,
+    "messages": 1,
+    "dispatches": 5,
+    "syntheses": 1,
+    "evidence_items": 5,
+    "dissent_items": 1
+  },
+  "filing": {
+    "submission_id": "sub_nw_0001",
+    "room_id": "room_night_wire",
+    "status": "filed",
+    "steps": [
+      {
+        "step_id": "step_nw_route",
+        "label": "Convening five Night Wire specialists",
+        "status": "complete",
+        "started_at": "2026-12-22T22:41:02Z",
+        "completed_at": "2026-12-22T22:41:03Z"
+      },
+      {
+        "step_id": "step_nw_publish",
+        "label": "Publishing briefing and conflict-first ledger",
+        "status": "complete",
+        "started_at": "2026-12-22T22:41:03Z",
+        "completed_at": "2026-12-22T22:42:11Z"
+      }
+    ],
+    "started_at": "2026-12-22T22:41:02Z",
+    "completed_at": "2026-12-22T22:42:11Z",
+    "scope_explanation": null,
+    "starter_id": "str_aapl_earnings",
+    "convened_ms": 69000
+  },
+  "generated_at": "2026-12-22T22:42:11Z",
+  "starters": [
+    {
+      "starter_id": "str_aapl_earnings",
+      "label": "AAPL · earnings",
+      "prompt": "How exposed am I to AAPL into the earnings print?"
+    },
+    {
+      "starter_id": "str_portfolio_drift",
+      "label": "Portfolio drift",
+      "prompt": "Where has the book drifted from the mandate?"
+    },
+    {
+      "starter_id": "str_nvda_print",
+      "label": "NVDA · the print",
+      "prompt": "How exposed am I to NVDA into the print?"
+    }
+  ]
+}
