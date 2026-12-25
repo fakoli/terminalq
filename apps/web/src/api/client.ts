@@ -1,81 +1,127 @@
-export type RoomProfile = "night_wire" | "general";
-export type RoomRole = "owner" | "member" | "bot";
+import type { components, operations, paths } from "./schema";
+
+export type { components, operations, paths };
+export type ContractSchemas = components["schemas"];
+export type ContractOperations = operations;
+export type ContractPaths = paths;
+
+export type Identifier = ContractSchemas["Identifier"];
+export type Timestamp = ContractSchemas["Timestamp"];
+export type Health = ContractSchemas["Health"];
+export type BootstrapRequest = ContractSchemas["BootstrapRequest"];
+export type PrincipalSummary = ContractSchemas["PrincipalSummary"];
+export type Principal = ContractSchemas["Principal"];
+export type Session = ContractSchemas["Session"];
+export type RoomDescriptor = ContractSchemas["RoomDescriptor"];
+export type Participant = ContractSchemas["Participant"];
+export type Watermark = ContractSchemas["Watermark"];
+export type DissentItem = ContractSchemas["DissentItem"];
+export type EvidenceItem = ContractSchemas["EvidenceItem"];
+export type FilingStep = ContractSchemas["FilingStep"];
+export type FilingProgress = ContractSchemas["FilingProgress"];
+export type DispatchSummary = ContractSchemas["DispatchSummary"];
+export type Contribution = ContractSchemas["Contribution"];
+export type BriefingArtifact = ContractSchemas["BriefingArtifact"];
+export type MandateCap = ContractSchemas["MandateCap"];
+export type MandateTarget = ContractSchemas["MandateTarget"];
+export type MandateArtifact = ContractSchemas["MandateArtifact"];
+export type Position = ContractSchemas["Position"];
+export type BookTotals = ContractSchemas["BookTotals"];
+export type BookArtifact = ContractSchemas["BookArtifact"];
+export type LedgerEntry = ContractSchemas["LedgerEntry"];
+export type LedgerArtifact = ContractSchemas["LedgerArtifact"];
+export type VerdictArtifact = ContractSchemas["VerdictArtifact"];
+export type WatchlistItem = ContractSchemas["WatchlistItem"];
+export type WatchlistArtifact = ContractSchemas["WatchlistArtifact"];
+export type Artifact = ContractSchemas["Artifact"];
+export type SnapshotCounts = ContractSchemas["SnapshotCounts"];
+export type RoomSnapshot = ContractSchemas["RoomSnapshot"];
+export type SubmissionRequest = ContractSchemas["SubmissionRequest"];
+export type SubmissionResult = ContractSchemas["SubmissionResult"];
+export type PreferencesUpdate = ContractSchemas["PreferencesUpdate"];
+export type Preferences = ContractSchemas["Preferences"];
+export type ProblemFieldError = ContractSchemas["ProblemFieldError"];
+export type Problem = ContractSchemas["Problem"];
+export type ValidationProblem = ContractSchemas["ValidationProblem"];
+export type UnauthorizedProblem = ContractSchemas["UnauthorizedProblem"];
+export type BootstrapUnauthorizedProblem = ContractSchemas["BootstrapUnauthorizedProblem"];
+export type ForbiddenProblem = ContractSchemas["ForbiddenProblem"];
+export type NotFoundProblem = ContractSchemas["NotFoundProblem"];
+export type SubmissionConflictProblem = ContractSchemas["SubmissionConflictProblem"];
+export type StaleRevisionConflictProblem = ContractSchemas["StaleRevisionConflictProblem"];
+export type InternalProblem = ContractSchemas["InternalProblem"];
+export type UnavailableProblem = ContractSchemas["UnavailableProblem"];
+
+type GeneratedRoomListResponse =
+  operations["roomsList"]["responses"][200]["content"]["application/json"];
+type GeneratedRoomSummary = GeneratedRoomListResponse["rooms"][number];
+type AuthoritativeRoomIntegerField = "revision" | "participant_count" | "contribution_count";
+
+export type RoomProfile = GeneratedRoomSummary["profile"];
+export type RoomRole = GeneratedRoomSummary["role"];
 
 export type ContractInteger = number | bigint;
 
-export interface RoomSummary {
-  readonly room_id: string;
-  readonly title: string;
-  readonly profile: RoomProfile;
-  readonly revision: ContractInteger;
-  readonly role: RoomRole;
-  readonly participant_count: ContractInteger;
-  readonly contribution_count: ContractInteger;
-  readonly last_selected: boolean;
-  readonly updated_at: string;
-}
+export type RoomSummary = Readonly<
+  Omit<GeneratedRoomSummary, AuthoritativeRoomIntegerField> & {
+    readonly [Key in AuthoritativeRoomIntegerField]: GeneratedRoomSummary[Key] extends number
+      ? ContractInteger
+      : never;
+  }
+>;
 
-export interface RoomList {
-  readonly rooms: readonly RoomSummary[];
-}
+export type RoomList = Readonly<
+  Omit<GeneratedRoomListResponse, "rooms"> & {
+    readonly rooms: readonly RoomSummary[];
+  }
+>;
 
 export type RoomEventType = "submission.filing" | "contribution.created" | "artifact.published";
 
 export interface RoomEventCause {
   readonly kind: "submission" | "mutation" | "system";
-  readonly actor_principal_id?: string | null;
+  readonly actor_principal_id?: Identifier | null;
   readonly request_id?: string | null;
 }
 
 interface RoomEventEnvelope<EventType extends RoomEventType, Payload> {
   readonly event_id: string;
-  readonly room_id: string;
+  readonly room_id: Identifier;
   readonly room_seq: number;
   readonly event_type: EventType;
-  readonly entity_id: string;
+  readonly entity_id: Identifier;
   readonly entity_revision: number;
   readonly cause: RoomEventCause;
-  readonly occurred_at: string;
+  readonly occurred_at: Timestamp;
   readonly payload: Payload;
 }
 
 export interface SubmissionFilingPayload {
-  readonly submission_id: string;
-  readonly step_id: string;
+  readonly submission_id: Identifier;
+  readonly step_id: Identifier;
   readonly label: string;
-  readonly status: "pending" | "active" | "complete" | "skipped";
+  readonly status: FilingStep["status"];
 }
 
-export interface ContributionAuthor {
-  readonly principal_id: string;
-  readonly kind: "human" | "bot";
-  readonly display_name: string;
-  readonly handle?: string;
-}
+export type ContributionAuthor = Readonly<PrincipalSummary>;
 
 export interface ContributionCreatedPayload {
-  readonly contribution_id: string;
+  readonly contribution_id: Identifier;
   readonly order: number;
   readonly author: ContributionAuthor;
-  readonly contribution_kind: "message" | "dispatch" | "synthesis";
+  readonly contribution_kind: Contribution["kind"];
   readonly title: string;
   readonly summary: string;
-  readonly status: "filing" | "filed" | "superseded";
-  readonly stance?: "supports" | "challenges" | "neutral" | null;
+  readonly status: Contribution["status"];
+  readonly stance?: Contribution["stance"];
 }
 
 export interface ArtifactPublishedPayload {
-  readonly artifact_id: string;
-  readonly artifact_kind:
-    | "briefing"
-    | "mandate"
-    | "book"
-    | "ledger"
-    | "verdict"
-    | "watchlist";
+  readonly artifact_id: Identifier;
+  readonly artifact_kind: Artifact["kind"];
   readonly revision: number;
   readonly version?: number | null;
-  readonly status: "current" | "superseded";
+  readonly status: BriefingArtifact["status"];
 }
 
 export type SubmissionFilingEvent = RoomEventEnvelope<"submission.filing", SubmissionFilingPayload>;
@@ -125,6 +171,14 @@ export class ApiPayloadError extends Error {
   }
 }
 
+type AssertExactKeys<Actual extends PropertyKey, Expected extends PropertyKey> =
+  Exclude<Actual, Expected> extends never
+    ? Exclude<Expected, Actual> extends never
+      ? true
+      : never
+    : never;
+
+const ROOM_LIST_KEYS = ["rooms"] as const satisfies readonly (keyof GeneratedRoomListResponse)[];
 const ROOM_SUMMARY_KEYS = [
   "room_id",
   "title",
@@ -135,10 +189,18 @@ const ROOM_SUMMARY_KEYS = [
   "contribution_count",
   "last_selected",
   "updated_at",
-] as const;
+] as const satisfies readonly (keyof GeneratedRoomSummary)[];
+
+type RoomContractKeysMatchSchema = readonly [
+  AssertExactKeys<(typeof ROOM_LIST_KEYS)[number], keyof GeneratedRoomListResponse>,
+  AssertExactKeys<(typeof ROOM_SUMMARY_KEYS)[number], keyof GeneratedRoomSummary>,
+];
+const ROOM_CONTRACT_KEYS_MATCH_SCHEMA: RoomContractKeysMatchSchema = [true, true];
+void ROOM_CONTRACT_KEYS_MATCH_SCHEMA;
+
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
-const AUTHORITATIVE_INTEGER_KEYS = new Set([
+const AUTHORITATIVE_INTEGER_KEYS: ReadonlySet<string> = new Set<AuthoritativeRoomIntegerField>([
   "revision",
   "participant_count",
   "contribution_count",
@@ -209,7 +271,7 @@ function isRoomSummary(value: unknown): value is RoomSummary {
   );
 }
 
-type AuthoritativeIntegerKey = (typeof ROOM_SUMMARY_KEYS)[3 | 5 | 6];
+type AuthoritativeIntegerKey = AuthoritativeRoomIntegerField;
 type RoomAuthoritativeIntegerValues = Record<AuthoritativeIntegerKey, ContractInteger>;
 type AuthoritativeIntegerValues = readonly RoomAuthoritativeIntegerValues[];
 
@@ -547,7 +609,7 @@ function parseRoomListText(rawPayload: string): RoomList {
 function parseRoomList(value: unknown): RoomList {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, ["rooms"]) ||
+    !hasExactKeys(value, ROOM_LIST_KEYS) ||
     !Array.isArray(value.rooms) ||
     !value.rooms.every(isRoomSummary)
   ) {
