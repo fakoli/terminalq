@@ -41,35 +41,37 @@ gate, provenance boundaries, and the current stop-point snapshot.
 
 ## PRDs (Anvil State)
 
-Five Anvil State PRDs are authored and parsed. Their Markdown sources live in
-`prds/`; managed revisions live in the Anvil State home workspace.
-`terminalq-01-foundation` and `terminalq-05-qualification` are owner-approved
-and planned; `terminalq-02-rooms`, `terminalq-03-runtime` and
-`terminalq-04-memory-services` remain draft PRDs whose prerequisites are still
-open tasks (they need explicit `--force` approval or prerequisite completion).
+Seven Anvil State PRDs are authored, reviewed, owner-approved, and planned.
+Their Markdown sources live in `prds/`; managed revisions live in the Anvil
+State home workspace. `terminalq-01-foundation` and `terminalq-05-qualification`
+are actively executing with no unmet PRD prerequisites; downstream PRDs
+(`terminalq-02-rooms`, `terminalq-03-runtime`, `terminalq-04-memory-services`,
+`terminalq-06-night-wire`, and `terminalq-07-live-intelligence`) are approved
+and wave-planned behind their declared PRD dependencies.
 
-| PRD ID | Title | Scope | Rev | Status | Planned tasks |
-|---|---|---|---|---|---|
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 10 | approved + planned | 25 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 5 | draft | 0 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 6 | draft | 0 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 6 | draft | 0 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 11 | approved + planned | 18 |
+| PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
+| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 10 | approved + planned | 29 | 17 | 8 | 6 |
+| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 7 | approved + planned | 14 | 0 | 14 | 9 |
+| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 7 | approved + planned | 14 | 0 | 14 | 6 |
+| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 7 | approved + planned | 13 | 0 | 13 | 7 |
+| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 11 | approved + planned | 19 | 3 | 15 | 4 |
+| `terminalq-06-night-wire` | Night Wire Finance Room & Impeccable Visual Parity | Pure `terminalq-finance` valuation/cap/drift engine, 5-agent preset, versioned mandate re-briefing, pixel-faithful Night Wire UI | 2 | approved + planned | 12 | 0 | 12 | 5 |
+| `terminalq-07-live-intelligence` | Live Local Intelligence, Portfolio Ingestion & Market Adapters | Isolated live CSV/JSON portfolio ingestion, read-only Market/FRED/SEC adapters, conflict ledger, local Anvil 5-agent live orchestration | 1 | approved + planned | 10 | 0 | 10 | 7 |
 
 **All open decisions are resolved** — no `## Open Questions` remain. Every PRD
 records its full decision log under `## Decisions`.
 
 ## Planned task queue (approved PRDs)
 
-**43 open tasks** — 25 for `terminalq-01-foundation` (9 zero-conflict waves)
-and 18 for `terminalq-05-qualification` (5 waves). All tasks carry a priority
-score and coverage-marked verification commands; `anvil-rs list --waves` reports
-**0 size warnings**.
+**111 total tasks** across all 7 approved PRDs (**20 done**, **86 open**, and
+**5 withdrawn** after splitting into smaller scoped tasks). All tasks carry a
+priority score and coverage-marked verification commands; `anvil-rs list --waves`
+reports **0 size warnings** and **0 unschedulable tasks**.
 
 Scoring rubric: **critical** = release-gating invariant, security, data-loss or
 contract gate; **high** = core user-visible path or integration; **medium** =
-policy/guard support. Tasks were split whenever declared files crossed the
-warning threshold or touched three or more scopes:
+policy/guard support. Earlier oversized tasks were split into focused units:
 
 - `T101` → `T119`–`T122` (workspace/domain, store+runtime, API+CLI, browser+CI)
 - `T105` → `T123`–`T125` (contract+validator, golden REST examples, SSE transcript+matrix)
@@ -77,8 +79,15 @@ warning threshold or touched three or more scopes:
 - `T116` → `T128`–`T129` (visual shell, recovery states)
 - `T501` → `T518`–`T519` (contract/traceability scripts, CI drift gates)
 
-Priority split: `terminalq-01-foundation` 8 critical / 17 high;
-`terminalq-05-qualification` 9 critical / 7 high / 2 medium.
+Priority split across all 111 tasks (**61 critical / 48 high / 2 medium**):
+
+- `terminalq-01-foundation`: 9 critical / 20 high (17 done, 8 open, 4 withdrawn; 6 open waves)
+- `terminalq-02-rooms`: 9 critical / 5 high (14 open; 9 waves)
+- `terminalq-03-runtime`: 11 critical / 3 high (14 open; 6 waves)
+- `terminalq-04-memory-services`: 10 critical / 3 high (13 open; 7 waves)
+- `terminalq-05-qualification`: 10 critical / 7 high / 2 medium (3 done, 15 open, 1 withdrawn; 4 open waves)
+- `terminalq-06-night-wire`: 7 critical / 5 high (12 open; 5 waves)
+- `terminalq-07-live-intelligence`: 5 critical / 5 high (10 open; 7 waves)
 
 ## Locked decisions (folded into PRDs)
 
@@ -150,15 +159,18 @@ anvil-rs web                                  # Workbench (edit/read PRDs, answe
 
 The PRD decision logs cover platform rules, limits, retention, CI, visual
 tolerance, accessibility sign-off, service scopes and live-smoke policy. Owner
-approval is a hard human gate before planning; `terminalq-02`–`04` remain
-draft until their prerequisites complete or the owner explicitly forces
-approval.
+approval is a hard human gate before planning; all seven PRDs are approved and
+planned, with downstream PRDs queued behind their declared PRD prerequisites.
 
 ## Review provenance
 
-Three read-only reviews and five PRD drafts were produced with **GPT-6.3 Astra**
-(`gpt-6.3-astra`, reached through Hermes's `openai-codex` provider) subagents on
-2026-12-22; the original ticket review, room UX review, and architecture review
-are preserved in `docs/astra-review/`. An earlier pass used the older GPT-6
-Astra (`gpt-6-astra`); its revisions remain in Anvil State history but are
-superseded by the current GPT-6.3 Astra revisions.
+Three read-only reviews and five initial PRD drafts were produced with **GPT-6.3
+Astra** (`gpt-6.3-astra`, reached through Hermes's `openai-codex` provider)
+subagents on 2026-12-22; the original ticket review, room UX review, and
+architecture review are preserved in `docs/astra-review/`. An earlier pass used
+the older GPT-6 Astra (`gpt-6-astra`); its revisions remain in Anvil State
+history but are superseded by later revisions. On 2026-12-25, PRDs `02`–`04`
+were expanded into zero-conflict wave plans, PRDs `06`–`07` were authored, and
+all five were independently reviewed and adjudicated under the repository's
+`.anvil-review.toml` policy (`gemini-helium-high` reviewer /
+`gemini-4-neon-medium` adjudicator).
