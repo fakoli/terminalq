@@ -1920,12 +1920,123 @@ function importMetaUrlTarget(expression: ts.Expression): ts.Expression | null {
   return unwrapped.arguments?.[0] ?? null;
 }
 
+const PLAYWRIGHT_BUILTIN_REPORTERS = new Set(["blob", "dot", "github", "html", "json", "junit", "line", "list", "null"]);
+const PLAYWRIGHT_EXECUTABLE_CONFIG_KEYS = new Set(["globalSetup", "globalTeardown"]);
+
+function playwrightConfigRuntimeImports(
+  file: SourceFile,
+  source: ts.SourceFile,
+): RuntimeImport[] {
+  if (!/(?:^|\/)playwright\.config\.[cm]?[jt]s$/u.test(file.path)) {
+    return [];
+  }
+
+  const imports: RuntimeImport[] = [];
+  function addExecutableValue(value: ts.Expression | undefined, label: string): void {
+    imports.push({
+      specifier: literalText(value),
+      dynamic: true,
+      expression: value ? `Playwright ${label}: ${value.getText(source)}` : `Playwright ${label}`,
+    });
+  }
+
+  function addReporterValue(value: ts.Expression | undefined): void {
+    if (!value) {
+      addExecutableValue(undefined, "reporter");
+      return;
+    }
+    const unwrapped = unwrapExpression(value);
+    if (ts.isArrayLiteralExpression(unwrapped)) {
+      for (const element of unwrapped.elements) {
+        if (ts.isSpreadElement(element)) {
+          addExecutableValue(undefined, "reporter");
+          continue;
+        }
+        const reporter = ts.isArrayLiteralExpression(element)
+          ? element.elements[0]
+          : element;
+        const specifier = reporter && !ts.isSpreadElement(reporter) ? literalText(reporter) : null;
+        if (specifier && PLAYWRIGHT_BUILTIN_REPORTERS.has(specifier)) {
+          continue;
+        }
+        addExecutableValue(reporter && !ts.isSpreadElement(reporter) ? reporter : undefined, "reporter");
+      }
+      return;
+    }
+    const specifier = literalText(unwrapped);
+    if (!specifier || !PLAYWRIGHT_BUILTIN_REPORTERS.has(specifier)) {
+      addExecutableValue(unwrapped, "reporter");
+    }
+  }
+
+  function inspectConfigObject(object: ts.ObjectLiteralExpression): void {
+    for (const property of object.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        addExecutableValue(undefined, "spread configuration");
+        continue;
+      }
+      const name = propertyName(property.name);
+      if (!name) {
+        addExecutableValue(undefined, "computed configuration");
+        continue;
+      }
+      const value = ts.isPropertyAssignment(property)
+        ? property.initializer
+        : ts.isShorthandPropertyAssignment(property)
+          ? property.name
+          : undefined;
+      if (PLAYWRIGHT_EXECUTABLE_CONFIG_KEYS.has(name)) {
+        addExecutableValue(value, name);
+      } else if (name === "reporter") {
+        addReporterValue(value);
+      } else if (name === "webServer") {
+        addExecutableValue(undefined, "webServer command");
+      } else if (value) {
+        const nested = unwrapExpression(value);
+        if (ts.isObjectLiteralExpression(nested)) {
+          inspectConfigObject(nested);
+        } else if (ts.isArrayLiteralExpression(nested)) {
+          for (const element of nested.elements) {
+            if (!ts.isSpreadElement(element)) {
+              const nestedElement = unwrapExpression(element);
+              if (ts.isObjectLiteralExpression(nestedElement)) {
+                inspectConfigObject(nestedElement);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const statement of source.statements) {
+    if (!ts.isExportAssignment(statement)) {
+      continue;
+    }
+    let config = unwrapExpression(statement.expression);
+    if (ts.isCallExpression(config)) {
+      const argument = config.arguments[0];
+      if (!argument) {
+        addExecutableValue(undefined, "configuration factory");
+        continue;
+      }
+      config = unwrapExpression(argument);
+    }
+    if (ts.isObjectLiteralExpression(config)) {
+      inspectConfigObject(config);
+    } else {
+      addExecutableValue(undefined, "configuration value");
+    }
+  }
+  return imports;
+}
+
 function runtimeImports(file: SourceFile): RuntimeImport[] {
   if (extname(file.path) === ".html") {
     return htmlRuntimeImports(file);
   }
   const source = parse(file);
-  const imports: RuntimeImport[] = [];
+  const imports: RuntimeImport[] = [...playwrightConfigRuntimeImports(file, source)];
   const loaderAliases = runtimeLoaderAliases(file);
   if (loaderAliases.has(LOADER_ANALYSIS_FAILURE)) {
     imports.push({
@@ -3891,6 +4002,163 @@ function fixtureDataImport(file: SourceFile): string | null {
   return null;
 }
 
+function propsTypeAllowsNoData(
+  type: ts.TypeNode,
+  file: SourceFile,
+  filesByPath: ReadonlyMap<string, SourceFile>,
+  visiting: ReadonlySet<string> = new Set(),
+): boolean {
+  if (ts.isParenthesizedTypeNode(type)) {
+    return propsTypeAllowsNoData(type.type, file, filesByPath, visiting);
+  }
+  if (ts.isTypeLiteralNode(type)) {
+    return type.members.length === 0;
+  }
+  if (ts.isIntersectionTypeNode(type)) {
+    return type.types.every((member) => propsTypeAllowsNoData(member, file, filesByPath, visiting));
+  }
+  if (ts.isUnionTypeNode(type)) {
+    return type.types.some((member) => propsTypeAllowsNoData(member, file, filesByPath, visiting));
+  }
+  if (!ts.isTypeReferenceNode(type)) {
+    return false;
+  }
+
+  const source = parse(file);
+  const resolved = resolveTypeReferenceDeclaration(type, file, source, filesByPath);
+  if (!resolved) {
+    return false;
+  }
+  const key = `${resolved.file.path}:${resolved.declaration.name.text}`;
+  if (visiting.has(key)) {
+    return false;
+  }
+  const nextVisiting = new Set(visiting);
+  nextVisiting.add(key);
+  if (ts.isTypeAliasDeclaration(resolved.declaration)) {
+    return propsTypeAllowsNoData(resolved.declaration.type, resolved.file, filesByPath, nextVisiting);
+  }
+  if (resolved.declaration.members.length > 0) {
+    return false;
+  }
+  const inherited = (resolved.declaration.heritageClauses ?? []).flatMap((clause) =>
+    clause.types.map((baseType) =>
+      resolveHeritageTypeDeclaration(
+        baseType,
+        resolved.file,
+        resolved.source,
+        filesByPath,
+      ),
+    ),
+  );
+  return (
+    inherited.length === 0 ||
+    inherited.every((base) => {
+      if (!base) {
+        return false;
+      }
+      const baseReference = ts.factory.createTypeReferenceNode(base.declaration.name.text);
+      return propsTypeAllowsNoData(baseReference, base.file, filesByPath, nextVisiting);
+    })
+  );
+}
+
+function componentRendersHookData(component: ComponentDeclaration): boolean {
+  if (
+    ts.isClassDeclaration(component) ||
+    ts.isClassExpression(component) ||
+    ts.isCallExpression(component)
+  ) {
+    return false;
+  }
+
+  const hookValues = new Set<string>();
+  function hookCall(expression: ts.Expression | undefined): boolean {
+    if (!expression) {
+      return false;
+    }
+    const value = unwrapExpression(expression);
+    if (!ts.isCallExpression(value)) {
+      return false;
+    }
+    const callee = loaderAccessPath(value.expression)?.split(".").at(-1) ?? "";
+    return isReactHookName(callee);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    function collect(node: ts.Node): void {
+      if (node !== component && ts.isFunctionLike(node)) {
+        return;
+      }
+      if (ts.isVariableDeclaration(node) && node.initializer) {
+        const initializer = unwrapExpression(node.initializer);
+        const aliasesHook =
+          hookCall(initializer) ||
+          (ts.isIdentifier(initializer) && hookValues.has(initializer.text));
+        if (aliasesHook) {
+          for (const name of bindingIdentifiers(node.name)) {
+            if (!hookValues.has(name)) {
+              hookValues.add(name);
+              changed = true;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, collect);
+    }
+    collect(component);
+  }
+  if (hookValues.size === 0) {
+    return false;
+  }
+
+  function isNonValueName(node: ts.Identifier): boolean {
+    return (
+      isNamePosition(node) ||
+      (ts.isJsxAttribute(node.parent) && node.parent.name === node)
+    );
+  }
+
+  function isTypedPresentationProp(node: ts.Identifier): boolean {
+    const jsxExpression = node.parent;
+    if (
+      !ts.isJsxExpression(jsxExpression) ||
+      jsxExpression.expression !== node ||
+      !ts.isJsxAttribute(jsxExpression.parent)
+    ) {
+      return false;
+    }
+    const attributes = jsxExpression.parent.parent;
+    const opening = attributes.parent;
+    const tagName =
+      ts.isJsxOpeningElement(opening) || ts.isJsxSelfClosingElement(opening)
+        ? opening.tagName.getText()
+        : "";
+    return /^[A-Z]/u.test(tagName);
+  }
+
+  let rendersHookData = false;
+  function findUsage(node: ts.Node): void {
+    if (rendersHookData || (node !== component && ts.isFunctionLike(node))) {
+      return;
+    }
+    if (
+      ts.isIdentifier(node) &&
+      hookValues.has(node.text) &&
+      !isNonValueName(node) &&
+      !isTypedPresentationProp(node)
+    ) {
+      rendersHookData = true;
+      return;
+    }
+    ts.forEachChild(node, findUsage);
+  }
+  findUsage(component);
+  return rendersHookData;
+}
+
 function componentPropsViolation(
   file: SourceFile,
   filesByPath: ReadonlyMap<string, SourceFile> = new Map([[file.path, file]]),
@@ -3924,6 +4192,12 @@ function componentPropsViolation(
     }
     if (typeUsesExplicitAny(propsType, ownerFile, filesByPath)) {
       return `${file.path}: component ${component.name} uses explicit any props`;
+    }
+    if (propsTypeAllowsNoData(propsType, ownerFile, filesByPath)) {
+      return `${file.path}: component ${component.name} declares empty props instead of fixture-backed data props`;
+    }
+    if (componentRendersHookData(component.declaration)) {
+      return `${file.path}: component ${component.name} renders hook data instead of delegating to a typed presentational component`;
     }
     if (embedsFixtureData(component.declaration)) {
       return `${file.path}: component ${component.name} embeds fixture data instead of receiving typed props`;
@@ -4698,7 +4972,7 @@ describe("browser transport boundaries", () => {
     };
     const hookComponent = {
       path: "src/components/StreamRoom.tsx",
-      source: "import type { RoomStreamTransport } from '../api/client'; import { useRoomStream } from '../hooks/useRoomStream'; interface Props { roomId: string; transport: RoomStreamTransport } export function StreamRoom({ roomId, transport }: Props) { const state = useRoomStream({ roomId, transport }); return <main>{state.status}{state.events.length}</main>; }",
+      source: "import type { RoomStreamTransport } from '../api/client'; import { useRoomStream } from '../hooks/useRoomStream'; interface StreamState { status: string; events: readonly unknown[] } interface ViewProps { state: StreamState } export function StreamRoomView({ state }: ViewProps) { return <main>{state.status}{state.events.length}</main>; } interface Props { roomId: string; transport: RoomStreamTransport } export function StreamRoom({ roomId, transport }: Props) { const state = useRoomStream({ roomId, transport }); return <StreamRoomView state={state} />; }",
     };
     const graph = fileGraph([...files, requestCard, interactiveCard, recursiveCard, hookComponent]);
 
@@ -4716,6 +4990,14 @@ describe("browser transport boundaries", () => {
     const typedComponent = {
       path: "src/components/RoomCard.tsx",
       source: "interface RoomCardProps { title: string } export function RoomCard({ title }: RoomCardProps) { return <article>{title}</article>; }",
+    };
+    const emptyPropsHookDataComponent = {
+      path: "src/components/EmptyHookRoom.tsx",
+      source: "interface Props {} declare function useRoom(): { title: string }; export function EmptyHookRoom(_props: Props) { const room = useRoom(); return <article>{room.title}</article>; }",
+    };
+    const typedPropsHookDataComponent = {
+      path: "src/components/HookDataRoom.tsx",
+      source: "interface Props { label: string } declare function useRoom(): { title: string }; export function HookDataRoom({ label }: Props) { const room = useRoom(); return <article>{label}{room.title}</article>; }",
     };
     const explicitAnyFixture = {
       path: "src/components/EmbeddedRoom.tsx",
@@ -4904,6 +5186,8 @@ describe("browser transport boundaries", () => {
     const graph = fileGraph([
       ...files,
       typedComponent,
+      emptyPropsHookDataComponent,
+      typedPropsHookDataComponent,
       explicitAnyFixture,
       noPropsFixture,
       typedEmbeddedFixture,
@@ -4953,6 +5237,8 @@ describe("browser transport boundaries", () => {
     ]);
 
     expect(componentPropsViolation(typedComponent, graph)).toBeNull();
+    expect(componentPropsViolation(emptyPropsHookDataComponent, graph)).toContain("empty props");
+    expect(componentPropsViolation(typedPropsHookDataComponent, graph)).toContain("renders hook data");
     expect(componentPropsViolation(explicitAnyFixture, graph)).toContain("explicit any");
     expect(componentPropsViolation(noPropsFixture, graph)).toContain("typed props");
     expect(componentPropsViolation(typedEmbeddedFixture, graph)).toContain("embeds fixture data");
@@ -5606,11 +5892,30 @@ describe("browser transport boundaries", () => {
       path: "e2e/msw.spec.ts",
       source: "import { test } from '@playwright/test'; import { setupServer } from 'msw/node'; test('mocked', () => setupServer());",
     };
-    const graph = fileGraph([...files, playwrightConfig, playwrightSpec, playwrightMswSpec]);
+    const playwrightDevSetupConfig = {
+      path: "playwright.config.ts",
+      source: "import { defineConfig } from '@playwright/test'; export default defineConfig({ testDir: './e2e', globalSetup: './src/dev/mockApi.ts' });",
+    };
+    const developmentSetup = {
+      path: "src/dev/mockApi.ts",
+      source: "import { setupServer } from 'msw/node'; export default function setup() { setupServer(); }",
+    };
+    const graph = fileGraph([
+      ...files,
+      playwrightConfig,
+      playwrightSpec,
+      playwrightMswSpec,
+      playwrightDevSetupConfig,
+      developmentSetup,
+    ]);
 
     expect(testMswReachabilityViolation(playwrightConfig, graph)).toBeNull();
     expect(testMswReachabilityViolation(playwrightSpec, graph)).toBeNull();
     expect(testMswReachabilityViolation(playwrightMswSpec, graph)).toContain("msw/node");
+    expect(testMswReachabilityViolation(playwrightDevSetupConfig, graph)).toContain("src/dev/mockApi.ts");
+    expect(environmentImportViolation(playwrightDevSetupConfig, graph, clientMethods)).toContain(
+      "src/dev/mockApi.ts",
+    );
   });
 
   it("keeps production browser types isolated from Node-only test and Vite types", () => {
