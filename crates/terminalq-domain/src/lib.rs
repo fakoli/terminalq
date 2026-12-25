@@ -7,14 +7,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addressing;
 pub mod approval;
 pub mod authorization;
 pub mod bot;
 pub mod bot_run;
 pub mod identity;
 pub mod ids;
+pub mod membership;
 pub mod policy;
 pub mod room;
+pub mod room_policy;
+pub mod turn_rules;
 
 /// Domain model schema revision used to tag serialized domain records.
 pub const DOMAIN_MODEL_VERSION: u32 = 1;
