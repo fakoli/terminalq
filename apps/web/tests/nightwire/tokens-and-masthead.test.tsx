@@ -9,11 +9,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Masthead, formatOpenedUtc } from "../../src/nightwire/Masthead";
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const REPO_ROOT = resolve(WEB_ROOT, "../..");
 const PUBLIC_ROOT = resolve(WEB_ROOT, "public");
+const EMBEDDED_FONTS_ROOT = resolve(REPO_ROOT, "crates/terminalq-api/assets/web");
 const MANIFEST_PATH = resolve(PUBLIC_ROOT, "fonts/nightwire/manifest.json");
 const FONTS_CSS_PATH = resolve(WEB_ROOT, "src/nightwire/fonts.css");
 const TOKENS_CSS_PATH = resolve(WEB_ROOT, "src/nightwire/tokens.css");
 const LAYOUT_CSS_PATH = resolve(WEB_ROOT, "src/nightwire/layout.css");
+const SERVER_RS_PATH = resolve(REPO_ROOT, "crates/terminalq-api/src/server.rs");
 
 interface FontManifestFace {
   readonly family: string;
@@ -122,10 +125,11 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
     expect(fontsCss).not.toMatch(/https?:\/\/|fonts\.googleapis|fonts\.gstatic|url\(\s*['"]?\/\//i);
 
     const manifest = JSON.parse(manifestRaw) as FontManifest;
+    const serverRs = readFileSync(SERVER_RS_PATH, "utf8");
     expect(manifest.schema_version).toBe("1.0");
     expect(manifest.profile).toBe("night-wire");
     expect(manifest.remote_requests_allowed).toBe(false);
-    expect(manifest.faces.length).toBeGreaterThanOrEqual(7);
+    expect(manifest.faces).toHaveLength(8);
 
     const cssFaces = parseFontFaceBlocks(fontsCss);
     expect(cssFaces).toHaveLength(manifest.faces.length);
@@ -160,9 +164,16 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
 
       const digest = createHash("sha256").update(bytes).digest("hex");
       expect(digest).toBe(face.sha256);
+
+      // Verify identical embedded asset and server allowlist entry in terminalq-api.
+      const embeddedPath = resolve(EMBEDDED_FONTS_ROOT, face.public_path);
+      expect(existsSync(embeddedPath), `Missing embedded font asset: ${embeddedPath}`).toBe(true);
+      const embeddedBytes = readFileSync(embeddedPath);
+      expect(createHash("sha256").update(embeddedBytes).digest("hex")).toBe(face.sha256);
+      expect(serverRs).toContain(`"${face.file}" => Some(`);
     }
 
-    // Confirm required family/weight/style coverage: Spectral 400/500/600 normal & 400/500 italic,
+    // Confirm required family/weight/style coverage: Spectral 400/500/600 normal & italic,
     // Archivo 400/500, and Azeret Mono 400/500.
     const hasCoverage = (family: string, style: "normal" | "italic", weight: number): boolean =>
       manifest.faces.some(
@@ -175,6 +186,7 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
     expect(hasCoverage("Spectral", "normal", 600)).toBe(true);
     expect(hasCoverage("Spectral", "italic", 400)).toBe(true);
     expect(hasCoverage("Spectral", "italic", 500)).toBe(true);
+    expect(hasCoverage("Spectral", "italic", 600)).toBe(true);
     expect(hasCoverage("Archivo", "normal", 400)).toBe(true);
     expect(hasCoverage("Archivo", "normal", 500)).toBe(true);
     expect(hasCoverage("Azeret Mono", "normal", 400)).toBe(true);
@@ -245,13 +257,32 @@ describe("Night Wire Impeccable tokens, flat geometry, contrast, and responsive 
 
     const idx1120 = layoutCss.indexOf("@media (max-width: 1120px)");
     const idx880 = layoutCss.indexOf("@media (max-width: 880px)");
+    const idx680 = layoutCss.indexOf("@media (max-width: 680px)");
     const idx560 = layoutCss.indexOf("@media (max-width: 560px)");
+    const idx390 = layoutCss.indexOf("@media (max-width: 390px)");
+    const idx350 = layoutCss.indexOf("@media (max-width: 350px)");
     const idxReduced = layoutCss.indexOf("@media (prefers-reduced-motion: reduce)");
 
     expect(idx1120).toBeGreaterThan(-1);
     expect(idx880).toBeGreaterThan(idx1120);
-    expect(idx560).toBeGreaterThan(idx880);
-    expect(idxReduced).toBeGreaterThan(idx560);
+    expect(idx680).toBeGreaterThan(idx880);
+    expect(idx560).toBeGreaterThan(idx680);
+    expect(idx390).toBeGreaterThan(idx560);
+    expect(idx350).toBeGreaterThan(idx390);
+    expect(idxReduced).toBeGreaterThan(idx350);
+
+    // Tablet widths (561-880px) must retain the 46px masthead, 21px wordmark, and PRIVATE WIRE subtitle.
+    const block880To560 = layoutCss.slice(idx880, idx560);
+    expect(block880To560).not.toMatch(/\.nightwire-masthead\s*\{[^}]*height:/);
+    expect(block880To560).not.toContain(".nightwire-wordmark");
+    expect(block880To560).not.toMatch(/\.nightwire-masthead-sub\s*\{[^}]*display:\s*none/);
+
+    // Compact 40px single-line masthead and subtitle/session hiding apply at <= 560px.
+    const block560To390 = layoutCss.slice(idx560, idx390);
+    expect(block560To390).toContain("height: 40px;");
+    expect(block560To390).toContain("font-size: var(--nw-size-dispatch-head);");
+    expect(block560To390).toContain(".nightwire-masthead-sub,\n  .nightwire-session");
+    expect(block560To390).toContain("display: none;");
 
     expect(layoutCss).toContain("grid-template-columns: 204px minmax(0, 1fr) 262px;");
     expect(layoutCss).toContain('"wire"\n      "desk"\n      "side"');

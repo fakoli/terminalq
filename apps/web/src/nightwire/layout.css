@@ -170,6 +170,7 @@
 }
 
 .nightwire-badge {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
@@ -183,6 +184,8 @@
 }
 
 .nightwire-session {
+  flex: 0 1 auto;
+  min-width: 0;
   color: var(--nw-mast-ink-dim);
   letter-spacing: 0.05em;
   white-space: nowrap;
@@ -192,6 +195,7 @@
 }
 
 .nightwire-clock {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   color: var(--nw-mast-ink-soft);
@@ -425,19 +429,6 @@
     margin-top: 0;
   }
 
-  .nightwire-masthead {
-    height: 42px;
-    padding: 0 12px;
-  }
-
-  .nightwire-wordmark {
-    font-size: var(--nw-size-question);
-  }
-
-  .nightwire-masthead-sub {
-    display: none;
-  }
-
   .nightwire-verdict {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -468,17 +459,53 @@
   }
 }
 
+/* Tablet masthead spacing guard (561px-680px): keep 46px height, 21px wordmark, and subtitle with zero overflow */
+@media (max-width: 680px) {
+  .nightwire-masthead {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .nightwire-masthead-brand {
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .nightwire-masthead-sub {
+    letter-spacing: 0.06em;
+  }
+
+  .nightwire-masthead-meta {
+    gap: 8px;
+  }
+
+  .nightwire-badge {
+    letter-spacing: 0.04em;
+    padding: 2px 5px;
+  }
+
+  .nightwire-clock {
+    min-width: 0;
+    letter-spacing: 0;
+  }
+
+  .nightwire-clock-mark {
+    margin-right: 4px;
+  }
+}
+
 /* Narrow masthead breakpoint: <= 560px (40px single-line masthead) */
 @media (max-width: 560px) {
   .nightwire-masthead {
     height: 40px;
     padding: 0 10px;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: nowrap;
   }
 
   .nightwire-masthead-brand {
-    gap: 7px;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .nightwire-wordmark {
@@ -491,12 +518,14 @@
   }
 
   .nightwire-masthead-meta {
-    gap: 8px;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .nightwire-badge {
     font-size: var(--nw-size-label);
-    padding: 1px 5px;
+    letter-spacing: 0.04em;
+    padding: 1px 4px;
     white-space: nowrap;
   }
 
@@ -504,11 +533,37 @@
     min-width: 0;
     white-space: nowrap;
     font-size: var(--nw-size-label);
+    letter-spacing: 0;
+  }
+
+  .nightwire-clock-mark {
+    margin-right: 4px;
   }
 
   .nightwire-chip {
     flex: 1 1 auto;
     text-align: center;
+  }
+}
+
+/* Compact phone masthead spacing: keep single-line fit across 351px-390px viewports */
+@media (max-width: 390px) {
+  .nightwire-masthead {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .nightwire-masthead-meta {
+    gap: 4px;
+  }
+
+  .nightwire-badge {
+    letter-spacing: 0.01em;
+    padding: 1px 3px;
+  }
+
+  .nightwire-clock-mark {
+    margin-right: 3px;
   }
 }
 
@@ -520,6 +575,10 @@
     padding: 6px 8px;
     flex-wrap: wrap;
     row-gap: 4px;
+  }
+
+  .nightwire-masthead-meta {
+    flex-wrap: wrap;
   }
 
   .nightwire-roster {

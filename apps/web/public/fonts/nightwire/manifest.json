@@ -5,7 +5,7 @@
   "license_doc": "apps/web/public/fonts/LICENSES.md",
   "base_url": "/fonts",
   "remote_requests_allowed": false,
-  "notes": "Reuses the verified SIL OFL-1.1 self-hosted WOFF2 assets under apps/web/public/fonts/. Spectral italic 600 is unused in DESIGN.md and resolves locally to the bundled 500 italic face per CSS Fonts 4 without remote requests.",
+  "notes": "Tracks all eight verified SIL OFL-1.1 self-hosted WOFF2 faces (Spectral 400/500/600 normal and italic, Archivo 400-600, Azeret Mono 400-500) served from /fonts/ and embedded in crates/terminalq-api/assets/web/fonts/ with zero duplication and zero remote requests.",
   "faces": [
     {
       "family": "Spectral",
@@ -70,6 +70,19 @@
       "format": "woff2",
       "bytes": 24208,
       "sha256": "54be969918765d12c05e1eb4bc69a4503644728beb556c6a9bac1fcfbe60bb3d",
+      "license": "OFL-1.1"
+    },
+    {
+      "family": "Spectral",
+      "style": "italic",
+      "weight": "600",
+      "weights": [600],
+      "file": "spectral-600-italic-latin.woff2",
+      "public_path": "fonts/spectral-600-italic-latin.woff2",
+      "url": "/fonts/spectral-600-italic-latin.woff2",
+      "format": "woff2",
+      "bytes": 24232,
+      "sha256": "2a3ef8cf75b8b425b24d2c187d5da023d1a8f8128651885a46bf95405cb63fdc",
       "license": "OFL-1.1"
     },
     {

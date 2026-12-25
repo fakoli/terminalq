@@ -42,6 +42,8 @@ const FONT_SPECTRAL_400_ITALIC_LATIN: &[u8] =
     include_bytes!("../assets/web/fonts/spectral-400-italic-latin.woff2");
 const FONT_SPECTRAL_500_ITALIC_LATIN: &[u8] =
     include_bytes!("../assets/web/fonts/spectral-500-italic-latin.woff2");
+const FONT_SPECTRAL_600_ITALIC_LATIN: &[u8] =
+    include_bytes!("../assets/web/fonts/spectral-600-italic-latin.woff2");
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 (() => {
@@ -357,6 +359,7 @@ fn resolve_embedded_font(name: &str) -> Option<&'static [u8]> {
         "spectral-600-latin.woff2" => Some(FONT_SPECTRAL_600_LATIN),
         "spectral-400-italic-latin.woff2" => Some(FONT_SPECTRAL_400_ITALIC_LATIN),
         "spectral-500-italic-latin.woff2" => Some(FONT_SPECTRAL_500_ITALIC_LATIN),
+        "spectral-600-italic-latin.woff2" => Some(FONT_SPECTRAL_600_ITALIC_LATIN),
         _ => None,
     }
 }
