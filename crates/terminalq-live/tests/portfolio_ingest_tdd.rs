@@ -885,4 +885,57 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
     assert_eq!(before_bytes, after_bytes);
     assert!(!wal_path.exists());
     assert!(!shm_path.exists());
+
+    // Symlinked DB or -wal sidecar fails closed before SQLite opens it (F-001 / F-006).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let db_symlink = tmp.path().join("symlink-live.sqlite3");
+        symlink(&live_db, &db_symlink).expect("symlink db");
+        assert!(matches!(
+            LivePortfolioStore::open(&db_symlink).await,
+            Err(LivePortfolioStoreError::Storage(_))
+        ));
+
+        let sidecar_db = tmp.path().join("sidecar-test.sqlite3");
+        fs::copy(&live_db, &sidecar_db).expect("copy live db");
+        let wal_target = tmp.path().join("outside-wal");
+        fs::write(&wal_target, b"fake wal").expect("write fake wal");
+        symlink(&wal_target, sidecar_db.with_extension("sqlite3-wal")).expect("symlink wal");
+        assert!(matches!(
+            LivePortfolioStore::open(&sidecar_db).await,
+            Err(LivePortfolioStoreError::Storage(_))
+        ));
+    }
+
+    // Uncheckpointed WAL-mode synthetic DB is still detected and rejected on the
+    // disposable copy while an active writer holds WAL frames (F-006).
+    let wal_synth_db = tmp.path().join("synthetic-wal.sqlite3");
+    let wal_synth_pool = open_local(&wal_synth_db, true)
+        .await
+        .expect("open wal synthetic db");
+    let wal_open_err = LivePortfolioStore::open(&wal_synth_db)
+        .await
+        .expect_err("uncheckpointed WAL synthetic DB must fail closed");
+    assert!(matches!(
+        wal_open_err,
+        LivePortfolioStoreError::SyntheticStoreForbidden
+    ));
+    wal_synth_pool.close().await;
+
+    // Non-seed owner whose display_name happens to be "Demo Owner" is preserved
+    // unmodified (UPDATE is scoped strictly to SEED_OWNER_PRINCIPAL_ID, F-006).
+    let custom_db = tmp.path().join("custom-owner-live.sqlite3");
+    let custom_owner = PrincipalId::parse("prn_custom_owner").unwrap();
+    let custom_store =
+        LivePortfolioStore::open_for_owner(&custom_db, custom_owner.clone(), "Demo Owner")
+            .await
+            .expect("open custom owner store");
+    let custom_snap = custom_store
+        .mutations()
+        .authorized_room_snapshot(custom_store.room_id(), &custom_owner)
+        .await
+        .expect("custom snapshot");
+    assert_eq!(custom_snap.participants()[0].display_name(), "Demo Owner");
+    custom_store.close().await;
 }

@@ -214,19 +214,21 @@ fn validate_vault_ref(raw: &str) -> Result<(), LivePortfolioStoreError> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
         if !first_ok || !rest_ok {
             return Err(LivePortfolioStoreError::InvalidIdentifier(
-                "vault_ref segments must be 1..=128 ASCII chars matching [A-Za-z0-9][A-Za-z0-9._-]* (no empty, '.', or '..' segments)".to_string(),
+                "vault_ref segments must match [A-Za-z0-9][A-Za-z0-9._-]*".to_string(),
             ));
         }
     }
     Ok(())
 }
 
-/// Validates that an existing store file or sidecar is a single-link regular file
-/// (no symlinks, directories, FIFOs, or hard-link aliases).
-fn validate_single_link_regular_file(
+/// Validates that an opened file descriptor belongs to a single-link regular file
+/// (no symlinks, directories, FIFOs, or hard-link aliases). When `optional` is
+/// true, an unlinked file (`nlink == 0`) is treated as absent rather than an error.
+fn validate_opened_single_link(
     meta: &std::fs::Metadata,
     label: &str,
-) -> Result<(), LivePortfolioStoreError> {
+    optional: bool,
+) -> Result<bool, LivePortfolioStoreError> {
     if !meta.file_type().is_file() {
         return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
             std::io::Error::new(
@@ -238,6 +240,9 @@ fn validate_single_link_regular_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if optional && meta.nlink() == 0 {
+            return Ok(false);
+        }
         if meta.nlink() != 1 {
             return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
                 std::io::Error::new(
@@ -247,18 +252,57 @@ fn validate_single_link_regular_file(
             )));
         }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = optional;
+    Ok(true)
 }
 
-fn validate_existing_sidecar(path: &Path, suffix: &str) -> Result<(), LivePortfolioStoreError> {
-    let mut sidecar = path.as_os_str().to_os_string();
-    sidecar.push(suffix);
-    let sidecar_path = Path::new(&sidecar);
-    match std::fs::symlink_metadata(sidecar_path) {
-        Ok(meta) => validate_single_link_regular_file(&meta, "live store sidecar"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
+/// Copies `src` to a newly created `0o600` file `dst` using `O_NOFOLLOW | O_CLOEXEC`
+/// on both source and destination, enforcing single-link regularity on the opened fd
+/// and avoiding `exists()`/`std::fs::copy` symlink-swap TOCTOU windows.
+fn copy_single_link_private(
+    src: &Path,
+    dst: &Path,
+    label: &str,
+    optional: bool,
+) -> Result<bool, LivePortfolioStoreError> {
+    let mut src_opts = std::fs::OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
+
+    let mut src_file = match src_opts.open(src) {
+        Ok(file) => file,
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
+    };
+
+    let meta = src_file
+        .metadata()
+        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+    if !validate_opened_single_link(&meta, label, optional)? {
+        return Ok(false);
+    }
+
+    let mut dst_opts = std::fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let mut dst_file = dst_opts
+        .open(dst)
+        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+    std::io::copy(&mut src_file, &mut dst_file)
+        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
+    Ok(true)
 }
 
 /// Isolated live-mode portfolio store backed by `terminalq-store`'s `AtomicMutationStore`.
@@ -272,54 +316,79 @@ pub struct LivePortfolioStore {
 
 struct DisposableDir(std::path::PathBuf);
 
+impl DisposableDir {
+    /// Creates an exclusive `0o700` temporary directory with an `AlreadyExists`
+    /// retry loop so it never reuses or removes a pre-existing directory.
+    fn create_private() -> Result<Self, LivePortfolioStoreError> {
+        static NEXT_INSPECT_DIR: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        for _ in 0..64 {
+            let seq = NEXT_INSPECT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = base.join(format!("terminalq-live-inspect-{pid}-{nanos}-{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self(candidate)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
+            }
+        }
+
+        Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create exclusive private inspection directory",
+            ),
+        )))
+    }
+}
+
 impl Drop for DisposableDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// Inspects an existing SQLite file (plus any `-wal`/`-shm` sidecars) on a
-/// disposable copy before `open_local` touches permissions, WAL/SHM sidecars,
-/// or migrations, failing closed on synthetic stores, symlink/hardlink sidecars,
-/// or any inspection error without mutating the original files.
+/// Inspects an existing SQLite file (plus any `-wal`/`-journal`/`-shm` sidecars)
+/// on an exclusive `0o700` disposable copy opened with `O_NOFOLLOW | O_CLOEXEC`
+/// and `0o600` file modes before `open_local` touches permissions, sidecars, or
+/// migrations, failing closed on synthetic stores or unsafe files without mutating
+/// the original files.
 async fn reject_existing_synthetic_store_readonly(
     path: &Path,
 ) -> Result<(), LivePortfolioStoreError> {
-    static NEXT_INSPECT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
     };
-    validate_single_link_regular_file(&meta, "live store path")?;
-    validate_existing_sidecar(path, "-wal")?;
-    validate_existing_sidecar(path, "-shm")?;
+    validate_opened_single_link(&meta, "live store path", false)?;
     if meta.len() == 0 {
         return Ok(());
     }
 
-    let seq = NEXT_INSPECT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let inspect_dir = DisposableDir(std::env::temp_dir().join(format!(
-        "terminalq-live-inspect-{}-{seq}",
-        std::process::id()
-    )));
-    std::fs::create_dir_all(&inspect_dir.0)
-        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
-
+    let inspect_dir = DisposableDir::create_private()?;
     let copy_db = inspect_dir.0.join("inspect.sqlite3");
-    std::fs::copy(path, &copy_db)
-        .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
-    for suffix in ["-wal", "-shm"] {
+    copy_single_link_private(path, &copy_db, "live store path", false)?;
+
+    for suffix in ["-wal", "-journal", "-shm"] {
         let mut src = path.as_os_str().to_os_string();
         src.push(suffix);
-        let src_path = Path::new(&src);
-        if src_path.exists() {
-            let mut dst = copy_db.as_os_str().to_os_string();
-            dst.push(suffix);
-            std::fs::copy(src_path, Path::new(&dst))
-                .map_err(|error| LivePortfolioStoreError::Storage(sqlx::Error::Io(error)))?;
-        }
+        let mut dst = copy_db.as_os_str().to_os_string();
+        dst.push(suffix);
+        copy_single_link_private(Path::new(&src), Path::new(&dst), "live store sidecar", true)?;
     }
 
     // Open the disposable copy read-write so SQLite can recover any uncheckpointed
@@ -377,20 +446,16 @@ impl LivePortfolioStore {
     ) -> Result<Self, LivePortfolioStoreError> {
         validate_contract_principal_id(&owner_principal_id)?;
 
-        // Inspect existing DB read-only first (before taking any lock file in
-        // its parent directory) so rejecting a synthetic store never mutates
-        // its permissions, WAL sidecars, lock files, or seed rows.
-        reject_existing_synthetic_store_readonly(live_db_path).await?;
-
         // Serialize concurrent in-process first-open schema initialization and
-        // live-room provisioning without creating sidecar lock files.
+        // live-room provisioning without touching any files on disk.
         static OPEN_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         let _open_guard = OPEN_GATE
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await;
 
-        // Re-check under the open gate to close any pre-lock TOCTOU window.
+        // Inspect existing DB on an exclusive private copy before `open_local`
+        // touches permissions, WAL sidecars, or seed rows.
         reject_existing_synthetic_store_readonly(live_db_path).await?;
 
         let room_id = RoomId::parse(LIVE_PORTFOLIO_ROOM_ID)
