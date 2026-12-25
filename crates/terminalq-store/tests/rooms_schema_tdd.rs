@@ -177,38 +177,46 @@ async fn seed_v4_principals_and_rooms(pool: &sqlx::SqlitePool) {
 
 #[tokio::test]
 async fn fresh_store_and_v3_upgrade_install_v4_schema_preserving_foundation_rows_and_checksums() {
-    assert_eq!(STORE_SCHEMA_VERSION, 4);
+    const {
+        assert!(STORE_SCHEMA_VERSION >= 4);
+    }
 
     let dir = TestDir::new("upgrade");
 
-    // 1. Fresh store via migrations::migrate advances 0 -> 4 cleanly.
+    // 1. Fresh store via migrations::migrate advances 0 -> STORE_SCHEMA_VERSION cleanly.
     let fresh_path = dir.path().join("fresh.sqlite3");
     let fresh_pool = connect(&fresh_path, true).await;
     let fresh_report = migrations::migrate(&fresh_pool)
         .await
-        .expect("migrate fresh store to v4");
+        .expect("migrate fresh store to latest schema");
     assert_eq!(fresh_report.from_version, 0);
-    assert_eq!(fresh_report.to_version, 4);
-    assert_eq!(fresh_report.applied_versions, vec![1, 2, 3, 4]);
+    assert_eq!(fresh_report.to_version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        fresh_report.applied_versions,
+        (1..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let repeat = migrations::migrate(&fresh_pool)
         .await
         .expect("repeat migration must be idempotent");
-    assert_eq!(repeat.from_version, 4);
-    assert_eq!(repeat.to_version, 4);
+    assert_eq!(repeat.from_version, STORE_SCHEMA_VERSION);
+    assert_eq!(repeat.to_version, STORE_SCHEMA_VERSION);
     assert!(repeat.applied_versions.is_empty());
     fresh_pool.close().await;
 
-    // 2. Fresh store via startup::open_local initializes v4 + both ledgers + default Night Wire settings.
+    // 2. Fresh store via startup::open_local initializes current schema + both ledgers + default Night Wire settings.
     let startup_path = dir.path().join("startup-fresh.sqlite3");
     let startup_pool = startup::open_local(&startup_path, true)
         .await
-        .expect("startup::open_local on fresh v4 store");
+        .expect("startup::open_local on fresh store");
     let sqlx_versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&startup_pool)
             .await
             .expect("read _sqlx_migrations");
-    assert_eq!(sqlx_versions, vec![1, 2, 3, 4]);
+    assert_eq!(
+        sqlx_versions,
+        (1..=i64::from(STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+    );
     let nw_settings: (String, String, String, i64, i64) = sqlx::query_as(
         "SELECT profile, room_kind, room_status, durable_memory_enabled, backup_excluded
          FROM room_settings WHERE room_id = 'room_night_wire'",
@@ -235,16 +243,19 @@ async fn fresh_store_and_v3_upgrade_install_v4_schema_preserving_foundation_rows
     let v3_pool = connect(&v3_path, false).await;
     let upgrade = migrations::migrate(&v3_pool)
         .await
-        .expect("upgrade v3 store to v4");
+        .expect("upgrade v3 store through v4 to current schema");
     assert_eq!(upgrade.from_version, 3);
-    assert_eq!(upgrade.to_version, 4);
-    assert_eq!(upgrade.applied_versions, vec![4]);
+    assert_eq!(upgrade.to_version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        upgrade.applied_versions,
+        (4..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(
         migrations::inspect(&v3_pool)
             .await
-            .expect("inspect upgraded v4 store")
+            .expect("inspect upgraded store")
             .version,
-        4
+        STORE_SCHEMA_VERSION
     );
 
     // Checksums for 0001-0003 stay identical and 0004 checksum is recorded.
@@ -254,7 +265,7 @@ async fn fresh_store_and_v3_upgrade_install_v4_schema_preserving_foundation_rows
     .fetch_all(&v3_pool)
     .await
     .expect("read migration ledger after v3->v4 upgrade");
-    assert_eq!(ledger_rows.len(), 4);
+    assert_eq!(ledger_rows.len(), STORE_SCHEMA_VERSION as usize);
     assert_eq!(&ledger_rows[..3], expected_v1_to_v3.as_slice());
     assert_eq!(ledger_rows[3].0, 4);
     assert_eq!(ledger_rows[3].1, "rooms_multi_bot");
@@ -399,12 +410,12 @@ async fn fresh_store_and_v3_upgrade_install_v4_schema_preserving_foundation_rows
 
     let opened_v4 = startup::open_local(&managed_v3_path, false)
         .await
-        .expect("startup::open_local upgrades managed v3 -> v4");
+        .expect("startup::open_local upgrades managed v3 store");
     let user_version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&opened_v4)
         .await
         .expect("read user_version");
-    assert_eq!(user_version, 4);
+    assert_eq!(user_version, i64::from(STORE_SCHEMA_VERSION));
     let preserved_title: String =
         sqlx::query_scalar("SELECT title FROM rooms WHERE id = 'room_general'")
             .fetch_one(&opened_v4)
