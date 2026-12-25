@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export interface DispatchEvidence {
   readonly evidence_id: string;
@@ -217,6 +217,7 @@ export interface DispatchCardProps {
   readonly evidenceItems?: readonly DispatchEvidence[];
   readonly suppressDuplicateSummary?: string | null;
   readonly onInspectEvidence?: (evidenceId: string | null) => void;
+  readonly onClearEvidence?: (evidenceId: string) => void;
 }
 
 export function DispatchCard({
@@ -224,13 +225,35 @@ export function DispatchCard({
   evidenceItems = [],
   suppressDuplicateSummary = null,
   onInspectEvidence,
+  onClearEvidence,
 }: DispatchCardProps) {
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
+  const expandedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const current = expandedRef.current;
+    if (current !== null && !contribution.evidence_ids.includes(current)) {
+      expandedRef.current = null;
+      setExpandedEvidenceId(null);
+      if (onClearEvidence) {
+        onClearEvidence(current);
+      } else {
+        onInspectEvidence?.(null);
+      }
+    }
+  }, [contribution.evidence_ids, onClearEvidence, onInspectEvidence]);
 
   const handleToggleEvidence = (evidenceId: string) => {
-    const nextId = expandedEvidenceId === evidenceId ? null : evidenceId;
+    const nextId = expandedRef.current === evidenceId ? null : evidenceId;
+    expandedRef.current = nextId;
     setExpandedEvidenceId(nextId);
-    onInspectEvidence?.(nextId);
+    if (nextId !== null) {
+      onInspectEvidence?.(nextId);
+    } else if (onClearEvidence) {
+      onClearEvidence(evidenceId);
+    } else {
+      onInspectEvidence?.(null);
+    }
   };
 
   return (

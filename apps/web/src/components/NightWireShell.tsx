@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
 import type { LastRoomState } from "../hooks/useLastRoom";
@@ -463,6 +463,7 @@ export interface NightWireShellViewProps {
   readonly onAskInputElement: (element: HTMLInputElement | null) => void;
   readonly onSelectPrincipal: (principalId: string | null) => void;
   readonly onInspectEvidence?: (evidenceId: string | null) => void;
+  readonly onClearEvidence?: (evidenceId: string) => void;
   readonly onDismissAssetNotice: (assetKey: string) => void;
   readonly onShellKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onRetry?: () => void;
@@ -483,6 +484,7 @@ export function NightWireShellView({
   onAskInputElement,
   onSelectPrincipal,
   onInspectEvidence,
+  onClearEvidence,
   onDismissAssetNotice,
   onShellKeyDown,
   onRetry,
@@ -501,7 +503,9 @@ export function NightWireShellView({
   }
   const failedPanelLabels = failedPanelKeys.map((key) => OPTIONAL_PANEL_LABELS[key]);
   const isPartial = snapshot !== null && failedPanelKeys.length > 0;
-  const anyPanelRetrying = failedPanelKeys.some((key) => Boolean(panelErrors?.[key]?.retrying));
+  const anyPanelRetrying = failedPanelKeys.some((key) =>
+    Boolean(panelErrors?.[key]?.retrying || retryingPanels?.[key]),
+  );
   const roomStateAttr = isPartial ? "partial" : state.status;
 
   const briefing = snapshot ? toBriefingArtifact(selectCurrentArtifact(snapshot.artifacts, "briefing")) : undefined;
@@ -755,11 +759,12 @@ export function NightWireShellView({
                     <div className="nw-dispatch-stack">
                       {visibleContributions.map((contribution) => (
                         <DispatchCard
-                          key={contribution.contribution_id}
+                          key={`${currentRoomId ?? "none"}:${contribution.contribution_id}`}
                           contribution={contribution}
                           evidenceItems={evidenceItems}
                           suppressDuplicateSummary={briefingLede}
                           onInspectEvidence={onInspectEvidence}
+                          onClearEvidence={onClearEvidence}
                         />
                       ))}
                     </div>
@@ -767,6 +772,7 @@ export function NightWireShellView({
                 </section>
 
                 <EvidencePanel
+                  key={currentRoomId ?? "none"}
                   evidence={evidenceItems}
                   citedEvidenceIds={briefingEvidenceIds}
                   roomEvidenceCount={roomEvidenceCount}
@@ -853,6 +859,13 @@ export function NightWireShell({
   const [dismissedAssetKey, setDismissedAssetKey] = useState<string | null>(null);
   const askInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    setSelectedPrincipalId(null);
+    setSelectedPrincipalRoomId(null);
+    setHighlightedEvidenceId(null);
+    setHighlightedEvidenceRoomId(null);
+  }, [currentRoomId]);
+
   const handleSelectPrincipal = useCallback(
     (principalId: string | null) => {
       setSelectedPrincipalRoomId(currentRoomId);
@@ -867,6 +880,13 @@ export function NightWireShell({
       setHighlightedEvidenceId(evidenceId);
     },
     [currentRoomId],
+  );
+
+  const handleClearEvidence = useCallback(
+    (evidenceId: string) => {
+      setHighlightedEvidenceId((current) => (current === evidenceId ? null : current));
+    },
+    [],
   );
 
   const handleAskInputElement = useCallback((element: HTMLInputElement | null) => {
@@ -917,6 +937,7 @@ export function NightWireShell({
       onAskInputElement={handleAskInputElement}
       onSelectPrincipal={handleSelectPrincipal}
       onInspectEvidence={handleInspectEvidence}
+      onClearEvidence={handleClearEvidence}
       onDismissAssetNotice={setDismissedAssetKey}
       onShellKeyDown={handleShellKeyDown}
       onRetry={onRetry}

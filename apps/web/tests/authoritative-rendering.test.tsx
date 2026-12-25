@@ -801,7 +801,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     }
   });
 
-  it("resets participant filter and evidence highlight when roomId changes in NightWireShell (F4)", () => {
+  it("resets participant filter, evidence highlight, and expanded provenance across room A -> room B -> room A switches (F4/R2-F1)", () => {
     const secondRoomSnapshot = {
       ...structuredClone(rawSnapshot),
       room: { ...rawSnapshot.room, room_id: "room_second", title: "Second Wire" },
@@ -825,15 +825,17 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     fireEvent.click(screen.getByRole("button", { name: /Desk Wire/i }));
     expect(screen.getByText("Participant filter · Desk Wire")).toBeTruthy();
 
-    const sourceChip = screen.getByRole("button", { name: "Source · Synthetic filing index" });
-    fireEvent.click(sourceChip);
+    fireEvent.click(screen.getByRole("button", { name: "Source · Synthetic filing index" }));
+    fireEvent.click(screen.getByRole("button", { name: "Provenance" }));
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).not.toBeNull();
+    expect(document.querySelector('[data-evidence-detail="evd_filing_001"]')).not.toBeNull();
     expect(
       document
         .querySelector('[data-evidence-id="evd_filing_001"]')
         ?.classList.contains("nw-evidence-item-highlighted"),
     ).toBe(true);
 
-    // Switch rooms — both filter and evidence highlight reset immediately
+    // Switch to room B — filter, highlight, and expanded provenance reset even with shared IDs
     rerender(
       <NightWireShell
         productName="TerminalQ"
@@ -847,11 +849,167 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     );
 
     expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
+    expect(document.querySelector('[data-evidence-detail="evd_filing_001"]')).toBeNull();
     expect(
       document
         .querySelector('[data-evidence-id="evd_filing_001"]')
         ?.classList.contains("nw-evidence-item-highlighted"),
     ).toBe(false);
+
+    // Switch back to room A — prior filter and highlight must NOT resurrect
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: rawSnapshot,
+          notice: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
+    expect(document.querySelector('[data-evidence-detail="evd_filing_001"]')).toBeNull();
+    expect(
+      document
+        .querySelector('[data-evidence-id="evd_filing_001"]')
+        ?.classList.contains("nw-evidence-item-highlighted"),
+    ).toBe(false);
+  });
+
+  it("preserves sibling card highlight on collapse, clears removed evidence IDs permanently, rejects invalid streamed UTF-8, and honors retryingPanels on panel errors (R2-F3/F4/F5)", async () => {
+    const secondEvidence: EvidenceItem = {
+      ...snapshotFixture.evidence[0]!,
+      evidence_id: "evd_filing_002",
+      source_name: "Second filing index",
+      title: "Second filing",
+    };
+    const twoEvidenceSnapshot = {
+      ...structuredClone(rawSnapshot),
+      contributions: rawSnapshot.contributions.map((c) =>
+        c.contribution_id === "ctb_0003" ? { ...c, evidence_ids: ["evd_filing_002"] } : c,
+      ),
+      artifacts: rawSnapshot.artifacts.map((a) =>
+        a.kind === "briefing" ? { ...a, evidence_ids: ["evd_filing_001", "evd_filing_002"] } : a,
+      ),
+      evidence: [...rawSnapshot.evidence, secondEvidence],
+    };
+
+    const { rerender } = render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: twoEvidenceSnapshot,
+          notice: null,
+        }}
+        panelErrors={{ book: { detail: "Book timeout." } }}
+        retryingPanels={{ book: true }}
+        onRetryPanel={vi.fn()}
+      />,
+    );
+
+    // R2-F5: retryingPanels disables panel retry button and PartialLoadNotice retry button
+    expect(screen.getByRole("button", { name: "Retrying The book…" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(
+      screen.getByRole("button", { name: "Retrying panels…" }).hasAttribute("disabled"),
+    ).toBe(true);
+
+    // R2-F3: Expanding Card A highlights evd_001; expanding Card B shifts highlight to evd_002;
+    // collapsing Card A must NOT clear Card B's active highlight on evd_002.
+    const chipA = screen.getByRole("button", { name: "Source · Synthetic filing index" });
+    const chipB = screen.getByRole("button", { name: "Source · Second filing index" });
+    fireEvent.click(chipA);
+    fireEvent.click(chipB);
+    expect(
+      document
+        .querySelector('[data-evidence-id="evd_filing_002"]')
+        ?.classList.contains("nw-evidence-item-highlighted"),
+    ).toBe(true);
+
+    fireEvent.click(chipA);
+    expect(
+      document
+        .querySelector('[data-evidence-id="evd_filing_002"]')
+        ?.classList.contains("nw-evidence-item-highlighted"),
+    ).toBe(true);
+
+    // Removing evd_filing_002 from Card B clears both expanded state AND highlight;
+    // restoring evd_filing_002 later must NOT auto-reopen Card B.
+    const withoutEvd2 = {
+      ...structuredClone(twoEvidenceSnapshot),
+      contributions: twoEvidenceSnapshot.contributions.map((c) =>
+        c.contribution_id === "ctb_0003" ? { ...c, evidence_ids: [] } : c,
+      ),
+    };
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: withoutEvd2,
+          notice: null,
+        }}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-evidence-id="evd_filing_002"]')
+          ?.classList.contains("nw-evidence-item-highlighted"),
+      ).toBe(false),
+    );
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: twoEvidenceSnapshot,
+          notice: null,
+        }}
+      />,
+    );
+    expect(document.querySelector('[data-provenance-id="evd_filing_002"]')).toBeNull();
+
+    cleanup();
+
+    // R2-F4: Invalid UTF-8 byte sequence in streamed response fails closed as unavailable
+    const cancel = vi.fn();
+    let readOnce = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            return {
+              read: async () => {
+                if (readOnce) return { done: true, value: undefined };
+                readOnce = true;
+                return { done: false, value: new Uint8Array([0xff, 0xfe, 0xfd]) };
+              },
+              cancel: async () => {
+                cancel();
+              },
+            };
+          },
+        },
+      })),
+    );
+
+    const { result } = renderHook(() => useDeskSnapshot({ roomId: "room_night_wire" }));
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    expect(result.current.snapshot).toBeNull();
+    expect(cancel).toHaveBeenCalled();
   });
 
   it("clears highlight on DispatchCard collapse, closes orphaned provenance on update, deduplicates evidence chips, and guards EvidencePanel prototype keys (F5/F6/F8)", () => {

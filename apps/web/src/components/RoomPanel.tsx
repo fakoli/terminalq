@@ -335,7 +335,7 @@ export function RoomPanel({
             title={mandateError.title}
             detail={mandateError.detail}
             code={mandateError.code}
-            retrying={mandateError.retrying}
+            retrying={Boolean(mandateError.retrying || retryingPanels?.mandate)}
             onRetry={onRetryPanel ? () => onRetryPanel("mandate") : undefined}
           />
         ) : mandate ? (
@@ -421,7 +421,7 @@ export function RoomPanel({
             title={bookError.title}
             detail={bookError.detail}
             code={bookError.code}
-            retrying={bookError.retrying}
+            retrying={Boolean(bookError.retrying || retryingPanels?.book)}
             onRetry={onRetryPanel ? () => onRetryPanel("book") : undefined}
           />
         ) : book ? (
@@ -528,7 +528,7 @@ export function RoomPanel({
             title={watchlistError.title}
             detail={watchlistError.detail}
             code={watchlistError.code}
-            retrying={watchlistError.retrying}
+            retrying={Boolean(watchlistError.retrying || retryingPanels?.watchlist)}
             onRetry={onRetryPanel ? () => onRetryPanel("watchlist") : undefined}
           />
         ) : watchlist && watchlist.items.length > 0 ? (
@@ -609,7 +609,7 @@ export function RoomPanel({
             title={ledgerError.title}
             detail={ledgerError.detail}
             code={ledgerError.code}
-            retrying={ledgerError.retrying}
+            retrying={Boolean(ledgerError.retrying || retryingPanels?.ledger)}
             onRetry={onRetryPanel ? () => onRetryPanel("ledger") : undefined}
           />
         ) : ledger && ledger.entries.length > 0 ? (

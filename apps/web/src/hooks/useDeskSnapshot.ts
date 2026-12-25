@@ -210,7 +210,7 @@ type JsonObject = Record<string, unknown>;
 
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
-const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
+const JSON_NUMBER_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/uy;
 const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
 const MAX_JSON_SCAN_DEPTH = 64;
 const MAX_INTEGER_TOKEN_LENGTH = 64;
@@ -341,9 +341,11 @@ function scanStrictJsonPayload(raw: string): boolean {
 
   function parseNumber(requireExactSafeInteger: boolean): boolean {
     skipWs();
-    const token = JSON_NUMBER_PATTERN.exec(raw.slice(cursor))?.[0] ?? null;
+    JSON_NUMBER_PATTERN.lastIndex = cursor;
+    const match = JSON_NUMBER_PATTERN.exec(raw);
+    const token = match?.[0] ?? null;
     if (!token) return false;
-    cursor += token.length;
+    cursor = JSON_NUMBER_PATTERN.lastIndex;
     return requireExactSafeInteger ? isExactSafeIntegerLexeme(token) : true;
   }
 
@@ -418,7 +420,7 @@ async function readBoundedBodyText(response: Response): Promise<string | null> {
   const body = response.body;
   if (body && typeof body.getReader === "function") {
     const reader = body.getReader();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     const parts: string[] = [];
     let totalBytes = 0;
     while (true) {
@@ -433,9 +435,22 @@ async function readBoundedBodyText(response: Response): Promise<string | null> {
         }
         return null;
       }
-      parts.push(decoder.decode(value, { stream: true }));
+      try {
+        parts.push(decoder.decode(value, { stream: true }));
+      } catch {
+        try {
+          void Promise.resolve(reader.cancel()).catch(() => undefined);
+        } catch {
+          // Ignore cancellation errors when failing closed on invalid UTF-8.
+        }
+        return null;
+      }
     }
-    parts.push(decoder.decode());
+    try {
+      parts.push(decoder.decode());
+    } catch {
+      return null;
+    }
     return parts.join("");
   }
   const raw = await response.text();
