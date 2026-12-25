@@ -161,6 +161,7 @@ interface PendingRebriefState {
   readonly briefingId: Identifier | null;
   readonly priorBriefingId: Identifier | null;
   readonly priorBriefingVersion: number;
+  readonly excludedBriefingIds: readonly Identifier[];
   readonly eventSeq: number;
   readonly requiresBriefingPublication: boolean;
 }
@@ -318,19 +319,30 @@ function hasMandateEventConverged(
     }
   }
   if (pending.briefingId !== null) {
+    const target = snapshot.artifacts.find(
+      (artifact): artifact is BriefingArtifact =>
+        artifact.kind === "briefing" && artifact.artifact_id === pending.briefingId,
+    );
+    if (!target) {
+      return false;
+    }
+    if (target.status === "current") {
+      return true;
+    }
     return snapshot.artifacts.some(
       (artifact) =>
         artifact.kind === "briefing" &&
         artifact.status === "current" &&
-        (artifact.artifact_id === pending.briefingId ||
-          (pending.priorBriefingId !== null &&
-            artifact.artifact_id !== pending.priorBriefingId &&
-            artifact.version > pending.priorBriefingVersion)),
+        (artifact.version > target.version || artifact.supersedes === target.artifact_id),
     );
   }
   if (pending.requiresBriefingPublication) {
     return snapshot.artifacts.some((artifact) => {
-      if (artifact.kind !== "briefing" || artifact.status !== "current") {
+      if (
+        artifact.kind !== "briefing" ||
+        artifact.status !== "current" ||
+        pending.excludedBriefingIds.includes(artifact.artifact_id)
+      ) {
         return false;
       }
       if (pending.priorBriefingId === null) {
@@ -669,20 +681,37 @@ export function useNightWireDesk({
             briefingId: params.briefingId ?? pendingRebrief.briefingId,
             priorBriefingId: pendingRebrief.priorBriefingId,
             priorBriefingVersion: pendingRebrief.priorBriefingVersion,
+            excludedBriefingIds: pendingRebrief.excludedBriefingIds,
             eventSeq: Math.max(pendingRebrief.eventSeq, params.eventSeq),
             requiresBriefingPublication:
               params.requiresBriefingPublication || pendingRebrief.requiresBriefingPublication,
           };
           return true;
         }
-        // Strictly newer mandate revision replaces revision-bound fields atomically
-        // while preserving the pre-rebrief baseline briefing reference.
+        // Strictly newer mandate revision replaces revision-bound fields atomically,
+        // advances the baseline briefing if a newer briefing is already present, and
+        // excludes any previously targeted briefing ID from satisfying the newer revision.
+        const nextPriorBriefingId =
+          currentBriefing !== null && currentBriefing.version > pendingRebrief.priorBriefingVersion
+            ? currentBriefing.artifact_id
+            : pendingRebrief.priorBriefingId;
+        const nextPriorBriefingVersion =
+          currentBriefing !== null && currentBriefing.version > pendingRebrief.priorBriefingVersion
+            ? currentBriefing.version
+            : pendingRebrief.priorBriefingVersion;
+        const nextExcludedBriefingIds =
+          pendingRebrief.briefingId !== null &&
+          pendingRebrief.briefingId !== params.briefingId &&
+          !pendingRebrief.excludedBriefingIds.includes(pendingRebrief.briefingId)
+            ? [...pendingRebrief.excludedBriefingIds, pendingRebrief.briefingId]
+            : pendingRebrief.excludedBriefingIds;
         pendingRebrief = {
           mandateId: params.mandateId,
           mandateRevision: params.mandateRevision,
           briefingId: params.briefingId,
-          priorBriefingId: pendingRebrief.priorBriefingId,
-          priorBriefingVersion: pendingRebrief.priorBriefingVersion,
+          priorBriefingId: nextPriorBriefingId,
+          priorBriefingVersion: nextPriorBriefingVersion,
+          excludedBriefingIds: nextExcludedBriefingIds,
           eventSeq: Math.max(pendingRebrief.eventSeq, params.eventSeq),
           requiresBriefingPublication: params.requiresBriefingPublication,
         };
@@ -699,6 +728,7 @@ export function useNightWireDesk({
         briefingId: params.briefingId,
         priorBriefingId: currentBriefing?.artifact_id ?? null,
         priorBriefingVersion: currentBriefing?.version ?? 0,
+        excludedBriefingIds: [],
         eventSeq: params.eventSeq,
         requiresBriefingPublication: params.requiresBriefingPublication,
       };
@@ -1141,8 +1171,10 @@ export function useNightWireDesk({
                 event.event_type === "artifact.published" &&
                 event.payload.artifact_kind === "briefing" &&
                 pendingRebrief !== null &&
+                pendingRebrief.briefingId === null &&
                 event.payload.status === "current" &&
                 event.payload.artifact_id !== pendingRebrief.priorBriefingId &&
+                !pendingRebrief.excludedBriefingIds.includes(event.payload.artifact_id) &&
                 (event.payload.version === undefined ||
                   event.payload.version === null ||
                   event.payload.version > pendingRebrief.priorBriefingVersion)
@@ -1503,7 +1535,7 @@ export function useNightWireDesk({
 
         if (activeScopeRef.current.epoch === myEpoch && scope.isActive()) {
           const isLatest = myAttempt === scope.latestMandateAttemptSeq;
-          if (result.changed && isLatest) {
+          if (result.changed) {
             scope.beginRebrief({
               mandateId: result.mandate.artifact_id,
               mandateRevision: result.mandate.revision,

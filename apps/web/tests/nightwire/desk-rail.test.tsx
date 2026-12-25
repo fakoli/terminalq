@@ -1749,4 +1749,194 @@ describe("useNightWireDesk transport, monotonic convergence, PATCH /mandate, SSE
     expect(hook.getState().sessionError).toBeNull();
     expect(hook.getState().session?.session_id).toBe("ses_nw_new");
   });
+
+  it("prevents intermediate rev-2 briefings from prematurely converging a rev-3 re-brief and honors higher-revision earlier-dispatched mandate updates", async () => {
+    const snapshotV8 = loadGoldenSnapshot();
+    const mandateUpdateV2 = loadGoldenMandateUpdate();
+
+    const mandateV3 = structuredClone(mandateUpdateV2.mandate);
+    mandateV3.artifact_id = "mandate_nw_0003";
+    mandateV3.revision = 3;
+    mandateV3.risk_band = "active";
+
+    // Snapshot with mandate_nw_0003 + intermediate rev-2 briefing (brief_nw_0002)
+    const snapshotWithIntermediateV2Briefing = cloneSnapshot(snapshotV8);
+    snapshotWithIntermediateV2Briefing.revision = 10;
+    snapshotWithIntermediateV2Briefing.room.revision = 10;
+    snapshotWithIntermediateV2Briefing.watermark.event_seq = 50;
+    const oldMandate = snapshotWithIntermediateV2Briefing.artifacts.find((a) => a.kind === "mandate");
+    if (oldMandate && oldMandate.kind === "mandate") {
+      oldMandate.status = "superseded";
+    }
+    const oldBriefing = snapshotWithIntermediateV2Briefing.artifacts.find(
+      (a) => a.kind === "briefing",
+    );
+    if (oldBriefing && oldBriefing.kind === "briefing") {
+      oldBriefing.status = "superseded";
+    }
+    snapshotWithIntermediateV2Briefing.artifacts.push(mandateV3);
+    snapshotWithIntermediateV2Briefing.artifacts.push({
+      artifact_id: "brief_nw_0002",
+      room_id: "room_night_wire",
+      kind: "briefing",
+      revision: 2,
+      created_at: "2026-12-22T22:45:10Z",
+      title: "Intermediate rev-2 briefing",
+      lede: "Conservative re-brief.",
+      version: 2,
+      status: "current",
+      supersedes: "brief_nw_0001",
+      contribution_ids: ["ctb_nw_0002"],
+      evidence_ids: ["evd_local_positions"],
+    });
+
+    // Final snapshot with target brief_nw_0003
+    const snapshotWithTargetV3Briefing = cloneSnapshot(snapshotWithIntermediateV2Briefing);
+    snapshotWithTargetV3Briefing.revision = 11;
+    snapshotWithTargetV3Briefing.room.revision = 11;
+    snapshotWithTargetV3Briefing.watermark.event_seq = 51;
+    const v2Brief = snapshotWithTargetV3Briefing.artifacts.find(
+      (a) => a.kind === "briefing" && a.artifact_id === "brief_nw_0002",
+    );
+    if (v2Brief && v2Brief.kind === "briefing") {
+      v2Brief.status = "superseded";
+    }
+    snapshotWithTargetV3Briefing.artifacts.push({
+      artifact_id: "brief_nw_0003",
+      room_id: "room_night_wire",
+      kind: "briefing",
+      revision: 3,
+      created_at: "2026-12-22T22:46:01Z",
+      title: "Target rev-3 briefing",
+      lede: "Active re-brief.",
+      version: 3,
+      status: "current",
+      supersedes: "brief_nw_0002",
+      contribution_ids: ["ctb_nw_0002"],
+      evidence_ids: ["evd_local_positions"],
+    });
+
+    const pendingPatches: Array<(response: Response) => void> = [];
+    let snapshotToReturn: RoomSnapshot = snapshotWithIntermediateV2Briefing;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/rooms/room_night_wire/mandate")) {
+        return new Promise<Response>((resolveResponse) => {
+          pendingPatches.push(resolveResponse);
+        });
+      }
+      if (url.endsWith("/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(snapshotToReturn);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const { transport, connections } = createControlledStreamTransport();
+
+    const hook = renderDeskHook({
+      roomId: "room_night_wire",
+      principalId: "prn_owner_human",
+      initialSnapshot: snapshotV8,
+      fetchImplementation: fetchMock,
+      streamTransport: transport,
+    });
+
+    act(() => {
+      connections[0]!.handlers.onOpen();
+    });
+
+    // Dispatch attempt 1 (will commit at rev 3 queued with target brief_nw_0003) and attempt 2 (resolves first as no-op)
+    let attempt1!: Promise<MandateUpdateResult>;
+    let attempt2!: Promise<MandateUpdateResult>;
+    act(() => {
+      attempt1 = hook.getState().updateMandate({ risk_band: "active" });
+      attempt2 = hook.getState().updateMandate({ risk_band: "balanced" });
+    });
+
+    // Attempt 2 resolves first as a no-op
+    await act(async () => {
+      pendingPatches[1]!(
+        jsonResponse({
+          mandate: snapshotV8.artifacts.find((a) => a.kind === "mandate"),
+          room_revision: 8,
+          changed: false,
+          rebrief_status: "unchanged",
+          superseded_artifact_id: null,
+          briefing_artifact_id: null,
+        }),
+      );
+      await attempt2;
+    });
+    expect(hook.getState().isRebriefing).toBe(false);
+
+    // Attempt 1 (isLatest === false) resolves second with strictly newer rev 3 targeting brief_nw_0003
+    // Even though snapshot currently holds intermediate brief_nw_0002 (v2 > v1), it MUST stay isRebriefing: true!
+    await act(async () => {
+      pendingPatches[0]!(
+        jsonResponse({
+          mandate: mandateV3,
+          room_revision: 10,
+          changed: true,
+          rebrief_status: "queued",
+          superseded_artifact_id: "mandate_nw_0001",
+          briefing_artifact_id: "brief_nw_0003",
+        }),
+      );
+      await attempt1;
+    });
+    expect(hook.getState().currentBriefing?.artifact_id).toBe("brief_nw_0002");
+    expect(hook.getState().isRebriefing).toBe(true);
+
+    // An intermediate `artifact.published` for brief_nw_0002 MUST NOT overwrite target brief_nw_0003
+    act(() => {
+      connections[0]!.handlers.onEvent({
+        event_id: "evt_nw_0050",
+        room_id: "room_night_wire",
+        room_seq: 50,
+        event_type: "artifact.published",
+        entity_id: "brief_nw_0002",
+        entity_revision: 2,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_r2" },
+        occurred_at: "2026-12-22T22:45:10Z",
+        payload: {
+          artifact_id: "brief_nw_0002",
+          artifact_kind: "briefing",
+          revision: 2,
+          version: 2,
+          status: "current",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(hook.getState().watermark).toBe(50);
+    });
+    expect(hook.getState().isRebriefing).toBe(true);
+
+    // Once target brief_nw_0003 arrives, convergence completes cleanly
+    snapshotToReturn = snapshotWithTargetV3Briefing;
+    act(() => {
+      connections[0]!.handlers.onEvent({
+        event_id: "evt_nw_0051",
+        room_id: "room_night_wire",
+        room_seq: 51,
+        event_type: "artifact.published",
+        entity_id: "brief_nw_0003",
+        entity_revision: 3,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_r3" },
+        occurred_at: "2026-12-22T22:46:01Z",
+        payload: {
+          artifact_id: "brief_nw_0003",
+          artifact_kind: "briefing",
+          revision: 3,
+          version: 3,
+          status: "current",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(hook.getState().currentBriefing?.artifact_id).toBe("brief_nw_0003");
+    });
+    expect(hook.getState().isRebriefing).toBe(false);
+  });
 });

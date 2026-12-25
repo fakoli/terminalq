@@ -671,36 +671,33 @@ export function parseNightWireProblemText(
   rawPayload: string,
   expectedHttpStatus: number,
 ): NightWireKnownProblem {
-  if (!Number.isInteger(expectedHttpStatus) || expectedHttpStatus < 400 || expectedHttpStatus > 599) {
-    throw new ApiPayloadError();
-  }
-
-  const { parsed, exactIntegers } = parseStrictJsonPayload(rawPayload, MAX_PROBLEM_PAYLOAD_BYTES, {
-    integerKeys: problemStatusIntegerKeys,
-  });
-  if (exactIntegers.get("status") !== expectedHttpStatus) {
-    throw new ApiPayloadError();
-  }
-
-  if (
-    expectedHttpStatus === 409 &&
-    isRecord(parsed) &&
-    hasExactKeys(parsed, PROBLEM_BASE_KEYS) &&
-    parsed.status === 409 &&
-    parsed.type === "https://terminalq.local/problems/mandate-conflict" &&
-    parsed.title === "Conflict" &&
-    parsed.detail === "The mandate update could not be accepted because of a conflict." &&
-    (parsed.code === "conflicting_idempotency_key" || parsed.code === "stale_revision") &&
-    isValidProblemInstance(parsed.instance)
-  ) {
-    return Object.freeze({
-      type: parsed.type,
-      title: parsed.title,
-      status: 409,
-      detail: parsed.detail,
-      code: parsed.code,
-      instance: parsed.instance,
-    });
+  if (expectedHttpStatus === 409) {
+    const { parsed, exactIntegers } = parseStrictJsonPayload(
+      rawPayload,
+      MAX_PROBLEM_PAYLOAD_BYTES,
+      { integerKeys: problemStatusIntegerKeys },
+    );
+    if (exactIntegers.get("status") !== 409) {
+      throw new ApiPayloadError();
+    }
+    if (
+      isRecord(parsed) &&
+      hasExactKeys(parsed, PROBLEM_BASE_KEYS) &&
+      parsed.type === "https://terminalq.local/problems/mandate-conflict" &&
+      parsed.title === "Conflict" &&
+      parsed.detail === "The mandate update could not be accepted because of a conflict." &&
+      (parsed.code === "conflicting_idempotency_key" || parsed.code === "stale_revision") &&
+      isValidProblemInstance(parsed.instance)
+    ) {
+      return Object.freeze({
+        type: parsed.type,
+        title: parsed.title,
+        status: 409,
+        detail: parsed.detail,
+        code: parsed.code,
+        instance: parsed.instance,
+      });
+    }
   }
 
   return parseProblemText(rawPayload, expectedHttpStatus);
