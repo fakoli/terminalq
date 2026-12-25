@@ -9,12 +9,23 @@
   border-radius: var(--nw-radius);
 }
 
-html,
-body,
-#root {
+html {
   margin: 0;
   padding: 0;
   height: 100%;
+  background-color: var(--nw-carbon);
+  color: var(--nw-bone);
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background-color: var(--nw-carbon);
   color: var(--nw-bone);
   font-family: var(--nw-font-ui);
@@ -22,6 +33,17 @@ body,
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+#root {
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--nw-carbon);
+  color: var(--nw-bone);
 }
 
 ::selection {
@@ -32,6 +54,15 @@ body,
 :focus-visible {
   outline: 2px solid var(--nw-amber);
   outline-offset: 2px;
+}
+
+main#night-wire-main:focus:not(:focus-visible),
+.nw-dispatch-card:focus:not(:focus-visible) {
+  outline: none;
+}
+
+main#night-wire-main:focus-visible {
+  outline-offset: -2px;
 }
 
 /* Custom warm scrollbar */
@@ -81,6 +112,7 @@ body,
   border: 1px solid var(--nw-mast-rule);
 }
 
+.nw-skip-link:focus,
 .nw-skip-link:focus-visible {
   left: 8px;
   top: 6px;
@@ -90,8 +122,8 @@ body,
 .nw-shell {
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  min-height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
   background-color: var(--nw-carbon);
   color: var(--nw-bone);
   overflow: hidden;
@@ -280,6 +312,7 @@ body,
 
 /* Server-injected runtime status strip when served by terminalq-api */
 #terminalq-runtime-status {
+  flex: 0 0 auto;
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
@@ -491,7 +524,9 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--nw-space-md);
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: var(--nw-space-md);
   border-bottom: 1px solid var(--nw-hairline);
   background-color: var(--nw-carbon);
 }
@@ -509,6 +544,10 @@ body,
   font-size: var(--nw-size-label);
   color: var(--nw-dim);
   overflow-wrap: anywhere;
+}
+
+.nw-wire-rev {
+  white-space: nowrap;
 }
 
 .nw-wire-filter-label {
@@ -880,6 +919,7 @@ body,
 }
 
 .nw-source-chip {
+  min-height: 24px;
   padding: 4px 8px;
   background-color: transparent;
   color: var(--nw-dim);
@@ -996,7 +1036,8 @@ body,
 
 .nw-evidence-toggle {
   margin-left: auto;
-  padding: 2px 7px;
+  min-height: 24px;
+  padding: 3px 7px;
   background-color: transparent;
   color: var(--nw-dim);
   border: 1px solid var(--nw-hairline);
@@ -1479,6 +1520,10 @@ body,
   color: var(--nw-bone);
 }
 
+.nw-book-table td:not(.nw-book-num) {
+  overflow-wrap: anywhere;
+}
+
 .nw-book-table th:last-child,
 .nw-book-table td:last-child {
   padding-right: 0;
@@ -1715,6 +1760,15 @@ body,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
   .nw-dot-reading {
     animation: none;
   }
@@ -1731,6 +1785,16 @@ body,
   .nw-source-chip,
   .nw-evidence-toggle {
     transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .nw-agent-row[aria-pressed="true"] {
+    border-color: Highlight;
   }
 }
 
@@ -1762,17 +1826,35 @@ body,
 
 /* Breakpoint: <= 880px — conversation-first reflow: wire -> desk -> side */
 @media (max-width: 880px) {
+  html {
+    scroll-padding-bottom: 140px;
+  }
+
   html,
   body,
   #root {
     height: auto;
     min-height: 100%;
+    overflow: visible;
+  }
+
+  body {
+    min-height: 100vh;
+    min-height: 100dvh;
   }
 
   .nw-shell {
+    flex: 1 1 auto;
     height: auto;
-    min-height: 100vh;
+    min-height: 0;
     overflow: visible;
+  }
+
+  button,
+  a,
+  input,
+  [tabindex] {
+    scroll-margin-bottom: 140px;
   }
 
   .nw-grid {
@@ -1871,5 +1953,15 @@ body,
 
   .nw-mast-clock {
     display: none;
+  }
+
+  .nw-wire-filter-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .nw-evidence-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
   }
 }

@@ -72,7 +72,16 @@ function sourceFiles(root: string): SourceFile[] {
   return files;
 }
 
+const parsedSourceCache = new WeakMap<
+  SourceFile,
+  { readonly path: string; readonly source: string; readonly ast: ts.SourceFile }
+>();
+
 function parse(file: SourceFile): ts.SourceFile {
+  const cached = parsedSourceCache.get(file);
+  if (cached && cached.path === file.path && cached.source === file.source) {
+    return cached.ast;
+  }
   const extension = extname(file.path);
   const scriptKind =
     extension === ".jsx"
@@ -82,7 +91,9 @@ function parse(file: SourceFile): ts.SourceFile {
         : extension === ".tsx"
           ? ts.ScriptKind.TSX
           : ts.ScriptKind.TS;
-  return ts.createSourceFile(file.path, file.source, ts.ScriptTarget.Latest, true, scriptKind);
+  const ast = ts.createSourceFile(file.path, file.source, ts.ScriptTarget.Latest, true, scriptKind);
+  parsedSourceCache.set(file, { path: file.path, source: file.source, ast });
+  return ast;
 }
 
 function literalText(node: ts.Node | undefined): string | null {
