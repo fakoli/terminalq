@@ -106,7 +106,19 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
 
   it("never calls fetch or EventSource from any Center Wire module", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const eventSourceSpy = vi.fn();
+    vi.stubGlobal("EventSource", eventSourceSpy);
     const onSubmit = vi.fn();
+
+    for (const relPath of [
+      "src/nightwire/AskZone.tsx",
+      "src/nightwire/DispatchStack.tsx",
+      "src/nightwire/LedeCard.tsx",
+      "src/nightwire/mentions.ts",
+    ]) {
+      const source = readFileSync(resolve(WEB_ROOT, relPath), "utf8");
+      expect(source).not.toMatch(/\bfetch\s*\(|\bnew\s+EventSource\b/);
+    }
 
     render(
       <>
@@ -138,6 +150,8 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
     );
 
     expect(fetchSpy).not.toHaveBeenCalled();
+    expect(eventSourceSpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });
 
@@ -179,6 +193,28 @@ describe("WireTopBar & QuestionBlock (R014)", () => {
     expect(
       screen.getByText("filed 22:41:02 UTC · re-briefing for conservative mandate…"),
     ).toBeTruthy();
+
+    rerender(
+      <QuestionBlock
+        question="Failed thread"
+        filedAt="2026-12-22T22:41:02Z"
+        agentCount={5}
+        convenedMs={900}
+        status="failed"
+      />,
+    );
+    expect(screen.getByText("filed 22:41:02 UTC · filing failed")).toBeTruthy();
+    expect(screen.queryByText(/agents convened/)).toBeNull();
+
+    rerender(
+      <QuestionBlock
+        question="Idle thread"
+        agentCount={5}
+        convenedMs={900}
+        status="idle"
+      />,
+    );
+    expect(screen.queryByText(/agents convened/)).toBeNull();
     expect(formatWireUtcTimestamp("2026-02-30T12:00:00Z")).toBe("—");
   });
 });
@@ -319,17 +355,46 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
   });
 
-  it("never projects a current verdict onto a superseded briefing when historical verdicts are absent, and handles convening/idle/error states", () => {
+  it("never projects a current or unrelated superseded verdict onto an archived briefing, and handles convening/idle/error states", () => {
+    // Current verdict and superseded v1 briefing share revision: 1 — must NOT project current verdict onto v1.
+    const currentVerdictSameRev: VerdictArtifact = {
+      ...CONSERVATIVE_VERDICT_V2,
+      revision: 1,
+      status: "current",
+    };
+    const supersededBriefingV0: BriefingArtifact = {
+      ...PRIOR_BRIEFING_V1,
+      artifact_id: "brief_nw_0000_older",
+      revision: 0,
+      version: 0,
+      status: "superseded",
+    };
+
     const { container, rerender } = render(
       <LedeCard
         briefing={UPDATED_BRIEFING_V2}
-        briefings={[PRIOR_BRIEFING_V1, UPDATED_BRIEFING_V2]}
-        verdict={CONSERVATIVE_VERDICT_V2}
+        briefings={[supersededBriefingV0, PRIOR_BRIEFING_V1, UPDATED_BRIEFING_V2]}
+        verdict={currentVerdictSameRev}
+        verdicts={[PRIOR_VERDICT_V1, currentVerdictSameRev]}
         evidence={SNAPSHOT_FIXTURE.evidence}
         participants={SNAPSHOT_FIXTURE.participants}
       />,
     );
 
+    // Selecting v0 (revision 0) must NOT inherit v1's superseded verdict or v2's current verdict.
+    fireEvent.click(screen.getByRole("button", { name: "v0 · prior" }));
+    expect(container.querySelector(".nightwire-verdict")).toBeNull();
+
+    // Selecting v1 without historical verdicts when current verdict shares revision: 1 must NOT project current verdict.
+    rerender(
+      <LedeCard
+        briefing={UPDATED_BRIEFING_V2}
+        briefings={[PRIOR_BRIEFING_V1, UPDATED_BRIEFING_V2]}
+        verdict={currentVerdictSameRev}
+        evidence={SNAPSHOT_FIXTURE.evidence}
+        participants={SNAPSHOT_FIXTURE.participants}
+      />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "v1 · prior" }));
     expect(container.querySelector(".nightwire-verdict")).toBeNull();
 
@@ -363,6 +428,40 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain("Service unavailable");
+  });
+
+  it("deduplicates duplicate evidence_ids and explicitly surfaces missing provenance references on LedeCard and DispatchStack", () => {
+    const briefingWithDupAndMissing: BriefingArtifact = {
+      ...CURRENT_BRIEFING,
+      evidence_ids: ["evd_local_positions", "evd_local_positions", "evd_missing_lede"],
+    };
+    const dispatchWithDupAndMissing: Contribution = {
+      ...SNAPSHOT_FIXTURE.contributions[1]!,
+      contribution_id: "ctb_dup_missing",
+      evidence_ids: ["evd_fred_dgs10", "evd_fred_dgs10", "evd_missing_dispatch"],
+    };
+
+    const { container } = render(
+      <>
+        <LedeCard
+          briefing={briefingWithDupAndMissing}
+          verdict={CURRENT_VERDICT}
+          evidence={SNAPSHOT_FIXTURE.evidence}
+          participants={SNAPSHOT_FIXTURE.participants}
+        />
+        <DispatchStack
+          dispatches={[dispatchWithDupAndMissing]}
+          participants={SNAPSHOT_FIXTURE.participants}
+          evidence={SNAPSHOT_FIXTURE.evidence}
+        />
+      </>,
+    );
+
+    expect(screen.getAllByRole("button", { name: "LOCAL · POSITIONS" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "FRED · DGS10" })).toHaveLength(1);
+    expect(screen.getByText("Missing source · evd_missing_lede")).toBeTruthy();
+    expect(screen.getByText("Missing source · evd_missing_dispatch")).toBeTruthy();
+    expect(container.querySelector('[data-missing-evidence-id="evd_missing_lede"]')).not.toBeNull();
   });
 
   it("renders an honest scope sheet for unsupported synthetic prompts (D007) without fabricating a verdict", () => {
@@ -548,6 +647,14 @@ describe("mentions.ts (AC 3 / D010)", () => {
         (p) => p.callsign,
       ),
     ).toEqual(["VIGIL"]);
+
+    // Object.prototype property names must never throw TypeError or match participants.
+    expect(
+      parseAddressedMentions(
+        "@constructor @toString @hasOwnProperty @__proto__ check AAPL",
+        SNAPSHOT_FIXTURE.participants,
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -656,7 +763,7 @@ describe("AskZone (AC 3 / R014 / D010)", () => {
         {
           field: "prompt",
           code: "too_long",
-          message: "prompt must be 500 characters or fewer",
+          message: "prompt must be 4000 characters or fewer",
         },
       ],
     };
@@ -687,14 +794,21 @@ describe("AskZone (AC 3 / R014 / D010)", () => {
 
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toContain("Validation failed");
-    expect(alert.textContent).toContain("prompt: prompt must be 500 characters or fewer");
+    expect(alert.textContent).toContain("prompt: prompt must be 4000 characters or fewer");
     expect(askInput.getAttribute("aria-invalid")).toBe("true");
     expect(askInput.getAttribute("aria-describedby")).toBe(alert.id);
     expect(askInput.value).toBe("Pending draft to preserve");
   });
 
-  it("ignores empty submissions, guards >500-char prompts locally while keeping draft, and renders live mode hint", () => {
-    const onSubmit = vi.fn();
+  it("ignores empty submissions, enforces the 4000-scalar-char contract limit while preserving draft, preserves in-flight edits, and handles @constructor safely", async () => {
+    let resolvePending!: (accepted: boolean) => void;
+    const onSubmit = vi.fn(
+      (_payload: AskZoneSubmitPayload) =>
+        new Promise<boolean>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
     render(
       <AskZone
         starters={[]}
@@ -713,12 +827,35 @@ describe("AskZone (AC 3 / R014 / D010)", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
 
-    // Over-length prompt shows inline validation error without calling onSubmit or wiping text
-    const longDraft = "A".repeat(501);
-    fireEvent.change(askInput, { target: { value: longDraft } });
+    // Prompts over 500 chars and up to 4000 Unicode scalar values (including surrogate-pair emoji) are accepted
+    const validLongDraft = "📈".repeat(4000);
+    fireEvent.change(askInput, { target: { value: validLongDraft } });
     fireEvent.submit(askInput.closest("form")!);
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toContain("500 characters or fewer");
-    expect(askInput.value).toBe(longDraft);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Typing a new draft while the previous async submission is in flight must not be wiped when the prior submit resolves
+    fireEvent.change(askInput, { target: { value: "@constructor follow-up while in flight" } });
+    resolvePending(true);
+    await waitFor(() => expect(askInput.value).toBe("@constructor follow-up while in flight"));
+
+    // Submitting @constructor succeeds without throwing TypeError and resolves addressed_principal_ids to []
+    fireEvent.submit(askInput.closest("form")!);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1]![0]).toEqual({
+      prompt: "@constructor follow-up while in flight",
+      starter_id: null,
+      addressed_principal_ids: [],
+    });
+    resolvePending(true);
+    await waitFor(() => expect(askInput.value).toBe(""));
+
+    // Over-length prompt (>4000 scalar chars) shows inline validation error without calling onSubmit or wiping text
+    const overLimitDraft = "A".repeat(4001);
+    fireEvent.change(askInput, { target: { value: overLimitDraft } });
+    fireEvent.submit(askInput.closest("form")!);
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("alert").textContent).toContain("4000 characters or fewer");
+    expect(askInput.value).toBe(overLimitDraft);
   });
 });

@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 
 import {
   formatWireUtcTimestamp,
+  resolveEvidenceForIds,
   type WireBriefingArtifact,
   type WireDissentItem,
   type WireEvidenceItem,
@@ -87,7 +88,11 @@ export function QuestionBlock({
     if (formattedTime !== "—") {
       parts.push(`filed ${formattedTime}`);
     }
-    if (status === "convening") {
+    if (status === "idle") {
+      // Idle state has no convened-agents metadata.
+    } else if (status === "failed") {
+      parts.push("filing failed");
+    } else if (status === "convening") {
       parts.push(
         agentCount !== undefined
           ? `${agentCount} agents convening…`
@@ -131,6 +136,7 @@ export function QuestionBlock({
 
 export interface SourceChipsViewProps {
   readonly items: readonly WireEvidenceItem[];
+  readonly missingIds?: readonly string[];
   readonly expandedIds: ReadonlySet<string>;
   readonly onToggleChip: (evidenceId: string) => void;
   readonly idPrefix: string;
@@ -140,6 +146,7 @@ export interface SourceChipsViewProps {
 
 export function SourceChipsView({
   items,
+  missingIds = [],
   expandedIds,
   onToggleChip,
   idPrefix,
@@ -167,6 +174,15 @@ export function SourceChipsView({
             </button>
           );
         })}
+        {missingIds.map((missingId) => (
+          <span
+            key={`missing-${missingId}`}
+            className="nightwire-src-missing"
+            data-missing-evidence-id={missingId}
+          >
+            Missing source · {missingId}
+          </span>
+        ))}
         {trailing}
       </div>
 
@@ -202,6 +218,8 @@ export function SourceChipsView({
 export interface SourceChipsProps {
   /** Resolved server evidence items rendered as expandable blue-ruled chips. */
   readonly items: readonly WireEvidenceItem[];
+  /** Referenced evidence IDs missing from the snapshot evidence catalog, surfaced explicitly. */
+  readonly missingIds?: readonly string[];
   /** Optional prefix scoping detail element IDs. */
   readonly idPrefix?: string;
   /** Optional slot rendered after the chip buttons inside the same flex row (e.g. foot_note or query toggle). */
@@ -212,6 +230,7 @@ export interface SourceChipsProps {
 
 export function SourceChips({
   items,
+  missingIds = [],
   idPrefix = "nightwire",
   trailing,
   rowClassName = "nightwire-lede-foot",
@@ -233,6 +252,7 @@ export function SourceChips({
   return (
     <SourceChipsView
       items={items}
+      missingIds={missingIds}
       expandedIds={expandedIds}
       onToggleChip={handleToggleChip}
       idPrefix={idPrefix}
@@ -294,43 +314,26 @@ function formatDissentLine(
   return `${speaker} dissents — ${combined}`;
 }
 
-function resolveEvidenceForIds(
-  evidenceIds: readonly string[],
-  evidence: readonly WireEvidenceItem[],
-): WireEvidenceItem[] {
-  if (evidenceIds.length === 0 || evidence.length === 0) {
-    return [];
-  }
-  const byId = new Map(evidence.map((item) => [item.evidence_id, item]));
-  const resolved: WireEvidenceItem[] = [];
-  for (const id of evidenceIds) {
-    const item = byId.get(id);
-    if (item) {
-      resolved.push(item);
-    }
-  }
-  return resolved;
-}
-
 function pickVerdictForBriefing(
   briefing: WireBriefingArtifact,
   verdicts: readonly WireVerdictArtifact[],
   fallbackVerdict: WireVerdictArtifact | null | undefined,
 ): WireVerdictArtifact | null {
-  if (verdicts.length === 0) {
-    return briefing.status === "current" ? (fallbackVerdict ?? null) : null;
-  }
-  const byRevision = verdicts.find((v) => v.revision === briefing.revision);
-  if (byRevision) {
-    return byRevision;
+  const exactMatch = verdicts.find(
+    (v) => v.status === briefing.status && v.revision === briefing.revision,
+  );
+  if (exactMatch) {
+    return exactMatch;
   }
   if (briefing.status === "current") {
     const currentVerdict = verdicts.find((v) => v.status === "current");
-    return currentVerdict ?? fallbackVerdict ?? null;
+    if (currentVerdict) {
+      return currentVerdict;
+    }
+    return fallbackVerdict?.status === "current" ? fallbackVerdict : null;
   }
-  // Never project a newer current verdict onto an archived/superseded briefing.
-  const supersededVerdict = verdicts.find((v) => v.status === "superseded");
-  return supersededVerdict ?? null;
+  // Never project a current verdict or an unrelated superseded verdict onto an archived briefing.
+  return null;
 }
 
 export interface LedeCardProps {
@@ -418,7 +421,7 @@ export function LedeCardView({
   // Error state when no briefing is available.
   if (error && !activeBriefing) {
     return (
-      <section className="nightwire-lede" aria-live="polite" role="alert">
+      <section className="nightwire-lede" role="alert">
         <div className="nightwire-lede-slug">
           <span className="nightwire-lede-who">Desk error</span>
           <span className="nightwire-lede-sep" aria-hidden="true">
@@ -504,7 +507,10 @@ export function LedeCardView({
 
   const allVerdicts = verdicts ?? (verdict ? [verdict] : []);
   const activeVerdict = pickVerdictForBriefing(activeBriefing, allVerdicts, verdict);
-  const ledeEvidence = resolveEvidenceForIds(activeBriefing.evidence_ids, evidence);
+  const { items: ledeEvidence, missingIds: missingLedeEvidenceIds } = resolveEvidenceForIds(
+    activeBriefing.evidence_ids,
+    evidence,
+  );
   const hasMultipleVersions = sortedBriefings.length > 1;
 
   // Determine prior briefing to compare against: prefer `supersedes` link, else next older version, else newest other version.
@@ -638,10 +644,11 @@ export function LedeCardView({
         </div>
       ) : null}
 
-      {ledeEvidence.length > 0 || activeVerdict?.foot_note ? (
+      {ledeEvidence.length > 0 || missingLedeEvidenceIds.length > 0 || activeVerdict?.foot_note ? (
         <SourceChips
           key={activeBriefing.artifact_id}
           items={ledeEvidence}
+          missingIds={missingLedeEvidenceIds}
           idPrefix={`lede-${activeBriefing.artifact_id}`}
           rowClassName="nightwire-lede-foot"
           trailing={

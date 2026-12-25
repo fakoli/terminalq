@@ -48,13 +48,13 @@ export interface AskZoneProps {
   readonly disabled?: boolean;
   /** Server RFC 9457 Problem displayed inline while preserving the pending draft. */
   readonly error?: WireProblem | null;
-  /** Maximum prompt length enforced locally before submission (defaults to 500). */
+  /** Maximum prompt length in Unicode scalar characters (defaults to 4000, matching OpenAPI/server). */
   readonly maxLength?: number;
   /** Optional prefix scoping the input and inline error IDs. */
   readonly idPrefix?: string;
 }
 
-const DEFAULT_MAX_PROMPT_LENGTH = 500;
+const DEFAULT_MAX_PROMPT_LENGTH = 4000;
 
 function isTypingElement(element: Element | null): boolean {
   if (!element || !(element instanceof HTMLElement)) {
@@ -238,6 +238,10 @@ export function AskZone({
   // Global keyboard shortcuts: `/` focuses input when not typing; `Escape` clears active agent filter without wiping text.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) {
+        return;
+      }
+
       if (
         event.key === "/" &&
         !event.ctrlKey &&
@@ -292,7 +296,7 @@ export function AskZone({
       return;
     }
 
-    if (trimmed.length > maxLength) {
+    if (Array.from(trimmed).length > maxLength) {
       setLocalError(`Prompt must be ${maxLength} characters or fewer.`);
       return;
     }
@@ -304,7 +308,7 @@ export function AskZone({
       .then(() => onSubmit(payload))
       .then((accepted) => {
         if (mountedRef.current && !isControlled && accepted === true) {
-          setUncontrolledDraft("");
+          setUncontrolledDraft((current) => (current === currentDraft ? "" : current));
         }
       })
       .catch(() => {

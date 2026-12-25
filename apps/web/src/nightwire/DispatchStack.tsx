@@ -3,6 +3,7 @@ import { useState, type CSSProperties } from "react";
 import { SourceChips } from "./LedeCard";
 import {
   formatWireUtcTimestamp,
+  resolveEvidenceForIds,
   type WireContribution,
   type WireEvidenceItem,
   type WireParticipant,
@@ -103,24 +104,11 @@ function matchesAgentFilter(
   return false;
 }
 
-function resolveEvidenceForIds(
-  evidenceIds: readonly string[],
-  evidenceById: ReadonlyMap<string, WireEvidenceItem>,
-): WireEvidenceItem[] {
-  const items: WireEvidenceItem[] = [];
-  for (const id of evidenceIds) {
-    const item = evidenceById.get(id);
-    if (item) {
-      items.push(item);
-    }
-  }
-  return items;
-}
-
 interface DispatchCardViewProps {
   readonly contribution: WireContribution;
   readonly participant: WireParticipant | undefined;
   readonly evidenceItems: readonly WireEvidenceItem[];
+  readonly missingEvidenceIds: readonly string[];
   readonly staggerMs: number;
   readonly queryOpen: boolean;
   readonly onToggleQuery: () => void;
@@ -130,6 +118,7 @@ function DispatchCardView({
   contribution,
   participant,
   evidenceItems,
+  missingEvidenceIds,
   staggerMs,
   queryOpen,
   onToggleQuery,
@@ -209,9 +198,10 @@ function DispatchCardView({
       </h3>
       <p className="nightwire-dispatch-text">{contribution.body}</p>
 
-      {evidenceItems.length > 0 || hasQuery ? (
+      {evidenceItems.length > 0 || missingEvidenceIds.length > 0 || hasQuery ? (
         <SourceChips
           items={evidenceItems}
+          missingIds={missingEvidenceIds}
           idPrefix={`dispatch-${contribution.contribution_id}`}
           rowClassName="nightwire-dispatch-src"
           trailing={
@@ -243,6 +233,7 @@ interface DispatchCardProps {
   readonly contribution: WireContribution;
   readonly participant: WireParticipant | undefined;
   readonly evidenceItems: readonly WireEvidenceItem[];
+  readonly missingEvidenceIds: readonly string[];
   readonly staggerMs: number;
 }
 
@@ -250,6 +241,7 @@ function DispatchCard({
   contribution,
   participant,
   evidenceItems,
+  missingEvidenceIds,
   staggerMs,
 }: DispatchCardProps) {
   const [queryOpen, setQueryOpen] = useState(false);
@@ -263,6 +255,7 @@ function DispatchCard({
       contribution={contribution}
       participant={participant}
       evidenceItems={evidenceItems}
+      missingEvidenceIds={missingEvidenceIds}
       staggerMs={staggerMs}
       queryOpen={queryOpen}
       onToggleQuery={handleToggleQuery}
@@ -280,7 +273,6 @@ export function DispatchStack({
   staggerMode = "quiet",
 }: DispatchStackProps) {
   const dispatchRows = dispatches.filter((contribution) => contribution.kind === "dispatch");
-  const evidenceById = new Map(evidence.map((item) => [item.evidence_id, item]));
 
   const totalFiled = counts ? counts.dispatches : dispatchRows.length;
   const totalDissent = counts
@@ -323,7 +315,10 @@ export function DispatchStack({
         ) : (
           visibleRows.map((contribution, index) => {
             const participant = resolveParticipant(contribution, participants);
-            const evidenceItems = resolveEvidenceForIds(contribution.evidence_ids, evidenceById);
+            const { items: evidenceItems, missingIds: missingEvidenceIds } = resolveEvidenceForIds(
+              contribution.evidence_ids,
+              evidence,
+            );
             const staggerMs = staggerMode === "convene" ? 140 + index * 180 : index * 60;
             return (
               <DispatchCard
@@ -331,6 +326,7 @@ export function DispatchStack({
                 contribution={contribution}
                 participant={participant}
                 evidenceItems={evidenceItems}
+                missingEvidenceIds={missingEvidenceIds}
                 staggerMs={staggerMs}
               />
             );

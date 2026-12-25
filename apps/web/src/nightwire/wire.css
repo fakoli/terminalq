@@ -386,6 +386,18 @@
   margin-left: 2px;
 }
 
+.nightwire-src-missing {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--nw-dissent-red);
+  border: 1px solid var(--nw-dissent-border);
+  background-color: var(--nw-dissent-tint);
+  padding: 4px 8px;
+  border-radius: 0;
+}
+
 .nightwire-src-details-group {
   width: 100%;
   display: flex;
@@ -437,14 +449,6 @@
   font-size: var(--nw-size-question);
   line-height: 1.25;
   color: var(--nw-bone);
-}
-
-.nightwire-lede-state-body {
-  margin: 0;
-  font-family: var(--nw-font-serif);
-  font-size: var(--nw-size-body);
-  line-height: 1.5;
-  color: var(--nw-dim);
 }
 
 .nightwire-skeleton-bar {

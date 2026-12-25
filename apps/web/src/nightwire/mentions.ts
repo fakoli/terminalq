@@ -237,19 +237,58 @@ export function formatWireUtcTimestamp(iso: string | null | undefined): string {
 /**
  * Canonical Night Wire mention aliases mapping shorthand role/handle tokens
  * to specialist handles, callsigns, or specialty keywords.
+ * Stored in a Map to avoid Object.prototype lookups (e.g. `@constructor`).
  */
-const CANONICAL_ROLE_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  atlas: ["atlas", "chief"],
-  chief: ["atlas", "chief"],
-  mara: ["macro", "mara"],
-  macro: ["macro", "mara"],
-  vigil: ["risk", "vigil"],
-  risk: ["risk", "vigil"],
-  quill: ["quill", "research"],
-  research: ["quill", "research"],
-  ledger: ["ledger", "data"],
-  data: ["ledger", "data"],
-};
+const CANONICAL_ROLE_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["atlas", ["atlas", "chief"]],
+  ["chief", ["atlas", "chief"]],
+  ["mara", ["macro", "mara"]],
+  ["macro", ["macro", "mara"]],
+  ["vigil", ["risk", "vigil"]],
+  ["risk", ["risk", "vigil"]],
+  ["quill", ["quill", "research"]],
+  ["research", ["quill", "research"]],
+  ["ledger", ["ledger", "data"]],
+  ["data", ["ledger", "data"]],
+]);
+
+export interface ResolvedEvidenceSet {
+  readonly items: readonly WireEvidenceItem[];
+  readonly missingIds: readonly string[];
+}
+
+/**
+ * Deduplicate referenced `evidence_ids` in order of first appearance and split them
+ * into resolved `WireEvidenceItem` entries plus explicit missing IDs so broken
+ * provenance links are surfaced rather than silently dropped.
+ */
+export function resolveEvidenceForIds(
+  evidenceIds: readonly string[],
+  evidence: readonly WireEvidenceItem[],
+): ResolvedEvidenceSet {
+  if (evidenceIds.length === 0) {
+    return { items: [], missingIds: [] };
+  }
+  const byId = new Map(evidence.map((item) => [item.evidence_id, item]));
+  const seen = new Set<string>();
+  const items: WireEvidenceItem[] = [];
+  const missingIds: string[] = [];
+
+  for (const id of evidenceIds) {
+    if (seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    const matched = byId.get(id);
+    if (matched) {
+      items.push(matched);
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  return { items, missingIds };
+}
 
 const MENTION_PATTERN = /(?:^|[\s([{"'.,;:!?—–-])@([a-zA-Z][a-zA-Z0-9_-]*)(?!\.[a-zA-Z0-9])/g;
 
@@ -298,7 +337,7 @@ function matchesParticipant(participant: WireParticipant, token: string): boolea
     return true;
   }
 
-  const aliases = CANONICAL_ROLE_ALIASES[token];
+  const aliases = CANONICAL_ROLE_ALIASES.get(token);
   if (!aliases) {
     return false;
   }
