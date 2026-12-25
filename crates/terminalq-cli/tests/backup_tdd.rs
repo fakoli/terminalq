@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
@@ -507,6 +507,32 @@ async fn assert_history_corruption_is_not_verified_or_restored(update_sql: &str)
 }
 
 #[tokio::test]
+async fn latest_event_and_receipt_revisions_must_equal_the_current_resource_revision() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE durable_events SET entity_revision = 2 WHERE entity_id = 'res_brief';
+         UPDATE idempotency_records SET entity_revision = 2 WHERE resource_id = 'res_brief'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn authoritative_resource_and_head_revisions_cannot_lead_latest_history() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE resource_states SET revision = 4 WHERE resource_id = 'res_brief';
+         UPDATE room_mutation_heads SET revision = 4 WHERE room_id = 'room_wire'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn head_revision_must_match_the_latest_idempotency_room_revision() {
+    assert_history_corruption_is_not_verified_or_restored(
+        "UPDATE room_mutation_heads SET revision = 4 WHERE room_id = 'room_wire'",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn event_and_receipt_revisions_cannot_exceed_the_resource_state_revision() {
     assert_history_corruption_is_not_verified_or_restored(
         "UPDATE resource_states SET revision = 1 WHERE resource_id = 'res_brief'",
@@ -523,15 +549,96 @@ async fn idempotency_room_revision_cannot_precede_its_entity_revision() {
 }
 
 #[tokio::test]
-async fn durable_history_must_begin_at_sequence_one_without_a_retention_floor() {
-    assert_history_corruption_is_not_verified_or_restored(
+async fn durable_history_deletion_is_rejected_against_the_persisted_retention_floor() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let artifact_path = directory.path().join("history.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+    let source = seed_v1(&source_path).await;
+    migrate(&source).await.expect("persist retention floor");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT first_retained_sequence FROM durable_event_retention_floors
+             WHERE room_id = 'room_wire'"
+        )
+        .fetch_one(&source)
+        .await
+        .expect("read authoritative retention floor"),
+        1
+    );
+    create_verified_backup(&source_path, &artifact_path)
+        .await
+        .expect("create official backup before adversarial deletion");
+    source.close().await;
+
+    let artifact = connect(&artifact_path, false).await;
+    sqlx::raw_sql(
         "UPDATE durable_events SET room_sequence = 2 WHERE event_id = 'evt_before';
          UPDATE room_mutation_heads SET last_event_sequence = 2 WHERE room_id = 'room_wire';
          UPDATE idempotency_records
             SET first_event_sequence = 2, last_event_sequence = 2
           WHERE resource_id = 'res_brief'",
     )
-    .await;
+    .execute(&artifact)
+    .await
+    .expect("delete the retained prefix without advancing its floor");
+    let journal: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&artifact)
+        .await
+        .expect("materialize adversarial artifact");
+    assert_eq!(journal, "delete");
+    artifact.close().await;
+    let adversarial_digest = sha256(&artifact_path);
+
+    let destination = seed_v1(&destination_path).await;
+    let before = recovery_snapshot(&destination).await;
+    destination.close().await;
+    assert!(verify_backup(&artifact_path).await.is_err());
+    assert!(
+        restore_verified_backup(&artifact_path, &adversarial_digest, &destination_path)
+            .await
+            .is_err()
+    );
+    let unchanged = connect(&destination_path, false).await;
+    assert_eq!(recovery_snapshot(&unchanged).await, before);
+}
+
+#[tokio::test]
+async fn startup_upgrade_accepts_a_supported_pruned_legacy_history_and_registers_its_floor() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("pruned-v1.sqlite3");
+    let store = seed_v1(&store_path).await;
+    sqlx::raw_sql(
+        "UPDATE durable_events SET room_sequence = 11 WHERE event_id = 'evt_before';
+         UPDATE room_mutation_heads SET last_event_sequence = 11 WHERE room_id = 'room_wire';
+         UPDATE idempotency_records
+            SET first_event_sequence = 11, last_event_sequence = 11
+          WHERE resource_id = 'res_brief'",
+    )
+    .execute(&store)
+    .await
+    .expect("seed supported retained suffix");
+    store.close().await;
+
+    let receipt = initialize_application_store(&store_path)
+        .await
+        .expect("startup must back up and upgrade the supported retained suffix");
+    assert_eq!(receipt.migration.from_version, 1);
+    assert_eq!(receipt.migration.to_version, 2);
+    assert!(receipt.recovery_backup.is_some());
+
+    let upgraded = connect_read_only(&store_path).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT first_retained_sequence FROM durable_event_retention_floors
+             WHERE room_id = 'room_wire'"
+        )
+        .fetch_one(&upgraded)
+        .await
+        .expect("read migrated retention floor"),
+        11
+    );
+    upgraded.close().await;
 }
 
 #[tokio::test]
@@ -1174,6 +1281,7 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
         .unwrap();
     assert_eq!(mode, "delete");
     destination.close().await;
+    let original_digest = sha256(&destination_path);
 
     let parent = directory.path().to_path_buf();
     let destination_for_race = destination_path.clone();
@@ -1207,9 +1315,16 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
         std::fs::read(&destination_path).unwrap(),
         b"concurrent replacement"
     );
-    assert!(
-        recovery_artifacts(directory.path(), &destination_path).is_empty(),
-        "pre-switch failure leaked an owned recovery artifact"
+    let retained = recovery_artifacts(directory.path(), &destination_path);
+    assert_eq!(
+        retained.len(),
+        1,
+        "a pre-switch failure that cannot restore the displaced original must retain durable recovery"
+    );
+    assert_eq!(
+        sha256(&retained[0]),
+        original_digest,
+        "retained recovery must preserve the displaced original destination"
     );
 }
 
@@ -1538,6 +1653,47 @@ async fn bare_relative_backup_paths_are_supported() {
 }
 
 #[tokio::test]
+async fn backup_and_restore_destinations_cannot_collide_with_source_sidecars() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let trusted_backup = directory.path().join("trusted.backup.sqlite3");
+    let trusted = create_verified_backup(&source_path, &trusted_backup)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+    let source_digest = sha256(&source_path);
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let reserved_backup = PathBuf::from(format!("{}{suffix}", source_path.display()));
+        assert!(!reserved_backup.exists());
+        let error = create_verified_backup(&source_path, &reserved_backup)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("sidecar"),
+            "reserved backup destination was not rejected as a source sidecar: {error}"
+        );
+        assert!(!reserved_backup.exists());
+        assert_eq!(sha256(&source_path), source_digest);
+
+        let reserved_destination = PathBuf::from(format!("{}{suffix}", trusted_backup.display()));
+        assert!(!reserved_destination.exists());
+        let error =
+            restore_verified_backup(&trusted_backup, &trusted.sha256, &reserved_destination)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("sidecar"),
+            "reserved restore destination was not rejected as a backup sidecar: {error}"
+        );
+        assert!(!reserved_destination.exists());
+    }
+}
+
+#[tokio::test]
 async fn preexisting_backup_destination_sidecars_block_publication() {
     let directory = TestDirectory::new();
     let source_path = directory.path().join("source.sqlite3");
@@ -1677,10 +1833,36 @@ async fn verified_backup_restores_over_damaged_or_uninitialized_destinations() {
         .expect("create trusted restore source");
     source.close().await;
 
-    for case in ["corrupt", "empty", "version-zero", "history-inconsistent"] {
+    for case in [
+        "corrupt",
+        "corrupt-page-one",
+        "empty",
+        "version-zero",
+        "history-inconsistent",
+    ] {
         let destination_path = directory.path().join(format!("{case}.sqlite3"));
         match case {
             "corrupt" => std::fs::write(&destination_path, b"not a sqlite database").unwrap(),
+            "corrupt-page-one" => {
+                let pool = seed_v1(&destination_path).await;
+                let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(mode, "delete");
+                pool.close().await;
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&destination_path)
+                    .unwrap();
+                let mut header = [0_u8; 16];
+                file.read_exact(&mut header).unwrap();
+                assert_eq!(&header, b"SQLite format 3\0");
+                file.seek(SeekFrom::Start(100)).unwrap();
+                file.write_all(&[0]).unwrap();
+                file.sync_all().unwrap();
+            }
             "empty" => std::fs::write(&destination_path, []).unwrap(),
             "version-zero" => {
                 let options = SqliteConnectOptions::new()

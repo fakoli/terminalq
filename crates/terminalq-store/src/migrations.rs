@@ -134,7 +134,10 @@ pub fn inspect(
             Err(error) => Err(error),
         };
         match inspection {
-            Err(error) => Err(error),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
             Ok(inspection) => {
                 transaction.rollback().await?;
                 Ok(inspection)
@@ -162,7 +165,10 @@ where
     }
     .await;
     match inspection {
-        Err(error) => Err(error),
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            Err(error)
+        }
         Ok(inspection) => {
             transaction.rollback().await?;
             Ok(inspection)
@@ -430,6 +436,33 @@ async fn validate_integrity(
             i64::from(version),
             "SQLite foreign_key_check found invalid references",
         ));
+    }
+    if version == STORE_SCHEMA_VERSION {
+        let floor_violations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM room_mutation_heads AS heads
+             LEFT JOIN durable_event_retention_floors AS floors
+               ON floors.room_id = heads.room_id
+             LEFT JOIN (
+                 SELECT room_id, MIN(room_sequence) AS min_sequence
+                 FROM durable_events
+                 GROUP BY room_id
+             ) AS events ON events.room_id = heads.room_id
+             WHERE floors.room_id IS NULL
+                OR floors.first_retained_sequence > heads.last_event_sequence + 1
+                OR floors.first_retained_sequence
+                   <> COALESCE(events.min_sequence, heads.last_event_sequence + 1)",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        if floor_violations != 0 {
+            return Err(incompatible(
+                i64::from(version),
+                format!(
+                    "durable-event retention floor registry is inconsistent ({floor_violations} violations)"
+                ),
+            ));
+        }
     }
     Ok(())
 }

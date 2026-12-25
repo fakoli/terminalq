@@ -582,12 +582,13 @@ impl AtomicMutationStore {
                    'room_mutation_heads', \
                    'resource_states', \
                    'durable_events', \
-                   'idempotency_records' \
+                   'idempotency_records', \
+                   'durable_event_retention_floors' \
                )",
         )
         .fetch_one(&self.pool)
         .await?;
-        if table_count == 4 {
+        if table_count == 5 {
             Ok(())
         } else {
             Err(MutationError::CorruptData(

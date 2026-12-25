@@ -19,6 +19,8 @@ const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const SQLITE_PRIMARY_RESULT_MASK: i32 = 0xff;
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_LOCKED: i32 = 6;
+const SQLITE_CORRUPT: i32 = 11;
+const SQLITE_NOTADB: i32 = 26;
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Verification status of a published backup or raw recovery artifact.
@@ -185,18 +187,25 @@ fn classify_maintenance_begin_error(error: sqlx::Error, exclusive: bool) -> Back
     }
 }
 
-fn is_sqlite_contention(error: &sqlx::Error) -> bool {
-    let Some(code) = error
+fn sqlite_primary_code(error: &sqlx::Error) -> Option<i32> {
+    error
         .as_database_error()
         .and_then(|database_error| database_error.code())
         .and_then(|code| code.parse::<i32>().ok())
-    else {
-        return false;
-    };
+        .map(|code| code & SQLITE_PRIMARY_RESULT_MASK)
+}
 
+fn is_sqlite_contention(error: &sqlx::Error) -> bool {
     matches!(
-        code & SQLITE_PRIMARY_RESULT_MASK,
-        SQLITE_BUSY | SQLITE_LOCKED
+        sqlite_primary_code(error),
+        Some(SQLITE_BUSY | SQLITE_LOCKED)
+    )
+}
+
+fn is_sqlite_corruption(error: &sqlx::Error) -> bool {
+    matches!(
+        sqlite_primary_code(error),
+        Some(SQLITE_CORRUPT | SQLITE_NOTADB)
     )
 }
 
@@ -811,6 +820,7 @@ async fn create_verified_backup_locked(
     destination: &Path,
 ) -> Result<BackupReceipt, BackupError> {
     require_new_destination(destination)?;
+    reject_reserved_sidecar_destination(destination, source, "backup destination")?;
     reject_sqlite_sidecars(destination, "backup destination")?;
     let workspace = PrivateWorkspace::create(destination, "backup")?;
     let snapshot = workspace.file("snapshot.sqlite3");
@@ -903,7 +913,7 @@ async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupErro
     let pool = open_read_only_pool(&snapshot).await?;
     let schema = inspect(&pool).await?;
     if schema.version != 0 {
-        validate_durable_history(&pool).await?;
+        validate_durable_history(&pool, schema.version).await?;
     }
     pool.close().await;
     if schema.version == 0 {
@@ -940,6 +950,7 @@ pub async fn restore_verified_backup(
 ) -> Result<RestoreReceipt, BackupError> {
     validate_expected_digest(expected_sha256)?;
     reject_same_restore_path(backup, destination)?;
+    reject_reserved_sidecar_destination(destination, backup, "restore destination")?;
     let maintenance = StoreMaintenanceLock::exclusive(destination).await?;
     let result = restore_verified_backup_locked(backup, expected_sha256, destination).await;
     let release = maintenance.release().await;
@@ -961,6 +972,7 @@ async fn restore_verified_backup_locked(
     destination: &Path,
 ) -> Result<RestoreReceipt, BackupError> {
     require_restore_destination(destination)?;
+    reject_reserved_sidecar_destination(destination, backup, "restore destination")?;
     reject_sqlite_sidecars(destination, "restore destination")?;
 
     // Bind every subsequent check and byte copy to one no-follow descriptor.
@@ -980,8 +992,13 @@ async fn restore_verified_backup_locked(
             "backup digest does not match the trusted creation receipt".to_owned(),
         ));
     }
-    let destination_status = if destination.exists() {
-        inspect_destination_version(destination).await?
+    let mut opened_destination = match fs::symlink_metadata(destination) {
+        Ok(_) => Some(OpenedBackup::open_recovery_source(destination)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(BackupError::Io(error)),
+    };
+    let destination_status = if let Some(opened_destination) = opened_destination.as_mut() {
+        inspect_destination_version(opened_destination, destination).await?
     } else {
         DestinationVersion::default()
     };
@@ -994,22 +1011,20 @@ async fn restore_verified_backup_locked(
         }
     }
 
-    let (recovery, publication_warning) = if destination.exists() {
-        (
-            Some(
-                replace_existing_with_recovery(
-                    destination,
-                    &replacement,
-                    &workspace,
-                    &verified,
-                    !destination_status.inspectable,
-                )
-                .await?,
-            ),
-            None,
+    let (recovery, publication_warnings) = if let Some(opened_destination) = opened_destination {
+        let (recovery, warnings) = replace_existing_with_recovery(
+            destination,
+            &replacement,
+            &workspace,
+            &verified,
+            !destination_status.inspectable,
+            opened_destination,
         )
+        .await?;
+        (Some(recovery), warnings)
     } else {
-        (None, publish_no_replace(&replacement, destination)?)
+        let warning = publish_no_replace(&replacement, destination)?;
+        (None, warning.into_iter().collect::<Vec<_>>())
     };
 
     let restored = BackupReceipt {
@@ -1019,7 +1034,7 @@ async fn restore_verified_backup_locked(
         schema_version: verified.schema_version,
         outcome: BackupOutcome::VerifiedDurable,
     };
-    let mut warnings = publication_warning.into_iter().collect::<Vec<_>>();
+    let mut warnings = publication_warnings;
     if let Err(error) = workspace.cleanup() {
         warnings.push(format!("private restore workspace cleanup failed: {error}"));
     }
@@ -1037,8 +1052,8 @@ async fn replace_existing_with_recovery(
     workspace: &PrivateWorkspace,
     expected_replacement: &BackupReceipt,
     destination_was_uninspectable: bool,
-) -> Result<BackupReceipt, BackupError> {
-    let mut opened_destination = OpenedBackup::open_recovery_source(destination)?;
+    mut opened_destination: OpenedBackup,
+) -> Result<(BackupReceipt, Vec<String>), BackupError> {
     if destination_was_uninspectable {
         reject_sqlite_sidecars(destination, "restore destination")?;
         return replace_damaged_with_recovery(
@@ -1067,7 +1082,7 @@ async fn switch_inspectable_destination(
     workspace: &PrivateWorkspace,
     expected_replacement: &BackupReceipt,
     opened_destination: &mut OpenedBackup,
-) -> Result<BackupReceipt, BackupError> {
+) -> Result<(BackupReceipt, Vec<String>), BackupError> {
     let original_journal = read_journal_mode(destination).await?;
     let pool = open_maintenance_pool(destination).await?;
     let maintenance_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
@@ -1140,24 +1155,39 @@ async fn switch_inspectable_destination(
         }
     };
 
-    if let Err(error) = atomic_replace_bound(destination, replacement, opened_destination) {
-        let cleanup = remove_owned_recovery(&recovery.path);
-        let _ = transaction.rollback().await;
-        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-        pool.close().await;
-        return match cleanup {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(BackupError::Verification(format!(
-                "{error}; published recovery cleanup failed: {cleanup}"
-            ))),
-        };
+    let mut warnings = Vec::new();
+    match atomic_replace_bound(destination, replacement, opened_destination) {
+        Ok(atomic_warnings) => {
+            warnings.extend(atomic_warnings);
+            // The switch is committed when the no-replace publication succeeds.
+            // Post-publication failures are reported as warnings while the
+            // durable recovery artifact remains retained.
+            if let Err(error) = transaction.rollback().await {
+                warnings.push(format!(
+                    "maintenance transaction rollback after restore switch failed: {error}"
+                ));
+            }
+            pool.close().await;
+            Ok((recovery, warnings))
+        }
+        Err(failure) => {
+            let cleanup = if failure.original_restored {
+                remove_owned_recovery(&recovery.path)
+            } else {
+                Ok(())
+            };
+            let _ = transaction.rollback().await;
+            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
+            pool.close().await;
+            let error = failure.with_recovery_context(&recovery.path);
+            match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(BackupError::Verification(format!(
+                    "{error}; published recovery cleanup failed: {cleanup}"
+                ))),
+            }
+        }
     }
-
-    // The switch is committed when the no-replace publication succeeds. Lock
-    // release failures cannot honestly turn that state change into a pre-commit error.
-    let _ = transaction.rollback().await;
-    pool.close().await;
-    Ok(recovery)
 }
 
 async fn replace_damaged_with_recovery(
@@ -1166,7 +1196,7 @@ async fn replace_damaged_with_recovery(
     workspace: &PrivateWorkspace,
     expected_replacement: &BackupReceipt,
     mut opened_destination: OpenedBackup,
-) -> Result<BackupReceipt, BackupError> {
+) -> Result<(BackupReceipt, Vec<String>), BackupError> {
     let recovery = prepare_recovery(
         destination,
         replacement,
@@ -1177,7 +1207,6 @@ async fn replace_damaged_with_recovery(
     .await?;
     if let Err(error) = reject_sqlite_sidecars(destination, "restore destination")
         .and_then(|()| opened_destination.require_path_unchanged(destination))
-        .and_then(|()| atomic_replace_bound(destination, replacement, &mut opened_destination))
     {
         return match remove_owned_recovery(&recovery.path) {
             Ok(()) => Err(error),
@@ -1186,7 +1215,23 @@ async fn replace_damaged_with_recovery(
             ))),
         };
     }
-    Ok(recovery)
+    match atomic_replace_bound(destination, replacement, &mut opened_destination) {
+        Ok(warnings) => Ok((recovery, warnings)),
+        Err(failure) => {
+            let cleanup = if failure.original_restored {
+                remove_owned_recovery(&recovery.path)
+            } else {
+                Ok(())
+            };
+            let error = failure.with_recovery_context(&recovery.path);
+            match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(BackupError::Verification(format!(
+                    "{error}; published recovery cleanup failed: {cleanup}"
+                ))),
+            }
+        }
+    }
 }
 
 async fn prepare_recovery(
@@ -1225,10 +1270,65 @@ fn atomic_replace_bound(
     destination: &Path,
     replacement: &Path,
     opened_destination: &mut OpenedBackup,
-) -> Result<(), BackupError> {
-    let replacement_anchor = OpenedBackup::open(replacement)?;
-    opened_destination.require_path_unchanged(destination)?;
-    replacement_anchor.require_path_unchanged(replacement)?;
+) -> Result<Vec<String>, AtomicReplaceFailure> {
+    atomic_replace_bound_with(
+        destination,
+        replacement,
+        opened_destination,
+        |source, published| fs::hard_link(source, published),
+        |path| fs::remove_file(path),
+        || Ok(()),
+    )
+}
+
+#[derive(Debug)]
+struct AtomicReplaceFailure {
+    error: BackupError,
+    original_restored: bool,
+}
+
+impl AtomicReplaceFailure {
+    fn precommit(error: BackupError) -> Self {
+        Self {
+            error,
+            original_restored: true,
+        }
+    }
+
+    fn with_recovery_context(self, recovery: &Path) -> BackupError {
+        if self.original_restored {
+            self.error
+        } else {
+            BackupError::Verification(format!(
+                "{}; the original destination was not restored under its public name and durable recovery was retained at {}",
+                self.error,
+                recovery.display()
+            ))
+        }
+    }
+}
+
+fn atomic_replace_bound_with<P, R, V>(
+    destination: &Path,
+    replacement: &Path,
+    opened_destination: &mut OpenedBackup,
+    publish: P,
+    remove: R,
+    post_commit_verify: V,
+) -> Result<Vec<String>, AtomicReplaceFailure>
+where
+    P: FnOnce(&Path, &Path) -> io::Result<()>,
+    R: FnOnce(&Path) -> io::Result<()>,
+    V: FnOnce() -> Result<(), BackupError>,
+{
+    let replacement_anchor =
+        OpenedBackup::open(replacement).map_err(AtomicReplaceFailure::precommit)?;
+    opened_destination
+        .require_path_unchanged(destination)
+        .map_err(AtomicReplaceFailure::precommit)?;
+    replacement_anchor
+        .require_path_unchanged(replacement)
+        .map_err(AtomicReplaceFailure::precommit)?;
 
     // First move the public name out of the way without overwriting anything.
     // The moved inode is then checked against the anchored descriptor. If an
@@ -1238,48 +1338,94 @@ fn atomic_replace_bound(
     match fs::symlink_metadata(&displaced) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => {
-            return Err(BackupError::UnsafePath(
+            return Err(AtomicReplaceFailure::precommit(BackupError::UnsafePath(
                 "private restore displacement path already exists".to_owned(),
-            ));
+            )));
         }
-        Err(error) => return Err(BackupError::Io(error)),
+        Err(error) => {
+            return Err(AtomicReplaceFailure::precommit(BackupError::Io(error)));
+        }
     }
-    fs::rename(destination, &displaced)?;
+    fs::rename(destination, &displaced)
+        .map_err(|error| AtomicReplaceFailure::precommit(BackupError::Io(error)))?;
     let displaced_validation = opened_destination
         .require_path_unchanged(&displaced)
         .and_then(|()| opened_destination.hash().map(|_| ()))
         .and_then(|()| opened_destination.require_path_unchanged(&displaced));
     if let Err(error) = displaced_validation {
-        restore_displaced_no_replace(&displaced, destination)?;
-        return Err(error);
+        return Err(failure_after_displacement(error, &displaced, destination));
     }
 
     // Publish only if the destination name is still absent. A concurrent
     // replacement wins and is never overwritten. Removing the private source
     // after linking leaves the public path with one link again, allowing both
     // descriptor anchors to be validated after the commit point.
-    match fs::hard_link(replacement, destination) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(BackupError::UnsafePath(
-                "restore destination was created concurrently".to_owned(),
+    if let Err(error) = publish(replacement, destination) {
+        let mapped = if error.kind() == io::ErrorKind::AlreadyExists {
+            BackupError::UnsafePath("restore destination was created concurrently".to_owned())
+        } else {
+            BackupError::Io(error)
+        };
+        return Err(failure_after_displacement(mapped, &displaced, destination));
+    }
+
+    // Publication is the commit point. Cleanup and descriptor-validation
+    // failures after this point are warnings: the destination has switched and
+    // its durable recovery artifact must remain retained.
+    let mut warnings = Vec::new();
+    if let Err(error) = remove(replacement) {
+        warnings.push(format!(
+            "published replacement temporary source cleanup failed: {error}"
+        ));
+    } else {
+        if let Err(error) = replacement_anchor.require_path_unchanged(destination) {
+            warnings.push(format!(
+                "published destination descriptor validation failed: {error}"
             ));
         }
-        Err(error) => return Err(BackupError::Io(error)),
+        if let Err(error) = opened_destination.require_path_unchanged(&displaced) {
+            warnings.push(format!(
+                "displaced destination descriptor validation failed: {error}"
+            ));
+        }
     }
-    fs::remove_file(replacement)?;
-    replacement_anchor.require_path_unchanged(destination)?;
-    opened_destination.require_path_unchanged(&displaced)?;
-    Ok(())
+    if let Err(error) = post_commit_verify() {
+        warnings.push(error.to_string());
+    }
+    Ok(warnings)
 }
 
-fn restore_displaced_no_replace(displaced: &Path, destination: &Path) -> Result<(), BackupError> {
+fn failure_after_displacement(
+    error: BackupError,
+    displaced: &Path,
+    destination: &Path,
+) -> AtomicReplaceFailure {
+    match restore_displaced_no_replace(displaced, destination) {
+        Ok(true) => AtomicReplaceFailure {
+            error,
+            original_restored: true,
+        },
+        Ok(false) => AtomicReplaceFailure {
+            error,
+            original_restored: false,
+        },
+        Err(restore_error) => AtomicReplaceFailure {
+            error: BackupError::Verification(format!(
+                "{error}; restoring the displaced destination failed: {restore_error}"
+            )),
+            original_restored: false,
+        },
+    }
+}
+
+fn restore_displaced_no_replace(displaced: &Path, destination: &Path) -> Result<bool, BackupError> {
     match fs::hard_link(displaced, destination) {
         Ok(()) => {
             fs::remove_file(displaced)?;
-            sync_parent(destination)
+            sync_parent(destination)?;
+            Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(error) => Err(BackupError::Io(error)),
     }
 }
@@ -1303,33 +1449,60 @@ struct DestinationVersion {
     inspectable: bool,
 }
 
-async fn inspect_destination_version(path: &Path) -> Result<DestinationVersion, BackupError> {
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    let mut header = [0_u8; 16];
-    match file.read_exact(&mut header) {
-        Ok(()) if &header == b"SQLite format 3\0" => {}
-        Ok(()) => return Ok(DestinationVersion::default()),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            return Ok(DestinationVersion::default());
-        }
-        Err(error) => return Err(BackupError::Io(error)),
+async fn inspect_destination_version(
+    opened: &mut OpenedBackup,
+    path: &Path,
+) -> Result<DestinationVersion, BackupError> {
+    opened.require_path_unchanged(path)?;
+    let header = opened.read_header()?;
+    match header {
+        Some(header) if &header == b"SQLite format 3\0" => {}
+        _ => return Ok(DestinationVersion::default()),
     }
 
     // A valid SQLite header makes open/query failures operational failures, not
-    // evidence of corruption. In particular SQLITE_BUSY/LOCKED must never route
-    // a healthy destination through the damaged-file replacement path.
-    let pool = open_read_only_pool(path).await?;
+    // evidence of corruption, except for SQLite CORRUPT/NOTADB results from a
+    // page-one defect. BUSY/LOCKED must never route a healthy destination through
+    // the damaged-file replacement path.
+    opened.require_path_unchanged(path)?;
+    let pool = match open_read_only_pool(path).await {
+        Ok(pool) => pool,
+        Err(BackupError::Sqlite(error)) if is_sqlite_corruption(&error) => {
+            return Ok(DestinationVersion {
+                detected: None,
+                inspectable: false,
+            });
+        }
+        Err(error) => return Err(error),
+    };
     let declared_result = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
         .fetch_one(&pool)
         .await;
     let inspection_result = inspect(&pool).await;
     pool.close().await;
-    let declared = declared_result?.try_into().ok();
+    opened.require_path_unchanged(path)?;
+
+    let declared = match declared_result {
+        Ok(declared) => declared.try_into().ok(),
+        Err(error) if is_sqlite_corruption(&error) => {
+            return Ok(DestinationVersion {
+                detected: None,
+                inspectable: false,
+            });
+        }
+        Err(error) => return Err(BackupError::Sqlite(error)),
+    };
     match inspection_result {
         Ok(inspection) => Ok(DestinationVersion {
             detected: Some(inspection.version),
             inspectable: true,
         }),
+        Err(MigrationError::Storage(error)) if is_sqlite_corruption(&error) => {
+            Ok(DestinationVersion {
+                detected: declared,
+                inspectable: false,
+            })
+        }
         Err(MigrationError::Storage(error)) => Err(BackupError::Sqlite(error)),
         Err(_) => Ok(DestinationVersion {
             detected: declared,
@@ -1372,119 +1545,165 @@ async fn post_commit_outcome(
     }
 }
 
-async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> {
+async fn validate_durable_history(
+    pool: &SqlitePool,
+    schema_version: u32,
+) -> Result<(), BackupError> {
+    let has_retention_floors = schema_version >= 2;
+    let floor_cte = if has_retention_floors {
+        ", floor_violations AS (
+             SELECT heads.room_id
+             FROM room_mutation_heads AS heads
+             LEFT JOIN durable_event_retention_floors AS floors
+               ON floors.room_id = heads.room_id
+             LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
+             WHERE floors.room_id IS NULL
+                OR floors.first_retained_sequence > heads.last_event_sequence + 1
+                OR floors.first_retained_sequence
+                   <> COALESCE(event_stats.min_sequence, heads.last_event_sequence + 1)
+         )"
+    } else {
+        ""
+    };
+    let floor_sum = if has_retention_floors {
+        " + (SELECT COUNT(*) FROM floor_violations)"
+    } else {
+        ""
+    };
+    let query = format!(
+        "WITH event_stats AS (
+             SELECT room_id,
+                    COUNT(*) AS event_count,
+                    MIN(room_sequence) AS min_sequence,
+                    MAX(room_sequence) AS max_sequence
+             FROM durable_events
+             GROUP BY room_id
+         ),
+         resource_event_stats AS (
+             SELECT room_id,
+                    entity_id,
+                    MAX(entity_revision) AS max_entity_revision
+             FROM durable_events
+             GROUP BY room_id, entity_id
+         ),
+         resource_receipt_stats AS (
+             SELECT room_id,
+                    resource_id,
+                    MAX(entity_revision) AS max_entity_revision
+             FROM idempotency_records
+             GROUP BY room_id, resource_id
+         ),
+         room_receipt_stats AS (
+             SELECT room_id,
+                    MAX(room_revision) AS max_room_revision,
+                    MAX(last_event_sequence) AS max_last_event_sequence
+             FROM idempotency_records
+             GROUP BY room_id
+         ),
+         head_violations AS (
+             SELECT heads.room_id
+             FROM room_mutation_heads AS heads
+             LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
+             LEFT JOIN room_receipt_stats AS room_receipts
+               ON room_receipts.room_id = heads.room_id
+             WHERE (heads.last_event_sequence = 0
+                        AND COALESCE(event_stats.event_count, 0) <> 0)
+                OR (heads.last_event_sequence > 0
+                        AND (event_stats.event_count IS NULL
+                             OR event_stats.max_sequence <> heads.last_event_sequence))
+                OR (heads.revision > 0
+                        AND (COALESCE(event_stats.event_count, 0) = 0
+                             OR room_receipts.max_room_revision IS NULL))
+                OR (heads.revision > 0
+                        AND (room_receipts.max_room_revision <> heads.revision
+                             OR room_receipts.max_last_event_sequence
+                                <> heads.last_event_sequence))
+                OR (event_stats.event_count IS NOT NULL
+                        AND event_stats.event_count
+                            <> event_stats.max_sequence - event_stats.min_sequence + 1)
+         ){floor_cte},
+         event_violations AS (
+             SELECT events.event_id
+             FROM durable_events AS events
+             LEFT JOIN room_mutation_heads AS heads ON heads.room_id = events.room_id
+             LEFT JOIN resource_states AS states
+               ON states.resource_id = events.entity_id
+              AND states.room_id = events.room_id
+             WHERE heads.room_id IS NULL
+                OR states.resource_id IS NULL
+                OR events.room_sequence > heads.last_event_sequence
+                OR events.entity_revision > heads.revision
+                OR events.entity_revision > states.revision
+                OR EXISTS (
+                    SELECT 1
+                    FROM durable_events AS earlier
+                    WHERE earlier.room_id = events.room_id
+                      AND earlier.entity_id = events.entity_id
+                      AND earlier.room_sequence < events.room_sequence
+                      AND earlier.entity_revision > events.entity_revision
+                )
+         ),
+         state_violations AS (
+             SELECT states.resource_id
+             FROM resource_states AS states
+             LEFT JOIN room_mutation_heads AS heads ON heads.room_id = states.room_id
+             LEFT JOIN resource_event_stats AS events
+               ON events.room_id = states.room_id
+              AND events.entity_id = states.resource_id
+             LEFT JOIN resource_receipt_stats AS receipts
+               ON receipts.room_id = states.room_id
+              AND receipts.resource_id = states.resource_id
+             WHERE heads.room_id IS NULL
+                OR states.revision > heads.revision
+                OR (states.revision > 0
+                    AND (events.max_entity_revision IS NULL
+                         OR events.max_entity_revision <> states.revision
+                         OR receipts.max_entity_revision IS NULL
+                         OR receipts.max_entity_revision <> states.revision))
+         ),
+         idempotency_violations AS (
+             SELECT records.idempotency_key
+             FROM idempotency_records AS records
+             LEFT JOIN room_mutation_heads AS heads ON heads.room_id = records.room_id
+             LEFT JOIN resource_states AS states
+               ON states.resource_id = records.resource_id
+              AND states.room_id = records.room_id
+             WHERE heads.room_id IS NULL
+                OR states.resource_id IS NULL
+                OR records.room_revision > heads.revision
+                OR records.room_revision < records.entity_revision
+                OR records.entity_revision > states.revision
+                OR records.last_event_sequence > heads.last_event_sequence
+                OR (SELECT COUNT(*)
+                    FROM durable_events AS events
+                    WHERE events.room_id = records.room_id
+                      AND events.room_sequence BETWEEN records.first_event_sequence
+                                                   AND records.last_event_sequence
+                      AND events.entity_id = records.resource_id
+                      AND events.actor_principal_id = records.principal_id
+                      AND events.entity_revision = records.entity_revision)
+                   <> records.last_event_sequence - records.first_event_sequence + 1
+         ),
+         ownership_violations AS (
+             SELECT rooms.id
+             FROM rooms
+             LEFT JOIN room_members AS membership
+               ON membership.room_id = rooms.id
+              AND membership.principal_id = rooms.owner_principal_id
+              AND membership.role = 'owner'
+             WHERE membership.room_id IS NULL
+         )
+         SELECT (SELECT COUNT(*) FROM room_mutation_heads),
+                (SELECT COUNT(*) FROM durable_events),
+                (SELECT COUNT(*) FROM idempotency_records),
+                (SELECT COUNT(*) FROM head_violations)
+                  + (SELECT COUNT(*) FROM event_violations)
+                  + (SELECT COUNT(*) FROM state_violations)
+                  + (SELECT COUNT(*) FROM idempotency_violations)
+                  + (SELECT COUNT(*) FROM ownership_violations){floor_sum}"
+    );
     let (head_count, event_count, idempotency_count, violation_count): (i64, i64, i64, i64) =
-        sqlx::query_as(
-            "WITH event_stats AS (
-                 SELECT room_id,
-                        COUNT(*) AS event_count,
-                        MIN(room_sequence) AS min_sequence,
-                        MAX(room_sequence) AS max_sequence
-                 FROM durable_events
-                 GROUP BY room_id
-             ),
-             head_violations AS (
-                 SELECT heads.room_id
-                 FROM room_mutation_heads AS heads
-                 LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
-                 WHERE (heads.last_event_sequence = 0
-                            AND COALESCE(event_stats.event_count, 0) <> 0)
-                    OR (heads.last_event_sequence > 0
-                            AND (event_stats.event_count IS NULL
-                                 OR event_stats.max_sequence <> heads.last_event_sequence))
-                    OR (heads.revision > 0
-                            AND (COALESCE(event_stats.event_count, 0) = 0
-                                 OR NOT EXISTS (
-                                     SELECT 1
-                                     FROM idempotency_records AS records
-                                     WHERE records.room_id = heads.room_id)))
-                    OR (event_stats.event_count IS NOT NULL
-                            AND (event_stats.min_sequence <> 1
-                                 OR event_stats.event_count
-                                    <> event_stats.max_sequence - event_stats.min_sequence + 1))
-             ),
-             event_violations AS (
-                 SELECT events.event_id
-                 FROM durable_events AS events
-                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = events.room_id
-                 LEFT JOIN resource_states AS states
-                   ON states.resource_id = events.entity_id
-                  AND states.room_id = events.room_id
-                 WHERE heads.room_id IS NULL
-                    OR states.resource_id IS NULL
-                    OR events.room_sequence > heads.last_event_sequence
-                    OR events.entity_revision > heads.revision
-                    OR events.entity_revision > states.revision
-                    OR EXISTS (
-                        SELECT 1
-                        FROM durable_events AS earlier
-                        WHERE earlier.room_id = events.room_id
-                          AND earlier.entity_id = events.entity_id
-                          AND earlier.room_sequence < events.room_sequence
-                          AND earlier.entity_revision > events.entity_revision
-                    )
-             ),
-             state_violations AS (
-                 SELECT states.resource_id
-                 FROM resource_states AS states
-                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = states.room_id
-                 WHERE heads.room_id IS NULL
-                    OR states.revision > heads.revision
-                    OR (states.revision > 0
-                        AND (NOT EXISTS (
-                                SELECT 1
-                                FROM durable_events AS events
-                                WHERE events.room_id = states.room_id
-                                  AND events.entity_id = states.resource_id)
-                             OR NOT EXISTS (
-                                SELECT 1
-                                FROM idempotency_records AS records
-                                WHERE records.room_id = states.room_id
-                                  AND records.resource_id = states.resource_id)))
-             ),
-             idempotency_violations AS (
-                 SELECT records.idempotency_key
-                 FROM idempotency_records AS records
-                 LEFT JOIN room_mutation_heads AS heads ON heads.room_id = records.room_id
-                 LEFT JOIN resource_states AS states
-                   ON states.resource_id = records.resource_id
-                  AND states.room_id = records.room_id
-                 WHERE heads.room_id IS NULL
-                    OR states.resource_id IS NULL
-                    OR records.room_revision > heads.revision
-                    OR records.room_revision < records.entity_revision
-                    OR records.entity_revision > states.revision
-                    OR records.last_event_sequence > heads.last_event_sequence
-                    OR (SELECT COUNT(*)
-                        FROM durable_events AS events
-                        WHERE events.room_id = records.room_id
-                          AND events.room_sequence BETWEEN records.first_event_sequence
-                                                       AND records.last_event_sequence
-                          AND events.entity_id = records.resource_id
-                          AND events.actor_principal_id = records.principal_id
-                          AND events.entity_revision = records.entity_revision)
-                       <> records.last_event_sequence - records.first_event_sequence + 1
-             ),
-             ownership_violations AS (
-                 SELECT rooms.id
-                 FROM rooms
-                 LEFT JOIN room_members AS membership
-                   ON membership.room_id = rooms.id
-                  AND membership.principal_id = rooms.owner_principal_id
-                  AND membership.role = 'owner'
-                 WHERE membership.room_id IS NULL
-             )
-             SELECT (SELECT COUNT(*) FROM room_mutation_heads),
-                    (SELECT COUNT(*) FROM durable_events),
-                    (SELECT COUNT(*) FROM idempotency_records),
-                    (SELECT COUNT(*) FROM head_violations)
-                      + (SELECT COUNT(*) FROM event_violations)
-                      + (SELECT COUNT(*) FROM state_violations)
-                      + (SELECT COUNT(*) FROM idempotency_violations)
-                      + (SELECT COUNT(*) FROM ownership_violations)",
-        )
-        .fetch_one(pool)
-        .await?;
+        sqlx::query_as(&query).fetch_one(pool).await?;
     if violation_count != 0 {
         return Err(BackupError::Verification(format!(
             "backup durable history is inconsistent: heads={head_count}, events={event_count}, \
@@ -1655,6 +1874,24 @@ fn reject_sqlite_sidecars(path: &Path, description: &str) -> Result<(), BackupEr
     Ok(())
 }
 
+fn reject_reserved_sidecar_destination(
+    destination: &Path,
+    source: &Path,
+    description: &str,
+) -> Result<(), BackupError> {
+    for suffix in SQLITE_SIDECARS {
+        let reserved = sqlite_sidecar(source, suffix);
+        if destination == reserved {
+            return Err(BackupError::UnsafePath(format!(
+                "{description} {} is reserved as a SQLite sidecar of {}",
+                destination.display(),
+                source.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct OpenedBackup {
     file: fs::File,
     source: PathBuf,
@@ -1707,6 +1944,16 @@ impl OpenedBackup {
             bytes: metadata.len(),
             description,
         })
+    }
+
+    fn read_header(&mut self) -> Result<Option<[u8; 16]>, BackupError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut header = [0_u8; 16];
+        match self.file.read_exact(&mut header) {
+            Ok(()) => Ok(Some(header)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(BackupError::Io(error)),
+        }
     }
 
     fn copy_to(&mut self, destination: &Path) -> Result<(), BackupError> {
@@ -2123,6 +2370,77 @@ mod tests {
             BackupOutcome::CommittedWithWarning(message)
                 if message.contains("injected temporary cleanup failure")
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_publication_failure_restores_the_original_namespace_entry() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-restore-precommit-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+        fs::write(&destination, b"original store").unwrap();
+        fs::write(&replacement, b"replacement store").unwrap();
+        let mut opened_destination = OpenedBackup::open_recovery_source(&destination).unwrap();
+
+        let result = atomic_replace_bound_with(
+            &destination,
+            &replacement,
+            &mut opened_destination,
+            |_, _| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected hard-link failure",
+                ))
+            },
+            |path| fs::remove_file(path),
+            || Ok(()),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"original store");
+        assert_eq!(fs::read(&replacement).unwrap(), b"replacement store");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn post_publication_failure_is_a_warning_not_a_false_rollback_error() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-restore-postcommit-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+        fs::write(&destination, b"original store").unwrap();
+        fs::write(&replacement, b"replacement store").unwrap();
+        let mut opened_destination = OpenedBackup::open_recovery_source(&destination).unwrap();
+
+        let warnings = atomic_replace_bound_with(
+            &destination,
+            &replacement,
+            &mut opened_destination,
+            |source, published| fs::hard_link(source, published),
+            |path| fs::remove_file(path),
+            || {
+                Err(BackupError::Verification(
+                    "injected post-publication descriptor failure".to_owned(),
+                ))
+            },
+        )
+        .expect("publication already committed");
+
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement store");
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.contains("injected post-publication descriptor failure")
+            })
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
