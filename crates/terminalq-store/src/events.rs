@@ -8,6 +8,14 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 
+/// Additive durable runtime SSE event types registered for `terminalq-sse-v1`.
+pub const RUNTIME_DURABLE_EVENT_TYPES: &[&str] = &[
+    "botrun.status",
+    "toolcall.status",
+    "approval.requested",
+    "approval.resolved",
+];
+
 /// Why incremental replay cannot safely continue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayReset {
@@ -603,7 +611,14 @@ fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
         .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
     if !matches!(
         event_type.as_str(),
-        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
+        "submission.filing"
+            | "contribution.created"
+            | "artifact.published"
+            | "mandate.updated"
+            | "botrun.status"
+            | "toolcall.status"
+            | "approval.requested"
+            | "approval.resolved"
     ) {
         return Err(EventStoreError::CorruptData("undeclared event type"));
     }

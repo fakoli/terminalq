@@ -20,6 +20,7 @@ static CANONICAL_V2_VERSIONED: OnceCell<Vec<(String, String, String, String)>> =
     OnceCell::const_new();
 static CANONICAL_V3: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V4: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V5: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -80,6 +81,17 @@ const V4_TABLES: &[&str] = &[
     "room_read_states",
     "room_drafts",
 ];
+const V5_TABLES: &[&str] = &[
+    "bots",
+    "bot_versions",
+    "bot_room_grants",
+    "bot_runs",
+    "bot_run_leases",
+    "tool_manifests",
+    "tool_calls",
+    "approvals",
+    "runtime_audit_records",
+];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
     "room_mutation_heads",
@@ -132,6 +144,34 @@ const V4_INDEXES: &[(&str, &str)] = &[
     ("room_pins_room_scope_seq_idx", "room_pins"),
     ("room_read_states_principal_idx", "room_read_states"),
     ("room_drafts_principal_idx", "room_drafts"),
+];
+const V5_INDEXES: &[(&str, &str)] = &[
+    ("bots_status_idx", "bots"),
+    ("bots_operator_idx", "bots"),
+    ("bot_room_grants_bot_idx", "bot_room_grants"),
+    ("bot_runs_room_status_idx", "bot_runs"),
+    ("bot_runs_turn_idx", "bot_runs"),
+    ("bot_runs_root_idx", "bot_runs"),
+    ("bot_runs_bot_room_idx", "bot_runs"),
+    ("bot_run_leases_expires_idx", "bot_run_leases"),
+    ("bot_run_leases_room_idx", "bot_run_leases"),
+    ("tool_manifests_status_idx", "tool_manifests"),
+    ("tool_calls_run_idx", "tool_calls"),
+    ("tool_calls_room_status_idx", "tool_calls"),
+    ("tool_calls_tool_version_idx", "tool_calls"),
+    ("approvals_owner_status_idx", "approvals"),
+    ("approvals_room_run_idx", "approvals"),
+    ("approvals_tool_call_idx", "approvals"),
+    (
+        "runtime_audit_records_occurred_idx",
+        "runtime_audit_records",
+    ),
+    ("runtime_audit_records_room_idx", "runtime_audit_records"),
+    ("runtime_audit_records_run_idx", "runtime_audit_records"),
+    (
+        "runtime_audit_records_principal_idx",
+        "runtime_audit_records",
+    ),
 ];
 const V4_TRIGGERS: &[(&str, &str)] = &[
     ("rooms_default_settings", "rooms"),
@@ -196,6 +236,47 @@ const V4_TRIGGERS: &[(&str, &str)] = &[
     ("room_pins_room_scope_requires_owner_insert", "room_pins"),
     ("room_pins_room_scope_requires_owner_update", "room_pins"),
     ("room_read_states_monotonic_cursor", "room_read_states"),
+];
+const V5_TRIGGERS: &[(&str, &str)] = &[
+    ("bots_principals_kind_insert", "bots"),
+    ("bots_immutable_identity_and_monotonic_update", "bots"),
+    ("bots_no_delete", "bots"),
+    ("bot_versions_operator_is_human_insert", "bot_versions"),
+    ("bot_versions_immutable_update", "bot_versions"),
+    ("bot_versions_immutable_delete", "bot_versions"),
+    ("bot_versions_no_replace_insert", "bot_versions"),
+    ("bot_room_grants_granter_is_human_insert", "bot_room_grants"),
+    ("bot_room_grants_granter_is_human_update", "bot_room_grants"),
+    ("bot_runs_principals_and_bot_match_insert", "bot_runs"),
+    ("bot_runs_immutable_and_monotonic_update", "bot_runs"),
+    ("bot_run_leases_generation_match_insert", "bot_run_leases"),
+    (
+        "bot_run_leases_generation_monotonic_update",
+        "bot_run_leases",
+    ),
+    ("tool_manifests_approver_is_human_insert", "tool_manifests"),
+    ("tool_manifests_immutable_contract_update", "tool_manifests"),
+    ("tool_manifests_immutable_delete", "tool_manifests"),
+    ("tool_calls_bot_matches_run_insert", "tool_calls"),
+    ("tool_calls_immutable_and_monotonic_update", "tool_calls"),
+    ("approvals_human_principals_insert", "approvals"),
+    (
+        "approvals_human_authorizer_and_immutable_binding_update",
+        "approvals",
+    ),
+    ("approvals_no_delete", "approvals"),
+    (
+        "runtime_audit_records_authorizer_is_human_insert",
+        "runtime_audit_records",
+    ),
+    (
+        "runtime_audit_records_append_only_update",
+        "runtime_audit_records",
+    ),
+    (
+        "runtime_audit_records_append_only_delete",
+        "runtime_audit_records",
+    ),
 ];
 const REQUIRED_TRIGGERS: &[(&str, &str)] = &[
     ("rooms_owner_is_human", "rooms"),
@@ -908,6 +989,9 @@ fn validate_exact_application_tables(
         if schema_version >= 4 {
             expected.extend_from_slice(V4_TABLES);
         }
+        if schema_version >= 5 {
+            expected.extend_from_slice(V5_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -967,6 +1051,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 5 {
+        for name in V5_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -980,6 +1069,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "index", name, table).await?;
         }
     }
+    if schema_version >= 5 {
+        for (name, table) in V5_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
@@ -990,6 +1084,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 4 {
         for (name, table) in V4_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
+    if schema_version >= 5 {
+        for (name, table) in V5_TRIGGERS.iter().copied() {
             require_schema_object(pool, "trigger", name, table).await?;
         }
     }
@@ -1052,6 +1151,21 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 5 {
+        for probe in [
+            "SELECT bot_id, principal_id, operator_principal_id, status, current_version, revision, created_at, updated_at, disabled_at FROM bots LIMIT 0",
+            "SELECT bot_id, version, operator_principal_id, display_name, role, instructions, instructions_summary, instructions_digest, harness_id, model_provider_alias, model_id, declared_capabilities_json, required_tools_json, supported_output_types_json, processing_policy_json, default_destination_kind, paid_api_disabled_in_v1, created_at FROM bot_versions LIMIT 0",
+            "SELECT room_id, bot_id, policy_revision, granted_capabilities_json, denied_capabilities_json, allowed_tool_ids_json, effective_processing_policy_json, personal_resource_access_granted, private_publish_permission_granted, granted_by_principal_id, updated_at FROM bot_room_grants LIMIT 0",
+            "SELECT run_id, turn_id, room_id, bot_id, bot_version, bot_principal_id, initiating_principal_id, parent_run_id, root_run_id, status, revision, execution_generation, execution_mode, selected_harness_id, actual_harness_id, selected_model_id, actual_model_id, destination_kind, destination_json, policy_revision, remaining_time_ms, remaining_tokens, remaining_tool_calls, remaining_handoffs, elapsed_ms, tokens_used, tool_calls_used, has_uncertain_external_effect, completion_outcome, context_receipt_json, contribution_id, failure_code, failure_detail, started_at, completed_at, created_at, updated_at FROM bot_runs LIMIT 0",
+            "SELECT run_id, room_id, lease_owner, execution_generation, acquired_at, heartbeat_at, expires_at FROM bot_run_leases LIMIT 0",
+            "SELECT tool_id, version, revision, status, display_name, description, effect_class, required_scopes_json, service_dependencies_json, allowed_destinations_json, approval_required, input_schema_digest, output_schema_digest, input_schema_summary, output_schema_summary, resource_limits_json, container_isolation_required, approved_by_principal_id, created_at, updated_at, disabled_at FROM tool_manifests LIMIT 0",
+            "SELECT tool_call_id, run_id, turn_id, room_id, bot_id, bot_version, tool_id, tool_version, status, revision, execution_generation, execution_mode, canonical_args_digest, safe_input_summary, outcome_summary, approval_id, evidence_ids_json, calculation_lineage_json, isolation_json, tokens_used, duration_ms, estimated_cost_micros, currency, quota_bucket, post_revocation_redacted, warnings_json, requested_at, started_at, completed_at FROM tool_calls LIMIT 0",
+            "SELECT approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id, requester_bot_id, requester_bot_version, requester_display_name, owner_principal_id, acting_principal_id, tool_id, tool_version, canonical_args_digest, target_resource_id, disclosure_audience_kind, disclosure_principal_id, disclosure_room_id, destination_kind, destination_json, policy_revision, max_uses, uses_consumed, purpose, action_summary, affected_resource_summary, safe_input_summary, status, revision, authorizer_principal_id, decision, decision_policy_revision, decision_note, decided_at, expires_at, created_at, updated_at FROM approvals LIMIT 0",
+            "SELECT audit_event_id, room_id, principal_id, authorizer_principal_id, bot_id, bot_version, run_id, execution_generation, tool_id, tool_version, tool_call_id, approval_id, action_kind, policy_decision, policy_revision, outcome_code, outcome_summary, redacted, occurred_at FROM runtime_audit_records LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1080,6 +1194,7 @@ async fn canonical_application_schema_objects(
         (2, true) => &CANONICAL_V2_VERSIONED,
         (3, _) => &CANONICAL_V3,
         (4, _) => &CANONICAL_V4,
+        (5, _) => &CANONICAL_V5,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {

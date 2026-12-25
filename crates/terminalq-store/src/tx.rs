@@ -170,6 +170,172 @@ enum MandateUpdatedRebriefStatus {
     Completed,
 }
 
+struct OptionalStrict<T>(Option<T>);
+
+impl<T> Default for OptionalStrict<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for OptionalStrict<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RuntimeExecutionMode {
+    Synthetic,
+    Live,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RuntimeBotRunEventStatus {
+    Queued,
+    Running,
+    AwaitingApproval,
+    Completed,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Interrupted,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotRunStatusPayload {
+    run_id: String,
+    turn_id: String,
+    bot_id: String,
+    bot_version: u64,
+    status: RuntimeBotRunEventStatus,
+    revision: u64,
+    execution_generation: u64,
+    execution_mode: RuntimeExecutionMode,
+    #[serde(default)]
+    has_uncertain_external_effect: OptionalStrict<bool>,
+    #[serde(default)]
+    contribution_id: Option<String>,
+    #[serde(default)]
+    failure_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolCallEventStatus {
+    Requested,
+    AwaitingApproval,
+    Authorized,
+    Running,
+    Completed,
+    Denied,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Uncertain,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallStatusPayload {
+    tool_call_id: String,
+    run_id: String,
+    turn_id: String,
+    bot_id: String,
+    tool_id: String,
+    tool_version: String,
+    status: ToolCallEventStatus,
+    revision: u64,
+    execution_generation: u64,
+    execution_mode: RuntimeExecutionMode,
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    evidence_ids: OptionalStrict<Vec<String>>,
+    #[serde(default)]
+    safe_input_summary: OptionalStrict<String>,
+    #[serde(default)]
+    outcome_summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisclosureAudienceEventKind {
+    PrivateOwner,
+    Room,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DestinationEventKind {
+    Local,
+    External,
+    PaidApi,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalRequestedPayload {
+    approval_id: String,
+    run_id: String,
+    tool_call_id: String,
+    requester_bot_id: String,
+    owner_principal_id: String,
+    tool_id: String,
+    tool_version: String,
+    canonical_args_digest: String,
+    target_resource_id: String,
+    disclosure_audience_kind: DisclosureAudienceEventKind,
+    destination_kind: DestinationEventKind,
+    policy_revision: u64,
+    max_uses: u64,
+    expires_at: String,
+    revision: u64,
+    #[serde(default)]
+    purpose: OptionalStrict<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalResolvedEventStatus {
+    Approved,
+    Denied,
+    Cancelled,
+    Expired,
+    Consumed,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalEventDecisionKind {
+    Approve,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalResolvedPayload {
+    approval_id: String,
+    run_id: String,
+    tool_call_id: String,
+    status: ApprovalResolvedEventStatus,
+    revision: u64,
+    policy_revision: u64,
+    uses_consumed: u64,
+    #[serde(default)]
+    authorizer_principal_id: Option<String>,
+    #[serde(default)]
+    decision: Option<ApprovalEventDecisionKind>,
+    #[serde(default)]
+    resolved_at: OptionalStrict<String>,
+}
+
 impl NewEvent {
     pub fn new(
         event_id: EventId,
@@ -418,6 +584,304 @@ fn parse_event_payload(
                 revision,
             ))
         }
+        "botrun.status" => {
+            let payload: BotRunStatusPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "botrun.status payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (
+                &payload.status,
+                &payload.execution_mode,
+                &payload.has_uncertain_external_effect.0,
+            );
+            let BotRunStatusPayload {
+                run_id,
+                turn_id,
+                bot_id,
+                bot_version,
+                status: _,
+                revision,
+                execution_generation,
+                execution_mode: _,
+                has_uncertain_external_effect: _,
+                contribution_id,
+                failure_code,
+            } = payload;
+            validate_contract_identifier(
+                &turn_id,
+                "botrun.status turn_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &bot_id,
+                "botrun.status bot_id must match the contract identifier pattern",
+            )?;
+            validate_positive_sqlite_int(
+                bot_version,
+                "botrun.status bot_version must be a positive SQLite integer",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "botrun.status revision must be at least one",
+            )?;
+            validate_positive_sqlite_int(
+                execution_generation,
+                "botrun.status execution_generation must be a positive SQLite integer",
+            )?;
+            if let Some(contribution_id) = contribution_id.as_deref() {
+                validate_contract_identifier(
+                    contribution_id,
+                    "botrun.status contribution_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(failure_code) = failure_code.as_deref() {
+                validate_dotted_code(
+                    failure_code,
+                    "botrun.status failure_code must match ^[a-z][a-z0-9_.]*$",
+                )?;
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(run_id)?,
+                revision,
+            ))
+        }
+        "toolcall.status" => {
+            let payload: ToolCallStatusPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "toolcall.status payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.status, &payload.execution_mode);
+            let ToolCallStatusPayload {
+                tool_call_id,
+                run_id,
+                turn_id,
+                bot_id,
+                tool_id,
+                tool_version,
+                status: _,
+                revision,
+                execution_generation,
+                execution_mode: _,
+                approval_id,
+                evidence_ids,
+                safe_input_summary,
+                outcome_summary,
+            } = payload;
+            validate_contract_identifier(
+                &run_id,
+                "toolcall.status run_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &turn_id,
+                "toolcall.status turn_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &bot_id,
+                "toolcall.status bot_id must match the contract identifier pattern",
+            )?;
+            validate_runtime_slug(
+                &tool_id,
+                "toolcall.status tool_id must match the runtime slug pattern",
+            )?;
+            validate_tool_version(
+                &tool_version,
+                "toolcall.status tool_version must match the tool version pattern",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "toolcall.status revision must be at least one",
+            )?;
+            validate_positive_sqlite_int(
+                execution_generation,
+                "toolcall.status execution_generation must be a positive SQLite integer",
+            )?;
+            if let Some(approval_id) = approval_id.as_deref() {
+                validate_contract_identifier(
+                    approval_id,
+                    "toolcall.status approval_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(evidence_ids) = evidence_ids.0 {
+                let mut seen = BTreeSet::new();
+                for evidence_id in &evidence_ids {
+                    validate_contract_identifier(
+                        evidence_id,
+                        "toolcall.status evidence_ids items must match the contract identifier pattern",
+                    )?;
+                    if !seen.insert(evidence_id.as_str()) {
+                        return Err(MutationError::InvalidMutation(
+                            "toolcall.status evidence_ids must not contain duplicates",
+                        ));
+                    }
+                }
+            }
+            if let Some(summary) = safe_input_summary.0.as_deref()
+                && !(1..=500).contains(&summary.chars().count())
+            {
+                return Err(MutationError::InvalidMutation(
+                    "toolcall.status safe_input_summary must be between 1 and 500 characters",
+                ));
+            }
+            if let Some(summary) = outcome_summary.as_deref()
+                && summary.chars().count() > 500
+            {
+                return Err(MutationError::InvalidMutation(
+                    "toolcall.status outcome_summary must be at most 500 characters",
+                ));
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(tool_call_id)?,
+                revision,
+            ))
+        }
+        "approval.requested" => {
+            let payload: ApprovalRequestedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "approval.requested payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.disclosure_audience_kind, &payload.destination_kind);
+            let ApprovalRequestedPayload {
+                approval_id,
+                run_id,
+                tool_call_id,
+                requester_bot_id,
+                owner_principal_id,
+                tool_id,
+                tool_version,
+                canonical_args_digest,
+                target_resource_id,
+                disclosure_audience_kind: _,
+                destination_kind: _,
+                policy_revision,
+                max_uses,
+                expires_at,
+                revision,
+                purpose,
+            } = payload;
+            validate_contract_identifier(
+                &run_id,
+                "approval.requested run_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &tool_call_id,
+                "approval.requested tool_call_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &requester_bot_id,
+                "approval.requested requester_bot_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "approval.requested owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_runtime_slug(
+                &tool_id,
+                "approval.requested tool_id must match the runtime slug pattern",
+            )?;
+            validate_tool_version(
+                &tool_version,
+                "approval.requested tool_version must match the tool version pattern",
+            )?;
+            validate_sha256_hex(
+                &canonical_args_digest,
+                "approval.requested canonical_args_digest must be a 64-char lowercase SHA-256 hex digest",
+            )?;
+            validate_contract_identifier(
+                &target_resource_id,
+                "approval.requested target_resource_id must match the contract identifier pattern",
+            )?;
+            validate_non_negative_sqlite_int(
+                policy_revision,
+                "approval.requested policy_revision must fit a non-negative SQLite integer",
+            )?;
+            if max_uses != 1 {
+                return Err(MutationError::InvalidMutation(
+                    "approval.requested max_uses must be 1 (standing approvals are forbidden)",
+                ));
+            }
+            validate_utc_timestamp(
+                &expires_at,
+                "approval.requested expires_at must be an RFC 3339 UTC timestamp ending in Z",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "approval.requested revision must be at least one",
+            )?;
+            if let Some(purpose) = purpose.0.as_deref()
+                && !(1..=400).contains(&purpose.chars().count())
+            {
+                return Err(MutationError::InvalidMutation(
+                    "approval.requested purpose must be between 1 and 400 characters",
+                ));
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(approval_id)?,
+                revision,
+            ))
+        }
+        "approval.resolved" => {
+            let payload: ApprovalResolvedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "approval.resolved payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.status, &payload.decision);
+            let ApprovalResolvedPayload {
+                approval_id,
+                run_id,
+                tool_call_id,
+                status: _,
+                revision,
+                policy_revision,
+                uses_consumed,
+                authorizer_principal_id,
+                decision: _,
+                resolved_at,
+            } = payload;
+            validate_contract_identifier(
+                &run_id,
+                "approval.resolved run_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &tool_call_id,
+                "approval.resolved tool_call_id must match the contract identifier pattern",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "approval.resolved revision must be at least one",
+            )?;
+            validate_non_negative_sqlite_int(
+                policy_revision,
+                "approval.resolved policy_revision must fit a non-negative SQLite integer",
+            )?;
+            if uses_consumed > 1 {
+                return Err(MutationError::InvalidMutation(
+                    "approval.resolved uses_consumed must be 0 or 1",
+                ));
+            }
+            if let Some(authorizer) = authorizer_principal_id.as_deref() {
+                validate_contract_identifier(
+                    authorizer,
+                    "approval.resolved authorizer_principal_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(resolved_at) = resolved_at.0.as_deref() {
+                validate_utc_timestamp(
+                    resolved_at,
+                    "approval.resolved resolved_at must be an RFC 3339 UTC timestamp ending in Z",
+                )?;
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(approval_id)?,
+                revision,
+            ))
+        }
         _ => Err(MutationError::InvalidMutation(
             "event type must be declared in contracts/events.yaml",
         )),
@@ -432,6 +896,90 @@ fn parse_event_resource_id(value: String) -> Result<ResourceId, MutationError> {
     ResourceId::parse(value).map_err(|_| {
         MutationError::InvalidMutation("event entity id must be a contract identifier")
     })
+}
+
+fn parse_positive_event_revision(
+    value: u64,
+    message: &'static str,
+) -> Result<Revision, MutationError> {
+    let revision = Revision::new(value).map_err(|_| MutationError::InvalidMutation(message))?;
+    if revision == Revision::zero() {
+        return Err(MutationError::InvalidMutation(message));
+    }
+    Ok(revision)
+}
+
+fn validate_positive_sqlite_int(value: u64, message: &'static str) -> Result<(), MutationError> {
+    if value == 0 || value > i64::MAX as u64 {
+        Err(MutationError::InvalidMutation(message))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_non_negative_sqlite_int(
+    value: u64,
+    message: &'static str,
+) -> Result<(), MutationError> {
+    if value > i64::MAX as u64 {
+        Err(MutationError::InvalidMutation(message))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_runtime_slug(value: &str, message: &'static str) -> Result<(), MutationError> {
+    let bytes = value.as_bytes();
+    let valid = (1..=128).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
+}
+
+fn validate_tool_version(value: &str, message: &'static str) -> Result<(), MutationError> {
+    let bytes = value.as_bytes();
+    let valid = (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
+}
+
+fn validate_sha256_hex(value: &str, message: &'static str) -> Result<(), MutationError> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
+}
+
+fn validate_dotted_code(value: &str, message: &'static str) -> Result<(), MutationError> {
+    let bytes = value.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes[0].is_ascii_lowercase()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(MutationError::InvalidMutation(message))
+    }
 }
 
 fn validate_contract_identifier(value: &str, message: &'static str) -> Result<(), MutationError> {
