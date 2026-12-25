@@ -1602,7 +1602,7 @@ BEGIN
     SELECT RAISE(ABORT, 'bot run identity is immutable and revision/generation must be monotonic');
 END;
 
--- Handoff bot-only invariant.
+-- Handoff bot-only and immutability invariants.
 CREATE TRIGGER room_handoffs_principals_are_bots
 BEFORE INSERT ON room_handoffs
 WHEN (SELECT kind FROM principals WHERE id = NEW.requester_principal_id) IS NOT 'bot'
@@ -1614,6 +1614,20 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.requester_principal_id) IS NOT 
     )
 BEGIN
     SELECT RAISE(ABORT, 'handoffs require bot requester and target within the turn hop depth limit');
+END;
+
+CREATE TRIGGER room_handoffs_immutable_identity_and_bounds
+BEFORE UPDATE ON room_handoffs
+WHEN NEW.handoff_id IS NOT OLD.handoff_id
+    OR NEW.turn_id IS NOT OLD.turn_id
+    OR NEW.room_id IS NOT OLD.room_id
+    OR NEW.requester_principal_id IS NOT OLD.requester_principal_id
+    OR NEW.target_principal_id IS NOT OLD.target_principal_id
+    OR NEW.parent_run_id IS NOT OLD.parent_run_id
+    OR NEW.originating_message_id IS NOT OLD.originating_message_id
+    OR NEW.hop_depth IS NOT OLD.hop_depth
+BEGIN
+    SELECT RAISE(ABORT, 'handoff identity, principals, lineage and hop depth are immutable');
 END;
 
 -- FTS5 external-content synchronization triggers.

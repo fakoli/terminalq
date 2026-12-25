@@ -979,6 +979,30 @@ async fn threading_turns_runs_handoffs_mandates_fts5_pins_read_state_and_drafts_
     .execute(&pool)
     .await
     .expect("valid bot-to-bot handoff succeeds");
+    assert!(
+        sqlx::query(
+            "UPDATE room_handoffs SET requester_principal_id = 'prn_owner'
+             WHERE handoff_id = 'hnd_01'",
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "handoff requester principal must be immutable on update"
+    );
+    assert!(
+        sqlx::query("UPDATE room_handoffs SET hop_depth = 2 WHERE handoff_id = 'hnd_01'")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "handoff hop_depth must be immutable on update"
+    );
+    sqlx::query(
+        "UPDATE room_handoffs SET status = 'completed', result_contribution_id = 'ctb_reply1'
+         WHERE handoff_id = 'hnd_01'",
+    )
+    .execute(&pool)
+    .await
+    .expect("handoff status and result_contribution_id transition succeeds");
 
     // FTS5 search index stays synced on insert, update, and delete (purge).
     sqlx::query(

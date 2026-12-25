@@ -186,6 +186,10 @@ const V4_TRIGGERS: &[(&str, &str)] = &[
         "room_bot_runs",
     ),
     ("room_handoffs_principals_are_bots", "room_handoffs"),
+    (
+        "room_handoffs_immutable_identity_and_bounds",
+        "room_handoffs",
+    ),
     ("room_search_documents_fts_insert", "room_search_documents"),
     ("room_search_documents_fts_delete", "room_search_documents"),
     ("room_search_documents_fts_update", "room_search_documents"),
