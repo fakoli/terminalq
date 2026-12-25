@@ -3151,3 +3151,257 @@ async fn pruned_newer_version_two_destination_refuses_older_backup_with_more_ret
     );
     unchanged.close().await;
 }
+
+#[tokio::test]
+async fn fully_pruned_newer_version_two_destination_refuses_older_backup() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("older-unpruned-v2.sqlite3");
+    let backup_path = directory.path().join("older-unpruned-v2.backup.sqlite3");
+    let destination_path = directory.path().join("newer-fully-pruned-v2.sqlite3");
+    let trusted_sha256 = create_older_revision_two_v2_backup(&source_path, &backup_path).await;
+
+    let destination = seed_v1(&destination_path).await;
+    migrate(&destination)
+        .await
+        .expect("upgrade destination before fully pruning retained history");
+    sqlx::raw_sql(
+        "UPDATE resource_states
+             SET state_json = '{\"status\":\"newer-fully-pruned-v2\"}', revision = 5,
+                 updated_at = '2026-01-05T00:00:05Z'
+           WHERE resource_id = 'res_brief';
+         UPDATE room_mutation_heads
+             SET revision = 5, last_event_sequence = 5
+           WHERE room_id = 'room_wire';
+         DELETE FROM durable_events;
+         DELETE FROM idempotency_records;
+         UPDATE durable_event_retention_floors
+             SET first_retained_sequence = 6
+           WHERE room_id = 'room_wire';",
+    )
+    .execute(&destination)
+    .await
+    .expect("commit newer fully-pruned version-two history");
+    destination.close().await;
+
+    let error = restore_verified_backup(&backup_path, &trusted_sha256, &destination_path)
+        .await
+        .expect_err("older backup must not replace a newer fully-pruned destination")
+        .to_string();
+    assert!(
+        error.contains("older") && error.contains("history"),
+        "unexpected fully-pruned restore error: {error}"
+    );
+
+    let unchanged = connect_read_only(&destination_path).await;
+    assert_eq!(inspect(&unchanged).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        "{\"status\":\"newer-fully-pruned-v2\"}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT first_retained_sequence FROM durable_event_retention_floors
+             WHERE room_id = 'room_wire'"
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        6
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM durable_events")
+            .fetch_one(&unchanged)
+            .await
+            .unwrap(),
+        0
+    );
+    unchanged.close().await;
+}
+
+async fn create_unpruned_revision_three_v2_backup(
+    source_path: &Path,
+    backup_path: &Path,
+) -> String {
+    let source = seed_v1(source_path).await;
+    sqlx::raw_sql(
+        "UPDATE room_mutation_heads
+             SET last_event_sequence = 4
+           WHERE room_id = 'room_wire';
+         INSERT INTO durable_events (
+             event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
+             cause_kind, actor_principal_id, occurred_at, payload_json
+         ) VALUES (
+             'evt_retained_two', 'room_wire', 2, 'brief.updated', 'res_brief', 3,
+             'mutation', 'prn_owner', '2026-01-06T00:00:02Z', '{\"status\":\"retained\"}'
+         ), (
+             'evt_retained_three', 'room_wire', 3, 'brief.updated', 'res_brief', 3,
+             'mutation', 'prn_owner', '2026-01-06T00:00:03Z', '{\"status\":\"retained\"}'
+         ), (
+             'evt_retained_four', 'room_wire', 4, 'brief.updated', 'res_brief', 3,
+             'mutation', 'prn_owner', '2026-01-06T00:00:04Z', '{\"status\":\"retained\"}'
+         );
+         UPDATE idempotency_records
+             SET first_event_sequence = 1, last_event_sequence = 4
+           WHERE resource_id = 'res_brief';",
+    )
+    .execute(&source)
+    .await
+    .expect("seed unpruned revision-three retained suffix");
+    migrate(&source)
+        .await
+        .expect("upgrade unpruned backup source to v2");
+    source.close().await;
+    let trusted = create_verified_backup(source_path, backup_path)
+        .await
+        .expect("create older unpruned schema-v2 backup");
+    assert_eq!(trusted.schema_version, 2);
+    assert_eq!(trusted.outcome, BackupOutcome::VerifiedDurable);
+    trusted.sha256
+}
+
+#[tokio::test]
+async fn pruned_legacy_version_one_destination_refuses_older_unpruned_backup() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("older-unpruned-v2.sqlite3");
+    let backup_path = directory.path().join("older-unpruned-v2.backup.sqlite3");
+    let destination_path = directory.path().join("newer-pruned-v1.sqlite3");
+    let trusted_sha256 = create_unpruned_revision_three_v2_backup(&source_path, &backup_path).await;
+
+    let destination = seed_v1(&destination_path).await;
+    sqlx::raw_sql(
+        "UPDATE durable_events
+             SET room_sequence = 4,
+                 payload_json = '{\"status\":\"pruned-legacy-v1\"}'
+           WHERE event_id = 'evt_before';
+         UPDATE room_mutation_heads
+             SET last_event_sequence = 4
+           WHERE room_id = 'room_wire';
+         UPDATE idempotency_records
+             SET first_event_sequence = 4, last_event_sequence = 4
+           WHERE resource_id = 'res_brief';",
+    )
+    .execute(&destination)
+    .await
+    .expect("commit pruned legacy version-one retained suffix");
+    destination.close().await;
+
+    let error = restore_verified_backup(&backup_path, &trusted_sha256, &destination_path)
+        .await
+        .expect_err("older unpruned backup must not reset a pruned legacy floor")
+        .to_string();
+    assert!(
+        error.contains("older") && error.contains("history"),
+        "unexpected cross-schema pruned-floor restore error: {error}"
+    );
+
+    let unchanged = connect_read_only(&destination_path).await;
+    assert_eq!(inspect(&unchanged).await.unwrap().version, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT room_sequence FROM durable_events")
+            .fetch_one(&unchanged)
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT last_event_sequence FROM idempotency_records
+             WHERE resource_id = 'res_brief'"
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        4
+    );
+    unchanged.close().await;
+}
+
+#[tokio::test]
+async fn fully_pruned_stores_have_migration_and_backup_history_parity() {
+    let directory = TestDirectory::new();
+    let v2_path = directory.path().join("fully-pruned-v2.sqlite3");
+    let v2_backup_path = directory.path().join("fully-pruned-v2.backup.sqlite3");
+    let v1_path = directory.path().join("fully-pruned-v1.sqlite3");
+
+    let v2 = seed_v1(&v2_path).await;
+    migrate(&v2)
+        .await
+        .expect("upgrade fully-pruned fixture to v2");
+    sqlx::raw_sql(
+        "UPDATE resource_states
+             SET state_json = '{\"status\":\"fully-pruned-v2\"}', revision = 5,
+                 updated_at = '2026-01-07T00:00:05Z'
+           WHERE resource_id = 'res_brief';
+         UPDATE room_mutation_heads
+             SET revision = 5, last_event_sequence = 5
+           WHERE room_id = 'room_wire';
+         DELETE FROM durable_events;
+         DELETE FROM idempotency_records;
+         UPDATE durable_event_retention_floors
+             SET first_retained_sequence = 6
+           WHERE room_id = 'room_wire';",
+    )
+    .execute(&v2)
+    .await
+    .expect("fully prune version-two fixture");
+    v2.close().await;
+
+    let v2_read_only = connect_read_only(&v2_path).await;
+    assert_eq!(inspect(&v2_read_only).await.unwrap().version, 2);
+    v2_read_only.close().await;
+    let v2_backup = create_verified_backup(&v2_path, &v2_backup_path)
+        .await
+        .expect("fully-pruned v2 must pass backup history validation");
+    assert_eq!(v2_backup.schema_version, 2);
+    assert_eq!(verify_backup(&v2_backup_path).await.unwrap(), v2_backup);
+
+    let v1 = seed_v1(&v1_path).await;
+    sqlx::raw_sql(
+        "UPDATE resource_states
+             SET state_json = '{\"status\":\"fully-pruned-v1\"}', revision = 5,
+                 updated_at = '2026-01-07T00:00:05Z'
+           WHERE resource_id = 'res_brief';
+         UPDATE room_mutation_heads
+             SET revision = 5, last_event_sequence = 5
+           WHERE room_id = 'room_wire';
+         DELETE FROM durable_events;
+         DELETE FROM idempotency_records;",
+    )
+    .execute(&v1)
+    .await
+    .expect("fully prune version-one fixture");
+    v1.close().await;
+
+    let v1_read_only = connect_read_only(&v1_path).await;
+    assert_eq!(inspect(&v1_read_only).await.unwrap().version, 1);
+    v1_read_only.close().await;
+    let initialization = initialize_application_store(&v1_path)
+        .await
+        .expect("fully-pruned v1 must pass pre-upgrade backup validation");
+    assert_eq!(initialization.migration.from_version, 1);
+    assert_eq!(initialization.migration.to_version, 2);
+    let recovery = initialization
+        .recovery_backup
+        .expect("pre-upgrade backup retained");
+    assert_eq!(recovery.schema_version, 1);
+    assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
+
+    let upgraded = connect_read_only(&v1_path).await;
+    assert_eq!(inspect(&upgraded).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT first_retained_sequence FROM durable_event_retention_floors
+             WHERE room_id = 'room_wire'"
+        )
+        .fetch_one(&upgraded)
+        .await
+        .unwrap(),
+        6
+    );
+    upgraded.close().await;
+}

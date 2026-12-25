@@ -1069,6 +1069,7 @@ async fn restore_verified_backup_locked(
     reject_sqlite_sidecars(backup, "backup artifact")?;
     opened.require_path_unchanged(backup)?;
 
+    let replacement_anchor = OpenedBackup::open(&replacement)?;
     let verified = verify_backup(&replacement).await?;
     if verified.sha256 != expected_sha256 {
         return Err(BackupError::Verification(
@@ -1096,15 +1097,20 @@ async fn restore_verified_backup_locked(
             if let Some(opened) = opened_destination.as_ref() {
                 let destination_history =
                     read_destination_history_position(opened, destination, current_version).await?;
-                let backup_history =
-                    read_history_position(&replacement, verified.schema_version).await?;
+                replacement_anchor.require_path_unchanged(&replacement)?;
+                let backup_history = read_history_position_from_descriptor(
+                    &replacement_anchor,
+                    verified.schema_version,
+                )
+                .await?;
+                replacement_anchor.require_path_unchanged(&replacement)?;
                 if backup_history.is_strictly_older_than(&destination_history) {
                     return Err(BackupError::Verification(format!(
                         "backup history is older than the existing destination history: \
                          backup revisions={} watermark={} resource_revisions={} event_watermark={} \
-                         receipt_watermark={} rooms={} floor={:?}, \
+                         receipt_watermark={} rooms={} floor={}, \
                          destination revisions={} watermark={} resource_revisions={} event_watermark={} \
-                         receipt_watermark={} rooms={} floor={:?}",
+                         receipt_watermark={} rooms={} floor={}",
                         backup_history.room_revision_total,
                         backup_history.event_watermark_total,
                         backup_history.resource_revision_total,
@@ -1639,28 +1645,33 @@ struct HistoryPosition {
     room_revision_total: i64,
     event_watermark_total: i64,
     resource_revision_total: i64,
+    /// Retained-event maximum, reported for diagnostics only. Retention pruning
+    /// makes this value non-monotonic, so it is never used for ordering.
     max_event_sequence: i64,
+    /// Clamped receipt watermark, reported for diagnostics only. Receipts may
+    /// be pruned and never exceed the authoritative room head watermark.
     receipt_watermark_total: i64,
     room_count: i64,
-    retention_floor_total: Option<i64>,
+    /// Effective retention floor total: persisted floors for v2, and inferred
+    /// from the retained suffix (or the head watermark when fully pruned) for v1.
+    retention_floor_total: i64,
 }
 
 impl HistoryPosition {
-    fn monotonic_metrics(&self) -> [i64; 6] {
+    fn monotonic_metrics(&self) -> [i64; 4] {
         [
             self.room_revision_total,
             self.event_watermark_total,
             self.resource_revision_total,
-            self.max_event_sequence,
-            self.receipt_watermark_total,
             self.room_count,
         ]
     }
 
     /// True when every comparable committed-history dimension is at or behind
-    /// `newer` and at least one dimension is strictly behind it. Retained counts
-    /// are deliberately excluded: retention pruning lowers counts while the
-    /// store's revisions, watermarks, and retention floor advance.
+    /// `newer` and at least one dimension is strictly behind it. Retained
+    /// event/receipt watermarks are deliberately excluded: retention pruning
+    /// lowers or removes retained history while the store's revisions, head
+    /// event watermarks, and effective retention floor advance.
     fn is_strictly_older_than(&self, newer: &Self) -> bool {
         let older = self.monotonic_metrics();
         let newer_metrics = newer.monotonic_metrics();
@@ -1673,15 +1684,11 @@ impl HistoryPosition {
                 strictly_behind = true;
             }
         }
-        if let (Some(older_floor), Some(newer_floor)) =
-            (self.retention_floor_total, newer.retention_floor_total)
-        {
-            if older_floor > newer_floor {
-                return false;
-            }
-            if older_floor < newer_floor {
-                strictly_behind = true;
-            }
+        if self.retention_floor_total > newer.retention_floor_total {
+            return false;
+        }
+        if self.retention_floor_total < newer.retention_floor_total {
+            strictly_behind = true;
         }
         strictly_behind
     }
@@ -1691,36 +1698,112 @@ async fn history_position_from_pool(
     pool: &SqlitePool,
     schema_version: u32,
 ) -> Result<HistoryPosition, BackupError> {
-    let retention_floor = if schema_version >= 2 {
-        "COALESCE((SELECT SUM(first_retained_sequence) FROM durable_event_retention_floors), 0)"
+    let (floor_expr, floors_join, floor_violation_sql) = if schema_version >= 2 {
+        (
+            "floors.first_retained_sequence",
+            "LEFT JOIN durable_event_retention_floors AS floors ON floors.room_id = heads.room_id",
+            "COALESCE((SELECT COUNT(*) FROM room_mutation_heads AS heads \
+             LEFT JOIN durable_event_retention_floors AS floors \
+               ON floors.room_id = heads.room_id \
+             LEFT JOIN ( \
+                 SELECT room_id, MIN(room_sequence) AS min_sequence \
+                 FROM durable_events GROUP BY room_id \
+             ) AS events ON events.room_id = heads.room_id \
+             WHERE floors.room_id IS NULL \
+                OR floors.first_retained_sequence > heads.last_event_sequence + 1 \
+                OR floors.first_retained_sequence \
+                   <> COALESCE(events.min_sequence, heads.last_event_sequence + 1)), 0)",
+        )
     } else {
-        "NULL"
+        (
+            "COALESCE(events.min_sequence, heads.last_event_sequence + 1)",
+            "",
+            "0",
+        )
     };
     let query = format!(
         "SELECT
              COALESCE((SELECT SUM(revision) FROM room_mutation_heads), 0),
              COALESCE((SELECT SUM(last_event_sequence) FROM room_mutation_heads), 0),
              COALESCE((SELECT SUM(revision) FROM resource_states), 0),
+             (SELECT COUNT(*) FROM rooms),
+             COALESCE((SELECT SUM({floor_expr})
+                 FROM room_mutation_heads AS heads
+                 LEFT JOIN (
+                     SELECT room_id, MIN(room_sequence) AS min_sequence
+                     FROM durable_events
+                     GROUP BY room_id
+                 ) AS events ON events.room_id = heads.room_id
+                 {floors_join}), 0),
              COALESCE((SELECT MAX(room_sequence) FROM durable_events), 0),
              COALESCE((SELECT SUM(room_watermark) FROM (
-                 SELECT room_id, MAX(last_event_sequence) AS room_watermark
-                 FROM idempotency_records
-                 GROUP BY room_id
+                 SELECT heads.room_id,
+                        MIN(
+                            COALESCE(receipts.receipt_watermark, 0),
+                            heads.last_event_sequence
+                        ) AS room_watermark
+                 FROM room_mutation_heads AS heads
+                 LEFT JOIN (
+                     SELECT room_id, MAX(last_event_sequence) AS receipt_watermark
+                     FROM idempotency_records
+                     GROUP BY room_id
+                 ) AS receipts ON receipts.room_id = heads.room_id
              )), 0),
-             (SELECT COUNT(*) FROM rooms),
-             {retention_floor}"
+             COALESCE((SELECT COUNT(*)
+                 FROM durable_events AS events
+                 LEFT JOIN room_mutation_heads AS heads
+                   ON heads.room_id = events.room_id
+                 WHERE heads.room_id IS NULL
+                    OR events.room_sequence > heads.last_event_sequence), 0),
+             COALESCE((SELECT COUNT(*)
+                 FROM idempotency_records AS receipts
+                 LEFT JOIN room_mutation_heads AS heads
+                   ON heads.room_id = receipts.room_id
+                 WHERE heads.room_id IS NULL
+                    OR receipts.last_event_sequence > heads.last_event_sequence), 0),
+             {floor_violation_sql}"
     );
-    let metrics: (i64, i64, i64, i64, i64, i64, Option<i64>) =
+    let metrics: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) =
         sqlx::query_as(&query).fetch_one(pool).await?;
+    let (
+        room_revision_total,
+        event_watermark_total,
+        resource_revision_total,
+        room_count,
+        retention_floor_total,
+        max_event_sequence,
+        receipt_watermark_total,
+        event_head_violations,
+        receipt_head_violations,
+        floor_violations,
+    ) = metrics;
+    if event_head_violations != 0 || receipt_head_violations != 0 || floor_violations != 0 {
+        return Err(BackupError::Verification(format!(
+            "store history position is non-monotonic and cannot be compared: \
+             events_exceed_head={event_head_violations}, \
+             receipts_exceed_head={receipt_head_violations}, \
+             retention_floor_violations={floor_violations}"
+        )));
+    }
     Ok(HistoryPosition {
-        room_revision_total: metrics.0,
-        event_watermark_total: metrics.1,
-        resource_revision_total: metrics.2,
-        max_event_sequence: metrics.3,
-        receipt_watermark_total: metrics.4,
-        room_count: metrics.5,
-        retention_floor_total: metrics.6,
+        room_revision_total,
+        event_watermark_total,
+        resource_revision_total,
+        max_event_sequence,
+        receipt_watermark_total,
+        room_count,
+        retention_floor_total,
     })
+}
+
+async fn read_history_position_from_descriptor(
+    opened: &OpenedBackup,
+    schema_version: u32,
+) -> Result<HistoryPosition, BackupError> {
+    let pool = open_descriptor_read_only_pool(opened).await?;
+    let position = history_position_from_pool(&pool, schema_version).await;
+    pool.close().await;
+    position
 }
 
 async fn read_destination_history_position(
@@ -1729,21 +1812,9 @@ async fn read_destination_history_position(
     schema_version: u32,
 ) -> Result<HistoryPosition, BackupError> {
     opened.require_path_unchanged(path)?;
-    let pool = open_descriptor_read_only_pool(opened).await?;
-    let position = history_position_from_pool(&pool, schema_version).await;
-    pool.close().await;
+    let position = read_history_position_from_descriptor(opened, schema_version).await?;
     opened.require_path_unchanged(path)?;
-    position
-}
-
-async fn read_history_position(
-    path: &Path,
-    schema_version: u32,
-) -> Result<HistoryPosition, BackupError> {
-    let pool = open_read_only_pool(path).await?;
-    let position = history_position_from_pool(&pool, schema_version).await;
-    pool.close().await;
-    position
+    Ok(position)
 }
 
 async fn inspect_destination_version(
@@ -1847,17 +1918,29 @@ async fn validate_durable_history(
     schema_version: u32,
 ) -> Result<(), BackupError> {
     let has_retention_floors = schema_version >= 2;
+    let floors_join = if has_retention_floors {
+        "LEFT JOIN durable_event_retention_floors AS floors ON floors.room_id = heads.room_id"
+    } else {
+        ""
+    };
+    let retention_floor_expr = if has_retention_floors {
+        "floors.first_retained_sequence"
+    } else {
+        "NULL"
+    };
+    let fully_pruned_floor_filter = if has_retention_floors {
+        "AND retention_floor = last_event_sequence + 1"
+    } else {
+        "AND last_event_sequence >= head_revision"
+    };
     let floor_cte = if has_retention_floors {
         ", floor_violations AS (
-             SELECT heads.room_id
-             FROM room_mutation_heads AS heads
-             LEFT JOIN durable_event_retention_floors AS floors
-               ON floors.room_id = heads.room_id
-             LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
-             WHERE floors.room_id IS NULL
-                OR floors.first_retained_sequence > heads.last_event_sequence + 1
-                OR floors.first_retained_sequence
-                   <> COALESCE(event_stats.min_sequence, heads.last_event_sequence + 1)
+             SELECT room_id
+             FROM room_floor_state
+             WHERE retention_floor IS NULL
+                OR retention_floor > last_event_sequence + 1
+                OR retention_floor
+                   <> COALESCE(min_sequence, last_event_sequence + 1)
          )"
     } else {
         ""
@@ -1912,6 +1995,28 @@ async fn validate_durable_history(
              FROM unreceipted_update_groups
              GROUP BY room_id
          ),
+         room_floor_state AS (
+             SELECT heads.room_id,
+                    heads.revision AS head_revision,
+                    heads.last_event_sequence,
+                    event_stats.event_count,
+                    event_stats.min_sequence,
+                    {retention_floor_expr} AS retention_floor,
+                    room_receipt_stats.room_id AS receipt_room_id
+             FROM room_mutation_heads AS heads
+             LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
+             LEFT JOIN room_receipt_stats
+               ON room_receipt_stats.room_id = heads.room_id
+             {floors_join}
+         ),
+         fully_pruned_rooms AS (
+             SELECT room_id
+             FROM room_floor_state
+             WHERE event_count IS NULL
+                AND receipt_room_id IS NULL
+                AND last_event_sequence > 0
+                {fully_pruned_floor_filter}
+         ){floor_cte},
          head_violations AS (
              SELECT heads.room_id
              FROM room_mutation_heads AS heads
@@ -1920,21 +2025,24 @@ async fn validate_durable_history(
                ON room_receipts.room_id = heads.room_id
              LEFT JOIN room_update_stats AS update_stats
                ON update_stats.room_id = heads.room_id
-             WHERE (heads.last_event_sequence = 0
-                        AND COALESCE(event_stats.event_count, 0) <> 0)
-                OR (heads.last_event_sequence > 0
-                        AND (event_stats.event_count IS NULL
-                             OR event_stats.max_sequence <> heads.last_event_sequence))
-                OR (heads.revision > 0
-                        AND (COALESCE(event_stats.event_count, 0) = 0
-                             OR room_receipts.max_room_revision IS NULL))
-                OR (heads.revision
-                        <> COALESCE(room_receipts.max_room_revision, 0)
-                           + COALESCE(update_stats.update_group_count, 0))
+             LEFT JOIN fully_pruned_rooms AS fully_pruned
+               ON fully_pruned.room_id = heads.room_id
+             WHERE (fully_pruned.room_id IS NULL
+                    AND ((heads.last_event_sequence = 0
+                            AND COALESCE(event_stats.event_count, 0) <> 0)
+                       OR (heads.last_event_sequence > 0
+                            AND (event_stats.event_count IS NULL
+                                 OR event_stats.max_sequence <> heads.last_event_sequence))
+                       OR (heads.revision > 0
+                            AND (COALESCE(event_stats.event_count, 0) = 0
+                                 OR room_receipts.max_room_revision IS NULL))
+                       OR (heads.revision
+                            <> COALESCE(room_receipts.max_room_revision, 0)
+                               + COALESCE(update_stats.update_group_count, 0))))
                 OR (event_stats.event_count IS NOT NULL
-                        AND event_stats.event_count
-                            <> event_stats.max_sequence - event_stats.min_sequence + 1)
-         ){floor_cte},
+                       AND event_stats.event_count
+                           <> event_stats.max_sequence - event_stats.min_sequence + 1)
+         ),
          event_violations AS (
              SELECT events.event_id
              FROM durable_events AS events
@@ -1966,9 +2074,12 @@ async fn validate_durable_history(
              LEFT JOIN resource_receipt_stats AS receipts
                ON receipts.room_id = states.room_id
               AND receipts.resource_id = states.resource_id
+             LEFT JOIN fully_pruned_rooms AS fully_pruned
+               ON fully_pruned.room_id = states.room_id
              WHERE heads.room_id IS NULL
                 OR states.revision > heads.revision
-                OR (states.revision > 0
+                OR (fully_pruned.room_id IS NULL
+                    AND states.revision > 0
                     AND (events.max_entity_revision IS NULL
                          OR events.max_entity_revision <> states.revision
                          OR receipts.max_entity_revision IS NULL
@@ -3179,6 +3290,139 @@ mod tests {
             0o644
         );
         assert_eq!(fs::read(&alias).unwrap(), b"alias target");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_replacement_history_read_is_bound_to_the_validated_descriptor() {
+        async fn write_history_fixture(path: &Path, revision: i64, sequence: i64) {
+            let options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Delete);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE rooms (id TEXT NOT NULL PRIMARY KEY);
+                 CREATE TABLE room_mutation_heads (
+                     room_id TEXT NOT NULL PRIMARY KEY,
+                     revision INTEGER NOT NULL,
+                     last_event_sequence INTEGER NOT NULL
+                 );
+                 CREATE TABLE resource_states (
+                     resource_id TEXT NOT NULL PRIMARY KEY,
+                     room_id TEXT NOT NULL,
+                     revision INTEGER NOT NULL
+                 );
+                 CREATE TABLE durable_events (
+                     event_id TEXT NOT NULL PRIMARY KEY,
+                     room_id TEXT NOT NULL,
+                     room_sequence INTEGER NOT NULL
+                 );
+                 CREATE TABLE idempotency_records (
+                     principal_id TEXT NOT NULL,
+                     room_id TEXT NOT NULL,
+                     operation TEXT NOT NULL,
+                     idempotency_key TEXT NOT NULL,
+                     resource_id TEXT NOT NULL,
+                     room_revision INTEGER NOT NULL,
+                     entity_revision INTEGER NOT NULL,
+                     first_event_sequence INTEGER NOT NULL,
+                     last_event_sequence INTEGER NOT NULL
+                 );
+                 CREATE TABLE durable_event_retention_floors (
+                     room_id TEXT NOT NULL PRIMARY KEY,
+                     first_retained_sequence INTEGER NOT NULL
+                 );",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO rooms (id) VALUES ('room_wire')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence)
+                 VALUES ('room_wire', ?, ?)",
+            )
+            .bind(revision)
+            .bind(sequence)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO resource_states (resource_id, room_id, revision)
+                 VALUES ('res_brief', 'room_wire', ?)",
+            )
+            .bind(revision)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO durable_events (event_id, room_id, room_sequence)
+                 VALUES ('evt_fixture', 'room_wire', ?)",
+            )
+            .bind(sequence)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO idempotency_records (
+                     principal_id, room_id, operation, idempotency_key, resource_id,
+                     room_revision, entity_revision, first_event_sequence,
+                     last_event_sequence
+                 ) VALUES ('prn_owner', 'room_wire', 'brief.update', 'request-0001',
+                           'res_brief', ?, ?, ?, ?)",
+            )
+            .bind(revision)
+            .bind(revision)
+            .bind(sequence)
+            .bind(sequence)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO durable_event_retention_floors
+                     (room_id, first_retained_sequence)
+                 VALUES ('room_wire', ?)",
+            )
+            .bind(sequence)
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-history-swap-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let staged = root.join("replacement.sqlite3");
+        let saved = root.join("replacement.saved.sqlite3");
+        let decoy = root.join("decoy.sqlite3");
+        write_history_fixture(&staged, 2, 2).await;
+        write_history_fixture(&decoy, 4, 4).await;
+
+        let opened = OpenedBackup::open(&staged).unwrap();
+        fs::rename(&staged, &saved).unwrap();
+        fs::rename(&decoy, &staged).unwrap();
+
+        let position = read_history_position_from_descriptor(&opened, 2)
+            .await
+            .expect("descriptor-bound history read must stay on the validated inode");
+        assert_eq!(position.room_revision_total, 2);
+        assert_eq!(position.event_watermark_total, 2);
+        assert_eq!(position.resource_revision_total, 2);
+        assert_eq!(position.retention_floor_total, 2);
+
+        drop(opened);
         fs::remove_dir_all(root).unwrap();
     }
 }
