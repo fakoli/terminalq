@@ -1,51 +1,89 @@
 import { useCallback, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
-import type { LastRoomState, RoomSnapshot } from "../hooks/useLastRoom";
+import type { LastRoomState } from "../hooks/useLastRoom";
 import type { ShellAssetState } from "../hooks/useShellAssets";
-import { ErrorState, PanelErrorState, PartialLoadNotice } from "./ErrorState";
+import { DispatchCard } from "./DispatchCard";
+import type { DispatchContribution } from "./DispatchCard";
+import { ErrorState, PartialLoadNotice } from "./ErrorState";
+import { EvidencePanel } from "./EvidencePanel";
+import type { EvidenceRecord } from "./EvidencePanel";
 import { LoadingState } from "./LoadingState";
+import { RoomPanel, VerdictStrip } from "./RoomPanel";
+import type {
+  BookPanelData,
+  LedgerPanelData,
+  MandatePanelData,
+  RoomPanelError,
+  RoomPanelErrors,
+  RoomPanelKey,
+  VerdictPanelData,
+  WatchlistPanelData,
+} from "./RoomPanel";
+import { Roster } from "./Roster";
+import type { RosterParticipant } from "./Roster";
 
-const UTC_MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
+export type OptionalPanelKey = RoomPanelKey;
+export type PanelErrorDescriptor = RoomPanelError;
+export type OptionalPanelErrors = RoomPanelErrors;
 
-export type OptionalPanelKey = "mandate" | "book" | "ledger";
-
-export interface PanelErrorDescriptor {
-  readonly title?: string;
-  readonly detail: string;
-  readonly code?: string;
-  readonly retrying?: boolean;
+interface ShellCounts {
+  readonly participants: number;
+  readonly human_participants: number;
+  readonly bot_participants: number;
+  readonly contributions: number;
+  readonly messages: number;
+  readonly dispatches: number;
+  readonly syntheses: number;
+  readonly evidence_items: number;
+  readonly dissent_items: number;
 }
 
-export type OptionalPanelErrors = Partial<Record<OptionalPanelKey, PanelErrorDescriptor>>;
+export interface NightWireRoomSnapshot {
+  readonly room: {
+    readonly room_id: string;
+    readonly title: string;
+    readonly profile: string;
+    readonly owner_principal_id: string;
+    readonly revision: number;
+    readonly created_at: string;
+  };
+  readonly mode: string;
+  readonly synthetic: boolean;
+  readonly revision: number;
+  readonly watermark: {
+    readonly event_seq: number;
+    readonly captured_at: string;
+  };
+  readonly participants: readonly unknown[];
+  readonly contributions: readonly unknown[];
+  readonly artifacts: readonly unknown[];
+  readonly evidence: readonly unknown[];
+  readonly counts: unknown;
+  readonly generated_at: string;
+}
+
+export type NightWireShellState =
+  | LastRoomState
+  | {
+      readonly status: "ready";
+      readonly roomId: string;
+      readonly snapshot: NightWireRoomSnapshot;
+      readonly notice: null;
+    };
 
 const OPTIONAL_PANEL_LABELS: Readonly<Record<OptionalPanelKey, string>> = {
   mandate: "Mandate",
   book: "The book",
   ledger: "Ledger",
+  verdict: "Verdict",
+  watchlist: "Watchlist",
 };
 
 type JsonRecord = Record<string, unknown>;
 
 function text(value: unknown): string | null {
   return typeof value === "string" ? value : null;
-}
-
-function numeric(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : -1;
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -60,6 +98,10 @@ function record(value: unknown): JsonRecord | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as JsonRecord)
     : null;
+}
+
+function stringList(value: unknown): string[] | null {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null;
 }
 
 function pad2(value: number): string {
@@ -77,108 +119,324 @@ function formatUtcClock(iso: string | null, includeSeconds = false): string {
   const date = new Date(parsed);
   const hh = pad2(date.getUTCHours());
   const mm = pad2(date.getUTCMinutes());
-  if (!includeSeconds) {
-    return `${hh}:${mm} UTC`;
-  }
-  const ss = pad2(date.getUTCSeconds());
-  return `${hh}:${mm}:${ss} UTC`;
-}
-
-function formatUtcDayMonth(iso: string | null): string {
-  if (!iso) {
-    return "—";
-  }
-  const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) {
-    return "—";
-  }
-  const date = new Date(parsed);
-  const month = UTC_MONTHS[date.getUTCMonth()] ?? "";
-  return `${pad2(date.getUTCDate())} ${month}`;
-}
-
-function participantMark(displayName: string, handle: string | null): string {
-  const source = (handle?.replace(/^@/, "") || displayName).trim();
-  if (!source) {
-    return "NW";
-  }
-  const words = source.split(/\s+/).filter(Boolean);
-  if (words.length >= 2) {
-    return `${words[0]?.[0] ?? ""}${words[1]?.[0] ?? ""}`.toUpperCase();
-  }
-  return source.slice(0, 2).toUpperCase();
-}
-
-function selectCurrentArtifact(
-  artifacts: readonly JsonRecord[],
-  kind: string,
-): JsonRecord | undefined {
-  return artifacts
-    .filter((artifact) => artifact.kind === kind && artifact.status === "current")
-    .reduce<JsonRecord | undefined>((selected, candidate) => {
-      if (!selected) {
-        return candidate;
-      }
-      const candidateRank = [numeric(candidate.version), numeric(candidate.revision)];
-      const selectedRank = [numeric(selected.version), numeric(selected.revision)];
-      if (
-        candidateRank[0] > selectedRank[0] ||
-        (candidateRank[0] === selectedRank[0] && candidateRank[1] > selectedRank[1])
-      ) {
-        return candidate;
-      }
-      if (candidateRank[0] !== selectedRank[0] || candidateRank[1] !== selectedRank[1]) {
-        return selected;
-      }
-      const candidateId = text(candidate.artifact_id) ?? "";
-      const selectedId = text(selected.artifact_id) ?? "";
-      return candidateId > selectedId ? candidate : selected;
-    }, undefined);
+  return includeSeconds ? `${hh}:${mm}:${pad2(date.getUTCSeconds())} UTC` : `${hh}:${mm} UTC`;
 }
 
 function pluralize(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
-function participantDotClass(status: string | null): string {
-  if (status === "active") {
-    return "nw-dot nw-dot-ready";
-  }
-  if (status === "invited") {
-    return "nw-dot nw-dot-reading";
-  }
-  return "nw-dot nw-dot-watching";
+function selectCurrentArtifact(artifacts: readonly unknown[], kind: string): JsonRecord | undefined {
+  return artifacts
+    .map(record)
+    .filter(
+      (artifact): artifact is JsonRecord =>
+        artifact !== null && artifact.kind === kind && artifact.status === "current",
+    )
+    .reduce<JsonRecord | undefined>((selected, candidate) => {
+      if (!selected) {
+        return candidate;
+      }
+      const cVer = finiteNumber(candidate.version) ?? -1;
+      const sVer = finiteNumber(selected.version) ?? -1;
+      const cRev = finiteNumber(candidate.revision) ?? -1;
+      const sRev = finiteNumber(selected.revision) ?? -1;
+      if (cVer !== sVer) {
+        return cVer > sVer ? candidate : selected;
+      }
+      if (cRev !== sRev) {
+        return cRev > sRev ? candidate : selected;
+      }
+      return (text(candidate.artifact_id) ?? "") > (text(selected.artifact_id) ?? "")
+        ? candidate
+        : selected;
+    }, undefined);
 }
 
-function participantStatusWord(status: string | null): string {
-  if (status === "active") {
-    return "ready";
+function toPrincipalSummary(value: unknown): DispatchContribution["author"] | null {
+  const e = record(value);
+  const id = text(e?.principal_id);
+  const name = text(e?.display_name);
+  const kind = e?.kind === "human" || e?.kind === "bot" ? e.kind : null;
+  const handle = e?.handle === undefined ? undefined : text(e.handle);
+  if (!e || !id || !name || !kind || (e.handle !== undefined && handle === null)) {
+    return null;
   }
-  if (status === "invited") {
-    return "reading";
-  }
-  return status ?? "watching";
+  return handle !== undefined && handle !== null
+    ? { principal_id: id, kind, display_name: name, handle }
+    : { principal_id: id, kind, display_name: name };
 }
 
-function capStatusClass(capStatus: string | null): string {
-  if (capStatus === "within_cap") {
-    return "nw-cap-status nw-cap-status-ok";
+function toParticipant(value: unknown): RosterParticipant | null {
+  const e = record(value);
+  const principal = toPrincipalSummary(e);
+  const role = e?.role === "owner" || e?.role === "member" || e?.role === "bot" ? e.role : null;
+  const status =
+    e?.status === "active" || e?.status === "invited" || e?.status === "removed" ? e.status : null;
+  const joinedAt = text(e?.joined_at);
+  const specialty = e?.specialty === undefined || e?.specialty === null ? e?.specialty : text(e?.specialty);
+  if (!e || !principal || !role || !status || !joinedAt || (e.specialty !== undefined && e.specialty !== null && specialty === null)) {
+    return null;
   }
-  if (capStatus === "above_cap") {
-    return "nw-cap-status nw-cap-status-dissent";
+  return { ...principal, role, ...(specialty !== undefined ? { specialty } : {}), status, joined_at: joinedAt };
+}
+
+function toContribution(value: unknown): DispatchContribution | null {
+  const e = record(value);
+  const id = text(e?.contribution_id);
+  const roomId = text(e?.room_id);
+  const order = integer(e?.order);
+  const author = toPrincipalSummary(e?.author);
+  const kind = e?.kind === "message" || e?.kind === "dispatch" || e?.kind === "synthesis" ? e.kind : null;
+  const title = text(e?.title);
+  const summary = text(e?.summary);
+  const body = text(e?.body);
+  const status = e?.status === "filing" || e?.status === "filed" || e?.status === "superseded" ? e.status : null;
+  const stance =
+    e?.stance === undefined || e?.stance === null || e?.stance === "supports" || e?.stance === "challenges" || e?.stance === "neutral"
+      ? e?.stance
+      : "invalid";
+  const revision = integer(e?.revision);
+  const createdAt = text(e?.created_at);
+  const evidenceIds = stringList(e?.evidence_ids);
+  const linked = e?.linked_contribution_ids === undefined ? undefined : stringList(e?.linked_contribution_ids);
+  if (!e || !id || !roomId || order === null || !author || !kind || title === null || summary === null || body === null || !status || stance === "invalid" || revision === null || !createdAt || !evidenceIds || (e.linked_contribution_ids !== undefined && linked === null)) {
+    return null;
   }
-  return "nw-cap-status";
+  return {
+    contribution_id: id,
+    room_id: roomId,
+    order,
+    author,
+    kind,
+    title,
+    summary,
+    body,
+    status,
+    ...(stance !== undefined ? { stance } : {}),
+    revision,
+    created_at: createdAt,
+    evidence_ids: evidenceIds,
+    ...(linked ? { linked_contribution_ids: linked } : {}),
+  };
+}
+
+function toEvidenceItem(value: unknown): EvidenceRecord | null {
+  const e = record(value);
+  const id = text(e?.evidence_id);
+  const roomId = text(e?.room_id);
+  const sourceName = text(e?.source_name);
+  const kind =
+    e?.source_kind === "filing" || e?.source_kind === "market_data" || e?.source_kind === "portfolio" || e?.source_kind === "calculation" || e?.source_kind === "document"
+      ? e.source_kind
+      : null;
+  const title = text(e?.title);
+  const locator = text(e?.locator);
+  const excerpt = text(e?.excerpt);
+  const obs = text(e?.observation_time);
+  const ret = text(e?.retrieved_at);
+  if (!e || !id || !roomId || sourceName === null || !kind || title === null || locator === null || excerpt === null || !obs || !ret) {
+    return null;
+  }
+  return { evidence_id: id, room_id: roomId, source_name: sourceName, source_kind: kind, title, locator, excerpt, observation_time: obs, retrieved_at: ret };
+}
+
+function toCounts(value: unknown): ShellCounts | null {
+  const e = record(value);
+  if (!e) {
+    return null;
+  }
+  const participants = integer(e.participants);
+  const humanParticipants = integer(e.human_participants);
+  const botParticipants = integer(e.bot_participants);
+  const contributions = integer(e.contributions);
+  const messages = integer(e.messages);
+  const dispatches = integer(e.dispatches);
+  const syntheses = integer(e.syntheses);
+  const evidenceItems = integer(e.evidence_items);
+  const dissentItems = integer(e.dissent_items);
+  if (participants === null || humanParticipants === null || botParticipants === null || contributions === null || messages === null || dispatches === null || syntheses === null || evidenceItems === null || dissentItems === null) {
+    return null;
+  }
+  return {
+    participants,
+    human_participants: humanParticipants,
+    bot_participants: botParticipants,
+    contributions,
+    messages,
+    dispatches,
+    syntheses,
+    evidence_items: evidenceItems,
+    dissent_items: dissentItems,
+  };
+}
+
+function toMandateArtifact(value: JsonRecord | undefined): MandatePanelData | undefined {
+  if (!value || value.kind !== "mandate") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  const mandateText = text(value.mandate_text);
+  const riskBand = text(value.risk_band);
+  const cap = record(value.cap);
+  const maxWeight = finiteNumber(cap?.max_weight_pct);
+  const capLabel = text(cap?.cap_label);
+  const capStatus =
+    cap?.cap_status === "within_cap" || cap?.cap_status === "above_cap" || cap?.cap_status === "not_evaluated"
+      ? cap.cap_status
+      : null;
+  const capDetail = text(cap?.cap_detail);
+  if (!artifactId || mandateText === null || riskBand === null || maxWeight === null || capLabel === null || !capStatus || capDetail === null || !Array.isArray(value.targets)) {
+    return undefined;
+  }
+  const targets: MandatePanelData["targets"][number][] = [];
+  for (const item of value.targets) {
+    const t = record(item);
+    const id = text(t?.target_id);
+    const label = text(t?.label);
+    const pct = finiteNumber(t?.target_pct);
+    const display = text(t?.target_display);
+    const statusLabel = text(t?.status_label);
+    const detail = text(t?.detail);
+    if (!id || label === null || pct === null || display === null || statusLabel === null || detail === null) {
+      return undefined;
+    }
+    targets.push({ target_id: id, label, target_pct: pct, target_display: display, status_label: statusLabel, detail });
+  }
+  return {
+    artifact_id: artifactId,
+    mandate_text: mandateText,
+    risk_band: riskBand,
+    cap: { max_weight_pct: maxWeight, cap_label: capLabel, cap_status: capStatus, cap_detail: capDetail },
+    targets,
+  };
+}
+
+function toBookArtifact(value: JsonRecord | undefined): BookPanelData | undefined {
+  if (!value || value.kind !== "book") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  const asOf = text(value.as_of);
+  const totals = record(value.totals);
+  const totalMv = finiteNumber(totals?.market_value);
+  const totalDisplay = text(totals?.market_value_display);
+  const posCount = integer(totals?.position_count);
+  const warnings = stringList(value.warnings);
+  if (!artifactId || !asOf || totalMv === null || totalDisplay === null || posCount === null || !warnings || !Array.isArray(value.positions)) {
+    return undefined;
+  }
+  const positions: BookPanelData["positions"][number][] = [];
+  for (const item of value.positions) {
+    const p = record(item);
+    const id = text(p?.position_id);
+    const symbol = text(p?.symbol);
+    const name = text(p?.name);
+    const weightPct = finiteNumber(p?.weight_pct);
+    const weightDisplay = text(p?.weight_display);
+    const mv = finiteNumber(p?.market_value);
+    const mvDisplay = text(p?.market_value_display);
+    const statusLabel = text(p?.status_label);
+    if (!id || symbol === null || name === null || weightPct === null || weightDisplay === null || mv === null || mvDisplay === null || statusLabel === null) {
+      return undefined;
+    }
+    positions.push({ position_id: id, symbol, name, weight_pct: weightPct, weight_display: weightDisplay, market_value: mv, market_value_display: mvDisplay, status_label: statusLabel });
+  }
+  return { artifact_id: artifactId, as_of: asOf, positions, totals: { market_value: totalMv, market_value_display: totalDisplay, position_count: posCount }, warnings };
+}
+
+function toLedgerArtifact(value: JsonRecord | undefined): LedgerPanelData | undefined {
+  if (!value || value.kind !== "ledger") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  if (!artifactId || !Array.isArray(value.entries)) {
+    return undefined;
+  }
+  const entries: LedgerPanelData["entries"][number][] = [];
+  for (const item of value.entries) {
+    const e = record(item);
+    const id = text(e?.entry_id);
+    const recordedAt = text(e?.recorded_at);
+    const label = text(e?.label);
+    const detail = text(e?.detail);
+    const statusLabel = text(e?.status_label);
+    const amount = finiteNumber(e?.amount);
+    const amountDisplay = text(e?.amount_display);
+    if (!id || !recordedAt || label === null || detail === null || statusLabel === null || amount === null || amountDisplay === null) {
+      return undefined;
+    }
+    entries.push({ entry_id: id, recorded_at: recordedAt, label, detail, status_label: statusLabel, amount, amount_display: amountDisplay });
+  }
+  return { artifact_id: artifactId, entries };
+}
+
+function toVerdictArtifact(value: JsonRecord | undefined): VerdictPanelData | undefined {
+  if (!value || value.kind !== "verdict") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  const verdict = text(value.verdict);
+  const verdictCode = text(value.verdict_code);
+  const confidenceLabel = text(value.confidence_label);
+  if (!artifactId || verdict === null || verdictCode === null || confidenceLabel === null || !Array.isArray(value.dissent)) {
+    return undefined;
+  }
+  const dissent: VerdictPanelData["dissent"][number][] = [];
+  for (const item of value.dissent) {
+    const d = record(item);
+    const id = text(d?.dissent_id);
+    const contributor = toPrincipalSummary(d?.contributor);
+    const label = d?.label === "challenge" || d?.label === "objection" ? d.label : null;
+    const position = text(d?.position);
+    const rationale = text(d?.rationale);
+    const evidenceIds = stringList(d?.evidence_ids);
+    if (!id || !contributor || !label || position === null || rationale === null || !evidenceIds) {
+      return undefined;
+    }
+    dissent.push({ dissent_id: id, contributor, label, position, rationale, evidence_ids: evidenceIds });
+  }
+  return { artifact_id: artifactId, verdict, verdict_code: verdictCode, confidence_label: confidenceLabel, dissent };
+}
+
+function toWatchlistArtifact(value: JsonRecord | undefined): WatchlistPanelData | undefined {
+  if (!value || value.kind !== "watchlist") {
+    return undefined;
+  }
+  const artifactId = text(value.artifact_id);
+  if (!artifactId || !Array.isArray(value.items)) {
+    return undefined;
+  }
+  const items: WatchlistPanelData["items"][number][] = [];
+  for (const raw of value.items) {
+    const w = record(raw);
+    const id = text(w?.item_id);
+    const symbol = text(w?.symbol);
+    const label = text(w?.label);
+    const obsDisplay = text(w?.observation_display);
+    const statusLabel = text(w?.status_label);
+    const note = text(w?.note);
+    const obsTime = text(w?.observation_time);
+    const evidenceIds = stringList(w?.evidence_ids);
+    if (!id || symbol === null || label === null || obsDisplay === null || statusLabel === null || note === null || !obsTime || !evidenceIds) {
+      return undefined;
+    }
+    items.push({ item_id: id, symbol, label, observation_display: obsDisplay, status_label: statusLabel, note, observation_time: obsTime, evidence_ids: evidenceIds });
+  }
+  return { artifact_id: artifactId, items };
 }
 
 export interface NightWireShellViewProps {
   readonly productName: string;
-  readonly state: LastRoomState;
+  readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
   readonly panelErrors?: OptionalPanelErrors;
   readonly selectedPrincipalId: string | null;
+  readonly highlightedEvidenceId?: string | null;
   readonly dismissedAssetKey: string | null;
   readonly onAskInputElement: (element: HTMLInputElement | null) => void;
   readonly onSelectPrincipal: (principalId: string | null) => void;
+  readonly onInspectEvidence?: (evidenceId: string) => void;
   readonly onDismissAssetNotice: (assetKey: string) => void;
   readonly onShellKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onRetry?: () => void;
@@ -191,31 +449,25 @@ export function NightWireShellView({
   assetState,
   panelErrors,
   selectedPrincipalId,
+  highlightedEvidenceId = null,
   dismissedAssetKey,
   onAskInputElement,
   onSelectPrincipal,
+  onInspectEvidence,
   onDismissAssetNotice,
   onShellKeyDown,
   onRetry,
   onRetryPanel,
 }: NightWireShellViewProps) {
-  const snapshot: RoomSnapshot | null = state.status === "ready" ? state.snapshot : null;
+  const snapshot: NightWireRoomSnapshot | null = state.status === "ready" ? state.snapshot : null;
   const isLoading = state.status === "loading";
-
-  const mandateError = snapshot ? panelErrors?.mandate : undefined;
-  const bookError = snapshot ? panelErrors?.book : undefined;
-  const ledgerError = snapshot ? panelErrors?.ledger : undefined;
 
   const failedPanelKeys: OptionalPanelKey[] = [];
   if (snapshot) {
-    if (mandateError) {
-      failedPanelKeys.push("mandate");
-    }
-    if (bookError) {
-      failedPanelKeys.push("book");
-    }
-    if (ledgerError) {
-      failedPanelKeys.push("ledger");
+    for (const key of ["mandate", "book", "watchlist", "ledger", "verdict"] as const) {
+      if (panelErrors?.[key]) {
+        failedPanelKeys.push(key);
+      }
     }
   }
   const failedPanelLabels = failedPanelKeys.map((key) => OPTIONAL_PANEL_LABELS[key]);
@@ -224,75 +476,59 @@ export function NightWireShellView({
   const roomStateAttr = isPartial ? "partial" : state.status;
 
   const briefing = snapshot ? selectCurrentArtifact(snapshot.artifacts, "briefing") : undefined;
-  const mandate = snapshot ? selectCurrentArtifact(snapshot.artifacts, "mandate") : undefined;
-  const mandateCap = record(mandate?.cap);
-  const mandateTargets = Array.isArray(mandate?.targets) ? mandate.targets : [];
-  const book = snapshot ? selectCurrentArtifact(snapshot.artifacts, "book") : undefined;
-  const bookWarnings = Array.isArray(book?.warnings)
-    ? book.warnings.filter((warning): warning is string => typeof warning === "string")
+  const mandate = snapshot ? toMandateArtifact(selectCurrentArtifact(snapshot.artifacts, "mandate")) : undefined;
+  const book = snapshot ? toBookArtifact(selectCurrentArtifact(snapshot.artifacts, "book")) : undefined;
+  const ledger = snapshot ? toLedgerArtifact(selectCurrentArtifact(snapshot.artifacts, "ledger")) : undefined;
+  const verdict = snapshot ? toVerdictArtifact(selectCurrentArtifact(snapshot.artifacts, "verdict")) : undefined;
+  const watchlist = snapshot ? toWatchlistArtifact(selectCurrentArtifact(snapshot.artifacts, "watchlist")) : undefined;
+
+  const participants = snapshot
+    ? snapshot.participants.map(toParticipant).filter((p): p is RosterParticipant => p !== null)
     : [];
-  const ledger = snapshot ? selectCurrentArtifact(snapshot.artifacts, "ledger") : undefined;
-  const verdict = snapshot ? selectCurrentArtifact(snapshot.artifacts, "verdict") : undefined;
+  const contributions = snapshot
+    ? snapshot.contributions
+        .map(toContribution)
+        .filter((c): c is DispatchContribution => c !== null)
+        .sort((left, right) => left.order - right.order)
+    : [];
+  const evidenceItems = snapshot
+    ? snapshot.evidence.map(toEvidenceItem).filter((e): e is EvidenceRecord => e !== null)
+    : [];
+  const counts = snapshot ? toCounts(snapshot.counts) : null;
 
   const briefingId = text(briefing?.artifact_id);
-  const briefingEvidenceIds = new Set(
-    Array.isArray(briefing?.evidence_ids)
-      ? briefing.evidence_ids.filter(
-          (identifier): identifier is string => typeof identifier === "string",
-        )
-      : [],
-  );
-  const briefingEvidence = snapshot
-    ? snapshot.evidence.filter((evidence) => briefingEvidenceIds.has(evidence.evidence_id))
+  const briefingLede = text(briefing?.lede);
+  const briefingEvidenceIds = Array.isArray(briefing?.evidence_ids)
+    ? briefing.evidence_ids.filter((id): id is string => typeof id === "string")
     : [];
 
-  const activeParticipant =
-    snapshot && selectedPrincipalId
-      ? snapshot.participants.find(
-          (participant) => text(participant.principal_id) === selectedPrincipalId,
-        ) ?? null
-      : null;
-
+  const activeParticipant = selectedPrincipalId
+    ? participants.find((p) => p.principal_id === selectedPrincipalId) ?? null
+    : null;
   const activeFilterPrincipalId = activeParticipant ? selectedPrincipalId : null;
-  const activeFilterName = activeParticipant ? text(activeParticipant.display_name) : null;
+  const activeFilterName = activeParticipant ? activeParticipant.display_name : null;
 
-  const visibleContributions = snapshot
-    ? activeFilterPrincipalId
-      ? snapshot.contributions.filter((contribution) => {
-          const author = record(contribution.author);
-          return text(author?.principal_id) === activeFilterPrincipalId;
-        })
-      : snapshot.contributions
-    : [];
+  const visibleContributions = activeFilterPrincipalId
+    ? contributions.filter((c) => c.author.principal_id === activeFilterPrincipalId)
+    : contributions;
 
   const assetFailures = assetState?.status === "degraded" ? assetState.failures : [];
-  const assetSignature = assetFailures.map((failure) => `${failure.kind}:${failure.name}`).join("|");
+  const assetSignature = assetFailures.map((f) => `${f.kind}:${f.name}`).join("|");
   const showAssetNotice = assetFailures.length > 0 && dismissedAssetKey !== assetSignature;
 
-  const modeBadgeLabel = snapshot
-    ? snapshot.synthetic
-      ? "SYNTHETIC DEMO"
-      : "LIVE"
-    : "NIGHT WIRE";
-
+  const modeBadgeLabel = snapshot ? (snapshot.synthetic ? "SYNTHETIC DEMO" : "LIVE") : "NIGHT WIRE";
   const mastheadClockLabel = snapshot
     ? `opened ${formatUtcClock(snapshot.room.created_at)}`
     : isLoading
       ? "opening wire…"
       : "standby · UTC";
 
-  const participantCount = snapshot ? integer(snapshot.counts.participants) : null;
-  const contributionCount = snapshot ? integer(snapshot.counts.contributions) : null;
-  const dissentCount = snapshot ? integer(snapshot.counts.dissent_items) : null;
-  const roomEvidenceCount = snapshot ? integer(snapshot.counts.evidence_items) : null;
-
-  const firstQuestion = snapshot?.contributions.find(
-    (contribution) => text(contribution.kind) === "message",
-  );
-
-  const liveAnnouncement = activeFilterName
-    ? `Showing contributions from ${activeFilterName}.`
-    : "";
+  const participantCount = counts ? counts.participants : null;
+  const contributionCount = counts ? counts.contributions : null;
+  const dissentCount = counts ? counts.dissent_items : null;
+  const roomEvidenceCount = counts ? counts.evidence_items : null;
+  const firstQuestion = contributions.find((c) => c.kind === "message");
+  const liveAnnouncement = activeFilterName ? `Showing contributions from ${activeFilterName}.` : "";
 
   return (
     <div className="nw-shell" data-theme="night-wire" onKeyDown={onShellKeyDown}>
@@ -331,8 +567,7 @@ export function NightWireShellView({
             <span className="nw-asset-tag">ASSET FALLBACK</span>
             <span>
               Fallback shell styling or typography is active because the following assets failed to
-              load: {assetFailures.map((failure) => failure.name).join(", ")}. The reading surface
-              remains usable.
+              load: {assetFailures.map((f) => f.name).join(", ")}. The reading surface remains usable.
             </span>
           </div>
           <button
@@ -346,121 +581,15 @@ export function NightWireShellView({
       ) : null}
 
       <div className="nw-grid">
-        <aside className="nw-desk-rail" aria-label="The desk" aria-busy={isLoading || undefined}>
-          <div className="nw-rail-head">
-            <h2 className="nw-micro nw-rail-heading">THE DESK</h2>
-            {isLoading ? (
-              <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
-            ) : (
-              <span className="nw-micro">
-                {participantCount !== null
-                  ? `${participantCount} ${participantCount === 1 ? "PARTICIPANT" : "PARTICIPANTS"}`
-                  : "0 PARTICIPANTS"}
-              </span>
-            )}
-          </div>
-
-          {isLoading ? (
-            <LoadingState variant="roster" />
-          ) : snapshot && snapshot.participants.length > 0 ? (
-            <ul className="nw-roster-list">
-              <li>
-                <button
-                  type="button"
-                  className="nw-agent-row"
-                  aria-pressed={activeFilterPrincipalId === null}
-                  onClick={() => onSelectPrincipal(null)}
-                >
-                  <span className="nw-agent-mark" aria-hidden="true">
-                    ALL
-                  </span>
-                  <span className="nw-agent-body">
-                    <span className="nw-agent-callsign">ALL DISPATCHES</span>
-                    <span className="nw-agent-role">the full thread</span>
-                    <span className="nw-agent-status">
-                      <span className="nw-dot nw-dot-ready" aria-hidden="true" />
-                      <span>
-                        {contributionCount !== null ? `${contributionCount} filed` : "full wire"}
-                      </span>
-                    </span>
-                  </span>
-                </button>
-              </li>
-
-              {snapshot.participants.map((participant) => {
-                const principalId = text(participant.principal_id) ?? "";
-                const displayName = text(participant.display_name) ?? principalId;
-                const handle = text(participant.handle);
-                const specialty = text(participant.specialty) ?? text(participant.role) ?? "desk";
-                const status = text(participant.status);
-                const isSelected = activeFilterPrincipalId === principalId;
-                const statusWord = participantStatusWord(status);
-
-                return (
-                  <li key={principalId}>
-                    <button
-                      type="button"
-                      className="nw-agent-row"
-                      aria-pressed={isSelected}
-                      onClick={() =>
-                        onSelectPrincipal(isSelected ? null : principalId)
-                      }
-                    >
-                      <span className="nw-agent-mark" aria-hidden="true">
-                        {participantMark(displayName, handle)}
-                      </span>
-                      <span className="nw-agent-body">
-                        <span className="nw-agent-callsign">{displayName}</span>
-                        <span className="nw-agent-role">{specialty}</span>
-                        <span className="nw-agent-status">
-                          <span
-                            className={participantDotClass(status)}
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {statusWord}
-                            {handle ? ` · ${handle}` : ""}
-                          </span>
-                        </span>
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : (
-            <p className="nw-desk-empty">No participants loaded.</p>
-          )}
-
-          <div className="nw-legend">
-            <span className="nw-micro">READING THE DOTS</span>
-            <div className="nw-legend-items">
-              <span className="nw-legend-item">
-                <span className="nw-dot nw-dot-ready" aria-hidden="true" />
-                <span>ready</span>
-              </span>
-              <span className="nw-legend-item">
-                <span className="nw-dot nw-dot-reading" aria-hidden="true" />
-                <span>reading</span>
-              </span>
-              <span className="nw-legend-item">
-                <span className="nw-dot nw-dot-dissent" aria-hidden="true" />
-                <span>dissent</span>
-              </span>
-            </div>
-          </div>
-
-          <div className="nw-session-footer">
-            <span className="nw-micro">SESSION</span>
-            <span className="nw-session-value">
-              {snapshot
-                ? `${snapshot.room.room_id} · seq ${snapshot.watermark.event_seq}`
-                : isLoading
-                  ? "Loading session…"
-                  : "Session inactive"}
-            </span>
-          </div>
-        </aside>
+        <Roster
+          participants={participants}
+          counts={counts}
+          selectedPrincipalId={activeFilterPrincipalId}
+          onSelectPrincipal={onSelectPrincipal}
+          loading={isLoading}
+          roomId={snapshot ? snapshot.room.room_id : null}
+          watermarkSeq={snapshot ? snapshot.watermark.event_seq : null}
+        />
 
         <main
           id="night-wire-main"
@@ -528,24 +657,17 @@ export function NightWireShellView({
                     <h2 className="nw-room-title">{snapshot.room.title}</h2>
                     <code className="nw-room-code">{snapshot.room.room_id}</code>
                   </div>
-                  {firstQuestion ? (
-                    <p className="nw-question-text">{text(firstQuestion.body)}</p>
-                  ) : null}
+                  {firstQuestion ? <p className="nw-question-text">{firstQuestion.body}</p> : null}
                   <span className="nw-question-meta">
                     captured {formatUtcClock(snapshot.watermark.captured_at, true)} ·{" "}
                     {participantCount !== null
                       ? pluralize(participantCount, "participant", "participants")
                       : "room ready"}
-                    {dissentCount !== null
-                      ? ` · ${pluralize(dissentCount, "dissent", "dissents")}`
-                      : ""}
+                    {dissentCount !== null ? ` · ${pluralize(dissentCount, "dissent", "dissents")}` : ""}
                   </span>
                 </header>
 
-                <section
-                  className="nw-lede-card"
-                  aria-labelledby="saved-briefing-heading"
-                >
+                <section className="nw-lede-card" aria-labelledby="saved-briefing-heading">
                   <div className="nw-lede-slug">
                     <div className="nw-lede-slug-left">
                       <h3 id="saved-briefing-heading" className="nw-lede-heading">
@@ -562,54 +684,18 @@ export function NightWireShellView({
                   {briefing ? (
                     <article data-artifact-id={briefingId ?? undefined}>
                       <h4 className="nw-lede-headline">{text(briefing.title)}</h4>
-                      <p className="nw-lede-body">{text(briefing.lede)}</p>
+                      <p className="nw-lede-body">{briefingLede}</p>
                     </article>
                   ) : (
                     <p className="nw-state-copy">No saved briefing is available.</p>
                   )}
 
-                  {verdict ? (
-                    <>
-                      <div className="nw-verdict-strip">
-                        <div className="nw-verdict-cell">
-                          <span className="nw-micro">VERDICT</span>
-                          <span className="nw-verdict-value">{text(verdict.verdict)}</span>
-                        </div>
-                        <div className="nw-verdict-cell">
-                          <span className="nw-micro">POSTURE</span>
-                          <span className="nw-verdict-value nw-verdict-value-amber">
-                            {text(verdict.verdict_code)}
-                          </span>
-                        </div>
-                        <div className="nw-verdict-cell">
-                          <span className="nw-micro">CONFIDENCE</span>
-                          <span className="nw-verdict-value">{text(verdict.confidence_label)}</span>
-                        </div>
-                      </div>
-
-                      {Array.isArray(verdict.dissent) && verdict.dissent.length > 0
-                        ? verdict.dissent.map((item) => {
-                            const entry = record(item);
-                            const dissentId = text(entry?.dissent_id) ?? "dissent";
-                            const contributor = record(entry?.contributor);
-                            const authorName = text(contributor?.display_name) ?? "Desk";
-                            const serverLabel = text(entry?.label) ?? "dissent";
-                            return (
-                              <div
-                                key={dissentId}
-                                className="nw-dissent-line"
-                                aria-label="Verdict dissent"
-                              >
-                                <span className="nw-dissent-tag">{serverLabel}</span>
-                                <p className="nw-dissent-text">
-                                  {authorName}: {text(entry?.position)} {text(entry?.rationale)}
-                                </p>
-                              </div>
-                            );
-                          })
-                        : null}
-                    </>
-                  ) : null}
+                  <VerdictStrip
+                    verdict={verdict}
+                    hasSnapshot={snapshot !== null}
+                    error={panelErrors?.verdict}
+                    onRetry={onRetryPanel ? () => onRetryPanel("verdict") : undefined}
+                  />
                 </section>
 
                 <section className="nw-dispatch-section" aria-labelledby="dispatches-heading">
@@ -629,112 +715,31 @@ export function NightWireShellView({
                     </p>
                   ) : (
                     <div className="nw-dispatch-stack">
-                      {visibleContributions.map((contribution) => {
-                        const contributionId = text(contribution.contribution_id) ?? "contribution";
-                        const author = record(contribution.author);
-                        const authorName = text(author?.display_name) ?? "Participant";
-                        const authorHandle = text(author?.handle);
-                        const stance = text(contribution.stance);
-                        const isDissent = stance === "challenges";
-                        const status = text(contribution.status);
-                        const headingId = `dispatch-head-${contributionId}`;
-
-                        return (
-                          <article
-                            key={contributionId}
-                            className={`nw-dispatch-card${isDissent ? " nw-dispatch-card-dissent" : ""}`}
-                            aria-labelledby={headingId}
-                            data-contribution-id={contributionId}
-                          >
-                            <span
-                              className={`nw-detent${
-                                isDissent
-                                  ? " nw-detent-dissent"
-                                  : status === "filing"
-                                    ? " nw-detent-pending"
-                                    : ""
-                              }`}
-                              aria-hidden="true"
-                            >
-                              {participantMark(authorName, authorHandle)}
-                            </span>
-
-                            <div className="nw-dispatch-slug">
-                              <div className="nw-lede-slug-left">
-                                <span className="nw-dispatch-author">{authorName}</span>
-                                <span className="nw-slug-sep" aria-hidden="true">
-                                  ·
-                                </span>
-                                <span className="nw-slug-italic">
-                                  {text(contribution.kind) ?? "dispatch"}
-                                </span>
-                                {isDissent ? <span className="nw-dissent-tag">DISSENT</span> : null}
-                              </div>
-                              <span className="nw-dispatch-meta">
-                                filed {formatUtcClock(text(contribution.created_at), true)}
-                              </span>
-                            </div>
-
-                            <h4 id={headingId} className="nw-dispatch-head">
-                              {text(contribution.title)}
-                            </h4>
-                            <p className="nw-dispatch-body">{text(contribution.body)}</p>
-                          </article>
-                        );
-                      })}
+                      {visibleContributions.map((contribution) => (
+                        <DispatchCard
+                          key={contribution.contribution_id}
+                          contribution={contribution}
+                          evidenceItems={evidenceItems}
+                          suppressDuplicateSummary={briefingLede}
+                          onInspectEvidence={onInspectEvidence}
+                        />
+                      ))}
                     </div>
                   )}
                 </section>
 
-                <section
-                  className="nw-evidence-section"
-                  aria-labelledby="saved-evidence-heading"
-                >
-                  <div className="nw-section-head">
-                    <h3 id="saved-evidence-heading" className="nw-section-heading">
-                      Evidence
-                    </h3>
-                    <span className="nw-micro">
-                      {briefingEvidence.length} cited
-                      {roomEvidenceCount !== null ? ` · ${roomEvidenceCount} room total` : ""}
-                    </span>
-                  </div>
-
-                  {briefingEvidence.length === 0 ? (
-                    <p className="nw-desk-empty">No saved evidence is available.</p>
-                  ) : (
-                    <ul className="nw-evidence-list">
-                      {briefingEvidence.map((evidence) => (
-                        <li
-                          key={evidence.evidence_id}
-                          className="nw-evidence-item"
-                          data-evidence-id={evidence.evidence_id}
-                        >
-                          <div className="nw-evidence-head">
-                            <code className="nw-evidence-id">{evidence.evidence_id}</code>
-                            <strong className="nw-evidence-title">{text(evidence.title)}</strong>
-                          </div>
-                          <p className="nw-evidence-excerpt">{text(evidence.excerpt)}</p>
-                          <span className="nw-evidence-meta">
-                            {text(evidence.source_name)} · {text(evidence.locator)} · observed{" "}
-                            {formatUtcClock(text(evidence.observation_time), true)}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </section>
+                <EvidencePanel
+                  evidence={evidenceItems}
+                  citedEvidenceIds={briefingEvidenceIds}
+                  roomEvidenceCount={roomEvidenceCount}
+                  highlightedEvidenceId={highlightedEvidenceId}
+                />
               </>
             )}
           </div>
 
           <div className="nw-ask-dock">
-            <form
-              className="nw-ask-form"
-              onSubmit={(event) => {
-                event.preventDefault();
-              }}
-            >
+            <form className="nw-ask-form" onSubmit={(event) => event.preventDefault()}>
               <label htmlFor="night-wire-ask-input" className="nw-sr-only">
                 Ask the desk
               </label>
@@ -766,229 +771,17 @@ export function NightWireShellView({
           </div>
         </main>
 
-        <aside
-          className="nw-side-rail"
-          aria-label="Mandate, book and ledger"
-          aria-busy={isLoading || undefined}
-        >
-          <section
-            className="nw-side-panel"
-            aria-labelledby="side-mandate-heading"
-            data-panel-state={isLoading ? "loading" : mandateError ? "error" : mandate ? "ready" : "empty"}
-          >
-            <div className="nw-side-head">
-              <h2 id="side-mandate-heading" className="nw-side-title">
-                Mandate
-              </h2>
-              {isLoading ? (
-                <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
-              ) : mandateError ? (
-                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
-              ) : (
-                <span className="nw-side-meta">
-                  {text(mandate?.risk_band) ?? "—"}
-                  {finiteNumber(mandateCap?.max_weight_pct) !== null
-                    ? ` · ${finiteNumber(mandateCap?.max_weight_pct)}% max`
-                    : ""}
-                </span>
-              )}
-            </div>
-
-            {isLoading ? (
-              <LoadingState variant="panel" panelName="Mandate" barWidth="full" />
-            ) : mandateError ? (
-              <PanelErrorState
-                panelName="Mandate"
-                title={mandateError.title}
-                detail={mandateError.detail}
-                code={mandateError.code}
-                retrying={mandateError.retrying}
-                onRetry={onRetryPanel ? () => onRetryPanel("mandate") : undefined}
-              />
-            ) : mandate ? (
-              <>
-                <p className="nw-side-note">{text(mandate.mandate_text)}</p>
-                {mandateCap ? (
-                  <div className="nw-mandate-summary">
-                    <div className="nw-mandate-cap-row">
-                      <span>{text(mandateCap.cap_label)}</span>
-                      <span className={capStatusClass(text(mandateCap.cap_status))}>
-                        {text(mandateCap.cap_status)}
-                      </span>
-                    </div>
-                    <p className="nw-mandate-detail">{text(mandateCap.cap_detail)}</p>
-                  </div>
-                ) : null}
-                {mandateTargets.length > 0 ? (
-                  <ul className="nw-target-list">
-                    {mandateTargets.map((item) => {
-                      const target = record(item);
-                      const targetId = text(target?.target_id) ?? "target";
-                      return (
-                        <li key={targetId} className="nw-target-row">
-                          <div className="nw-target-head">
-                            <span>{text(target?.label)}</span>
-                            <span>{text(target?.target_display)}</span>
-                          </div>
-                          <div className="nw-target-meta">
-                            <span>{text(target?.status_label)}</span>
-                            <span>{text(target?.detail)}</span>
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : null}
-              </>
-            ) : (
-              <p className="nw-side-note">No mandate artifact loaded.</p>
-            )}
-          </section>
-
-          <section
-            className="nw-side-panel"
-            aria-labelledby="side-book-heading"
-            data-panel-state={isLoading ? "loading" : bookError ? "error" : book ? "ready" : "empty"}
-          >
-            <div className="nw-side-head">
-              <h2 id="side-book-heading" className="nw-side-title">
-                The book
-              </h2>
-              {isLoading ? (
-                <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-45" aria-hidden="true" />
-              ) : bookError ? (
-                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
-              ) : book ? (
-                <span className="nw-side-meta">
-                  {formatUtcDayMonth(text(book.as_of))} ·{" "}
-                  {text(record(book.totals)?.market_value_display) ?? "—"}
-                </span>
-              ) : (
-                <span className="nw-side-meta">—</span>
-              )}
-            </div>
-
-            {isLoading ? (
-              <LoadingState variant="panel" panelName="The book" barWidth="80" />
-            ) : bookError ? (
-              <PanelErrorState
-                panelName="The book"
-                title={bookError.title}
-                detail={bookError.detail}
-                code={bookError.code}
-                retrying={bookError.retrying}
-                onRetry={onRetryPanel ? () => onRetryPanel("book") : undefined}
-              />
-            ) : book && Array.isArray(book.positions) && book.positions.length > 0 ? (
-              <>
-                <table className="nw-book-table">
-                  <caption className="nw-sr-only">The book</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Symbol</th>
-                      <th scope="col" className="nw-book-num">
-                        Weight
-                      </th>
-                      <th scope="col" className="nw-book-num">
-                        Value
-                      </th>
-                      <th scope="col">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {book.positions.map((item) => {
-                      const position = record(item);
-                      const positionId = text(position?.position_id) ?? "position";
-                      return (
-                        <tr key={positionId}>
-                          <td>{text(position?.symbol) ?? "—"}</td>
-                          <td className="nw-book-num">{text(position?.weight_display) ?? "—"}</td>
-                          <td className="nw-book-num">
-                            {text(position?.market_value_display) ?? "—"}
-                          </td>
-                          <td>{text(position?.status_label) ?? "—"}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-
-                {bookWarnings.length > 0 ? (
-                  <ul className="nw-book-warnings">
-                    {bookWarnings.map((warning, index) => (
-                      <li key={`${index}-${warning}`} className="nw-book-flag">
-                        {warning}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </>
-            ) : (
-              <p className="nw-side-note">No book loaded.</p>
-            )}
-          </section>
-
-          <section
-            className="nw-side-panel"
-            aria-labelledby="side-ledger-heading"
-            data-panel-state={isLoading ? "loading" : ledgerError ? "error" : ledger ? "ready" : "empty"}
-          >
-            <div className="nw-side-head">
-              <h2 id="side-ledger-heading" className="nw-side-title">
-                Ledger
-              </h2>
-              {isLoading ? (
-                <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
-              ) : ledgerError ? (
-                <span className="nw-side-meta nw-side-meta-error">unavailable</span>
-              ) : (
-                <span className="nw-side-meta">
-                  {ledger && Array.isArray(ledger.entries)
-                    ? pluralize(ledger.entries.length, "entry", "entries")
-                    : "0 entries"}
-                </span>
-              )}
-            </div>
-
-            {isLoading ? (
-              <LoadingState variant="panel" panelName="Ledger" barWidth="65" />
-            ) : ledgerError ? (
-              <PanelErrorState
-                panelName="Ledger"
-                title={ledgerError.title}
-                detail={ledgerError.detail}
-                code={ledgerError.code}
-                retrying={ledgerError.retrying}
-                onRetry={onRetryPanel ? () => onRetryPanel("ledger") : undefined}
-              />
-            ) : ledger && Array.isArray(ledger.entries) && ledger.entries.length > 0 ? (
-              <ul className="nw-ledger-list">
-                {ledger.entries.map((item) => {
-                  const entry = record(item);
-                  const entryId = text(entry?.entry_id) ?? "entry";
-                  return (
-                    <li key={entryId} className="nw-ledger-row">
-                      <span className="nw-ledger-tag">{text(entry?.status_label) ?? "OK"}</span>
-                      <span>
-                        {text(entry?.label)} ({text(entry?.amount_display)}) — {text(entry?.detail)}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p className="nw-side-note">No ledger entries recorded.</p>
-            )}
-
-            <p className="nw-ledger-note">
-              {snapshot
-                ? snapshot.synthetic
-                  ? "synthetic demo · not advice"
-                  : "live workspace · server-provided data"
-                : "night wire shell"}
-            </p>
-          </section>
-        </aside>
+        <RoomPanel
+          mandate={mandate}
+          book={book}
+          ledger={ledger}
+          watchlist={watchlist}
+          loading={isLoading}
+          hasSnapshot={snapshot !== null}
+          synthetic={snapshot ? snapshot.synthetic : false}
+          panelErrors={panelErrors}
+          onRetryPanel={onRetryPanel}
+        />
       </div>
     </div>
   );
@@ -996,7 +789,7 @@ export function NightWireShellView({
 
 export interface NightWireShellProps {
   readonly productName: string;
-  readonly state: LastRoomState;
+  readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
   readonly panelErrors?: OptionalPanelErrors;
   readonly onRetry?: () => void;
@@ -1012,6 +805,7 @@ export function NightWireShell({
   onRetryPanel,
 }: NightWireShellProps) {
   const [selectedPrincipalId, setSelectedPrincipalId] = useState<string | null>(null);
+  const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
   const [dismissedAssetKey, setDismissedAssetKey] = useState<string | null>(null);
   const askInputRef = useRef<HTMLInputElement>(null);
 
@@ -1023,17 +817,15 @@ export function NightWireShell({
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName ?? "";
     const isTyping =
-      tag === "INPUT" ||
-      tag === "TEXTAREA" ||
-      tag === "SELECT" ||
-      Boolean(target?.isContentEditable);
+      tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable);
 
     const hasActiveFilter =
       selectedPrincipalId !== null &&
       state.status === "ready" &&
-      state.snapshot.participants.some(
-        (participant) => text(participant.principal_id) === selectedPrincipalId,
-      );
+      state.snapshot.participants.some((participant) => {
+        const entry = record(participant);
+        return text(entry?.principal_id) === selectedPrincipalId;
+      });
 
     if (event.key === "Escape" && hasActiveFilter) {
       event.preventDefault();
@@ -1057,9 +849,11 @@ export function NightWireShell({
       assetState={assetState}
       panelErrors={panelErrors}
       selectedPrincipalId={selectedPrincipalId}
+      highlightedEvidenceId={highlightedEvidenceId}
       dismissedAssetKey={dismissedAssetKey}
       onAskInputElement={handleAskInputElement}
       onSelectPrincipal={setSelectedPrincipalId}
+      onInspectEvidence={setHighlightedEvidenceId}
       onDismissAssetNotice={setDismissedAssetKey}
       onShellKeyDown={handleShellKeyDown}
       onRetry={onRetry}
