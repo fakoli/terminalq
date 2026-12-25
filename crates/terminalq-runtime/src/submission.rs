@@ -22,6 +22,11 @@ use crate::night_wire::{
     RoomSnapshot, SnapshotArtifact, SnapshotContribution, SnapshotCounts, SnapshotWatermark,
     SubmissionResult, SubmissionStatus,
 };
+use crate::night_wire_desk::{
+    DeskSubmissionCommand, DeskSubmissionRecord, NightWireDeskRuntime,
+    build_enriched_desk_snapshot, has_night_wire_desk_or_mandate_resources,
+};
+use crate::night_wire_mandate::{MandateError, MandateUpdateCommand, MandateUpdateResult};
 use crate::synthetic::SyntheticError;
 
 pub const NIGHT_WIRE_STARTER_PROMPT: &str =
@@ -299,6 +304,62 @@ impl NightWireSubmissionService {
         NIGHT_WIRE_STARTER_PROMPT
     }
 
+    /// Returns a 5-agent synthetic Night Wire desk runtime sharing this service's
+    /// validated synthetic store.
+    pub fn desk(&self) -> NightWireDeskRuntime {
+        NightWireDeskRuntime::new(self.store.clone())
+    }
+
+    /// Opens a synthetic Night Wire desk room, seeding the initial balanced
+    /// 5-agent desk state if absent, and returns the enriched [`RoomSnapshot`].
+    pub async fn open_night_wire_desk(
+        &self,
+        room_id: &str,
+        actor_principal_id: &str,
+    ) -> Result<RoomSnapshot, SubmissionError> {
+        self.desk().open_room(room_id, actor_principal_id).await
+    }
+
+    /// Executes a 5-agent Night Wire synthetic desk submission with starter routing,
+    /// separated `@agent` addressing, and honest scope fallback.
+    pub async fn submit_desk(
+        &self,
+        command: DeskSubmissionCommand,
+    ) -> Result<SubmissionResult, SubmissionError> {
+        self.desk().submit(command).await
+    }
+
+    /// Applies a versioned mandate update and scenario-aware non-destructive
+    /// re-briefing on this service's synthetic store.
+    pub async fn update_mandate(
+        &self,
+        command: MandateUpdateCommand,
+    ) -> Result<MandateUpdateResult, MandateError> {
+        self.desk().update_mandate(command).await
+    }
+
+    /// Returns all committed Night Wire desk submission records (including
+    /// recorded `addressed_principal_ids`) in revision order.
+    pub async fn desk_submission_records(
+        &self,
+        room_id: &str,
+        actor_principal_id: &str,
+    ) -> Result<Vec<DeskSubmissionRecord>, SubmissionError> {
+        self.desk()
+            .submission_records(room_id, actor_principal_id)
+            .await
+    }
+
+    /// Always returns the enriched 5-agent Night Wire [`RoomSnapshot`] including
+    /// preset participants and authoritative `starters[]`.
+    pub async fn desk_room_snapshot(
+        &self,
+        room_id: &str,
+        actor_principal_id: &str,
+    ) -> Result<RoomSnapshot, SubmissionError> {
+        self.desk().room_snapshot(room_id, actor_principal_id).await
+    }
+
     pub async fn submit(
         &self,
         command: SubmissionCommand,
@@ -501,6 +562,9 @@ impl NightWireSubmissionService {
             .authorized_room_snapshot(&parsed_room, &parsed_actor)
             .await
             .map_err(map_mutation_error)?;
+        if has_night_wire_desk_or_mandate_resources(stored.resources()) {
+            return build_enriched_desk_snapshot(&stored);
+        }
         let metadata = stored.metadata();
         let states = durable_states_from_resources(stored.resources())?;
         let mut results = states
@@ -666,6 +730,7 @@ impl NightWireSubmissionService {
             evidence,
             filing: latest_filing.map(|(_, filing, _)| filing),
             generated_at,
+            starters: None,
         })
     }
 
@@ -1229,6 +1294,8 @@ fn unsupported_result(
             started_at: fixture.capture_timestamp.clone(),
             completed_at: None,
             scope_explanation: Some(explanation),
+            starter_id: None,
+            convened_ms: None,
         },
         dispatches: Vec::new(),
         artifact_ids: Vec::new(),

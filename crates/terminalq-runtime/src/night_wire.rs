@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use terminalq_finance::ScenarioStarter;
+
+use crate::night_wire_mandate::{
+    BookArtifact, LedgerArtifact, MandateArtifact, RebriefContribution, RebriefVerdictArtifact,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +33,10 @@ pub struct FilingProgress {
     pub started_at: String,
     pub completed_at: Option<String>,
     pub scope_explanation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convened_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +77,39 @@ pub struct SnapshotContribution {
     pub evidence_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_contribution_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dissent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+impl From<RebriefContribution> for SnapshotContribution {
+    fn from(value: RebriefContribution) -> Self {
+        Self {
+            contribution_id: value.contribution_id,
+            room_id: value.room_id,
+            order: value.order,
+            author: value.author,
+            kind: value.kind,
+            title: value.title,
+            summary: value.summary,
+            body: value.body,
+            status: value.status,
+            stance: value.stance,
+            revision: value.revision,
+            created_at: value.created_at,
+            evidence_ids: value.evidence_ids,
+            linked_contribution_ids: value.linked_contribution_ids,
+            latency_ms: value.latency_ms,
+            latency_display: value.latency_display,
+            dissent: value.dissent,
+            query: value.query,
+        }
+    }
 }
 
 /// Exact response model for `components.schemas.SubmissionResult`.
@@ -141,6 +183,35 @@ pub struct VerdictArtifact {
     pub confidence_label: String,
     pub dissent: Vec<DurableDissentItem>,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stance_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foot_note: Option<String>,
+}
+
+impl From<RebriefVerdictArtifact> for VerdictArtifact {
+    fn from(value: RebriefVerdictArtifact) -> Self {
+        Self {
+            artifact_id: value.artifact_id,
+            room_id: value.room_id,
+            kind: value.kind,
+            revision: value.revision,
+            created_at: value.created_at,
+            verdict: value.verdict,
+            verdict_code: value.verdict_code,
+            confidence_label: value.confidence_label,
+            dissent: value.dissent,
+            status: value.status,
+            stance_label: value.stance_label,
+            move_summary: value.move_summary,
+            window_label: value.window_label,
+            foot_note: value.foot_note,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -175,15 +246,18 @@ pub struct SnapshotCounts {
     pub dissent_items: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum SnapshotArtifact {
     Briefing(BriefingArtifact),
+    Mandate(MandateArtifact),
+    Book(BookArtifact),
+    Ledger(LedgerArtifact),
     Verdict(VerdictArtifact),
 }
 
 /// Contract-shaped authoritative room snapshot exposed by roomSnapshotGet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomSnapshot {
     pub room: RoomDescriptor,
@@ -199,6 +273,8 @@ pub struct RoomSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filing: Option<FilingProgress>,
     pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starters: Option<Vec<ScenarioStarter>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
