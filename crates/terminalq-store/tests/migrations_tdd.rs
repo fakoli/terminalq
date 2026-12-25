@@ -2,9 +2,15 @@ use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
+use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::migrations::{MigrationError, inspect, migrate};
 use terminalq_store::preferences::PreferenceStore;
-use terminalq_store::tx::AtomicMutationStore;
+use terminalq_store::tx::{
+    AtomicMutationStore, CreateResourceMutation, NewEvent, UpdateResourceMutation,
+};
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
@@ -522,4 +528,131 @@ async fn failed_upgrade_rolls_back_after_migration_sql_begins() {
         "migration SQL and ledger must roll back together"
     );
     assert_eq!(inspect(&reopened).await.unwrap().version, 1);
+}
+
+#[tokio::test]
+async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("create-update-v1.sqlite3");
+    let pool = connect(&path, true, false).await;
+    sqlx::raw_sql(INITIAL_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply version one schema");
+    sqlx::raw_sql(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+             VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z');
+         INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_wire', 'prn_owner', 'Night Wire', '2026-01-01T00:00:00Z');",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed owner and room");
+
+    let owner = PrincipalId::parse("prn_owner").unwrap();
+    let room = RoomId::parse("room_wire").unwrap();
+    let resource = ResourceId::parse("res_brief").unwrap();
+    let store = AtomicMutationStore::new(pool.clone());
+    let created = store
+        .create_resource(CreateResourceMutation {
+            actor_principal_id: owner.clone(),
+            operation: "submission_create".to_string(),
+            idempotency_key: IdempotencyKey::parse("request-0001").unwrap(),
+            request_fingerprint: RequestFingerprint::from_bytes(b"create-update"),
+            room_id: room.clone(),
+            resource_id: resource.clone(),
+            expected_room_revision: Some(Revision::zero()),
+            state_json: r#"{"status":"filed"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:01Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_create.0001").unwrap(),
+                    "submission.filing",
+                    serde_json::json!({
+                        "submission_id": "res_brief",
+                        "step_id": "step_filing",
+                        "label": "File submission",
+                        "status": "active"
+                    })
+                    .to_string(),
+                    "2026-01-01T00:00:01Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("create resource before upgrade");
+    assert_eq!(created.receipt().room_revision(), Revision::new(1).unwrap());
+    assert_eq!(
+        created.receipt().entity_revision(),
+        Revision::new(1).unwrap()
+    );
+
+    let updated = store
+        .update_resource(UpdateResourceMutation {
+            actor_principal_id: owner,
+            room_id: room,
+            resource_id: resource,
+            expected_room_revision: Revision::new(1).unwrap(),
+            state_json: r#"{"status":"complete"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:02Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_update.0001").unwrap(),
+                    "submission.filing",
+                    serde_json::json!({
+                        "submission_id": "res_brief",
+                        "step_id": "step_filing",
+                        "label": "File submission",
+                        "status": "complete"
+                    })
+                    .to_string(),
+                    "2026-01-01T00:00:02Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("update resource before upgrade");
+    assert_eq!(updated.room_revision(), Revision::new(2).unwrap());
+    assert_eq!(updated.entity_revision(), Revision::new(2).unwrap());
+    let history: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT revision FROM resource_states WHERE resource_id = 'res_brief'),
+                (SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'),
+                (SELECT MAX(entity_revision) FROM durable_events WHERE room_id = 'room_wire'),
+                (SELECT COUNT(*) FROM idempotency_records WHERE room_id = 'room_wire')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read create+update history");
+    assert_eq!(history, (2, 2, 2, 1));
+
+    let report = migrate(&pool).await.expect("upgrade with update history");
+    assert_eq!(report.from_version, 1);
+    assert_eq!(report.to_version, 2);
+    assert_eq!(report.applied_versions, vec![2]);
+    assert_eq!(
+        inspect(&pool)
+            .await
+            .expect("inspect upgraded store")
+            .version,
+        2
+    );
+    let floor: i64 = sqlx::query_scalar(
+        "SELECT first_retained_sequence FROM durable_event_retention_floors
+         WHERE room_id = 'room_wire'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read registered retention floor");
+    assert_eq!(floor, 1);
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT state_json, revision FROM resource_states WHERE resource_id = 'res_brief'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read preserved update state"),
+        (r#"{"status":"complete"}"#.to_string(), 2)
+    );
 }

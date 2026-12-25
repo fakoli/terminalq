@@ -1092,6 +1092,32 @@ async fn restore_verified_backup_locked(
                 verified.schema_version, current_version
             )));
         }
+        if destination_status.inspectable && verified.schema_version == current_version {
+            if let Some(opened) = opened_destination.as_ref() {
+                let destination_history =
+                    read_destination_history_position(opened, destination).await?;
+                let backup_history = read_history_position(&replacement).await?;
+                if backup_history.is_strictly_older_than(&destination_history) {
+                    return Err(BackupError::Verification(format!(
+                        "backup history is older than the existing destination history: \
+                         backup revisions={} watermark={} resource_revisions={} events={} receipts={} rooms={}, \
+                         destination revisions={} watermark={} resource_revisions={} events={} receipts={} rooms={}",
+                        backup_history.room_revision_total,
+                        backup_history.event_watermark_total,
+                        backup_history.resource_revision_total,
+                        backup_history.event_count,
+                        backup_history.receipt_count,
+                        backup_history.room_count,
+                        destination_history.room_revision_total,
+                        destination_history.event_watermark_total,
+                        destination_history.resource_revision_total,
+                        destination_history.event_count,
+                        destination_history.receipt_count,
+                        destination_history.room_count
+                    )));
+                }
+            }
+        }
     }
 
     let (recovery, publication_warnings) = if let Some(opened_destination) = opened_destination {
@@ -1166,8 +1192,12 @@ async fn switch_inspectable_destination(
     expected_replacement: &BackupReceipt,
     opened_destination: &mut OpenedBackup,
 ) -> Result<(BackupReceipt, Vec<String>), BackupError> {
-    let original_journal = read_journal_mode(destination).await?;
+    let original_journal = read_journal_mode(opened_destination, destination).await?;
     let pool = open_maintenance_pool(destination).await?;
+    if let Err(error) = opened_destination.require_path_unchanged(destination) {
+        pool.close().await;
+        return Err(error);
+    }
     let maintenance_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&pool)
         .await?;
@@ -1593,10 +1623,99 @@ where
     sync(path)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct DestinationVersion {
     detected: Option<u32>,
     inspectable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HistoryPosition {
+    room_revision_total: i64,
+    event_watermark_total: i64,
+    resource_revision_total: i64,
+    event_count: i64,
+    max_event_sequence: i64,
+    receipt_count: i64,
+    receipt_watermark_total: i64,
+    room_count: i64,
+}
+
+impl HistoryPosition {
+    fn metrics(&self) -> [i64; 8] {
+        [
+            self.room_revision_total,
+            self.event_watermark_total,
+            self.resource_revision_total,
+            self.event_count,
+            self.max_event_sequence,
+            self.receipt_count,
+            self.receipt_watermark_total,
+            self.room_count,
+        ]
+    }
+
+    /// True when every committed-history dimension is at or behind `newer` and
+    /// at least one dimension is strictly behind it.
+    fn is_strictly_older_than(&self, newer: &Self) -> bool {
+        let older = self.metrics();
+        let newer = newer.metrics();
+        let mut strictly_behind = false;
+        for (older_value, newer_value) in older.iter().zip(newer.iter()) {
+            if older_value > newer_value {
+                return false;
+            }
+            if older_value < newer_value {
+                strictly_behind = true;
+            }
+        }
+        strictly_behind
+    }
+}
+
+async fn history_position_from_pool(pool: &SqlitePool) -> Result<HistoryPosition, BackupError> {
+    let metrics: (i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             COALESCE((SELECT SUM(revision) FROM room_mutation_heads), 0),
+             COALESCE((SELECT SUM(last_event_sequence) FROM room_mutation_heads), 0),
+             COALESCE((SELECT SUM(revision) FROM resource_states), 0),
+             (SELECT COUNT(*) FROM durable_events),
+             COALESCE((SELECT MAX(room_sequence) FROM durable_events), 0),
+             (SELECT COUNT(*) FROM idempotency_records),
+             COALESCE((SELECT SUM(last_event_sequence) FROM idempotency_records), 0),
+             (SELECT COUNT(*) FROM rooms)",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(HistoryPosition {
+        room_revision_total: metrics.0,
+        event_watermark_total: metrics.1,
+        resource_revision_total: metrics.2,
+        event_count: metrics.3,
+        max_event_sequence: metrics.4,
+        receipt_count: metrics.5,
+        receipt_watermark_total: metrics.6,
+        room_count: metrics.7,
+    })
+}
+
+async fn read_destination_history_position(
+    opened: &OpenedBackup,
+    path: &Path,
+) -> Result<HistoryPosition, BackupError> {
+    opened.require_path_unchanged(path)?;
+    let pool = open_descriptor_read_only_pool(opened).await?;
+    let position = history_position_from_pool(&pool).await;
+    pool.close().await;
+    opened.require_path_unchanged(path)?;
+    position
+}
+
+async fn read_history_position(path: &Path) -> Result<HistoryPosition, BackupError> {
+    let pool = open_read_only_pool(path).await?;
+    let position = history_position_from_pool(&pool).await;
+    pool.close().await;
+    position
 }
 
 async fn inspect_destination_version(
@@ -1615,7 +1734,7 @@ async fn inspect_destination_version(
     // page-one defect. BUSY/LOCKED must never route a healthy destination through
     // the damaged-file replacement path.
     opened.require_path_unchanged(path)?;
-    let pool = match open_read_only_pool(path).await {
+    let pool = match open_descriptor_read_only_pool(opened).await {
         Ok(pool) => pool,
         Err(BackupError::Sqlite(error)) if is_sqlite_corruption(&error) => {
             return Ok(DestinationVersion {
@@ -1750,12 +1869,29 @@ async fn validate_durable_history(
              FROM idempotency_records
              GROUP BY room_id
          ),
+         unreceipted_update_groups AS (
+             SELECT DISTINCT events.room_id,
+                    events.entity_id,
+                    events.entity_revision
+             FROM durable_events AS events
+             JOIN room_receipt_stats AS receipts
+               ON receipts.room_id = events.room_id
+             WHERE events.room_sequence > receipts.max_last_event_sequence
+         ),
+         room_update_stats AS (
+             SELECT room_id,
+                    COUNT(*) AS update_group_count
+             FROM unreceipted_update_groups
+             GROUP BY room_id
+         ),
          head_violations AS (
              SELECT heads.room_id
              FROM room_mutation_heads AS heads
              LEFT JOIN event_stats ON event_stats.room_id = heads.room_id
              LEFT JOIN room_receipt_stats AS room_receipts
                ON room_receipts.room_id = heads.room_id
+             LEFT JOIN room_update_stats AS update_stats
+               ON update_stats.room_id = heads.room_id
              WHERE (heads.last_event_sequence = 0
                         AND COALESCE(event_stats.event_count, 0) <> 0)
                 OR (heads.last_event_sequence > 0
@@ -1764,10 +1900,9 @@ async fn validate_durable_history(
                 OR (heads.revision > 0
                         AND (COALESCE(event_stats.event_count, 0) = 0
                              OR room_receipts.max_room_revision IS NULL))
-                OR (heads.revision > 0
-                        AND (room_receipts.max_room_revision <> heads.revision
-                             OR room_receipts.max_last_event_sequence
-                                <> heads.last_event_sequence))
+                OR (heads.revision
+                        <> COALESCE(room_receipts.max_room_revision, 0)
+                           + COALESCE(update_stats.update_group_count, 0))
                 OR (event_stats.event_count IS NOT NULL
                         AND event_stats.event_count
                             <> event_stats.max_sequence - event_stats.min_sequence + 1)
@@ -1809,7 +1944,7 @@ async fn validate_durable_history(
                     AND (events.max_entity_revision IS NULL
                          OR events.max_entity_revision <> states.revision
                          OR receipts.max_entity_revision IS NULL
-                         OR receipts.max_entity_revision <> states.revision))
+                         OR receipts.max_entity_revision > states.revision))
          ),
          idempotency_violations AS (
              SELECT records.idempotency_key
@@ -1863,12 +1998,14 @@ async fn validate_durable_history(
     Ok(())
 }
 
-async fn read_journal_mode(path: &Path) -> Result<String, BackupError> {
-    let pool = open_read_only_pool(path).await?;
+async fn read_journal_mode(opened: &OpenedBackup, path: &Path) -> Result<String, BackupError> {
+    opened.require_path_unchanged(path)?;
+    let pool = open_descriptor_read_only_pool(opened).await?;
     let mode = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(&pool)
         .await;
     pool.close().await;
+    opened.require_path_unchanged(path)?;
     Ok(mode?)
 }
 
@@ -1913,6 +2050,23 @@ async fn open_read_only_pool(path: &Path) -> Result<SqlitePool, BackupError> {
         .await?)
 }
 
+/// Opens SQLite through the already validated descriptor instead of reopening
+/// the public path. A concurrent path swap (including a swap-back) therefore
+/// cannot change which file schema, journal mode or history is observed.
+async fn open_descriptor_read_only_pool(opened: &OpenedBackup) -> Result<SqlitePool, BackupError> {
+    let descriptor_path = opened.descriptor_path()?;
+    let options = SqliteConnectOptions::new()
+        .filename(&descriptor_path)
+        .create_if_missing(false)
+        .read_only(true)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_millis(100));
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?)
+}
+
 /// Opens a read-only pool only while the canonical path still denotes the
 /// validated descriptor identity, and revalidates immediately after connect.
 async fn open_read_only_pool_bound(
@@ -1945,9 +2099,14 @@ async fn restore_wal_mode_if_changed(
     changed_from_wal: bool,
 ) -> Result<(), sqlx::Error> {
     if changed_from_wal {
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(pool)
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
+            .fetch_one(pool)
             .await?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(sqlx::Error::Protocol(format!(
+                "SQLite refused to restore WAL journal mode (reported {mode})"
+            )));
+        }
     }
     Ok(())
 }
@@ -2123,9 +2282,10 @@ fn reject_reserved_sidecar_destination(
     source: &Path,
     description: &str,
 ) -> Result<(), BackupError> {
+    let canonical_destination = canonical_parent_with_name(destination)?;
     for suffix in SQLITE_SIDECARS {
         let reserved = sqlite_sidecar(source, suffix);
-        if destination == reserved {
+        if canonical_parent_with_name(&reserved)? == canonical_destination {
             return Err(BackupError::UnsafePath(format!(
                 "{description} {} is reserved as a SQLite sidecar of {}",
                 destination.display(),
@@ -2134,6 +2294,19 @@ fn reject_reserved_sidecar_destination(
         }
     }
     Ok(())
+}
+
+/// Resolves the real parent directory while preserving the requested final
+/// component. Sidecar destinations generally do not exist yet, so canonicalizing
+/// the whole path is not available; resolving the parent still folds `.` and
+/// `..` aliases into one comparable path.
+fn canonical_parent_with_name(path: &Path) -> Result<PathBuf, BackupError> {
+    let parent = effective_parent(path);
+    let name = path
+        .file_name()
+        .ok_or_else(|| BackupError::UnsafePath(format!("{} has no file name", path.display())))?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    Ok(canonical_parent.join(name))
 }
 
 struct OpenedBackup {
@@ -2271,6 +2444,32 @@ impl OpenedBackup {
             )));
         }
         Ok(())
+    }
+
+    /// Path selecting exactly this validated descriptor, so SQLite cannot be
+    /// redirected by a concurrent public-path swap between validation and open.
+    fn descriptor_path(&self) -> Result<PathBuf, BackupError> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            if Path::new("/proc/self/fd").is_dir() {
+                return Ok(Path::new("/proc/self/fd").join(fd.to_string()));
+            }
+            if Path::new("/dev/fd").is_dir() {
+                return Ok(Path::new("/dev/fd").join(fd.to_string()));
+            }
+            Err(BackupError::UnsafePath(
+                "descriptor-bound path is unavailable on this platform".to_owned(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            Err(BackupError::UnsafePath(
+                "descriptor-bound pools require a Unix descriptor filesystem".to_owned(),
+            ))
+        }
     }
 }
 
@@ -2835,6 +3034,83 @@ mod tests {
             .unwrap();
         verified.close().await;
         assert_eq!(journal.to_ascii_lowercase(), "wal");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_journal_mode_restore_rejects_an_unchanged_reported_mode() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().in_memory(true))
+            .await
+            .unwrap();
+        let error = restore_wal_mode_if_changed(&pool, true)
+            .await
+            .expect_err("an in-memory database reports memory instead of WAL");
+        assert!(
+            error.to_string().contains("WAL journal mode"),
+            "unexpected WAL verification error: {error}"
+        );
+        pool.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn descriptor_bound_inspection_ignores_a_swapped_public_path() {
+        let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-descriptor-swap-back-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination.sqlite3");
+        let preserved = root.join("destination.preserved.sqlite3");
+        let replacement = root.join("replacement.sqlite3");
+
+        let original_pool = open_store_pool(&destination, true).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&original_pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 7")
+            .execute(&original_pool)
+            .await
+            .unwrap();
+        original_pool.close().await;
+
+        let replacement_pool = open_store_pool(&replacement, true).await.unwrap();
+        sqlx::query("PRAGMA journal_mode = DELETE")
+            .execute(&replacement_pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 9")
+            .execute(&replacement_pool)
+            .await
+            .unwrap();
+        replacement_pool.close().await;
+
+        let opened = OpenedBackup::open_recovery_source(&destination).unwrap();
+        fs::rename(&destination, &preserved).unwrap();
+        fs::rename(&replacement, &destination).unwrap();
+
+        let pool = open_descriptor_read_only_pool(&opened).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(
+            version, 7,
+            "descriptor pool observed the swapped public path"
+        );
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+
+        fs::rename(&destination, &replacement).unwrap();
+        fs::rename(&preserved, &destination).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

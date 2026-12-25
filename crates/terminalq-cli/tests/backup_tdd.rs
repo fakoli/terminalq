@@ -9,7 +9,14 @@ use terminalq_cli::backup::{
     initialize_application_store, initialize_application_store_for_runtime, open_coordinated_pool,
     restore_verified_backup, verify_backup,
 };
+use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
+use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::migrations::{inspect, migrate};
+use terminalq_store::tx::{
+    AtomicMutationStore, CreateResourceMutation, NewEvent, UpdateResourceMutation,
+};
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
@@ -2633,4 +2640,299 @@ async fn backup_destination_must_be_new_and_backup_source_must_be_supported() {
             .is_err()
     );
     assert!(!new_backup.exists());
+}
+
+fn relative_path_from_current_dir(target: &Path) -> PathBuf {
+    let current = std::env::current_dir().expect("read current directory");
+    let mut relative = PathBuf::new();
+    let mut base = current.as_path();
+    loop {
+        if let Ok(rest) = target.strip_prefix(base) {
+            relative.push(rest);
+            return relative;
+        }
+        if let Some(parent) = base.parent() {
+            relative.push("..");
+            base = parent;
+        } else {
+            return target.to_path_buf();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reserved_source_sidecar_aliases_are_rejected_for_backup_and_restore() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("official.backup.sqlite3");
+    let canonical_parent = std::fs::canonicalize(directory.path()).expect("canonical test root");
+    std::fs::create_dir(canonical_parent.join("nested")).expect("create nested alias directory");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted backup before alias probes");
+    source.close().await;
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let source_name = format!("source.sqlite3{suffix}");
+        let source_sidecar = canonical_parent.join(&source_name);
+        let source_aliases = [
+            canonical_parent.join(".").join(&source_name),
+            canonical_parent
+                .join("nested")
+                .join("..")
+                .join(&source_name),
+            relative_path_from_current_dir(&source_sidecar),
+        ];
+        for alias in source_aliases {
+            let error = create_verified_backup(&source_path, &alias)
+                .await
+                .expect_err("reserved source sidecar alias must not become a backup");
+            let message = error.to_string();
+            assert!(
+                message.contains("reserved") || message.contains("sidecar"),
+                "alias {alias:?} bypassed the reserved sidecar guard: {message}"
+            );
+        }
+
+        let backup_name = format!("official.backup.sqlite3{suffix}");
+        let backup_sidecar = canonical_parent.join(&backup_name);
+        let backup_aliases = [
+            canonical_parent.join(".").join(&backup_name),
+            canonical_parent
+                .join("nested")
+                .join("..")
+                .join(&backup_name),
+            relative_path_from_current_dir(&backup_sidecar),
+        ];
+        for alias in backup_aliases {
+            let error = restore_verified_backup(&backup_path, &trusted.sha256, &alias)
+                .await
+                .expect_err("reserved backup sidecar alias must not become a restore destination");
+            let message = error.to_string();
+            assert!(
+                message.contains("reserved") || message.contains("sidecar"),
+                "alias {alias:?} bypassed the reserved sidecar guard: {message}"
+            );
+        }
+    }
+}
+
+async fn create_then_update_resource(pool: &sqlx::SqlitePool) {
+    let owner = PrincipalId::parse("prn_owner").unwrap();
+    let room = RoomId::parse("room_wire").unwrap();
+    let resource = ResourceId::parse("res_brief").unwrap();
+    let store = AtomicMutationStore::new(pool.clone());
+    store
+        .create_resource(CreateResourceMutation {
+            actor_principal_id: owner.clone(),
+            operation: "submission_create".to_string(),
+            idempotency_key: IdempotencyKey::parse("request-0001").unwrap(),
+            request_fingerprint: RequestFingerprint::from_bytes(b"create-update"),
+            room_id: room.clone(),
+            resource_id: resource.clone(),
+            expected_room_revision: Some(Revision::zero()),
+            state_json: r#"{"status":"filed"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:01Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_create.0001").unwrap(),
+                    "submission.filing",
+                    serde_json::json!({
+                        "submission_id": "res_brief",
+                        "step_id": "step_filing",
+                        "label": "File submission",
+                        "status": "active"
+                    })
+                    .to_string(),
+                    "2026-01-01T00:00:01Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("create resource");
+    store
+        .update_resource(UpdateResourceMutation {
+            actor_principal_id: owner,
+            room_id: room,
+            resource_id: resource,
+            expected_room_revision: Revision::new(1).unwrap(),
+            state_json: r#"{"status":"complete"}"#.to_string(),
+            occurred_at: "2026-01-01T00:00:02Z".to_string(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse("evt_update.0001").unwrap(),
+                    "submission.filing",
+                    serde_json::json!({
+                        "submission_id": "res_brief",
+                        "step_id": "step_filing",
+                        "label": "File submission",
+                        "status": "complete"
+                    })
+                    .to_string(),
+                    "2026-01-01T00:00:02Z",
+                )
+                .unwrap(),
+            ],
+        })
+        .await
+        .expect("update resource");
+}
+
+#[tokio::test]
+async fn backup_and_upgrade_accept_legitimate_create_then_update_history() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("create-update-v1.sqlite3");
+    let v1_backup_path = directory.path().join("create-update-v1.backup.sqlite3");
+    let v2_backup_path = directory.path().join("create-update-v2.backup.sqlite3");
+
+    let pool = connect(&store_path, true).await;
+    sqlx::raw_sql(INITIAL_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply version one schema");
+    sqlx::raw_sql(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+             VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z');
+         INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_wire', 'prn_owner', 'Night Wire', '2026-01-01T00:00:00Z');",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed owner and room");
+    create_then_update_resource(&pool).await;
+    let history: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT revision FROM resource_states WHERE resource_id = 'res_brief'),
+                (SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'),
+                (SELECT MAX(entity_revision) FROM durable_events WHERE room_id = 'room_wire'),
+                (SELECT COUNT(*) FROM idempotency_records WHERE room_id = 'room_wire')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read create+update history");
+    assert_eq!(history, (2, 2, 2, 1));
+    pool.close().await;
+
+    let v1_backup = create_verified_backup(&store_path, &v1_backup_path)
+        .await
+        .expect("backup must accept legitimate create+update history");
+    assert_eq!(v1_backup.schema_version, 1);
+    assert_eq!(v1_backup.outcome, BackupOutcome::VerifiedDurable);
+
+    let initialization = initialize_application_store(&store_path)
+        .await
+        .expect("upgrade must accept legitimate create+update history");
+    assert_eq!(initialization.migration.from_version, 1);
+    assert_eq!(initialization.migration.to_version, 2);
+    assert_eq!(initialization.migration.applied_versions, vec![2]);
+    let recovery = initialization
+        .recovery_backup
+        .expect("upgrade retains its pre-upgrade backup");
+    assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
+
+    let upgraded = connect_read_only(&store_path).await;
+    assert_eq!(inspect(&upgraded).await.unwrap().version, 2);
+    let upgraded_history: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT revision FROM resource_states WHERE resource_id = 'res_brief'),
+                (SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'),
+                (SELECT MAX(entity_revision) FROM durable_events WHERE room_id = 'room_wire'),
+                (SELECT COUNT(*) FROM idempotency_records WHERE room_id = 'room_wire')",
+    )
+    .fetch_one(&upgraded)
+    .await
+    .expect("read upgraded create+update history");
+    assert_eq!(upgraded_history, (2, 2, 2, 1));
+    upgraded.close().await;
+
+    let v2_backup = create_verified_backup(&store_path, &v2_backup_path)
+        .await
+        .expect("version-two backup must accept create+update history");
+    assert_eq!(v2_backup.schema_version, 2);
+    assert_eq!(verify_backup(&v2_backup_path).await.unwrap(), v2_backup);
+}
+
+#[tokio::test]
+async fn older_same_schema_version_two_backup_is_refused_without_discarding_newer_history() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source-v2.sqlite3");
+    let backup_path = directory.path().join("source-v2.backup.sqlite3");
+    let destination_path = directory.path().join("destination-v2.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    migrate(&source).await.expect("upgrade backup source to v2");
+    source.close().await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create older same-schema v2 backup");
+    assert_eq!(trusted.schema_version, 2);
+
+    let destination = seed_v1(&destination_path).await;
+    migrate(&destination)
+        .await
+        .expect("upgrade destination to v2");
+    sqlx::raw_sql(
+        "UPDATE resource_states
+             SET state_json = '{\"status\":\"newer-after-backup\"}', revision = 4,
+                 updated_at = '2026-01-01T00:00:04Z';
+         UPDATE room_mutation_heads SET revision = 4, last_event_sequence = 2;
+         INSERT INTO durable_events (
+             event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
+             cause_kind, actor_principal_id, occurred_at, payload_json
+         ) VALUES (
+             'evt_after', 'room_wire', 2, 'brief.updated', 'res_brief', 4,
+             'mutation', 'prn_owner', '2026-01-01T00:00:04Z', '{\"status\":\"newer-after-backup\"}'
+         );
+         INSERT INTO idempotency_records (
+             principal_id, room_id, operation, idempotency_key, request_fingerprint,
+             resource_id, room_revision, entity_revision, first_event_sequence,
+             last_event_sequence, created_at
+         ) VALUES (
+             'prn_owner', 'room_wire', 'brief.update', 'request-0002', zeroblob(32),
+             'res_brief', 4, 4, 2, 2, '2026-01-01T00:00:04Z'
+         );",
+    )
+    .execute(&destination)
+    .await
+    .expect("commit newer history after the backup");
+    destination.close().await;
+
+    let error = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path)
+        .await
+        .expect_err("older same-schema backup must not discard newer destination history")
+        .to_string();
+    assert!(
+        error.contains("older") && error.contains("history"),
+        "unexpected same-schema restore error: {error}"
+    );
+
+    let unchanged = connect_read_only(&destination_path).await;
+    assert_eq!(inspect(&unchanged).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        "{\"status\":\"newer-after-backup\"}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM durable_events")
+            .fetch_one(&unchanged)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key = 'request-0002'"
+        )
+        .fetch_one(&unchanged)
+        .await
+        .unwrap(),
+        1
+    );
+    unchanged.close().await;
 }

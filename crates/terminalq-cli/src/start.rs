@@ -116,14 +116,6 @@ fn default_browser_launcher() -> std::ffi::OsString {
     }
 }
 
-fn write_maintenance_warning(writer: &mut impl Write, warning: Option<&str>) -> io::Result<()> {
-    if let Some(warning) = warning {
-        writeln!(writer, "TerminalQ store maintenance warning: {warning}")?;
-        writer.flush()?;
-    }
-    Ok(())
-}
-
 /// Starts the local application, launches its private browser handoff and reports readiness.
 pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -132,15 +124,10 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
-        let (store, coordinated_pool) =
+        let (_, coordinated_pool) =
             crate::backup::initialize_application_store_for_runtime(&config.store_path())
                 .await
                 .map_err(|error| format!("store initialization failed: {error}"))?;
-        {
-            let mut stderr = io::stderr().lock();
-            write_maintenance_warning(&mut stderr, store.maintenance_warning.as_deref())
-                .map_err(|error| format!("cannot write store maintenance warning: {error}"))?;
-        }
         let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
             .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
         let (listener, local) = bind(port)
@@ -213,23 +200,4 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             .map_err(|error| error.to_string())?;
         Ok::<(), String>(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maintenance_warning_is_written_to_the_operator_stream() {
-        let mut output = Vec::new();
-        write_maintenance_warning(
-            &mut output,
-            Some("store switch committed but parent sync failed"),
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "TerminalQ store maintenance warning: store switch committed but parent sync failed\n"
-        );
-    }
 }
