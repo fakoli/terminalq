@@ -292,8 +292,9 @@ async fn synthetic_harness_exercises_production_stack_against_isolated_demo_stor
     // 9. Deterministic SSE heartbeat clock injection over the same migrated EventStore.
     let fixed_clock =
         Arc::new(FixedUtcClock::parse_rfc3339(DEFAULT_HEARTBEAT_TIMESTAMP).expect("fixed clock"));
-    let deterministic_sse: SseService =
-        harness.deterministic_sse_service(fixed_clock, Duration::from_millis(20));
+    let deterministic_sse: SseService = harness
+        .deterministic_sse_service(fixed_clock, Duration::from_millis(20))
+        .expect("deterministic SSE service with positive interval");
     let mut stream = deterministic_sse
         .subscribe(
             &PrincipalId::parse(OWNER_PRINCIPAL.principal_id).unwrap(),
@@ -632,6 +633,13 @@ async fn strict_sse_frame_parser_enforces_events_contract_rules() {
     assert_eq!(parsed_hb.id, None);
     assert_eq!(parsed_hb.event, "heartbeat");
 
+    let valid_reset = "event: reset\ndata: {\"required\":true,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\"}";
+    let parsed_reset = parse_sse_frame(valid_reset)
+        .expect("valid reset parses")
+        .expect("non-empty reset");
+    assert_eq!(parsed_reset.id, None);
+    assert_eq!(parsed_reset.event, "reset");
+
     // Comment-only keepalive blocks return Ok(None).
     assert_eq!(
         parse_sse_frame(": keep-alive").expect("comment block"),
@@ -643,11 +651,25 @@ async fn strict_sse_frame_parser_enforces_events_contract_rules() {
         "id: -1\nevent: submission.filing\ndata: {\"room_seq\":-1,\"event_type\":\"submission.filing\"}",
         "id: 0\nevent: submission.filing\ndata: {\"room_seq\":0,\"event_type\":\"submission.filing\"}",
         "id: +1\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
-        // Empty event name.
+        // Empty event name and invalid durable event name shapes.
         "id: 1\nevent: \ndata: {\"room_seq\":1,\"event_type\":\"\"}",
+        "id: 1\nevent: submission\ndata: {\"room_seq\":1,\"event_type\":\"submission\"}",
+        "id: 1\nevent: Submission.Filing\ndata: {\"room_seq\":1,\"event_type\":\"Submission.Filing\"}",
+        // Embedded blank line inside one frame block.
+        "id: 1\n\nevent: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
         // Control frames with forbidden id.
         "id: 1\nevent: heartbeat\ndata: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"room_night_wire\"}",
         "id: 1\nevent: reset\ndata: {\"required\":true,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\"}",
+        // Control frame schema violations (missing fields, extra keys, bad enum/url/timestamp).
+        "event: heartbeat\ndata: {}",
+        "event: heartbeat\ndata: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"room_night_wire\",\"extra\":1}",
+        "event: heartbeat\ndata: {\"at\":\"not-a-timestamp\",\"room_id\":\"room_night_wire\"}",
+        "event: heartbeat\ndata: {\"at\":\"2026-01-15T14:30:00Z\",\"room_id\":\"badroom\"}",
+        "event: reset\ndata: {}",
+        "event: reset\ndata: {\"required\":false,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\"}",
+        "event: reset\ndata: {\"required\":true,\"reason\":\"unknown_reason\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\"}",
+        "event: reset\ndata: {\"required\":true,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v2/rooms/room_night_wire/snapshot\"}",
+        "event: reset\ndata: {\"required\":true,\"reason\":\"sequence_gap\",\"snapshot_url\":\"/api/v1/rooms/room_night_wire/snapshot\",\"extra\":true}",
         // Durable frame missing id.
         "event: submission.filing\ndata: {\"room_seq\":1,\"event_type\":\"submission.filing\"}",
         // Unknown SSE field.
@@ -681,6 +703,17 @@ async fn harness_rejects_zero_heartbeat_interval_and_unconsumed_tool_scripts() {
     .err()
     .expect("zero heartbeat interval must fail closed");
     assert!(matches!(zero_interval_err, HarnessError::Fixture(_)));
+
+    let harness = SyntheticQualificationHarness::boot(&fixture, HarnessConfig::default())
+        .await
+        .expect("boot harness for direct deterministic_sse_service validation");
+    let fixed_clock =
+        Arc::new(FixedUtcClock::parse_rfc3339(DEFAULT_HEARTBEAT_TIMESTAMP).expect("fixed clock"));
+    let direct_zero_err = harness
+        .deterministic_sse_service(fixed_clock, Duration::ZERO)
+        .expect_err("direct deterministic_sse_service must reject zero interval without panicking");
+    assert!(matches!(direct_zero_err, HarnessError::Fixture(_)));
+    harness.shutdown().await.expect("shutdown harness");
 
     // Dropping one tool request leaves unused scripted invocation ID/timestamp -> must fail.
     let mut unconsumed_fixture =

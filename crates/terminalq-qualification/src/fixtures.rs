@@ -483,6 +483,11 @@ pub struct QualificationFixture {
     pub tool_broker: ScriptedToolBroker,
     pub tool_requests: Vec<ToolCallRequest>,
     pub submission: NightWireSubmissionInput,
+    /// Deterministic UTC timestamp used by
+    /// `SyntheticQualificationHarness::configured_deterministic_sse_service`
+    /// (standalone replay/heartbeat `SseService` with a detached `EventHub`).
+    /// HTTP router SSE endpoints continue to use production `ServerServices`'s
+    /// 15s wall-clock `SseService` wired to `EventDispatcher`.
     pub heartbeat_timestamp: DateTime<Utc>,
 }
 
@@ -639,6 +644,10 @@ impl QualificationFixture {
         self
     }
 
+    /// Sets the deterministic UTC timestamp emitted by
+    /// `SyntheticQualificationHarness::configured_deterministic_sse_service`
+    /// (standalone replay/heartbeat service with a detached `EventHub`; HTTP
+    /// router SSE routes remain on the production 15s wall-clock `SseService`).
     pub fn with_heartbeat_timestamp(mut self, heartbeat_timestamp: DateTime<Utc>) -> Self {
         self.heartbeat_timestamp = heartbeat_timestamp;
         self

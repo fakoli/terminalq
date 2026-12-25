@@ -165,6 +165,13 @@ pub struct HarnessConfig {
     pub origin: String,
     pub submission_schedule: SubmissionSchedule,
     pub sse_timeout: Duration,
+    /// Heartbeat cadence used by
+    /// [`SyntheticQualificationHarness::configured_deterministic_sse_service`]
+    /// (a standalone replay/heartbeat `SseService` over the migrated SQLite
+    /// `EventStore` with a detached `EventHub`). HTTP router SSE streams
+    /// (`PrincipalClient::open_sse_stream`, `bind_loopback_server`) continue to
+    /// use production `ServerServices`'s 15s wall-clock `SseService` wired to
+    /// `EventDispatcher`.
     pub heartbeat_interval: Duration,
 }
 
@@ -197,6 +204,10 @@ impl HarnessConfig {
         self
     }
 
+    /// Sets the heartbeat cadence for
+    /// [`SyntheticQualificationHarness::configured_deterministic_sse_service`].
+    /// Must be non-zero; HTTP router SSE streams remain on production
+    /// `ServerServices`'s 15s wall-clock `SseService`.
     pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
         self
@@ -819,7 +830,7 @@ impl SyntheticQualificationHarness {
                         format!("duplicate synthetic room {:?}", room_seed.room_id),
                     )));
                 }
-                let _validated_room = seed_room(&pool, room_seed, &domain_principals).await?;
+                seed_room(&pool, room_seed, &domain_principals).await?;
             }
             Ok(principals)
         }
@@ -1007,24 +1018,44 @@ impl SyntheticQualificationHarness {
         ))
     }
 
-    /// Creates a production `SseService` over the same isolated migrated SQLite
-    /// `EventStore` using this harness's configured deterministic heartbeat
-    /// clock and cadence (`fixture.heartbeat_timestamp` and `config.heartbeat_interval`).
-    pub fn configured_deterministic_sse_service(&self) -> SseService {
+    /// Creates a standalone production `SseService` over the same isolated
+    /// migrated SQLite `EventStore` using this harness's configured
+    /// deterministic heartbeat clock (`fixture.heartbeat_timestamp`) and
+    /// cadence (`config.heartbeat_interval`).
+    ///
+    /// Note: this service uses its own detached `EventHub` (it does not receive
+    /// live `EventDispatcher` pushes); HTTP router SSE streams via
+    /// [`PrincipalClient::open_sse_stream`] and [`Self::bind_loopback_server`]
+    /// use production `ServerServices`'s 15s wall-clock `SseService`.
+    pub fn configured_deterministic_sse_service(&self) -> Result<SseService, HarnessError> {
         self.deterministic_sse_service(
             Arc::new(FixedUtcClock::new(self.heartbeat_timestamp)),
             self.config.heartbeat_interval,
         )
     }
 
-    /// Creates a production `SseService` over the same isolated migrated SQLite
-    /// `EventStore` with an injected deterministic [`UtcClock`] and cadence.
+    /// Creates a standalone production `SseService` over the same isolated
+    /// migrated SQLite `EventStore` with an injected deterministic [`UtcClock`]
+    /// and positive cadence (`heartbeat_interval > Duration::ZERO`).
+    ///
+    /// This service owns a detached `EventHub` for replay and heartbeat
+    /// verification; live `EventDispatcher` pushes flow only through the
+    /// router-mounted `ServerServices` `SseService`.
     pub fn deterministic_sse_service(
         &self,
         clock: Arc<dyn UtcClock>,
         heartbeat_interval: Duration,
-    ) -> SseService {
-        SseService::with_timing(self.event_store.clone(), heartbeat_interval, clock)
+    ) -> Result<SseService, HarnessError> {
+        if heartbeat_interval.is_zero() {
+            return Err(HarnessError::Fixture(FixtureError::InvalidFixture(
+                "heartbeat_interval must be positive".to_owned(),
+            )));
+        }
+        Ok(SseService::with_timing(
+            self.event_store.clone(),
+            heartbeat_interval,
+            clock,
+        ))
     }
 
     /// Runs `SyntheticRuntime` with injected clock, identifiers, scheduler and
@@ -1320,8 +1351,14 @@ pub async fn execute_qualification_run(
     drop(night_wire_sse);
 
     // 7. Deterministic SSE heartbeat frame via configured clock and cadence.
-    let head_cursor = night_wire_durable_events.len().to_string();
-    let deterministic_sse = harness.configured_deterministic_sse_service();
+    let head_seq = match night_wire_durable_events.last() {
+        Some(last) => last["room_seq"].as_i64().ok_or_else(|| {
+            HarnessError::Store("last durable event missing integer room_seq".to_owned())
+        })?,
+        None => 0,
+    };
+    let head_cursor = head_seq.to_string();
+    let deterministic_sse = harness.configured_deterministic_sse_service()?;
     let owner_id = owner_principal.principal_id()?;
     let night_wire_room_id = RoomId::parse(&fixture.submission.room_id)
         .map_err(|error| HarnessError::Store(error.to_string()))?;
@@ -1339,12 +1376,18 @@ pub async fn execute_qualification_run(
         })?;
     drop(heartbeat_stream);
     let encoded_heartbeat = raw_heartbeat.encode();
-    let trimmed_heartbeat = encoded_heartbeat
-        .strip_suffix("\n\n")
-        .unwrap_or(&encoded_heartbeat);
+    let trimmed_heartbeat = encoded_heartbeat.strip_suffix("\n\n").ok_or_else(|| {
+        HarnessError::Sse("deterministic heartbeat frame missing blank-line terminator".to_owned())
+    })?;
     let night_wire_heartbeat = parse_sse_frame(trimmed_heartbeat)?
         .map(canonicalize_sse_frame)
         .ok_or_else(|| HarnessError::Sse("deterministic heartbeat frame was empty".to_owned()))?;
+    if night_wire_heartbeat.event != "heartbeat" {
+        return Err(HarnessError::Sse(format!(
+            "expected heartbeat control frame at head cursor {head_cursor}, got {:?}",
+            night_wire_heartbeat.event
+        )));
+    }
 
     let schema_version = harness.schema_version();
     let synthetic_runtime = canonicalize_json(
@@ -1404,10 +1447,8 @@ fn validate_bootstrap_set_cookie(
     set_cookie: &str,
     response_body_json: &str,
 ) -> Result<String, HarnessError> {
-    let mut parts = set_cookie.split(';').map(str::trim);
-    let cookie_pair = parts
-        .next()
-        .ok_or_else(|| HarnessError::Http("malformed Set-Cookie header".to_owned()))?;
+    let (cookie_pair, rest) = set_cookie.split_once(';').unwrap_or((set_cookie, ""));
+    let cookie_pair = cookie_pair.trim();
     let Some(credential) = cookie_pair.strip_prefix("tq_session=") else {
         return Err(HarnessError::Http(
             "bootstrap Set-Cookie header must set the tq_session cookie".to_owned(),
@@ -1418,7 +1459,11 @@ fn validate_bootstrap_set_cookie(
             "tq_session cookie must carry a non-empty opaque credential".to_owned(),
         ));
     }
-    let attributes: BTreeSet<&str> = parts.filter(|segment| !segment.is_empty()).collect();
+    let attributes: BTreeSet<&str> = rest
+        .split(';')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect();
     for required in ["HttpOnly", "SameSite=Strict", "Path=/api/v1"] {
         if !attributes.contains(required) {
             return Err(HarnessError::Http(format!(
@@ -1510,7 +1555,7 @@ async fn seed_room(
     pool: &SqlitePool,
     seed: &SyntheticRoomSeed,
     principals: &BTreeMap<String, Principal>,
-) -> Result<Room, HarnessError> {
+) -> Result<(), HarnessError> {
     validate_canonical_utc_timestamp(&seed.created_at)?;
     let owner = principals.get(&seed.owner_principal_id).ok_or_else(|| {
         FixtureError::InvalidFixture(format!(
@@ -1570,7 +1615,8 @@ async fn seed_room(
     }
 
     Room::new(room_id, owner, member_ids)
-        .map_err(|error| HarnessError::Fixture(FixtureError::InvalidFixture(error.to_string())))
+        .map_err(|error| HarnessError::Fixture(FixtureError::InvalidFixture(error.to_string())))?;
+    Ok(())
 }
 
 fn take_next_sse_block(buffer: &mut String) -> Option<String> {
@@ -1593,7 +1639,7 @@ fn take_next_sse_block(buffer: &mut String) -> Option<String> {
 }
 
 /// Parses and strictly validates one blank-line-delimited SSE frame block
-/// against `contracts/events.yaml` framing, field-order, id, and envelope rules.
+/// against `contracts/events.yaml` framing, field-order, id, and payload schemas.
 pub fn parse_sse_frame(block: &str) -> Result<Option<ParsedSseFrame>, HarnessError> {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum FieldStage {
@@ -1603,6 +1649,21 @@ pub fn parse_sse_frame(block: &str) -> Result<Option<ParsedSseFrame>, HarnessErr
         Data,
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HeartbeatPayload {
+        at: String,
+        room_id: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResetPayload {
+        required: bool,
+        reason: String,
+        snapshot_url: String,
+    }
+
     let mut stage = FieldStage::Start;
     let mut id: Option<i64> = None;
     let mut event: Option<String> = None;
@@ -1610,7 +1671,12 @@ pub fn parse_sse_frame(block: &str) -> Result<Option<ParsedSseFrame>, HarnessErr
 
     for raw_line in block.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() || line.starts_with(':') {
+        if line.is_empty() {
+            return Err(HarnessError::Sse(
+                "SSE frame block contains an unexpected embedded blank line".to_owned(),
+            ));
+        }
+        if line.starts_with(':') {
             continue;
         }
         let Some((field, raw_value)) = line.split_once(':') else {
@@ -1691,34 +1757,142 @@ pub fn parse_sse_frame(block: &str) -> Result<Option<ParsedSseFrame>, HarnessErr
         ));
     }
 
-    let is_control = matches!(event.as_str(), "heartbeat" | "reset");
-    if is_control {
-        if id.is_some() {
-            return Err(HarnessError::Sse(format!(
-                "SSE control frame {event:?} must not include an id field"
-            )));
+    match event.as_str() {
+        "heartbeat" => {
+            if id.is_some() {
+                return Err(HarnessError::Sse(
+                    "SSE control frame \"heartbeat\" must not include an id field".to_owned(),
+                ));
+            }
+            let payload: HeartbeatPayload =
+                serde_json::from_value(data.clone()).map_err(|err| {
+                    HarnessError::Sse(format!(
+                        "SSE heartbeat payload does not match contracts/events.yaml: {err}"
+                    ))
+                })?;
+            validate_canonical_utc_timestamp(&payload.at)
+                .map_err(|err| HarnessError::Sse(format!("invalid heartbeat.at: {err}")))?;
+            if !is_contract_identifier(&payload.room_id) {
+                return Err(HarnessError::Sse(format!(
+                    "invalid heartbeat.room_id {:?}",
+                    payload.room_id
+                )));
+            }
         }
-    } else {
-        let Some(frame_id) = id else {
-            return Err(HarnessError::Sse(format!(
-                "SSE durable event frame {event:?} must include an id field"
-            )));
-        };
-        if data["room_seq"].as_i64() != Some(frame_id) {
-            return Err(HarnessError::Sse(format!(
-                "SSE frame id {frame_id} does not match envelope room_seq {:?}",
-                data["room_seq"]
-            )));
+        "reset" => {
+            if id.is_some() {
+                return Err(HarnessError::Sse(
+                    "SSE control frame \"reset\" must not include an id field".to_owned(),
+                ));
+            }
+            let payload: ResetPayload = serde_json::from_value(data.clone()).map_err(|err| {
+                HarnessError::Sse(format!(
+                    "SSE reset payload does not match contracts/events.yaml: {err}"
+                ))
+            })?;
+            if !payload.required {
+                return Err(HarnessError::Sse(
+                    "SSE reset payload must set required=true".to_owned(),
+                ));
+            }
+            if !matches!(
+                payload.reason.as_str(),
+                "replay_expired" | "sequence_gap" | "authorization_changed" | "queue_overflow"
+            ) {
+                return Err(HarnessError::Sse(format!(
+                    "invalid SSE reset reason {:?}",
+                    payload.reason
+                )));
+            }
+            let valid_snapshot_url = payload
+                .snapshot_url
+                .strip_prefix("/api/v1/rooms/")
+                .and_then(|rest| rest.strip_suffix("/snapshot"))
+                .is_some_and(is_contract_identifier);
+            if !valid_snapshot_url {
+                return Err(HarnessError::Sse(format!(
+                    "invalid SSE reset snapshot_url {:?}",
+                    payload.snapshot_url
+                )));
+            }
         }
-        if data["event_type"].as_str() != Some(event.as_str()) {
-            return Err(HarnessError::Sse(format!(
-                "SSE event name {event:?} does not match envelope event_type {:?}",
-                data["event_type"]
-            )));
+        _ => {
+            if !is_contract_event_type(&event) {
+                return Err(HarnessError::Sse(format!(
+                    "invalid durable SSE event name {event:?}"
+                )));
+            }
+            let Some(frame_id) = id else {
+                return Err(HarnessError::Sse(format!(
+                    "SSE durable event frame {event:?} must include an id field"
+                )));
+            };
+            if data["room_seq"].as_i64() != Some(frame_id) {
+                return Err(HarnessError::Sse(format!(
+                    "SSE frame id {frame_id} does not match envelope room_seq {:?}",
+                    data["room_seq"]
+                )));
+            }
+            if data["event_type"].as_str() != Some(event.as_str()) {
+                return Err(HarnessError::Sse(format!(
+                    "SSE event name {event:?} does not match envelope event_type {:?}",
+                    data["event_type"]
+                )));
+            }
         }
     }
 
     Ok(Some(ParsedSseFrame { id, event, data }))
+}
+
+fn is_contract_identifier(value: &str) -> bool {
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return false;
+    };
+    let valid_prefix = prefix
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase())
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let valid_suffix = suffix
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && suffix.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        });
+    valid_prefix && valid_suffix
+}
+
+fn is_contract_event_type(value: &str) -> bool {
+    let mut segments = value.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let valid_first = first
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase())
+        && first
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    if !valid_first {
+        return false;
+    }
+    let mut rest_count = 0usize;
+    for segment in segments {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        {
+            return false;
+        }
+        rest_count += 1;
+    }
+    rest_count >= 1
 }
 
 fn assert_disjoint_from_env_home(temp_home: &Path) -> Result<(), HarnessError> {
