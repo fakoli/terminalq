@@ -1,0 +1,23 @@
+[package]
+name = "terminalq-live"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Schema-validated live portfolio, target-mix and watchlist ingestion with isolated live-store persistence."
+build = false
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+terminalq-domain = { path = "../terminalq-domain" }
+terminalq-finance = { path = "../terminalq-finance" }
+terminalq-store = { path = "../terminalq-store" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
