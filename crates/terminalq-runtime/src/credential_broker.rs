@@ -162,10 +162,9 @@ impl SecretValue {
     /// Wraps raw secret material after rejecting empty values and NUL/newline
     /// control characters (zeroing rejected input bytes before returning).
     pub fn new(raw: impl Into<String>) -> Result<Self, BrokerError> {
-        let mut bytes = raw.into().into_bytes();
-        let is_empty = std::str::from_utf8(&bytes)
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
+        let raw = raw.into();
+        let is_empty = raw.trim().is_empty();
+        let mut bytes = raw.into_bytes();
         if is_empty {
             zeroize_bytes(&mut bytes);
             return Err(BrokerError::EmptySecret);
@@ -279,6 +278,9 @@ pub enum BrokerError {
     CrossPrincipalAccessDenied {
         vault_ref: VaultRef,
     },
+    CrossPrincipalBindingAccessDenied {
+        binding_id: String,
+    },
     BindingRevoked {
         vault_ref: VaultRef,
     },
@@ -333,6 +335,10 @@ impl fmt::Display for BrokerError {
                 f,
                 "principal is not authorized to access vault_ref {vault_ref}"
             ),
+            Self::CrossPrincipalBindingAccessDenied { binding_id } => write!(
+                f,
+                "principal is not authorized to access binding_id {binding_id}"
+            ),
             Self::BindingRevoked { vault_ref } => {
                 write!(f, "credential binding for vault_ref {vault_ref} is revoked")
             }
@@ -368,6 +374,7 @@ impl fmt::Debug for BrokerBackend {
 #[derive(Default)]
 struct BrokerRegistry {
     store_unavailable: bool,
+    corrupted_vaults: BTreeSet<VaultRef>,
     bindings: BTreeMap<String, TrackedBinding>,
     vault_owners: BTreeMap<VaultRef, PrincipalId>,
     revoked_vaults: BTreeSet<VaultRef>,
@@ -483,9 +490,7 @@ impl CredentialBroker {
 
         if let Some(existing) = guard.bindings.get(&binding_id) {
             if existing.owner_principal_id != owner.as_str() {
-                return Err(BrokerError::CrossPrincipalAccessDenied {
-                    vault_ref: existing.vault_ref.clone(),
-                });
+                return Err(BrokerError::CrossPrincipalBindingAccessDenied { binding_id });
             }
             if &existing.vault_ref != vault_ref {
                 return Err(BrokerError::BindingConflict { binding_id });
@@ -503,7 +508,7 @@ impl CredentialBroker {
 
         let status = if guard.revoked_vaults.contains(vault_ref) {
             VaultStatus::Revoked
-        } else if guard.store_unavailable {
+        } else if guard.store_unavailable || guard.corrupted_vaults.contains(vault_ref) {
             VaultStatus::Unavailable
         } else {
             VaultStatus::Available
@@ -686,8 +691,8 @@ impl CredentialBroker {
                 });
             };
             if binding.owner_principal_id != owner.as_str() {
-                return Err(BrokerError::CrossPrincipalAccessDenied {
-                    vault_ref: binding.vault_ref.clone(),
+                return Err(BrokerError::CrossPrincipalBindingAccessDenied {
+                    binding_id: binding_id.to_string(),
                 });
             }
             binding.vault_ref.clone()
@@ -769,9 +774,13 @@ impl CredentialBroker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.store_unavailable = false;
+        guard.corrupted_vaults.remove(vault_ref);
         guard.vault_owners.insert(vault_ref.clone(), owner.clone());
+        let corrupted = guard.corrupted_vaults.clone();
         for binding in guard.bindings.values_mut() {
-            if &binding.vault_ref == vault_ref && binding.vault_status != VaultStatus::Revoked {
+            if binding.vault_status == VaultStatus::Unavailable
+                && !corrupted.contains(&binding.vault_ref)
+            {
                 binding.vault_status = VaultStatus::Available;
             }
         }
@@ -783,8 +792,11 @@ impl CredentialBroker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.store_unavailable = false;
+        let corrupted = guard.corrupted_vaults.clone();
         for binding in guard.bindings.values_mut() {
-            if binding.vault_status == VaultStatus::Unavailable {
+            if binding.vault_status == VaultStatus::Unavailable
+                && !corrupted.contains(&binding.vault_ref)
+            {
                 binding.vault_status = VaultStatus::Available;
             }
         }
@@ -796,6 +808,7 @@ impl CredentialBroker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.vault_owners.insert(vault_ref.clone(), owner.clone());
+        guard.corrupted_vaults.remove(vault_ref);
         guard.revoked_vaults.insert(vault_ref.clone());
         let mut affected = Vec::new();
         for binding in guard.bindings.values_mut() {
@@ -818,6 +831,8 @@ impl CredentialBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if store_wide {
             guard.store_unavailable = true;
+        } else if let Some(vref) = target_vault_ref {
+            guard.corrupted_vaults.insert(vref.clone());
         }
         let mut affected = Vec::new();
         for binding in guard.bindings.values_mut() {
@@ -841,8 +856,9 @@ impl CredentialBroker {
             BrokerError::StoreUnavailable {
                 backend, reason, ..
             } => {
+                let store_wide = reason.is_store_wide() || target_vault_ref.is_none();
                 let affected_bindings =
-                    self.mark_bindings_unavailable(reason.is_store_wide(), target_vault_ref);
+                    self.mark_bindings_unavailable(store_wide, target_vault_ref);
                 BrokerError::StoreUnavailable {
                     backend,
                     reason,

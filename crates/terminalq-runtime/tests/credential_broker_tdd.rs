@@ -292,15 +292,21 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
             .expect("macos store must use stdin"),
     )
     .expect("utf8 stdin");
-    assert!(store_stdin.starts_with(&format!(
-        "add-generic-password -U -s {KEYCHAIN_SERVICE_NAME} -a prn_owner_human:vlt_live_portfolio_001 -w tqv1:"
-    )));
-    // Secret is hex-encoded inside the tqv1: envelope on stdin so raw quotes/spaces cannot inject commands.
+    let expected_hex: String = CANARY_SECRET
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        store_stdin,
+        format!(
+            "add-generic-password -U -s {KEYCHAIN_SERVICE_NAME} -a prn_owner_human:vlt_live_portfolio_001 -w tqv1:{expected_hex}\n"
+        )
+    );
     assert!(
         !store_stdin.contains(CANARY_SECRET),
         "macos stdin uses hex envelope encoding to prevent command injection"
     );
-    assert!(store_stdin.ends_with('\n'));
 
     let lookup_stdin = String::from_utf8(
         calls[1]
@@ -417,6 +423,7 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
             KeychainBackendKind::LinuxSecretTool,
             FakeResponse::SpawnError(CommandSpawnError::NotFound),
             StoreUnavailableReason::CliMissing,
+            true,
         ),
         (
             KeychainBackendKind::MacOsKeychain,
@@ -427,6 +434,7 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
                     .into_bytes(),
             },
             StoreUnavailableReason::KeychainLocked,
+            true,
         ),
         (
             KeychainBackendKind::LinuxSecretTool,
@@ -437,6 +445,7 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
                     .into_bytes(),
             },
             StoreUnavailableReason::SessionBusUnavailable,
+            true,
         ),
         (
             KeychainBackendKind::LinuxSecretTool,
@@ -445,14 +454,15 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
                 stdout: Vec::new(),
                 stderr: format!("unexpected failure echoing {CANARY_SECRET}").into_bytes(),
             },
-            // Exit code 36 is macOS-specific; on Linux it stays CommandFailed(36).
+            // Exit code 36 is macOS-specific; on Linux it stays entry-scoped CommandFailed(36).
             StoreUnavailableReason::CommandFailed {
                 exit_code: Some(36),
             },
+            false,
         ),
     ];
 
-    for (backend, failing_response, expected_reason) in scenarios {
+    for (backend, failing_response, expected_reason, expect_store_wide) in scenarios {
         // First response succeeds for revoking `bnd_revoked`, second triggers store unavailability.
         let runner = RecordingKeychainRunner::new(vec![
             FakeResponse::Output {
@@ -492,12 +502,17 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
             .expect_err("unavailable OS store must fail closed");
 
         assert!(err.is_store_unavailable());
+        let expected_affected = if expect_store_wide {
+            vec!["bnd_a".to_string(), "bnd_b".to_string()]
+        } else {
+            vec!["bnd_a".to_string()]
+        };
         assert_eq!(
             err,
             BrokerError::StoreUnavailable {
                 backend,
                 reason: expected_reason.clone(),
-                affected_bindings: vec!["bnd_a".to_string(), "bnd_b".to_string()],
+                affected_bindings: expected_affected,
             }
         );
 
@@ -507,7 +522,11 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
         );
         assert_eq!(
             broker.binding_status("bnd_b"),
-            Some(VaultStatus::Unavailable)
+            Some(if expect_store_wide {
+                VaultStatus::Unavailable
+            } else {
+                VaultStatus::Available
+            })
         );
         assert_eq!(
             broker.binding_status("bnd_revoked"),
@@ -522,12 +541,27 @@ fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_binding
 }
 
 #[test]
-fn single_entry_invalid_output_only_marks_target_binding_unavailable() {
-    let runner = RecordingKeychainRunner::new(vec![FakeResponse::Output {
-        exit_code: Some(0),
-        stdout: vec![0xff, 0xfe], // invalid UTF-8 for single entry
-        stderr: Vec::new(),
-    }]);
+fn single_entry_invalid_output_only_marks_target_binding_unavailable_and_survives_health_check() {
+    let runner = RecordingKeychainRunner::new(vec![
+        // invalid UTF-8 for single entry
+        FakeResponse::Output {
+            exit_code: Some(0),
+            stdout: vec![0xff, 0xfe],
+            stderr: Vec::new(),
+        },
+        // whitespace-only secret also maps to StoreUnavailable(InvalidOutput)
+        FakeResponse::Output {
+            exit_code: Some(0),
+            stdout: b"   \n".to_vec(),
+            stderr: Vec::new(),
+        },
+        // store-wide health_check succeeds, but must NOT unmask corrupted entry bnd_a
+        FakeResponse::Output {
+            exit_code: Some(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        },
+    ]);
     let client = OsKeyringClient::with_runner(KeychainBackendKind::LinuxSecretTool, runner);
     let broker = CredentialBroker::live_with_client(client);
 
@@ -563,6 +597,27 @@ fn single_entry_invalid_output_only_marks_target_binding_unavailable() {
         Some(VaultStatus::Available),
         "unrelated principal binding must remain Available on single-entry InvalidOutput"
     );
+
+    // Whitespace-only entry also maps to StoreUnavailable(InvalidOutput).
+    let err2 = broker
+        .resolve(&owner_a, &vref_a)
+        .expect_err("whitespace-only entry must map to InvalidOutput");
+    assert_eq!(
+        err2,
+        BrokerError::StoreUnavailable {
+            backend: KeychainBackendKind::LinuxSecretTool,
+            reason: StoreUnavailableReason::InvalidOutput,
+            affected_bindings: vec!["bnd_a".to_string()],
+        }
+    );
+
+    // Store-wide health_check Ok must NOT silently clear per-entry corruption.
+    assert_eq!(broker.health_check(), Ok(VaultStatus::Available));
+    assert_eq!(
+        broker.binding_status("bnd_a"),
+        Some(VaultStatus::Unavailable)
+    );
+    assert_eq!(broker.binding_status("bnd_b"), Some(VaultStatus::Available));
 }
 
 #[test]
@@ -702,13 +757,29 @@ fn register_binding_prevents_cross_principal_overwrite_and_vault_remapping() {
             .expect("idempotent re-registration succeeds"),
         first
     );
-    // Cross-principal overwrite of existing binding_id fails closed.
+    // Cross-principal overwrite or revoke probe of existing binding_id fails closed
+    // without disclosing the owner's vault_ref.
+    let cross_reg_err = broker
+        .register_binding("bnd_001", &owner_b, &vref_2)
+        .expect_err("cross-principal register_binding must fail");
     assert_eq!(
-        broker.register_binding("bnd_001", &owner_b, &vref_2),
-        Err(BrokerError::CrossPrincipalAccessDenied {
-            vault_ref: vref_1.clone()
-        })
+        cross_reg_err,
+        BrokerError::CrossPrincipalBindingAccessDenied {
+            binding_id: "bnd_001".to_string()
+        }
     );
+    assert!(!format!("{cross_reg_err}").contains(vref_1.as_str()));
+
+    let cross_rev_err = broker
+        .revoke_binding(&owner_b, "bnd_001")
+        .expect_err("cross-principal revoke_binding must fail");
+    assert_eq!(
+        cross_rev_err,
+        BrokerError::CrossPrincipalBindingAccessDenied {
+            binding_id: "bnd_001".to_string()
+        }
+    );
+    assert!(!format!("{cross_rev_err}").contains(vref_1.as_str()));
     // Same-principal remapping of existing binding_id to a new vault_ref fails closed.
     assert_eq!(
         broker.register_binding("bnd_001", &owner_a, &vref_2),

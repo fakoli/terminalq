@@ -123,9 +123,10 @@ impl StoreUnavailableReason {
     }
 
     /// Returns true if this unavailability affects the entire credential store
-    /// (as opposed to a single corrupted entry).
+    /// (as opposed to a single entry failure such as `InvalidOutput` or an
+    /// entry-scoped `CommandFailed`).
     pub const fn is_store_wide(&self) -> bool {
-        !matches!(self, Self::InvalidOutput)
+        !matches!(self, Self::InvalidOutput | Self::CommandFailed { .. })
     }
 }
 
@@ -244,21 +245,32 @@ impl KeychainCommandRunner for ProcessKeychainRunner {
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().map_err(map_spawn_io_error)?;
+        let stdin_handle = child.stdin.take();
+        let stdin_payload = spec.stdin_payload.as_deref();
 
-        if let Some(payload) = spec.stdin_payload.as_deref()
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            if let Err(err) = stdin.write_all(payload)
-                && err.kind() != io::ErrorKind::BrokenPipe
-            {
-                drop(stdin);
-                let _ = child.wait();
-                return Err(map_spawn_io_error(err));
-            }
-            drop(stdin);
+        let (write_res, output_res) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || -> io::Result<()> {
+                if let Some(payload) = stdin_payload
+                    && let Some(mut stdin) = stdin_handle
+                    && let Err(err) = stdin.write_all(payload)
+                    && err.kind() != io::ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+                Ok(())
+            });
+            let output_res = child.wait_with_output();
+            let write_res = writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("stdin writer thread panicked")));
+            (write_res, output_res)
+        });
+
+        if let Err(err) = write_res {
+            return Err(map_spawn_io_error(err));
         }
 
-        let output = child.wait_with_output().map_err(map_spawn_io_error)?;
+        let output = output_res.map_err(map_spawn_io_error)?;
         Ok(KeychainCommandOutput {
             exit_code: output.status.code(),
             stdout: output.stdout,
@@ -422,12 +434,38 @@ impl OsKeyringClient {
         format!("{}:{}", owner.as_str(), vault_ref.as_str())
     }
 
+    fn ensure_live_backend(&self) -> Result<(), BrokerError> {
+        match self.backend {
+            KeychainBackendKind::MacOsKeychain | KeychainBackendKind::LinuxSecretTool => Ok(()),
+            KeychainBackendKind::SyntheticVault | KeychainBackendKind::Unsupported => {
+                Err(BrokerError::store_unavailable(
+                    self.backend,
+                    StoreUnavailableReason::UnsupportedPlatform,
+                ))
+            }
+        }
+    }
+
+    fn push_secret_tool_attrs(args: &mut Vec<String>, owner: &PrincipalId, vault_ref: &VaultRef) {
+        args.extend([
+            "application".to_string(),
+            SECRET_TOOL_APPLICATION.to_string(),
+            "service".to_string(),
+            KEYCHAIN_SERVICE_NAME.to_string(),
+            "principal".to_string(),
+            owner.as_str().to_string(),
+            "vault_ref".to_string(),
+            vault_ref.as_str().to_string(),
+        ]);
+    }
+
     fn build_store_spec(
         &self,
         owner: &PrincipalId,
         vault_ref: &VaultRef,
         secret: &SecretValue,
     ) -> Result<KeychainCommandSpec, BrokerError> {
+        self.ensure_live_backend()?;
         match self.backend {
             KeychainBackendKind::MacOsKeychain => {
                 // Pass a versioned hex envelope (`tqv1:<hex>`) directly into the
@@ -458,29 +496,22 @@ impl OsKeyringClient {
                     stdin_payload: Some(stdin_payload),
                 })
             }
-            KeychainBackendKind::LinuxSecretTool => Ok(KeychainCommandSpec {
-                program: LINUX_SECRET_TOOL_CLI.to_string(),
-                args: vec![
+            KeychainBackendKind::LinuxSecretTool => {
+                let mut args = vec![
                     "store".to_string(),
                     "--label".to_string(),
                     SECRET_TOOL_LABEL.to_string(),
-                    "application".to_string(),
-                    SECRET_TOOL_APPLICATION.to_string(),
-                    "service".to_string(),
-                    KEYCHAIN_SERVICE_NAME.to_string(),
-                    "principal".to_string(),
-                    owner.as_str().to_string(),
-                    "vault_ref".to_string(),
-                    vault_ref.as_str().to_string(),
-                ],
-                env: self.effective_env(),
-                stdin_payload: Some(secret.as_bytes().to_vec()),
-            }),
+                ];
+                Self::push_secret_tool_attrs(&mut args, owner, vault_ref);
+                Ok(KeychainCommandSpec {
+                    program: LINUX_SECRET_TOOL_CLI.to_string(),
+                    args,
+                    env: self.effective_env(),
+                    stdin_payload: Some(secret.as_bytes().to_vec()),
+                })
+            }
             KeychainBackendKind::SyntheticVault | KeychainBackendKind::Unsupported => {
-                Err(BrokerError::store_unavailable(
-                    self.backend,
-                    StoreUnavailableReason::UnsupportedPlatform,
-                ))
+                unreachable!()
             }
         }
     }
@@ -490,6 +521,7 @@ impl OsKeyringClient {
         owner: &PrincipalId,
         vault_ref: &VaultRef,
     ) -> Result<KeychainCommandSpec, BrokerError> {
+        self.ensure_live_backend()?;
         match self.backend {
             KeychainBackendKind::MacOsKeychain => {
                 let account = Self::account_key(owner, vault_ref);
@@ -502,27 +534,18 @@ impl OsKeyringClient {
                     stdin_payload: Some(stdin_line.into_bytes()),
                 })
             }
-            KeychainBackendKind::LinuxSecretTool => Ok(KeychainCommandSpec {
-                program: LINUX_SECRET_TOOL_CLI.to_string(),
-                args: vec![
-                    "lookup".to_string(),
-                    "application".to_string(),
-                    SECRET_TOOL_APPLICATION.to_string(),
-                    "service".to_string(),
-                    KEYCHAIN_SERVICE_NAME.to_string(),
-                    "principal".to_string(),
-                    owner.as_str().to_string(),
-                    "vault_ref".to_string(),
-                    vault_ref.as_str().to_string(),
-                ],
-                env: self.effective_env(),
-                stdin_payload: None,
-            }),
+            KeychainBackendKind::LinuxSecretTool => {
+                let mut args = vec!["lookup".to_string()];
+                Self::push_secret_tool_attrs(&mut args, owner, vault_ref);
+                Ok(KeychainCommandSpec {
+                    program: LINUX_SECRET_TOOL_CLI.to_string(),
+                    args,
+                    env: self.effective_env(),
+                    stdin_payload: None,
+                })
+            }
             KeychainBackendKind::SyntheticVault | KeychainBackendKind::Unsupported => {
-                Err(BrokerError::store_unavailable(
-                    self.backend,
-                    StoreUnavailableReason::UnsupportedPlatform,
-                ))
+                unreachable!()
             }
         }
     }
@@ -532,6 +555,7 @@ impl OsKeyringClient {
         owner: &PrincipalId,
         vault_ref: &VaultRef,
     ) -> Result<KeychainCommandSpec, BrokerError> {
+        self.ensure_live_backend()?;
         match self.backend {
             KeychainBackendKind::MacOsKeychain => {
                 let account = Self::account_key(owner, vault_ref);
@@ -544,32 +568,24 @@ impl OsKeyringClient {
                     stdin_payload: Some(stdin_line.into_bytes()),
                 })
             }
-            KeychainBackendKind::LinuxSecretTool => Ok(KeychainCommandSpec {
-                program: LINUX_SECRET_TOOL_CLI.to_string(),
-                args: vec![
-                    "clear".to_string(),
-                    "application".to_string(),
-                    SECRET_TOOL_APPLICATION.to_string(),
-                    "service".to_string(),
-                    KEYCHAIN_SERVICE_NAME.to_string(),
-                    "principal".to_string(),
-                    owner.as_str().to_string(),
-                    "vault_ref".to_string(),
-                    vault_ref.as_str().to_string(),
-                ],
-                env: self.effective_env(),
-                stdin_payload: None,
-            }),
+            KeychainBackendKind::LinuxSecretTool => {
+                let mut args = vec!["clear".to_string()];
+                Self::push_secret_tool_attrs(&mut args, owner, vault_ref);
+                Ok(KeychainCommandSpec {
+                    program: LINUX_SECRET_TOOL_CLI.to_string(),
+                    args,
+                    env: self.effective_env(),
+                    stdin_payload: None,
+                })
+            }
             KeychainBackendKind::SyntheticVault | KeychainBackendKind::Unsupported => {
-                Err(BrokerError::store_unavailable(
-                    self.backend,
-                    StoreUnavailableReason::UnsupportedPlatform,
-                ))
+                unreachable!()
             }
         }
     }
 
     fn build_health_spec(&self) -> Result<KeychainCommandSpec, BrokerError> {
+        self.ensure_live_backend()?;
         match self.backend {
             KeychainBackendKind::MacOsKeychain => Ok(KeychainCommandSpec {
                 program: MACOS_SECURITY_CLI_PATH.to_string(),
@@ -592,10 +608,7 @@ impl OsKeyringClient {
                 stdin_payload: None,
             }),
             KeychainBackendKind::SyntheticVault | KeychainBackendKind::Unsupported => {
-                Err(BrokerError::store_unavailable(
-                    self.backend,
-                    StoreUnavailableReason::UnsupportedPlatform,
-                ))
+                unreachable!()
             }
         }
     }
@@ -637,7 +650,12 @@ impl OsKeyringClient {
                 BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
             })?;
             return match String::from_utf8(decoded) {
-                Ok(text) => SecretValue::new(text),
+                Ok(text) => SecretValue::new(text).map_err(|_| {
+                    BrokerError::store_unavailable(
+                        self.backend,
+                        StoreUnavailableReason::InvalidOutput,
+                    )
+                }),
                 Err(err) => {
                     decoded = err.into_bytes();
                     zeroize_bytes(&mut decoded);
@@ -648,7 +666,9 @@ impl OsKeyringClient {
                 }
             };
         }
-        SecretValue::new(raw.to_string())
+        SecretValue::new(raw.to_string()).map_err(|_| {
+            BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
+        })
     }
 
     fn is_not_found(&self, output: &KeychainCommandOutput) -> bool {
