@@ -53,6 +53,8 @@ const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cl
 const EXPECTED_GOLDEN_FIXTURES = [
   "events.stream.txt",
   "health.json",
+  "mandate-update.json",
+  "night-wire-snapshot.json",
   "preferences.json",
   "problem.json",
   "room-snapshot.json",
@@ -98,6 +100,7 @@ type ExpectedOperationIds =
   | "sessionCurrent"
   | "roomsList"
   | "roomSnapshotGet"
+  | "roomMandateUpdate"
   | "roomSubmissionCreate"
   | "roomEventsStream"
   | "preferencesGet"
@@ -109,6 +112,7 @@ type ExpectedApiPaths =
   | "/api/v1/session"
   | "/api/v1/rooms"
   | "/api/v1/rooms/{room_id}/snapshot"
+  | "/api/v1/rooms/{room_id}/mandate"
   | "/api/v1/rooms/{room_id}/submissions"
   | "/api/v1/rooms/{room_id}/events"
   | "/api/v1/preferences";

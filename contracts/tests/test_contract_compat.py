@@ -106,14 +106,18 @@ def test_repository_baseline_is_compatible_and_unchanged() -> None:
     report = check_compat.check_compatibility(REPOSITORY_ROOT)
 
     assert report["compatible"] is True
-    assert report["status"] == "compatible-unchanged"
+    assert report["status"] in {"compatible-unchanged", "compatible-additive"}
     assert report["baseline_version"] == "1.0.0"
     assert report["candidate_version"] == "1.0.0"
     assert report["baseline_digest"] == validate.BASELINE_DIGEST
     assert report["requires_major_bump"] is False
     assert report["major_version_guidance"] is None
     assert report["breaking_changes"] == []
-    assert report["additive_changes"] == []
+    if report["status"] == "compatible-additive":
+        assert len(report["additive_changes"]) > 0
+        targets = {entry["target"] for entry in report["additive_changes"]}
+        assert "roomMandateUpdate" in targets
+        assert "sse:event:mandate.updated" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -130,7 +134,8 @@ def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> N
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["compatible"] is True
-    assert payload["status"] == "compatible-unchanged"
+    assert payload["status"] in {"compatible-unchanged", "compatible-additive"}
+    assert payload["breaking_changes"] == []
     assert record_file.is_file()
     recorded = json.loads(record_file.read_text(encoding="utf-8"))
     assert recorded == payload
@@ -144,6 +149,9 @@ def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> N
 def test_accepts_and_records_additive_optional_schema_field_and_minor_bump(
     tmp_path: Path,
 ) -> None:
+    baseline_additive_count = check_compat.check_compatibility(REPOSITORY_ROOT)["summary"][
+        "additive_count"
+    ]
     root = _make_fixture_repo(tmp_path)
     openapi_doc = _load_openapi(root)
     openapi_doc["info"]["version"] = "1.1.0"
@@ -164,7 +172,7 @@ def test_accepts_and_records_additive_optional_schema_field_and_minor_bump(
     recorded = json.loads(record_file.read_text(encoding="utf-8"))
     assert recorded["compatible"] is True
     assert recorded["status"] == "compatible-additive"
-    assert recorded["summary"]["additive_count"] == 2
+    assert recorded["summary"]["additive_count"] == baseline_additive_count + 2
     targets = {entry["target"] for entry in recorded["additive_changes"]}
     assert "schema:RoomSummary.topic_hint" in targets
     assert "openapi.info.version" in targets

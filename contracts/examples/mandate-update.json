@@ -1,0 +1,108 @@
+{
+  "mandate": {
+    "artifact_id": "mandate_nw_0002",
+    "room_id": "room_night_wire",
+    "kind": "mandate",
+    "revision": 2,
+    "created_at": "2026-12-22T22:45:00Z",
+    "mandate_text": "Conservative synthetic mandate with a 10% single-name equity cap over a 10-year US + developed horizon.",
+    "risk_band": "conservative",
+    "horizon": "10y",
+    "coverage": "usdm",
+    "summary": "Conservative · 10% cap · 10Y · US+DM",
+    "options": {
+      "risk_bands": [
+        {
+          "value": "conservative",
+          "label": "Conservative",
+          "short": "C",
+          "cap_pct": 10.0
+        },
+        {
+          "value": "balanced",
+          "label": "Balanced",
+          "short": "B",
+          "cap_pct": 15.0
+        },
+        {
+          "value": "active",
+          "label": "Active",
+          "short": "A",
+          "cap_pct": 22.0
+        }
+      ],
+      "horizons": [
+        {
+          "value": "5y",
+          "label": "5 years",
+          "short": "5Y"
+        },
+        {
+          "value": "10y",
+          "label": "10 years",
+          "short": "10Y"
+        },
+        {
+          "value": "20y",
+          "label": "15+ years",
+          "short": "15Y+"
+        }
+      ],
+      "coverages": [
+        {
+          "value": "us",
+          "label": "US only",
+          "short": "US"
+        },
+        {
+          "value": "usdm",
+          "label": "US + developed",
+          "short": "US+DM"
+        },
+        {
+          "value": "global",
+          "label": "Global",
+          "short": "GLOBAL"
+        }
+      ]
+    },
+    "cap": {
+      "max_weight_pct": 10.0,
+      "cap_label": "Single-name cap",
+      "cap_status": "above_cap",
+      "cap_detail": "AAPL 22.1% — 12.1 pts over the 10% single-name cap"
+    },
+    "targets": [
+      {
+        "target_id": "target_equity_001",
+        "label": "Equity",
+        "target_pct": 84.0,
+        "target_display": "84%",
+        "status_label": "Overweight",
+        "detail": "93.2% actual vs 84.0% target (+9.2 pts)."
+      },
+      {
+        "target_id": "target_fi_001",
+        "label": "Fixed income",
+        "target_pct": 15.0,
+        "target_display": "15%",
+        "status_label": "Underweight",
+        "detail": "5.1% actual vs 15.0% target."
+      },
+      {
+        "target_id": "target_cash_001",
+        "label": "Cash",
+        "target_pct": 1.0,
+        "target_display": "1%",
+        "status_label": "On target",
+        "detail": "1.6% actual vs 1.0% target."
+      }
+    ],
+    "status": "current"
+  },
+  "room_revision": 9,
+  "changed": true,
+  "rebrief_status": "completed",
+  "superseded_artifact_id": "mandate_nw_0001",
+  "briefing_artifact_id": "brief_nw_0002"
+}

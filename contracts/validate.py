@@ -136,6 +136,7 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
     "NotFoundProblem": (404, {"room_not_found", "not_found"}, False, None),
     "SubmissionConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
     "StaleRevisionConflictProblem": (409, {"stale_revision"}, False, None),
+    "MandateConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -147,6 +148,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "NotFoundProblem": "The requested resource is not available.",
     "SubmissionConflictProblem": "The submission could not be accepted because of a conflict.",
     "StaleRevisionConflictProblem": "The preferences revision is stale.",
+    "MandateConflictProblem": "The mandate update could not be accepted because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -158,6 +160,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "NotFoundProblem": "https://terminalq.local/problems/not-found",
     "SubmissionConflictProblem": "https://terminalq.local/problems/submission-conflict",
     "StaleRevisionConflictProblem": "https://terminalq.local/problems/stale-revision-conflict",
+    "MandateConflictProblem": "https://terminalq.local/problems/mandate-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -169,6 +172,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "NotFoundProblem": "Not found",
     "SubmissionConflictProblem": "Conflict",
     "StaleRevisionConflictProblem": "Conflict",
+    "MandateConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -176,6 +180,7 @@ PROBLEM_SCHEMA_BY_STATUS: dict[str, set[str]] = {}
 OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "roomSubmissionCreate": {"SubmissionConflictProblem"},
     "preferencesUpdate": {"StaleRevisionConflictProblem"},
+    "roomMandateUpdate": {"MandateConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -274,6 +279,8 @@ EXAMPLE_SCHEMA_MAP = {
     "submission": "SubmissionResult",
     "preferences": "Preferences",
     "problem": "ValidationProblem",
+    "mandate-update": "MandateUpdateResult",
+    "night-wire-snapshot": "RoomSnapshot",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [

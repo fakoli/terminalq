@@ -117,6 +117,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rooms/{room_id}/mandate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update a room's investment mandate and trigger non-destructive re-briefing.
+         * @description Updates the authorized room's mandate (`risk_band`, `horizon`, and/or
+         *     `coverage`). Identical no-op updates create no new mandate or briefing
+         *     versions and emit no events (`changed: false`, `rebrief_status:
+         *     unchanged`). Effective changes atomically commit a new mandate version
+         *     and linked re-briefing while preserving prior versions. Repeating an
+         *     identical request with the same principal-scoped `idempotency_key`
+         *     returns the original result; reusing a key with different input or
+         *     supplying a stale `expected_revision` fails closed with HTTP `409`.
+         */
+        patch: operations["roomMandateUpdate"];
+        trace?: never;
+    };
     "/api/v1/rooms/{room_id}/submissions": {
         parameters: {
             query?: never;
@@ -375,6 +402,19 @@ export interface components {
             /** @constant */
             type?: "https://terminalq.local/problems/stale-revision-conflict";
         };
+        /** @description RFC 9457 stale room revision or conflicting idempotency key on mandate update (HTTP 409). */
+        MandateConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "conflicting_idempotency_key" | "stale_revision";
+            /** @constant */
+            detail?: "The mandate update could not be accepted because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/mandate-conflict";
+        };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -534,6 +574,26 @@ export interface components {
             /** @enum {string} */
             status: "active" | "invited" | "removed";
             joined_at: components["schemas"]["Timestamp"];
+            /**
+             * @description Uppercase desk callsign rendered in the Night Wire roster.
+             * @example ATLAS
+             */
+            callsign?: string;
+            /**
+             * @description Short letter mark rendered in the roster square and dispatch detent.
+             * @example A
+             */
+            mark?: string;
+            /**
+             * @description Concise live activity label rendered beside the status indicator.
+             * @example wrote the lede
+             */
+            activity?: string | null;
+            /**
+             * @description Live desk activity indicator orthogonal to frozen room membership status.
+             * @enum {string}
+             */
+            activity_status?: "ready" | "reading" | "dissent" | "watching" | "awaiting_approval" | "paused" | "unavailable";
         };
         Watermark: {
             /** @description Highest committed room event sequence included in this snapshot. */
@@ -594,6 +654,10 @@ export interface components {
             completed_at: string | null;
             /** @description Honest scope explanation for unsupported synthetic prompts; null when filed. */
             scope_explanation: string | null;
+            /** @description Matched starter prompt identifier for this filing, or null when unmatched. */
+            starter_id?: string | null;
+            /** @description Server-recorded total convening duration in milliseconds. */
+            convened_ms?: number | null;
         } & (unknown & unknown);
         DispatchSummary: {
             contribution_id: components["schemas"]["Identifier"];
@@ -629,6 +693,17 @@ export interface components {
             evidence_ids: components["schemas"]["Identifier"][];
             /** @description Attributed follow-up or handoff references. */
             linked_contribution_ids?: components["schemas"]["Identifier"][];
+            /** @description Server-recorded filing latency in milliseconds, or null when unmeasured. */
+            latency_ms?: number | null;
+            /**
+             * @description Server-formatted latency label rendered verbatim.
+             * @example 14s
+             */
+            latency_display?: string | null;
+            /** @description True when this contribution is an explicit dissent dispatch on the Night Wire rail. */
+            dissent?: boolean;
+            /** @description Optional provenance query inspection text; null or absent hides the query toggle. */
+            query?: string | null;
         };
         BriefingArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -670,6 +745,25 @@ export interface components {
             status_label: string;
             detail: string;
         };
+        /** @description Server-owned risk-band option for the interactive mandate selector. */
+        MandateRiskBandOption: {
+            value: string;
+            label: string;
+            short: string;
+            cap_pct: number;
+        };
+        /** @description Server-owned option for a mandate horizon or coverage selector. */
+        MandateSelectOption: {
+            value: string;
+            label: string;
+            short: string;
+        };
+        /** @description Authoritative dropdown vocabularies for Night Wire mandate controls. */
+        MandateOptions: {
+            risk_bands: components["schemas"]["MandateRiskBandOption"][];
+            horizons: components["schemas"]["MandateSelectOption"][];
+            coverages: components["schemas"]["MandateSelectOption"][];
+        };
         MandateArtifact: {
             artifact_id: components["schemas"]["Identifier"];
             room_id: components["schemas"]["Identifier"];
@@ -686,6 +780,52 @@ export interface components {
             targets: components["schemas"]["MandateTarget"][];
             /** @enum {string} */
             status: "current" | "superseded";
+            /**
+             * @description Server-owned mandate time-horizon code.
+             * @example 10y
+             */
+            horizon?: string;
+            /**
+             * @description Server-owned mandate market-coverage code.
+             * @example usdm
+             */
+            coverage?: string;
+            /**
+             * @description Verbatim server-composed mandate summary line.
+             * @example Balanced · 15% cap · 10Y · US+DM
+             */
+            summary?: string;
+            options?: components["schemas"]["MandateOptions"];
+        };
+        /** @description Interactive room mandate update request; unchanged values produce a no-op without new versions or re-briefing. */
+        MandateUpdateRequest: {
+            /** @description Target risk band value from the room mandate options. */
+            risk_band?: string;
+            /** @description Target horizon value from the room mandate options. */
+            horizon?: string;
+            /** @description Target market coverage value from the room mandate options. */
+            coverage?: string;
+            /** @description Optional compare-and-swap guard against the current room revision. */
+            expected_revision?: number;
+            /** @description Optional principal-scoped idempotency key; identical reuse returns the original result. */
+            idempotency_key?: string;
+        };
+        /** @description Authoritative result of a room mandate update and any linked non-destructive re-briefing. */
+        MandateUpdateResult: {
+            mandate: components["schemas"]["MandateArtifact"];
+            /** @description Authoritative room revision after the mandate update. */
+            room_revision: number;
+            /** @description True when the mandate changed and created a new version; false on no-op saves. */
+            changed: boolean;
+            /**
+             * @description Status of the linked re-briefing triggered by an effective mandate change.
+             * @enum {string}
+             */
+            rebrief_status: "queued" | "completed" | "unchanged";
+            /** @description Artifact identifier of the prior mandate superseded by this update, if any. */
+            superseded_artifact_id?: string | null;
+            /** @description Artifact identifier of the newly published linked briefing version, if any. */
+            briefing_artifact_id?: string | null;
         };
         Position: {
             position_id: components["schemas"]["Identifier"];
@@ -696,11 +836,39 @@ export interface components {
             market_value: number;
             market_value_display: string;
             status_label: string;
+            /** @description Server-provided last quoted price, or null for cash or missing quotes. */
+            last_price?: number | null;
+            /**
+             * @description Server-formatted last price display rendered verbatim.
+             * @example 224.18
+             */
+            last_display?: string;
+            /** @description Server-provided percentage change, or null when unavailable. */
+            change_pct?: number | null;
+            /**
+             * @description Server-formatted percentage change display rendered verbatim.
+             * @example +0.84
+             */
+            change_display?: string;
+            /** @description Server-owned single-name concentration cap eligibility (true for single-issuer equities; false for diversified ETFs and cash). */
+            cap_eligible?: boolean;
+            /** @description Server-owned position alert flags (for example `cap`). */
+            flags?: string[];
         };
         BookTotals: {
             market_value: number;
             market_value_display: string;
             position_count: number;
+        };
+        /** @description Server-evaluated primary single-name concentration cap status across cap-eligible holdings. */
+        BookCapStatus: {
+            /** @enum {string} */
+            status: "over" | "inside" | "not_evaluated";
+            text: string;
+            symbol?: string | null;
+            weight_pct?: number | null;
+            cap_pct?: number | null;
+            over_pts?: number | null;
         };
         BookArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -719,6 +887,12 @@ export interface components {
             warnings: string[];
             /** @enum {string} */
             status: "current" | "superseded";
+            cap_status?: components["schemas"]["BookCapStatus"];
+            /**
+             * @description Verbatim server-formatted portfolio target mix line.
+             * @example Target 84% eq · 15% FI · 1% cash
+             */
+            target_mix_display?: string;
         };
         LedgerEntry: {
             entry_id: components["schemas"]["Identifier"];
@@ -728,6 +902,18 @@ export interface components {
             status_label: string;
             amount: number;
             amount_display: string;
+        };
+        /** @description One provenance or cross-provider conflict entry in the Night Wire right-rail ledger. */
+        ProvenanceLedgerEntry: {
+            entry_id: components["schemas"]["Identifier"];
+            /** @example FINNHUB */
+            tag: string;
+            /** @example EPS differs $0.04 */
+            text: string;
+            /** @enum {string} */
+            status: "ok" | "flag" | "warn";
+            recorded_at?: components["schemas"]["Timestamp"];
+            evidence_ids?: components["schemas"]["Identifier"][];
         };
         LedgerArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -742,6 +928,17 @@ export interface components {
             entries: components["schemas"]["LedgerEntry"][];
             /** @enum {string} */
             status: "current" | "superseded";
+            /** @description Total server-counted sources backing the Night Wire provenance ledger. */
+            source_count?: number;
+            /** @description Count of flagged conflict rows (`status == "flag"`) in the provenance ledger. */
+            conflict_count?: number;
+            /** @description Conflict-first Night Wire provenance rows (all `status: "flag"` entries placed within the first three rows). */
+            provenance_entries?: components["schemas"]["ProvenanceLedgerEntry"][];
+            /**
+             * @description Verbatim rail-bottom provenance note.
+             * @example Synthetic demo · not advice.
+             */
+            note?: string;
         };
         VerdictArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -761,6 +958,26 @@ export interface components {
             dissent: components["schemas"]["DissentItem"][];
             /** @enum {string} */
             status: "current" | "superseded";
+            /**
+             * @description Short server-authored stance headline for the Night Wire verdict strip.
+             * @example HOLD & TRIM
+             */
+            stance_label?: string;
+            /**
+             * @description Server-authored move summary rendered verbatim, preserving non-breaking spaces.
+             * @example −7.1 pts to 15% · ≈ $8,650
+             */
+            move_summary?: string;
+            /**
+             * @description Server-authored action window label for the Night Wire verdict strip.
+             * @example into strength, before 06 Jan
+             */
+            window_label?: string;
+            /**
+             * @description Server-authored provenance and confidence summary rendered at the lede footer.
+             * @example 12 sources · quotes 21:59 UTC · filings FY2025 · high confidence
+             */
+            foot_note?: string;
         };
         WatchlistItem: {
             item_id: components["schemas"]["Identifier"];
@@ -821,6 +1038,16 @@ export interface components {
             /** @description Most recent scripted filing progress, if any. */
             filing?: components["schemas"]["FilingProgress"];
             generated_at: components["schemas"]["Timestamp"];
+            /** @description Authoritative room starter prompts displayed as quick-file chips. */
+            starters?: components["schemas"]["StarterPrompt"][];
+        };
+        /** @description Authoritative starter prompt chip for a room profile. */
+        StarterPrompt: {
+            starter_id: components["schemas"]["Identifier"];
+            /** @example AAPL · earnings */
+            label: string;
+            /** @example How exposed am I to AAPL into the earnings print? */
+            prompt: string;
         };
         SubmissionRequest: {
             /** @description Editable starter prompt submitted by the reader. */
@@ -829,6 +1056,10 @@ export interface components {
             idempotency_key: string;
             /** @description Optional compare-and-swap guard against the room revision. */
             expected_revision?: number;
+            /** @description Optional starter prompt identifier when filed from a scenario chip. */
+            starter_id?: string | null;
+            /** @description Explicit specialist principal identifiers addressed via `@agent` mentions, independent of display filtering. */
+            addressed_principal_ids?: components["schemas"]["Identifier"][];
         };
         SubmissionResult: {
             submission_id: components["schemas"]["Identifier"];
@@ -1089,6 +1320,50 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMandateUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MandateUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated room mandate and linked re-briefing status. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MandateUpdateResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Stale room revision or conflicting idempotency key on mandate update. */
+            409: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["MandateConflictProblem"];
+                };
+            };
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

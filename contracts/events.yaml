@@ -65,6 +65,11 @@ entity_bindings:
     revision_field: revision
     rule: entity_id equals payload.artifact_id and entity_revision equals 
       payload.revision.
+  mandate.updated:
+    entity_id_field: artifact_id
+    revision_field: revision
+    rule: entity_id equals payload.artifact_id and entity_revision equals
+      payload.revision.
 polling_fallback:
   trigger: [stream_unavailable, reconnect_budget_exhausted, 
       reset_required_without_stream]
@@ -297,4 +302,41 @@ events:
       status:
         type: string
         enum: [current, superseded]
+    additionalProperties: false
+- name: mandate.updated
+  durable: true
+  description: A room mandate changed and committed a new version with optional
+    linked re-briefing.
+  payload_schema:
+    type: object
+    required: [artifact_id, revision, risk_band, horizon, coverage, summary,
+      rebrief_status]
+    properties:
+      artifact_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      revision:
+        type: integer
+        minimum: 1
+      risk_band:
+        type: string
+        minLength: 1
+      horizon:
+        type: string
+        minLength: 1
+      coverage:
+        type: string
+        minLength: 1
+      summary:
+        type: string
+        minLength: 1
+      rebrief_status:
+        type: string
+        enum: [queued, completed, unchanged]
+      superseded_artifact_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      briefing_artifact_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
     additionalProperties: false
