@@ -75,6 +75,11 @@ const DURABLE_SSE_EVENT_TYPES: readonly RoomEventType[] = [
   "artifact.published",
 ];
 
+const EXIT_SUPPRESSION_PATTERN =
+  /\|\|\s*(?:true\b|:(?=$|[\s;&|)]))|;\s*(?:true\b|:(?=$|[\s;&|)]))|\bset\s+\+e\b/u;
+
+const YAML_BLOCK_SCALAR_HEADER = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?$/u;
+
 type ExactKeys<Actual extends PropertyKey, Expected extends PropertyKey> =
   Exclude<Actual, Expected> extends never
     ? Exclude<Expected, Actual> extends never
@@ -161,19 +166,15 @@ function withTempDir<T>(callback: (dir: string) => T): T {
   }
 }
 
-interface ParsedWorkflowJob {
-  readonly runCommands: string[];
-}
-
 interface ParsedWorkflow {
-  readonly activeLines: string[];
-  readonly jobs: Record<string, ParsedWorkflowJob>;
+  readonly activeLines: readonly string[];
+  readonly jobs: ReadonlyMap<string, readonly string[]>;
 }
 
 function parseCiWorkflow(workflowText: string): ParsedWorkflow {
   const rawLines = workflowText.split(/\r?\n/u);
   const activeLines: string[] = [];
-  const jobs: Record<string, ParsedWorkflowJob> = {};
+  const jobs = new Map<string, string[]>();
 
   let inJobs = false;
   let currentJob: string | null = null;
@@ -184,7 +185,7 @@ function parseCiWorkflow(workflowText: string): ParsedWorkflow {
     if (blockRunIndent !== null && currentJob !== null) {
       const command = blockRunLines.join("\n").trim();
       if (command.length > 0) {
-        jobs[currentJob]?.runCommands.push(command);
+        jobs.get(currentJob)?.push(command);
       }
     }
     blockRunIndent = null;
@@ -197,7 +198,7 @@ function parseCiWorkflow(workflowText: string): ParsedWorkflow {
 
     if (blockRunIndent !== null) {
       if (trimmed.length === 0 || indent > blockRunIndent) {
-        blockRunLines.push(rawLine.slice(Math.min(rawLine.length, blockRunIndent + 1)));
+        blockRunLines.push(rawLine.slice(blockRunIndent + 1));
         continue;
       }
       flushBlockRun();
@@ -207,11 +208,7 @@ function parseCiWorkflow(workflowText: string): ParsedWorkflow {
       continue;
     }
 
-    const uncommented = rawLine.replace(/\s+#.*$/u, "").trimEnd();
-    const active = uncommented.trim();
-    if (active.length === 0) {
-      continue;
-    }
+    const active = rawLine.replace(/\s+#.*$/u, "").trim();
     activeLines.push(active);
 
     if (indent === 0) {
@@ -226,7 +223,7 @@ function parseCiWorkflow(workflowText: string): ParsedWorkflow {
 
     if (indent === 2 && /^[A-Za-z0-9_-]+:\s*$/u.test(active)) {
       currentJob = active.slice(0, -1);
-      jobs[currentJob] = { runCommands: [] };
+      jobs.set(currentJob, []);
       continue;
     }
 
@@ -234,11 +231,11 @@ function parseCiWorkflow(workflowText: string): ParsedWorkflow {
       const runMatch = /^(?:-\s+)?run:\s*(.*)$/u.exec(active);
       if (runMatch) {
         const value = (runMatch[1] ?? "").trim();
-        if (value === "|" || value === "|-" || value === ">" || value === ">-") {
+        if (YAML_BLOCK_SCALAR_HEADER.test(value)) {
           blockRunIndent = indent;
           blockRunLines = [];
         } else if (value.length > 0) {
-          jobs[currentJob]?.runCommands.push(value);
+          jobs.get(currentJob)?.push(value);
         }
       }
     }
@@ -268,19 +265,29 @@ function parseSseTranscript(transcript: string): ParsedSseFrame[] {
     let dataLine: string | undefined;
     for (const line of lines) {
       if (line.startsWith("id: ")) {
+        expect(id, `duplicate id line in SSE block:\n${rawBlock}`).toBeUndefined();
         id = line.slice(4);
       } else if (line.startsWith("event: ")) {
+        expect(event, `duplicate event line in SSE block:\n${rawBlock}`).toBeUndefined();
         event = line.slice(7);
       } else if (line.startsWith("data: ")) {
+        expect(dataLine, `duplicate data line in SSE block:\n${rawBlock}`).toBeUndefined();
         dataLine = line.slice(6);
+      } else {
+        throw new Error(`unexpected SSE line in block: ${line}`);
       }
     }
     expect(event, `missing event line in SSE block:\n${rawBlock}`).toBeDefined();
     expect(dataLine, `missing data line in SSE block:\n${rawBlock}`).toBeDefined();
+    const parsedData: unknown = JSON.parse(dataLine!);
+    expect(
+      typeof parsedData === "object" && parsedData !== null && !Array.isArray(parsedData),
+      `SSE data payload must be a JSON object:\n${rawBlock}`,
+    ).toBe(true);
     frames.push({
       ...(id !== undefined ? { id } : {}),
       event: event!,
-      data: JSON.parse(dataLine!) as Record<string, unknown>,
+      data: parsedData as Record<string, unknown>,
     });
   }
   return frames;
@@ -554,12 +561,18 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
       false,
     );
 
-    const allRunCommands = Object.values(workflow.jobs).flatMap((job) => job.runCommands);
+    expect("./scripts/validate-contracts || :").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts || true").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts; :").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("./scripts/validate-contracts; true").toMatch(EXIT_SUPPRESSION_PATTERN);
+    expect("set +e\n./scripts/validate-contracts").toMatch(EXIT_SUPPRESSION_PATTERN);
+
+    const allRunCommands = [...workflow.jobs.values()].flat();
     for (const command of allRunCommands) {
-      expect(command).not.toMatch(/\|\|\s*(?:true|:)\b|;\s*true\b|\bset\s+\+e\b/u);
+      expect(command).not.toMatch(EXIT_SUPPRESSION_PATTERN);
     }
 
-    const contractJobCommands = workflow.jobs.contracts?.runCommands ?? [];
+    const contractJobCommands = workflow.jobs.get("contracts") ?? [];
     for (const scriptCommand of REQUIRED_CONTRACT_SCRIPTS) {
       expect(contractJobCommands).toContain(scriptCommand);
       const scriptPath = resolve(REPO_ROOT, scriptCommand.replace(/^\.\//u, ""));
@@ -569,10 +582,10 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
       }
     }
 
-    const rustJobCommands = workflow.jobs.rust?.runCommands ?? [];
+    const rustJobCommands = workflow.jobs.get("rust") ?? [];
     expect(rustJobCommands).toContain("cargo test --locked --workspace");
 
-    const webJobCommands = workflow.jobs.web?.runCommands ?? [];
+    const webJobCommands = workflow.jobs.get("web") ?? [];
     expect(webJobCommands).toContain("npm --prefix apps/web run check:types");
     expect(webJobCommands).toContain("npm --prefix apps/web run typecheck");
     expect(webJobCommands).toContain("npm --prefix apps/web test");
