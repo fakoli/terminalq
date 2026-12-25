@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use terminalq_domain::identity::PrincipalId;
 
-use crate::credential_broker::{BrokerError, SecretValue, VaultRef};
+use crate::credential_broker::{BrokerError, SecretValue, VaultRef, zeroize_bytes};
 
 /// Keychain service identifier scoping all live TerminalQ credential entries.
 pub const KEYCHAIN_SERVICE_NAME: &str = "terminalq.credential-broker";
@@ -31,6 +31,10 @@ pub const MACOS_SECURITY_CLI_PATH: &str = "/usr/bin/security";
 
 /// Linux Secret Service CLI executable name.
 pub const LINUX_SECRET_TOOL_CLI: &str = "secret-tool";
+
+/// Versioned envelope prefix written to macOS Keychain so arbitrary secrets
+/// (including literal `0x...` or `tqv1:...` strings) round-trip unambiguously.
+const MACOS_SECRET_ENVELOPE_PREFIX: &str = "tqv1:";
 
 /// Allowlisted environment variables forwarded to native OS keychain CLIs.
 ///
@@ -117,6 +121,12 @@ impl StoreUnavailableReason {
             Self::SyntheticStoreLocked => "synthetic_store_locked",
         }
     }
+
+    /// Returns true if this unavailability affects the entire credential store
+    /// (as opposed to a single corrupted entry).
+    pub const fn is_store_wide(&self) -> bool {
+        !matches!(self, Self::InvalidOutput)
+    }
 }
 
 impl fmt::Display for StoreUnavailableReason {
@@ -171,9 +181,7 @@ impl fmt::Debug for KeychainCommandSpec {
 impl Drop for KeychainCommandSpec {
     fn drop(&mut self) {
         if let Some(payload) = self.stdin_payload.as_mut() {
-            payload.fill(0);
-            std::hint::black_box(&*payload);
-            payload.clear();
+            zeroize_bytes(payload);
         }
     }
 }
@@ -201,12 +209,8 @@ impl fmt::Debug for KeychainCommandOutput {
 
 impl Drop for KeychainCommandOutput {
     fn drop(&mut self) {
-        self.stdout.fill(0);
-        std::hint::black_box(&self.stdout);
-        self.stdout.clear();
-        self.stderr.fill(0);
-        std::hint::black_box(&self.stderr);
-        self.stderr.clear();
+        zeroize_bytes(&mut self.stdout);
+        zeroize_bytes(&mut self.stderr);
     }
 }
 
@@ -244,8 +248,14 @@ impl KeychainCommandRunner for ProcessKeychainRunner {
         if let Some(payload) = spec.stdin_payload.as_deref()
             && let Some(mut stdin) = child.stdin.take()
         {
-            stdin.write_all(payload).map_err(map_spawn_io_error)?;
-            stdin.flush().map_err(map_spawn_io_error)?;
+            if let Err(err) = stdin.write_all(payload)
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                drop(stdin);
+                let _ = child.wait();
+                return Err(map_spawn_io_error(err));
+            }
+            drop(stdin);
         }
 
         let output = child.wait_with_output().map_err(map_spawn_io_error)?;
@@ -265,18 +275,29 @@ fn map_spawn_io_error(err: io::Error) -> CommandSpawnError {
     }
 }
 
-/// Collects only the safe, non-secret OS keychain environment variables from the
-/// current process environment.
-pub fn sanitized_keychain_env() -> BTreeMap<String, String> {
+/// Pure allowlist filter retaining only non-empty variables in
+/// [`ALLOWED_KEYCHAIN_ENV_VARS`].
+pub fn filter_keychain_env<I, K, V>(vars: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
     let mut env = BTreeMap::new();
-    for key in ALLOWED_KEYCHAIN_ENV_VARS {
-        if let Ok(value) = std::env::var(key)
-            && !value.is_empty()
-        {
-            env.insert((*key).to_string(), value);
+    for (key, value) in vars {
+        let key_str = key.as_ref();
+        let val_str = value.as_ref();
+        if !val_str.is_empty() && ALLOWED_KEYCHAIN_ENV_VARS.contains(&key_str) {
+            env.insert(key_str.to_string(), val_str.to_string());
         }
     }
     env
+}
+
+/// Collects only the safe, non-secret OS keychain environment variables from the
+/// current process environment.
+pub fn sanitized_keychain_env() -> BTreeMap<String, String> {
+    filter_keychain_env(std::env::vars())
 }
 
 /// Native OS credential-store client executing `security -i` on macOS or
@@ -409,18 +430,32 @@ impl OsKeyringClient {
     ) -> Result<KeychainCommandSpec, BrokerError> {
         match self.backend {
             KeychainBackendKind::MacOsKeychain => {
-                // Pass secret exclusively on stdin as hex (`-X`) so arbitrary characters
-                // cannot inject extra commands into `security -i`.
+                // Pass a versioned hex envelope (`tqv1:<hex>`) directly into the
+                // zeroed `stdin_payload` buffer so arbitrary characters cannot
+                // inject commands into `security -i` and literal `0x...` secrets
+                // round-trip unambiguously without intermediate heap copies.
                 let account = Self::account_key(owner, vault_ref);
-                let hex_secret = encode_hex(secret.as_bytes());
-                let stdin_line = format!(
-                    "add-generic-password -U -s {KEYCHAIN_SERVICE_NAME} -a {account} -X {hex_secret}\n"
+                let secret_bytes = secret.as_bytes();
+                let mut stdin_payload = Vec::with_capacity(
+                    64 + KEYCHAIN_SERVICE_NAME.len()
+                        + account.len()
+                        + MACOS_SECRET_ENVELOPE_PREFIX.len()
+                        + secret_bytes.len() * 2,
                 );
+                stdin_payload.extend_from_slice(b"add-generic-password -U -s ");
+                stdin_payload.extend_from_slice(KEYCHAIN_SERVICE_NAME.as_bytes());
+                stdin_payload.extend_from_slice(b" -a ");
+                stdin_payload.extend_from_slice(account.as_bytes());
+                stdin_payload.extend_from_slice(b" -w ");
+                stdin_payload.extend_from_slice(MACOS_SECRET_ENVELOPE_PREFIX.as_bytes());
+                append_hex(&mut stdin_payload, secret_bytes);
+                stdin_payload.push(b'\n');
+
                 Ok(KeychainCommandSpec {
                     program: MACOS_SECURITY_CLI_PATH.to_string(),
                     args: vec!["-i".to_string()],
                     env: self.effective_env(),
-                    stdin_payload: Some(stdin_line.into_bytes()),
+                    stdin_payload: Some(stdin_payload),
                 })
             }
             KeychainBackendKind::LinuxSecretTool => Ok(KeychainCommandSpec {
@@ -445,7 +480,6 @@ impl OsKeyringClient {
                 Err(BrokerError::store_unavailable(
                     self.backend,
                     StoreUnavailableReason::UnsupportedPlatform,
-                    Vec::new(),
                 ))
             }
         }
@@ -488,7 +522,6 @@ impl OsKeyringClient {
                 Err(BrokerError::store_unavailable(
                     self.backend,
                     StoreUnavailableReason::UnsupportedPlatform,
-                    Vec::new(),
                 ))
             }
         }
@@ -531,7 +564,6 @@ impl OsKeyringClient {
                 Err(BrokerError::store_unavailable(
                     self.backend,
                     StoreUnavailableReason::UnsupportedPlatform,
-                    Vec::new(),
                 ))
             }
         }
@@ -563,7 +595,6 @@ impl OsKeyringClient {
                 Err(BrokerError::store_unavailable(
                     self.backend,
                     StoreUnavailableReason::UnsupportedPlatform,
-                    Vec::new(),
                 ))
             }
         }
@@ -576,7 +607,7 @@ impl OsKeyringClient {
                 CommandSpawnError::PermissionDenied => StoreUnavailableReason::PermissionDenied,
                 CommandSpawnError::Io => StoreUnavailableReason::IoError,
             };
-            BrokerError::store_unavailable(self.backend, reason, Vec::new())
+            BrokerError::store_unavailable(self.backend, reason)
         })
     }
 
@@ -586,11 +617,7 @@ impl OsKeyringClient {
         vault_ref: &VaultRef,
     ) -> Result<SecretValue, BrokerError> {
         let mut raw = std::str::from_utf8(stdout).map_err(|_| {
-            BrokerError::store_unavailable(
-                self.backend,
-                StoreUnavailableReason::InvalidOutput,
-                Vec::new(),
-            )
+            BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
         })?;
         if let Some(stripped) = raw.strip_suffix('\n') {
             raw = stripped;
@@ -603,25 +630,32 @@ impl OsKeyringClient {
                 vault_ref: vault_ref.clone(),
             });
         }
-        // macOS `security find-generic-password -w` may emit raw UTF-8 or a
-        // `0x`-prefixed hex payload when non-ASCII bytes were stored via `-X`.
         if self.backend == KeychainBackendKind::MacOsKeychain
-            && let Some(hex_body) = raw.strip_prefix("0x")
-            && let Some(decoded) = decode_hex(hex_body)
-            && let Ok(text) = String::from_utf8(decoded)
+            && let Some(hex_body) = raw.strip_prefix(MACOS_SECRET_ENVELOPE_PREFIX)
         {
-            return SecretValue::new(text);
+            let mut decoded = decode_hex(hex_body).ok_or_else(|| {
+                BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
+            })?;
+            return match String::from_utf8(decoded) {
+                Ok(text) => SecretValue::new(text),
+                Err(err) => {
+                    decoded = err.into_bytes();
+                    zeroize_bytes(&mut decoded);
+                    Err(BrokerError::store_unavailable(
+                        self.backend,
+                        StoreUnavailableReason::InvalidOutput,
+                    ))
+                }
+            };
         }
         SecretValue::new(raw.to_string())
     }
 
     fn is_not_found(&self, output: &KeychainCommandOutput) -> bool {
-        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
         match self.backend {
             KeychainBackendKind::MacOsKeychain => {
                 output.exit_code == Some(44)
-                    || stderr_lower.contains("could not be found")
-                    || stderr_lower.contains("item could not be found")
+                    || contains_ascii_ignore_case(&output.stderr, b"could not be found")
             }
             KeychainBackendKind::LinuxSecretTool => {
                 output.exit_code == Some(1) && output.stderr.is_empty()
@@ -631,21 +665,20 @@ impl OsKeyringClient {
     }
 
     fn classify_failure(&self, output: &KeychainCommandOutput) -> BrokerError {
-        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        let reason = if stderr_lower.contains("locked")
-            || stderr_lower.contains("user interaction is not allowed")
-            || output.exit_code == Some(36)
+        let stderr = output.stderr.as_slice();
+        let reason = if contains_ascii_ignore_case(stderr, b"locked")
+            || contains_ascii_ignore_case(stderr, b"user interaction is not allowed")
+            || (self.backend == KeychainBackendKind::MacOsKeychain && output.exit_code == Some(36))
         {
             StoreUnavailableReason::KeychainLocked
-        } else if stderr_lower.contains("permission denied")
-            || stderr_lower.contains("denied")
-            || stderr_lower.contains("dismissed")
+        } else if contains_ascii_ignore_case(stderr, b"denied")
+            || contains_ascii_ignore_case(stderr, b"dismissed")
         {
             StoreUnavailableReason::PermissionDenied
-        } else if stderr_lower.contains("d-bus")
-            || stderr_lower.contains("dbus")
-            || stderr_lower.contains("no such interface")
-            || stderr_lower.contains("cannot autolaunch")
+        } else if contains_ascii_ignore_case(stderr, b"d-bus")
+            || contains_ascii_ignore_case(stderr, b"dbus")
+            || contains_ascii_ignore_case(stderr, b"no such interface")
+            || contains_ascii_ignore_case(stderr, b"cannot autolaunch")
         {
             StoreUnavailableReason::SessionBusUnavailable
         } else {
@@ -653,18 +686,25 @@ impl OsKeyringClient {
                 exit_code: output.exit_code,
             }
         };
-        BrokerError::store_unavailable(self.backend, reason, Vec::new())
+        BrokerError::store_unavailable(self.backend, reason)
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
     }
-    out
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn append_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
@@ -674,8 +714,14 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
-        let hi = from_hex_nibble(pair[0])?;
-        let lo = from_hex_nibble(pair[1])?;
+        let Some(hi) = from_hex_nibble(pair[0]) else {
+            zeroize_bytes(&mut out);
+            return None;
+        };
+        let Some(lo) = from_hex_nibble(pair[1]) else {
+            zeroize_bytes(&mut out);
+            return None;
+        };
         out.push((hi << 4) | lo);
     }
     Some(out)

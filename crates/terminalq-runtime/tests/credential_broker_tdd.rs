@@ -12,7 +12,8 @@ use terminalq_runtime::credential_broker::{
 use terminalq_runtime::os_keyring::{
     ALLOWED_KEYCHAIN_ENV_VARS, CommandSpawnError, KEYCHAIN_SERVICE_NAME, KeychainBackendKind,
     KeychainCommandOutput, KeychainCommandRunner, KeychainCommandSpec, LINUX_SECRET_TOOL_CLI,
-    MACOS_SECURITY_CLI_PATH, OsKeyringClient, StoreUnavailableReason, sanitized_keychain_env,
+    MACOS_SECURITY_CLI_PATH, OsKeyringClient, StoreUnavailableReason, filter_keychain_env,
+    sanitized_keychain_env,
 };
 use terminalq_runtime::synthetic_vault::{DEFAULT_SYNTHETIC_OWNER_PRINCIPAL, SyntheticVault};
 
@@ -200,16 +201,22 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
             stdout: Vec::new(),
             stderr: Vec::new(),
         },
+        // resolve (versioned tqv1: hex envelope round-trip for "0x41424344")
+        FakeResponse::Output {
+            exit_code: Some(0),
+            stdout: b"tqv1:30783431343234333434\n".to_vec(),
+            stderr: Vec::new(),
+        },
+        // resolve (literal 0x-prefixed ASCII secret without envelope must NOT be corrupted)
+        FakeResponse::Output {
+            exit_code: Some(0),
+            stdout: b"0x41424344\n".to_vec(),
+            stderr: Vec::new(),
+        },
         // resolve (raw UTF-8 output)
         FakeResponse::Output {
             exit_code: Some(0),
             stdout: format!("{CANARY_SECRET}\n").into_bytes(),
-            stderr: Vec::new(),
-        },
-        // resolve (0x-prefixed hex output from macOS security -w)
-        FakeResponse::Output {
-            exit_code: Some(0),
-            stdout: b"0x54515f43414e415259\n".to_vec(),
             stderr: Vec::new(),
         },
         // delete
@@ -242,16 +249,21 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
     assert_eq!(store_receipt.vault_status, VaultStatus::Available);
     assert_eq!(store_receipt.outcome, BrokerOutcome::Succeeded);
 
+    let (resolved_envelope, _) = broker
+        .resolve(&owner, &vref)
+        .expect("macos tqv1 envelope resolve succeeds");
+    assert_eq!(resolved_envelope.expose_secret(), "0x41424344");
+
+    let (resolved_literal_0x, _) = broker
+        .resolve(&owner, &vref)
+        .expect("macos literal 0x resolve succeeds without corruption");
+    assert_eq!(resolved_literal_0x.expose_secret(), "0x41424344");
+
     let (resolved, resolve_receipt) = broker
         .resolve(&owner, &vref)
-        .expect("macos resolve succeeds");
+        .expect("macos raw UTF-8 resolve succeeds");
     assert_eq!(resolved.expose_secret(), CANARY_SECRET);
     assert_eq!(resolve_receipt.operation, BrokerOperation::Resolve);
-
-    let (resolved_hex, _) = broker
-        .resolve(&owner, &vref)
-        .expect("macos hex resolve succeeds");
-    assert_eq!(resolved_hex.expose_secret(), "TQ_CANARY");
 
     let delete_receipt = broker.delete(&owner, &vref).expect("macos delete succeeds");
     assert_eq!(delete_receipt.operation, BrokerOperation::Delete);
@@ -266,7 +278,7 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
     );
 
     let calls = runner.calls();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     for call in &calls {
         assert_eq!(call.program, MACOS_SECURITY_CLI_PATH);
         assert_eq!(call.args, vec!["-i".to_string()]);
@@ -281,12 +293,12 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
     )
     .expect("utf8 stdin");
     assert!(store_stdin.starts_with(&format!(
-        "add-generic-password -U -s {KEYCHAIN_SERVICE_NAME} -a prn_owner_human:vlt_live_portfolio_001 -X "
+        "add-generic-password -U -s {KEYCHAIN_SERVICE_NAME} -a prn_owner_human:vlt_live_portfolio_001 -w tqv1:"
     )));
-    // Secret is hex-encoded on stdin so raw quotes/spaces cannot inject commands.
+    // Secret is hex-encoded inside the tqv1: envelope on stdin so raw quotes/spaces cannot inject commands.
     assert!(
         !store_stdin.contains(CANARY_SECRET),
-        "macos stdin uses hex encoding to prevent command injection"
+        "macos stdin uses hex envelope encoding to prevent command injection"
     );
     assert!(store_stdin.ends_with('\n'));
 
@@ -305,7 +317,7 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
     );
 
     let delete_stdin = String::from_utf8(
-        calls[3]
+        calls[4]
             .stdin_payload
             .clone()
             .expect("macos delete must use stdin"),
@@ -318,7 +330,6 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
         )
     );
 
-    // Ensure zero canary leakage in serialized receipts and broker Debug output.
     for receipt in [&store_receipt, &resolve_receipt, &delete_receipt] {
         let json = serde_json::to_string(receipt).expect("serialize receipt");
         assert!(!json.contains(CANARY_SECRET));
@@ -400,7 +411,7 @@ fn live_linux_secret_tool_passes_secrets_exclusively_over_stdin() {
 }
 
 #[test]
-fn missing_locked_or_failing_os_store_fails_closed_and_marks_dependent_bindings_unavailable() {
+fn missing_locked_or_failing_os_store_fails_closed_and_preserves_revoked_bindings() {
     let scenarios = [
         (
             KeychainBackendKind::LinuxSecretTool,
@@ -430,16 +441,27 @@ fn missing_locked_or_failing_os_store_fails_closed_and_marks_dependent_bindings_
         (
             KeychainBackendKind::LinuxSecretTool,
             FakeResponse::Output {
-                exit_code: Some(2),
+                exit_code: Some(36),
                 stdout: Vec::new(),
                 stderr: format!("unexpected failure echoing {CANARY_SECRET}").into_bytes(),
             },
-            StoreUnavailableReason::CommandFailed { exit_code: Some(2) },
+            // Exit code 36 is macOS-specific; on Linux it stays CommandFailed(36).
+            StoreUnavailableReason::CommandFailed {
+                exit_code: Some(36),
+            },
         ),
     ];
 
-    for (backend, response, expected_reason) in scenarios {
-        let runner = RecordingKeychainRunner::new(vec![response]);
+    for (backend, failing_response, expected_reason) in scenarios {
+        // First response succeeds for revoking `bnd_revoked`, second triggers store unavailability.
+        let runner = RecordingKeychainRunner::new(vec![
+            FakeResponse::Output {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+            failing_response,
+        ]);
         let client = OsKeyringClient::with_runner(backend, runner);
         let broker = CredentialBroker::live_with_client(client);
 
@@ -457,8 +479,14 @@ fn missing_locked_or_failing_os_store_fails_closed_and_marks_dependent_bindings_
         broker
             .register_binding("bnd_revoked", &owner, &vref_revoked)
             .expect("register bnd_revoked");
+        broker
+            .revoke_binding(&owner, "bnd_revoked")
+            .expect("revoke bnd_revoked before store outage");
+        assert_eq!(
+            broker.binding_status("bnd_revoked"),
+            Some(VaultStatus::Revoked)
+        );
 
-        // Trigger failure on resolve; no plaintext or ~/.env fallback is permitted.
         let err = broker
             .resolve(&owner, &vref_a)
             .expect_err("unavailable OS store must fail closed");
@@ -469,15 +497,10 @@ fn missing_locked_or_failing_os_store_fails_closed_and_marks_dependent_bindings_
             BrokerError::StoreUnavailable {
                 backend,
                 reason: expected_reason.clone(),
-                affected_bindings: vec![
-                    "bnd_a".to_string(),
-                    "bnd_b".to_string(),
-                    "bnd_revoked".to_string(),
-                ],
+                affected_bindings: vec!["bnd_a".to_string(), "bnd_b".to_string()],
             }
         );
 
-        // Dependent bindings are marked unavailable.
         assert_eq!(
             broker.binding_status("bnd_a"),
             Some(VaultStatus::Unavailable)
@@ -486,11 +509,60 @@ fn missing_locked_or_failing_os_store_fails_closed_and_marks_dependent_bindings_
             broker.binding_status("bnd_b"),
             Some(VaultStatus::Unavailable)
         );
+        assert_eq!(
+            broker.binding_status("bnd_revoked"),
+            Some(VaultStatus::Revoked),
+            "revoked bindings must stay Revoked across StoreUnavailable"
+        );
 
         // Even when the OS CLI echoes a canary on stderr, Display/Debug never leak it.
         assert!(!format!("{err}").contains(CANARY_SECRET));
         assert!(!format!("{err:?}").contains(CANARY_SECRET));
     }
+}
+
+#[test]
+fn single_entry_invalid_output_only_marks_target_binding_unavailable() {
+    let runner = RecordingKeychainRunner::new(vec![FakeResponse::Output {
+        exit_code: Some(0),
+        stdout: vec![0xff, 0xfe], // invalid UTF-8 for single entry
+        stderr: Vec::new(),
+    }]);
+    let client = OsKeyringClient::with_runner(KeychainBackendKind::LinuxSecretTool, runner);
+    let broker = CredentialBroker::live_with_client(client);
+
+    let owner_a = principal("prn_owner_a");
+    let owner_b = principal("prn_owner_b");
+    let vref_a = vault_ref("vlt_live_a");
+    let vref_b = vault_ref("vlt_live_b");
+
+    broker
+        .register_binding("bnd_a", &owner_a, &vref_a)
+        .expect("register bnd_a");
+    broker
+        .register_binding("bnd_b", &owner_b, &vref_b)
+        .expect("register bnd_b");
+
+    let err = broker
+        .resolve(&owner_a, &vref_a)
+        .expect_err("corrupt entry must fail closed");
+    assert_eq!(
+        err,
+        BrokerError::StoreUnavailable {
+            backend: KeychainBackendKind::LinuxSecretTool,
+            reason: StoreUnavailableReason::InvalidOutput,
+            affected_bindings: vec!["bnd_a".to_string()],
+        }
+    );
+    assert_eq!(
+        broker.binding_status("bnd_a"),
+        Some(VaultStatus::Unavailable)
+    );
+    assert_eq!(
+        broker.binding_status("bnd_b"),
+        Some(VaultStatus::Available),
+        "unrelated principal binding must remain Available on single-entry InvalidOutput"
+    );
 }
 
 #[test]
@@ -527,9 +599,10 @@ fn unsupported_platform_fails_closed_without_plaintext_fallback() {
 }
 
 #[test]
-fn synthetic_vault_is_isolated_deterministic_and_zero_os_or_network() {
+fn synthetic_vault_is_isolated_deterministic_and_protects_seeded_owners() {
     let vault = SyntheticVault::with_fictional_defaults();
     let owner = principal(DEFAULT_SYNTHETIC_OWNER_PRINCIPAL);
+    let intruder = principal("prn_other_user");
     let accounts = vault.list_accounts(&owner);
     assert_eq!(accounts.len(), 3);
     assert!(
@@ -542,9 +615,17 @@ fn synthetic_vault_is_isolated_deterministic_and_zero_os_or_network() {
     assert_eq!(broker.mode(), BrokerMode::Synthetic);
     assert_eq!(broker.backend_kind(), KeychainBackendKind::SyntheticVault);
 
-    let vref = vault_ref("vlt_synth_portfolio_001");
+    let seeded_ref = vault_ref("vlt_synth_portfolio_001");
+    // Another principal cannot hijack pre-seeded ownership via register_binding.
+    assert_eq!(
+        broker.register_binding("bnd_hijack", &intruder, &seeded_ref),
+        Err(BrokerError::CrossPrincipalAccessDenied {
+            vault_ref: seeded_ref.clone()
+        })
+    );
+
     let (default_secret, receipt) = broker
-        .resolve(&owner, &vref)
+        .resolve(&owner, &seeded_ref)
         .expect("resolve seeded fictional account");
     assert_eq!(
         default_secret.expose_secret(),
@@ -584,12 +665,66 @@ fn synthetic_vault_is_isolated_deterministic_and_zero_os_or_network() {
         })
     );
 
-    // Canary never appears in broker debug or serialized receipts.
+    // Distinguish malformed vs unknown binding_id on revoke_binding.
+    assert_eq!(
+        broker.revoke_binding(&owner, "BAD..ID"),
+        Err(BrokerError::InvalidBindingId)
+    );
+    assert_eq!(
+        broker.revoke_binding(&owner, "bnd_missing_001"),
+        Err(BrokerError::BindingNotFound {
+            binding_id: "bnd_missing_001".to_string()
+        })
+    );
+
     assert!(!format!("{broker:?}").contains(CANARY_SECRET));
     for r in [&store_receipt, &resolve_receipt, &revoke_receipt] {
         let json = serde_json::to_string(r).expect("receipt json");
         assert!(!json.contains(CANARY_SECRET));
     }
+}
+
+#[test]
+fn register_binding_prevents_cross_principal_overwrite_and_vault_remapping() {
+    let owner_a = principal("prn_owner_a");
+    let owner_b = principal("prn_owner_b");
+    let vref_1 = vault_ref("vlt_bind_001");
+    let vref_2 = vault_ref("vlt_bind_002");
+
+    let broker = CredentialBroker::synthetic(SyntheticVault::new());
+    let first = broker
+        .register_binding("bnd_001", &owner_a, &vref_1)
+        .expect("initial registration succeeds");
+    // Idempotent re-registration succeeds.
+    assert_eq!(
+        broker
+            .register_binding("bnd_001", &owner_a, &vref_1)
+            .expect("idempotent re-registration succeeds"),
+        first
+    );
+    // Cross-principal overwrite of existing binding_id fails closed.
+    assert_eq!(
+        broker.register_binding("bnd_001", &owner_b, &vref_2),
+        Err(BrokerError::CrossPrincipalAccessDenied {
+            vault_ref: vref_1.clone()
+        })
+    );
+    // Same-principal remapping of existing binding_id to a new vault_ref fails closed.
+    assert_eq!(
+        broker.register_binding("bnd_001", &owner_a, &vref_2),
+        Err(BrokerError::BindingConflict {
+            binding_id: "bnd_001".to_string()
+        })
+    );
+    // Unsafe binding_id values fail closed.
+    assert_eq!(
+        broker.register_binding("bnd_secret_001", &owner_a, &vref_2),
+        Err(BrokerError::InvalidBindingId)
+    );
+    assert_eq!(
+        broker.register_binding("bnd_a..b", &owner_a, &vref_2),
+        Err(BrokerError::InvalidBindingId)
+    );
 }
 
 #[test]
@@ -650,19 +785,15 @@ fn cross_principal_access_is_denied_in_both_synthetic_and_live_modes() {
 }
 
 #[test]
-fn locked_synthetic_vault_fails_closed_and_preserves_revoked_status() {
+fn locked_synthetic_vault_fails_closed_preserves_revoked_and_recovers_on_health_check() {
     let vault = SyntheticVault::new();
+    let broker = CredentialBroker::synthetic(vault.clone());
     let owner = principal("prn_owner_human");
     let vref_active = vault_ref("vlt_synth_active");
     let vref_revoked = vault_ref("vlt_synth_revoked");
+    let vref_late = vault_ref("vlt_synth_late");
     let secret = SecretValue::new(CANARY_SECRET).expect("canary");
 
-    vault.store(&owner, &vref_active, &secret).expect("store");
-    vault.store(&owner, &vref_revoked, &secret).expect("store");
-    vault.set_locked(false);
-
-    // Keep handle to lock after wiring into broker via separate test using health_check:
-    let broker = CredentialBroker::synthetic(SyntheticVault::new());
     broker
         .register_binding("bnd_active", &owner, &vref_active)
         .expect("register active");
@@ -670,20 +801,18 @@ fn locked_synthetic_vault_fails_closed_and_preserves_revoked_status() {
         .register_binding("bnd_revoked", &owner, &vref_revoked)
         .expect("register revoked");
     broker
+        .store(&owner, &vref_active, &secret)
+        .expect("store active");
+    broker
         .store(&owner, &vref_revoked, &secret)
         .expect("store revoked");
     broker
         .revoke_binding(&owner, "bnd_revoked")
-        .expect("revoke");
+        .expect("revoke bnd_revoked");
 
-    // Simulate a locked vault directly.
-    let locked_vault = SyntheticVault::new();
-    locked_vault.set_locked(true);
-    let locked_broker = CredentialBroker::synthetic(locked_vault);
-    locked_broker
-        .register_binding("bnd_locked", &owner, &vref_active)
-        .expect("register locked");
-    let err = locked_broker
+    // Lock the SAME vault backing `broker`.
+    vault.set_locked(true);
+    let err = broker
         .health_check()
         .expect_err("locked synthetic vault must fail closed");
     assert_eq!(
@@ -691,12 +820,34 @@ fn locked_synthetic_vault_fails_closed_and_preserves_revoked_status() {
         BrokerError::StoreUnavailable {
             backend: KeychainBackendKind::SyntheticVault,
             reason: StoreUnavailableReason::SyntheticStoreLocked,
-            affected_bindings: vec!["bnd_locked".to_string()],
+            affected_bindings: vec!["bnd_active".to_string()],
         }
     );
     assert_eq!(
-        locked_broker.binding_status("bnd_locked"),
+        broker.binding_status("bnd_active"),
         Some(VaultStatus::Unavailable)
+    );
+    assert_eq!(
+        broker.binding_status("bnd_revoked"),
+        Some(VaultStatus::Revoked)
+    );
+
+    // Newly registered bindings while store is unavailable initialize Unavailable.
+    let late = broker
+        .register_binding("bnd_late", &owner, &vref_late)
+        .expect("register late binding while store unavailable");
+    assert_eq!(late.vault_status, VaultStatus::Unavailable);
+
+    // Unlocking and passing health_check restores Unavailable bindings, never Revoked.
+    vault.set_locked(false);
+    assert_eq!(broker.health_check(), Ok(VaultStatus::Available));
+    assert_eq!(
+        broker.binding_status("bnd_active"),
+        Some(VaultStatus::Available)
+    );
+    assert_eq!(
+        broker.binding_status("bnd_late"),
+        Some(VaultStatus::Available)
     );
     assert_eq!(
         broker.binding_status("bnd_revoked"),
@@ -705,7 +856,25 @@ fn locked_synthetic_vault_fails_closed_and_preserves_revoked_status() {
 }
 
 #[test]
-fn sanitized_keychain_env_only_forwards_allowlisted_variables() {
+fn sanitized_keychain_env_forwards_only_allowlisted_vars_and_strips_secrets() {
+    let filtered = filter_keychain_env([
+        ("PATH", "/usr/bin"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ("HOME", ""),
+        ("OPENAI_API_KEY", CANARY_SECRET),
+        ("ANTHROPIC_API_KEY", "sk-ant-should-be-stripped"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret-should-be-stripped"),
+    ]);
+    assert_eq!(filtered.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert_eq!(
+        filtered.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+        Some("unix:path=/run/user/1000/bus")
+    );
+    assert!(!filtered.contains_key("HOME"), "empty values are excluded");
+    assert!(!filtered.contains_key("OPENAI_API_KEY"));
+    assert!(!filtered.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!filtered.contains_key("AWS_SECRET_ACCESS_KEY"));
+
     let env = sanitized_keychain_env();
     for key in env.keys() {
         assert!(

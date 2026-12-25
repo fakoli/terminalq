@@ -1,7 +1,8 @@
 //! Runtime credential broker isolating live OS keychain credentials and
 //! synthetic offline credentials behind opaque `vault_ref` (`vlt_*`) handles.
 //!
-//! Enforces R003, R004, R005 and D011:
+//! Enforces R004 and D011 (along with the opaque `vault_ref` / `vault_status`
+//! contract from R003/D009):
 //! - Live mode delegates exclusively to [`OsKeyringClient`] (`security -i` on
 //!   macOS, `secret-tool` on Linux) with secrets passed strictly on `stdin`.
 //! - Synthetic mode delegates exclusively to [`SyntheticVault`] with zero OS
@@ -13,9 +14,9 @@
 //! - [`SecretValue`] redacts `Debug`/`Display`, omits `Serialize`, and zeroes
 //!   its backing buffer on `Drop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use terminalq_domain::identity::PrincipalId;
@@ -29,6 +30,13 @@ pub const MAX_VAULT_REF_LEN: usize = 128;
 
 /// Maximum ASCII byte length of a tracked `binding_id`.
 pub const MAX_BINDING_ID_LEN: usize = 128;
+
+/// Overwrites a byte buffer with zeros in safe Rust before clearing it.
+pub(crate) fn zeroize_bytes(bytes: &mut Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+    bytes.clear();
+}
 
 /// Operating mode of [`CredentialBroker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -152,18 +160,21 @@ pub struct SecretValue {
 
 impl SecretValue {
     /// Wraps raw secret material after rejecting empty values and NUL/newline
-    /// control characters.
+    /// control characters (zeroing rejected input bytes before returning).
     pub fn new(raw: impl Into<String>) -> Result<Self, BrokerError> {
-        let value = raw.into();
-        if value.trim().is_empty() {
+        let mut bytes = raw.into().into_bytes();
+        let is_empty = std::str::from_utf8(&bytes)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if is_empty {
+            zeroize_bytes(&mut bytes);
             return Err(BrokerError::EmptySecret);
         }
-        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        if bytes.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+            zeroize_bytes(&mut bytes);
             return Err(BrokerError::SecretContainsInvalidControlChars);
         }
-        Ok(Self {
-            bytes: value.into_bytes(),
-        })
+        Ok(Self { bytes })
     }
 
     /// Exposes the secret strictly at the transport boundary (for example,
@@ -201,9 +212,7 @@ impl fmt::Display for SecretValue {
 
 impl Drop for SecretValue {
     fn drop(&mut self) {
-        self.bytes.fill(0);
-        std::hint::black_box(&self.bytes);
-        self.bytes.clear();
+        zeroize_bytes(&mut self.bytes);
     }
 }
 
@@ -215,7 +224,6 @@ pub enum BrokerOperation {
     Resolve,
     Delete,
     Revoke,
-    HealthCheck,
 }
 
 /// Outcome recorded in a redacted [`BrokerReceipt`].
@@ -223,14 +231,11 @@ pub enum BrokerOperation {
 #[serde(rename_all = "snake_case")]
 pub enum BrokerOutcome {
     Succeeded,
-    NotFound,
-    Denied,
-    Unavailable,
 }
 
 /// Redacted, serializable receipt returned by [`CredentialBroker`] operations.
 ///
-/// Contains only validated identifiers, statuses and structured codes—never
+/// Contains only validated identifiers, statuses and affected binding IDs—never
 /// credential values or raw OS CLI stdout/stderr.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerReceipt {
@@ -241,7 +246,6 @@ pub struct BrokerReceipt {
     pub vault_ref: VaultRef,
     pub vault_status: VaultStatus,
     pub outcome: BrokerOutcome,
-    pub diagnostic_code: Option<String>,
     pub affected_binding_ids: Vec<String>,
 }
 
@@ -261,6 +265,12 @@ pub enum BrokerError {
         reason: &'static str,
     },
     InvalidBindingId,
+    BindingNotFound {
+        binding_id: String,
+    },
+    BindingConflict {
+        binding_id: String,
+    },
     EmptySecret,
     SecretContainsInvalidControlChars,
     NotFound {
@@ -283,12 +293,11 @@ impl BrokerError {
     pub(crate) fn store_unavailable(
         backend: KeychainBackendKind,
         reason: StoreUnavailableReason,
-        affected_bindings: Vec<String>,
     ) -> Self {
         Self::StoreUnavailable {
             backend,
             reason,
-            affected_bindings,
+            affected_bindings: Vec::new(),
         }
     }
 
@@ -303,6 +312,15 @@ impl fmt::Display for BrokerError {
             Self::InvalidVaultRef { reason } => write!(f, "invalid vault_ref: {reason}"),
             Self::InvalidBindingId => {
                 f.write_str("binding_id must be 1..=128 lowercase ASCII identifier characters")
+            }
+            Self::BindingNotFound { binding_id } => {
+                write!(f, "registered binding not found: {binding_id}")
+            }
+            Self::BindingConflict { binding_id } => {
+                write!(
+                    f,
+                    "binding_id {binding_id} is already mapped to a different vault_ref"
+                )
             }
             Self::EmptySecret => f.write_str("credential value must not be empty"),
             Self::SecretContainsInvalidControlChars => {
@@ -349,15 +367,19 @@ impl fmt::Debug for BrokerBackend {
 
 #[derive(Default)]
 struct BrokerRegistry {
+    store_unavailable: bool,
     bindings: BTreeMap<String, TrackedBinding>,
     vault_owners: BTreeMap<VaultRef, PrincipalId>,
-    revoked_vaults: BTreeMap<VaultRef, PrincipalId>,
+    revoked_vaults: BTreeSet<VaultRef>,
 }
 
 /// Runtime credential broker isolating live OS keychain credentials and
 /// synthetic offline credentials behind opaque `vault_ref` handles.
 pub struct CredentialBroker {
     backend: BrokerBackend,
+    /// Serializes backend operations against ownership/revocation checks to
+    /// prevent check-then-act (TOCTOU) races across concurrent callers.
+    op_gate: Mutex<()>,
     registry: RwLock<BrokerRegistry>,
 }
 
@@ -370,6 +392,7 @@ impl fmt::Debug for CredentialBroker {
         f.debug_struct("CredentialBroker")
             .field("mode", &self.mode())
             .field("backend", &self.backend)
+            .field("store_unavailable", &guard.store_unavailable)
             .field("tracked_bindings", &guard.bindings.len())
             .finish()
     }
@@ -387,16 +410,28 @@ impl CredentialBroker {
     pub fn live_with_client(client: OsKeyringClient) -> Self {
         Self {
             backend: BrokerBackend::Live(client),
+            op_gate: Mutex::new(()),
             registry: RwLock::new(BrokerRegistry::default()),
         }
     }
 
     /// Creates a synthetic-mode broker backed by the supplied isolated
     /// [`SyntheticVault`] (zero OS keychain access, zero outbound network).
+    ///
+    /// Synchronizes pre-seeded ownership from `vault` into the broker registry
+    /// so another principal cannot hijack pre-seeded `vault_ref` entries.
     pub fn synthetic(vault: SyntheticVault) -> Self {
+        let mut registry = BrokerRegistry {
+            store_unavailable: vault.is_locked(),
+            ..BrokerRegistry::default()
+        };
+        for (vref, owner) in vault.owner_entries() {
+            registry.vault_owners.insert(vref, owner);
+        }
         Self {
             backend: BrokerBackend::Synthetic(vault),
-            registry: RwLock::new(BrokerRegistry::default()),
+            op_gate: Mutex::new(()),
+            registry: RwLock::new(registry),
         }
     }
 
@@ -423,12 +458,20 @@ impl CredentialBroker {
     /// Registers a service binding so the broker can track its [`VaultStatus`]
     /// and fail it closed to [`VaultStatus::Unavailable`] if the backing store
     /// becomes unavailable.
+    ///
+    /// Re-registering the same `(binding_id, owner, vault_ref)` is idempotent;
+    /// overwriting another principal's `binding_id` or remapping an existing
+    /// `binding_id` to a different `vault_ref` fails closed.
     pub fn register_binding(
         &self,
         binding_id: impl Into<String>,
         owner: &PrincipalId,
         vault_ref: &VaultRef,
     ) -> Result<TrackedBinding, BrokerError> {
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let binding_id = binding_id.into();
         if !is_valid_binding_id(&binding_id) {
             return Err(BrokerError::InvalidBindingId);
@@ -437,6 +480,19 @@ impl CredentialBroker {
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(existing) = guard.bindings.get(&binding_id) {
+            if existing.owner_principal_id != owner.as_str() {
+                return Err(BrokerError::CrossPrincipalAccessDenied {
+                    vault_ref: existing.vault_ref.clone(),
+                });
+            }
+            if &existing.vault_ref != vault_ref {
+                return Err(BrokerError::BindingConflict { binding_id });
+            }
+            return Ok(existing.clone());
+        }
+
         if let Some(existing_owner) = guard.vault_owners.get(vault_ref)
             && existing_owner != owner
         {
@@ -444,8 +500,11 @@ impl CredentialBroker {
                 vault_ref: vault_ref.clone(),
             });
         }
-        let status = if guard.revoked_vaults.contains_key(vault_ref) {
+
+        let status = if guard.revoked_vaults.contains(vault_ref) {
             VaultStatus::Revoked
+        } else if guard.store_unavailable {
+            VaultStatus::Unavailable
         } else {
             VaultStatus::Available
         };
@@ -493,7 +552,11 @@ impl CredentialBroker {
         vault_ref: &VaultRef,
         secret: &SecretValue,
     ) -> Result<BrokerReceipt, BrokerError> {
-        self.check_owner_and_not_revoked(owner, vault_ref)?;
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_access(owner, vault_ref, true)?;
 
         let result = match &self.backend {
             BrokerBackend::Live(client) => client.store(owner, vault_ref, secret),
@@ -511,11 +574,10 @@ impl CredentialBroker {
                     vault_ref: vault_ref.clone(),
                     vault_status: VaultStatus::Available,
                     outcome: BrokerOutcome::Succeeded,
-                    diagnostic_code: None,
                     affected_binding_ids: Vec::new(),
                 })
             }
-            Err(err) => Err(self.handle_backend_error(err)),
+            Err(err) => Err(self.handle_backend_error(err, Some(vault_ref))),
         }
     }
 
@@ -526,7 +588,11 @@ impl CredentialBroker {
         owner: &PrincipalId,
         vault_ref: &VaultRef,
     ) -> Result<(SecretValue, BrokerReceipt), BrokerError> {
-        self.check_owner_and_not_revoked(owner, vault_ref)?;
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_access(owner, vault_ref, true)?;
 
         let result = match &self.backend {
             BrokerBackend::Live(client) => client.resolve(owner, vault_ref),
@@ -544,23 +610,30 @@ impl CredentialBroker {
                     vault_ref: vault_ref.clone(),
                     vault_status: VaultStatus::Available,
                     outcome: BrokerOutcome::Succeeded,
-                    diagnostic_code: None,
                     affected_binding_ids: Vec::new(),
                 };
                 Ok((secret, receipt))
             }
-            Err(err) => Err(self.handle_backend_error(err)),
+            Err(err) => Err(self.handle_backend_error(err, Some(vault_ref))),
         }
     }
 
-    /// Deletes a credential for `(owner, vault_ref)` from the active store and
-    /// marks dependent bindings [`VaultStatus::Revoked`].
+    /// Deletes a raw credential entry for `(owner, vault_ref)` from the active
+    /// store and marks dependent bindings [`VaultStatus::Revoked`].
+    ///
+    /// Returns [`BrokerError::NotFound`] if no entry exists in the backing
+    /// store (for idempotent binding revocation even when the backing entry is
+    /// already absent, use [`Self::revoke_binding`]).
     pub fn delete(
         &self,
         owner: &PrincipalId,
         vault_ref: &VaultRef,
     ) -> Result<BrokerReceipt, BrokerError> {
-        self.check_owner_only(owner, vault_ref)?;
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_access(owner, vault_ref, false)?;
 
         let result = match &self.backend {
             BrokerBackend::Live(client) => client.delete(owner, vault_ref),
@@ -578,28 +651,39 @@ impl CredentialBroker {
                     vault_ref: vault_ref.clone(),
                     vault_status: VaultStatus::Revoked,
                     outcome: BrokerOutcome::Succeeded,
-                    diagnostic_code: None,
                     affected_binding_ids: affected,
                 })
             }
-            Err(err) => Err(self.handle_backend_error(err)),
+            Err(err) => Err(self.handle_backend_error(err, Some(vault_ref))),
         }
     }
 
     /// Revokes a registered binding by ID, deleting its backing credential if
     /// present and marking the vault reference permanently revoked.
+    ///
+    /// Succeeds idempotently if the backing store entry is already absent
+    /// (`NotFound`), while still failing closed on `StoreUnavailable`.
     pub fn revoke_binding(
         &self,
         owner: &PrincipalId,
         binding_id: &str,
     ) -> Result<BrokerReceipt, BrokerError> {
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_valid_binding_id(binding_id) {
+            return Err(BrokerError::InvalidBindingId);
+        }
         let vault_ref = {
             let guard = self
                 .registry
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(binding) = guard.bindings.get(binding_id) else {
-                return Err(BrokerError::InvalidBindingId);
+                return Err(BrokerError::BindingNotFound {
+                    binding_id: binding_id.to_string(),
+                });
             };
             if binding.owner_principal_id != owner.as_str() {
                 return Err(BrokerError::CrossPrincipalAccessDenied {
@@ -625,32 +709,40 @@ impl CredentialBroker {
                     vault_ref,
                     vault_status: VaultStatus::Revoked,
                     outcome: BrokerOutcome::Succeeded,
-                    diagnostic_code: None,
                     affected_binding_ids: affected,
                 })
             }
-            Err(err) => Err(self.handle_backend_error(err)),
+            Err(err) => Err(self.handle_backend_error(err, Some(&vault_ref))),
         }
     }
 
-    /// Probes the backing credential store; on unavailability, marks all
-    /// non-revoked dependent bindings [`VaultStatus::Unavailable`] and fails
-    /// closed with [`BrokerError::StoreUnavailable`].
+    /// Probes the backing credential store; on store-wide unavailability, marks
+    /// all non-revoked dependent bindings [`VaultStatus::Unavailable`] and fails
+    /// closed with [`BrokerError::StoreUnavailable`]. On recovery (`Ok`), restores
+    /// non-revoked `Unavailable` bindings to [`VaultStatus::Available`].
     pub fn health_check(&self) -> Result<VaultStatus, BrokerError> {
+        let _gate = self
+            .op_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = match &self.backend {
             BrokerBackend::Live(client) => client.health_check(),
             BrokerBackend::Synthetic(vault) => vault.health_check(),
         };
         match result {
-            Ok(()) => Ok(VaultStatus::Available),
-            Err(err) => Err(self.handle_backend_error(err)),
+            Ok(()) => {
+                self.restore_store_available();
+                Ok(VaultStatus::Available)
+            }
+            Err(err) => Err(self.handle_backend_error(err, None)),
         }
     }
 
-    fn check_owner_only(
+    fn check_access(
         &self,
         owner: &PrincipalId,
         vault_ref: &VaultRef,
+        require_not_revoked: bool,
     ) -> Result<(), BrokerError> {
         let guard = self
             .registry
@@ -663,26 +755,7 @@ impl CredentialBroker {
                 vault_ref: vault_ref.clone(),
             });
         }
-        Ok(())
-    }
-
-    fn check_owner_and_not_revoked(
-        &self,
-        owner: &PrincipalId,
-        vault_ref: &VaultRef,
-    ) -> Result<(), BrokerError> {
-        let guard = self
-            .registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing_owner) = guard.vault_owners.get(vault_ref)
-            && existing_owner != owner
-        {
-            return Err(BrokerError::CrossPrincipalAccessDenied {
-                vault_ref: vault_ref.clone(),
-            });
-        }
-        if guard.revoked_vaults.contains_key(vault_ref) {
+        if require_not_revoked && guard.revoked_vaults.contains(vault_ref) {
             return Err(BrokerError::BindingRevoked {
                 vault_ref: vault_ref.clone(),
             });
@@ -695,9 +768,23 @@ impl CredentialBroker {
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.store_unavailable = false;
         guard.vault_owners.insert(vault_ref.clone(), owner.clone());
         for binding in guard.bindings.values_mut() {
             if &binding.vault_ref == vault_ref && binding.vault_status != VaultStatus::Revoked {
+                binding.vault_status = VaultStatus::Available;
+            }
+        }
+    }
+
+    fn restore_store_available(&self) {
+        let mut guard = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.store_unavailable = false;
+        for binding in guard.bindings.values_mut() {
+            if binding.vault_status == VaultStatus::Unavailable {
                 binding.vault_status = VaultStatus::Available;
             }
         }
@@ -709,9 +796,7 @@ impl CredentialBroker {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.vault_owners.insert(vault_ref.clone(), owner.clone());
-        guard
-            .revoked_vaults
-            .insert(vault_ref.clone(), owner.clone());
+        guard.revoked_vaults.insert(vault_ref.clone());
         let mut affected = Vec::new();
         for binding in guard.bindings.values_mut() {
             if &binding.vault_ref == vault_ref {
@@ -722,14 +807,24 @@ impl CredentialBroker {
         affected
     }
 
-    fn mark_all_non_revoked_bindings_unavailable(&self) -> Vec<String> {
+    fn mark_bindings_unavailable(
+        &self,
+        store_wide: bool,
+        target_vault_ref: Option<&VaultRef>,
+    ) -> Vec<String> {
         let mut guard = self
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store_wide {
+            guard.store_unavailable = true;
+        }
         let mut affected = Vec::new();
         for binding in guard.bindings.values_mut() {
-            if binding.vault_status != VaultStatus::Revoked {
+            if binding.vault_status == VaultStatus::Revoked {
+                continue;
+            }
+            if store_wide || target_vault_ref == Some(&binding.vault_ref) {
                 binding.vault_status = VaultStatus::Unavailable;
                 affected.push(binding.binding_id.clone());
             }
@@ -737,12 +832,17 @@ impl CredentialBroker {
         affected
     }
 
-    fn handle_backend_error(&self, err: BrokerError) -> BrokerError {
+    fn handle_backend_error(
+        &self,
+        err: BrokerError,
+        target_vault_ref: Option<&VaultRef>,
+    ) -> BrokerError {
         match err {
             BrokerError::StoreUnavailable {
                 backend, reason, ..
             } => {
-                let affected_bindings = self.mark_all_non_revoked_bindings_unavailable();
+                let affected_bindings =
+                    self.mark_bindings_unavailable(reason.is_store_wide(), target_vault_ref);
                 BrokerError::StoreUnavailable {
                     backend,
                     reason,
@@ -762,6 +862,11 @@ fn is_valid_binding_id(value: &str) -> bool {
     if bytes.len() > MAX_BINDING_ID_LEN || !first.is_ascii_lowercase() {
         return false;
     }
-    rest.iter()
+    if !rest
+        .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return false;
+    }
+    !value.contains("..") && !contains_sensitive_marker(value)
 }

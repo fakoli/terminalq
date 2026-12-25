@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use terminalq_domain::identity::PrincipalId;
@@ -51,8 +51,12 @@ struct SyntheticVaultState {
 }
 
 /// Isolated, thread-safe in-process synthetic credential vault.
+///
+/// Cloning produces a handle to the same isolated in-process vault state,
+/// allowing deterministic tests to toggle lock state while a broker holds it.
+#[derive(Clone)]
 pub struct SyntheticVault {
-    state: RwLock<SyntheticVaultState>,
+    state: Arc<RwLock<SyntheticVaultState>>,
 }
 
 impl fmt::Debug for SyntheticVault {
@@ -78,12 +82,17 @@ impl SyntheticVault {
     /// Creates an empty isolated synthetic vault.
     pub fn new() -> Self {
         Self {
-            state: RwLock::new(SyntheticVaultState::default()),
+            state: Arc::new(RwLock::new(SyntheticVaultState::default())),
         }
     }
 
-    /// Creates a deterministic synthetic vault pre-seeded with fictional
+    /// Creates a deterministic synthetic vault pre-seeded with three fictional
     /// read-only personal service accounts (zero OS keychain or network calls).
+    ///
+    /// All three entries are seeded in an unlocked, `Available` state for
+    /// offline broker operations; callers testing the `unavailable` state shown
+    /// for `bnd_market_001` in `contracts/examples/services.json` can simulate a
+    /// locked store via [`Self::set_locked`].
     pub fn with_fictional_defaults() -> Self {
         let vault = Self::new();
         let owner = PrincipalId::parse(DEFAULT_SYNTHETIC_OWNER_PRINCIPAL)
@@ -150,6 +159,21 @@ impl SyntheticVault {
         guard.locked
     }
 
+    /// Returns all currently stored `(vault_ref, owner_principal_id)` ownership
+    /// pairs (never any secret material) so [`crate::credential_broker::CredentialBroker`]
+    /// can synchronize pre-seeded ownership on construction.
+    pub(crate) fn owner_entries(&self) -> Vec<(VaultRef, PrincipalId)> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entries
+            .iter()
+            .map(|(vref, entry)| (vref.clone(), entry.owner_principal_id.clone()))
+            .collect()
+    }
+
     /// Seeds a fictional account with non-secret display metadata.
     pub fn seed_fictional_account(
         &self,
@@ -158,17 +182,21 @@ impl SyntheticVault {
         secret: SecretValue,
         metadata: SyntheticAccountMetadata,
     ) -> Result<(), BrokerError> {
+        if metadata.owner_principal_id != owner.as_str() {
+            return Err(BrokerError::CrossPrincipalAccessDenied {
+                vault_ref: vault_ref.clone(),
+            });
+        }
+        if &metadata.vault_ref != vault_ref {
+            return Err(BrokerError::InvalidVaultRef {
+                reason: "synthetic account metadata vault_ref does not match target vault_ref",
+            });
+        }
         let mut guard = self
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.locked {
-            return Err(BrokerError::store_unavailable(
-                KeychainBackendKind::SyntheticVault,
-                StoreUnavailableReason::SyntheticStoreLocked,
-                Vec::new(),
-            ));
-        }
+        ensure_unlocked(guard.locked)?;
         if let Some(existing) = guard.entries.get(vault_ref)
             && &existing.owner_principal_id != owner
         {
@@ -198,24 +226,17 @@ impl SyntheticVault {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.locked {
-            return Err(BrokerError::store_unavailable(
-                KeychainBackendKind::SyntheticVault,
-                StoreUnavailableReason::SyntheticStoreLocked,
-                Vec::new(),
-            ));
-        }
-        if let Some(existing) = guard.entries.get(vault_ref)
-            && &existing.owner_principal_id != owner
-        {
-            return Err(BrokerError::CrossPrincipalAccessDenied {
-                vault_ref: vault_ref.clone(),
-            });
-        }
-        let preserved_metadata = guard
-            .entries
-            .get(vault_ref)
-            .and_then(|entry| entry.metadata.clone());
+        ensure_unlocked(guard.locked)?;
+        let preserved_metadata = if let Some(existing) = guard.entries.get(vault_ref) {
+            if &existing.owner_principal_id != owner {
+                return Err(BrokerError::CrossPrincipalAccessDenied {
+                    vault_ref: vault_ref.clone(),
+                });
+            }
+            existing.metadata.clone()
+        } else {
+            None
+        };
         guard.entries.insert(
             vault_ref.clone(),
             SyntheticVaultEntry {
@@ -237,13 +258,7 @@ impl SyntheticVault {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.locked {
-            return Err(BrokerError::store_unavailable(
-                KeychainBackendKind::SyntheticVault,
-                StoreUnavailableReason::SyntheticStoreLocked,
-                Vec::new(),
-            ));
-        }
+        ensure_unlocked(guard.locked)?;
         let Some(entry) = guard.entries.get(vault_ref) else {
             return Err(BrokerError::NotFound {
                 vault_ref: vault_ref.clone(),
@@ -263,13 +278,7 @@ impl SyntheticVault {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.locked {
-            return Err(BrokerError::store_unavailable(
-                KeychainBackendKind::SyntheticVault,
-                StoreUnavailableReason::SyntheticStoreLocked,
-                Vec::new(),
-            ));
-        }
+        ensure_unlocked(guard.locked)?;
         let Some(existing) = guard.entries.get(vault_ref) else {
             return Err(BrokerError::NotFound {
                 vault_ref: vault_ref.clone(),
@@ -306,13 +315,16 @@ impl SyntheticVault {
 
     /// Checks whether the synthetic vault is unlocked and available.
     pub fn health_check(&self) -> Result<(), BrokerError> {
-        if self.is_locked() {
-            return Err(BrokerError::store_unavailable(
-                KeychainBackendKind::SyntheticVault,
-                StoreUnavailableReason::SyntheticStoreLocked,
-                Vec::new(),
-            ));
-        }
-        Ok(())
+        ensure_unlocked(self.is_locked())
     }
+}
+
+fn ensure_unlocked(locked: bool) -> Result<(), BrokerError> {
+    if locked {
+        return Err(BrokerError::store_unavailable(
+            KeychainBackendKind::SyntheticVault,
+            StoreUnavailableReason::SyntheticStoreLocked,
+        ));
+    }
+    Ok(())
 }
