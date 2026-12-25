@@ -1,0 +1,154 @@
+{
+  "room": {
+    "room_id": "room_night_wire",
+    "title": "Night Wire",
+    "profile": "night_wire",
+    "owner_principal_id": "prn_owner_human",
+    "revision": 7,
+    "created_at": "2026-01-10T09:00:00Z",
+    "room_kind": "persistent",
+    "room_status": "active",
+    "room_role": "owner",
+    "purpose": "Private research desk comparing attributed specialist dispatches against the active mandate.",
+    "reply_policy": {
+      "mode": "explicit_only",
+      "coordinator_principal_id": null,
+      "allow_broadcast": true,
+      "allow_handoffs": true
+    },
+    "expires_at": null,
+    "archived_at": null,
+    "unread_counts": {
+      "unread_replies": 1,
+      "unread_mentions": 0,
+      "unread_approvals": 0
+    },
+    "execution_limits": {
+      "max_active_turns_per_bot": 1,
+      "max_bot_replies_per_message": 3,
+      "max_handoff_hops": 2,
+      "max_runs_per_turn": 6,
+      "max_tool_calls_per_turn": 16,
+      "token_budget": 32000,
+      "run_timeout_seconds": 60
+    }
+  },
+  "policy": {
+    "room_kind": "persistent",
+    "room_status": "active",
+    "reply_policy": {
+      "mode": "explicit_only",
+      "coordinator_principal_id": null,
+      "allow_broadcast": true,
+      "allow_handoffs": true
+    },
+    "execution_limits": {
+      "max_active_turns_per_bot": 1,
+      "max_bot_replies_per_message": 3,
+      "max_handoff_hops": 2,
+      "max_runs_per_turn": 6,
+      "max_tool_calls_per_turn": 16,
+      "token_budget": 32000,
+      "run_timeout_seconds": 60
+    },
+    "policy_revision": 2,
+    "roster_revision": 3,
+    "durable_memory_enabled": true,
+    "backup_excluded": false,
+    "shared_human_rooms_enabled": false,
+    "expires_at": null,
+    "archived_at": null
+  },
+  "members": [
+    {
+      "principal_id": "prn_owner_human",
+      "kind": "human",
+      "display_name": "Demo Owner",
+      "handle": "@owner",
+      "room_role": "owner",
+      "status": "active",
+      "history_visible_from_seq": 0,
+      "joined_at": "2026-01-10T09:00:00Z",
+      "removed_at": null,
+      "specialty": null
+    },
+    {
+      "principal_id": "prn_wire_bot",
+      "kind": "bot",
+      "display_name": "Desk Wire",
+      "handle": "@wire",
+      "room_role": "member",
+      "status": "active",
+      "history_visible_from_seq": 0,
+      "joined_at": "2026-01-10T09:05:00Z",
+      "removed_at": null,
+      "specialty": "filings and market context",
+      "availability_status": "available",
+      "availability_label": "Available for addressed questions",
+      "bot_disclosure": {
+        "operator_name": "TerminalQ Local Runtime",
+        "processing_destination": "local-loopback-synthetic",
+        "requested_capabilities": [
+          "room.read",
+          "room.dispatch",
+          "handoff.request"
+        ],
+        "effective_permissions": [
+          "room.read",
+          "room.dispatch",
+          "handoff.request"
+        ],
+        "personal_resource_access_granted": false,
+        "private_publish_permission_granted": false
+      }
+    },
+    {
+      "principal_id": "prn_risk_bot",
+      "kind": "bot",
+      "display_name": "Risk Desk",
+      "handle": "@risk",
+      "room_role": "member",
+      "status": "active",
+      "history_visible_from_seq": 0,
+      "joined_at": "2026-01-10T09:05:00Z",
+      "removed_at": null,
+      "specialty": "mandate and concentration review",
+      "availability_status": "available",
+      "availability_label": "Available for risk checks",
+      "bot_disclosure": {
+        "operator_name": "TerminalQ Local Runtime",
+        "processing_destination": "local-loopback-synthetic",
+        "requested_capabilities": [
+          "room.read",
+          "room.dispatch"
+        ],
+        "effective_permissions": [
+          "room.read",
+          "room.dispatch"
+        ],
+        "personal_resource_access_granted": false,
+        "private_publish_permission_granted": false
+      }
+    }
+  ],
+  "revision": 7,
+  "watermark": {
+    "event_seq": 42,
+    "captured_at": "2026-01-15T14:30:00Z"
+  },
+  "unread": {
+    "room_id": "room_night_wire",
+    "principal_id": "prn_owner_human",
+    "last_read_seq": 41,
+    "reading_position_contribution_id": "ctb_0002",
+    "unread_counts": {
+      "unread_replies": 1,
+      "unread_mentions": 0,
+      "unread_approvals": 0
+    },
+    "revision": 4,
+    "updated_at": "2026-01-15T14:29:45Z"
+  },
+  "created_at": "2026-01-10T09:00:00Z",
+  "updated_at": "2026-01-15T14:30:00Z"
+}

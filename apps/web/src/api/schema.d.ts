@@ -87,6 +87,133 @@ export interface paths {
          */
         get: operations["roomsList"];
         put?: never;
+        /**
+         * Create a private persistent or temporary room.
+         * @description Creates a new private room owned by the authenticated human principal
+         *     with name, purpose, preset or empty roster, reply policy, execution
+         *     limits and lifetime. Temporary rooms require explicit acknowledgement
+         *     of expiry and retention exceptions and disable durable memory by
+         *     default. Identical retries with the same principal-scoped
+         *     `idempotency_key` return the original room; conflicting key reuse fails
+         *     closed with HTTP `409`.
+         */
+        post: operations["roomsCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read authoritative detail and policy for one authorized room.
+         * @description Returns the room descriptor, policy, execution limits, authorized
+         *     roster, watermark and caller read state. Unauthorized or expired rooms
+         *     fail closed without disclosing private content.
+         */
+        get: operations["roomGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update room metadata, reply policy or execution limits.
+         * @description Owner-only update of room title, purpose, reply policy or execution
+         *     limits (owners may only lower limits within workspace ceilings). Stale
+         *     revisions, conflicting idempotency keys or read-only/expired room states
+         *     fail closed with HTTP `409`.
+         */
+        patch: operations["roomUpdate"];
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive an active room into read-only history.
+         * @description Owner-only transition to archived read-only state. Cancels active runs
+         *     and pending invitations atomically while preserving authorized read-only
+         *     history and prior authorship.
+         */
+        post: operations["roomArchive"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/renew": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Renew a temporary room's expiry deadline before expiration.
+         * @description Owner-only extension of an active temporary room's `expires_at`
+         *     deadline. Fails closed with HTTP `409` if the room is already expired,
+         *     archived or persistent, or if `expected_revision` is stale.
+         */
+        post: operations["roomRenew"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/promote": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Promote an active temporary room to persistent after owner confirmation.
+         * @description Owner-only promotion of an active temporary room to persistent storage.
+         *     Requires explicit `confirm_promotion: true` and fails closed with HTTP
+         *     `409` once expired or archived or on stale revisions.
+         */
+        post: operations["roomPromote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/tombstone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the minimal non-content tombstone for an expired temporary room.
+         * @description Returns only non-content lifecycle metadata (`room_id`, `expired_at`,
+         *     `purged_at`, `policy_reason`) for an authorized owner inspecting an
+         *     expired temporary room after content purge.
+         */
+        get: operations["roomTombstoneGet"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -222,6 +349,507 @@ export interface paths {
          *     state.
          */
         put: operations["preferencesUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List room members, roles, history boundaries and bot disclosures.
+         * @description Returns authorized room members along with the room's authoritative
+         *     `roster_revision`, each participant's `room_role`,
+         *     `history_visible_from_seq`, and bot capability disclosure metadata.
+         */
+        get: operations["roomMembersList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/members/{principal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a participant, close active streams and cancel active work.
+         * @description Owner-only removal of a human or bot participant. Closes active streams
+         *     for the removed participant, blocks subsequent reads, cancels active and
+         *     queued work by or for the participant, and retains prior message
+         *     authorship.
+         */
+        delete: operations["roomMemberRemove"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a room member's role or history visibility boundary.
+         * @description Owner-only update of a participant's room role (bots may only be
+         *     `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+         *     Guarded by `expected_roster_revision`.
+         */
+        patch: operations["roomMemberUpdate"];
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List invitations issued for a room.
+         * @description Owner-only list of pending, accepted, revoked and expired invitations for a room.
+         */
+        get: operations["roomInvitationsList"];
+        put?: never;
+        /**
+         * Issue an identity-bound, expiring, revocable room invitation.
+         * @description Owner-only creation of an identity-bound room invitation specifying
+         *     role (`member` or `viewer`), history boundary (default `future_only`)
+         *     and expiry. Bot invitations require operator, processing destination,
+         *     requested capabilities and effective permissions disclosure confirmation.
+         */
+        post: operations["roomInvitationCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke a pending room invitation.
+         * @description Owner-only revocation of a pending invitation before acceptance.
+         */
+        post: operations["roomInvitationRevoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invitations/{invitation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect an invitation's role, history boundary and disclosure terms before joining.
+         * @description Returns pre-join disclosure for the bound invitee or issuing owner,
+         *     including role, history visibility boundary, included context summary
+         *     and confirmation that joining grants neither personal resource access
+         *     nor permission to publish private results.
+         */
+        get: operations["invitationGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/invitations/{invitation_id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept an identity-bound room invitation after confirming terms.
+         * @description Admits the bound invitee into the room with the recorded role and
+         *     history boundary. Expired, revoked or already-consumed invitations fail
+         *     closed with HTTP `409` (`invitation_unavailable`).
+         */
+        post: operations["invitationAccept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/messages/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview resolved audience and expected bot responders before sending.
+         * @description Read-only preview that resolves who will see a message (`audience`)
+         *     separately from who is expected to act (`responders`), returning
+         *     authoritative `roster_revision` and `policy_revision` guards, any
+         *     ambiguous `@mentions`, and an explicit bounded Broadcast recipient list
+         *     without mutating room state. Display filtering never changes audience or
+         *     responders.
+         */
+        post: operations["roomMessagePreview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List authorized threaded room messages within the caller's history boundary.
+         * @description Returns messages at or above the caller's `history_visible_from_seq` in
+         *     authoritative order, optionally filtered by root thread or cursor.
+         */
+        get: operations["roomMessagesList"];
+        put?: never;
+        /**
+         * Commit a threaded room message and atomic turn scheduling intent.
+         * @description Atomically commits the message (preserving root and immediate parent
+         *     one-level reply links), scheduling intent (`Turn` + planned `BotRun`
+         *     rows when bots are addressed), idempotency record and durable events.
+         *     Stale `expected_roster_revision`, stale `expected_policy_revision`,
+         *     conflicting idempotency keys, or archived/expired rooms fail closed with
+         *     HTTP `409`.
+         */
+        post: operations["roomMessageCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/turns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active and settled turns for an authorized room.
+         * @description Returns room turns visible within the caller's history boundary.
+         */
+        get: operations["roomTurnsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one turn, its bot runs, handoffs, budget usage and settlement.
+         * @description Returns the complete server-authored state of a single authorized room turn.
+         */
+        get: operations["roomTurnGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/turns/{turn_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel an entire turn including queued, running and awaiting-approval runs.
+         * @description Initiator or room owner cancels the turn atomically, invalidating active
+         *     run generations while retaining already-committed replies and rejecting
+         *     late results.
+         */
+        post: operations["roomTurnCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/runs/{run_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel one bot run branch and its descendants without disrupting independent branches.
+         * @description Initiator or room owner stops a single run branch and its descendant
+         *     handoff runs while allowing sibling branches in the same turn to
+         *     complete independently.
+         */
+        post: operations["roomRunCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/handoffs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record an explicit, policy-permitted bot handoff within an active turn.
+         * @description Adds a target bot run to a running turn under shared turn limits.
+         *     Reciprocal or transitive cycles fail closed with HTTP `409`
+         *     (`cycle_rejected`); fan-out, hop, run, call, token or timeout ceiling
+         *     violations fail closed with HTTP `409` (`budget_exceeded`).
+         */
+        post: operations["roomHandoffCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/mandate/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List immutable room mandate versions and linked briefings.
+         * @description Returns all authorized mandate versions in descending version order so
+         *     readers can compare prior mandates and syntheses without mutating
+         *     history.
+         */
+        get: operations["roomMandateVersionsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/briefings/{artifact_id}/rebrief": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start a linked re-brief turn for a selected synthesis under the current mandate.
+         * @description Creates a new turn linked to the selected briefing artifact and target
+         *     mandate version without rewriting the original briefing, mandate,
+         *     evidence or verdict.
+         */
+        post: operations["roomBriefingRebrief"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search authorized room messages, artifacts and bot attribution.
+         * @description History-bounded room search over message text, artifact titles and body,
+         *     bot names and UTC date range. Results strictly respect membership and
+         *     `history_visible_from_seq` without leaking restricted snippets or counts.
+         */
+        get: operations["roomSearch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/pins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List personal and owner-curated shared room pins visible to the caller.
+         * @description Returns the caller's personal pins and shared room pins, omitting any
+         *     pinned reference below the caller's `history_visible_from_seq`.
+         */
+        get: operations["roomPinsList"];
+        put?: never;
+        /**
+         * Pin a visible contribution or artifact personally or for the room.
+         * @description Any authorized participant may create a `personal` pin on an item within
+         *     their history boundary; only the room owner may create a shared `room`
+         *     pin.
+         */
+        post: operations["roomPinCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/pins/{pin_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a personal pin or an owner-curated shared room pin.
+         * @description Participants may delete their own `personal` pins; only room owners may
+         *     delete shared `room` pins.
+         */
+        delete: operations["roomPinDelete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/read-state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the caller's monotonic room read cursor and separated unread counts.
+         * @description Returns `last_read_seq`, saved reading position and server-computed
+         *     `unread_replies`, `unread_mentions` and `unread_approvals` bounded by
+         *     the caller's `history_visible_from_seq`.
+         */
+        get: operations["roomReadStateGet"];
+        /**
+         * Advance the caller's read cursor or save reading position for a room.
+         * @description Advances read state monotonically through viewed messages or explicit
+         *     mark-read without switching rooms or stealing focus.
+         */
+        put: operations["roomReadStateUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the caller's persisted unsent draft for a room.
+         * @description Returns the caller's private per-room draft if present.
+         */
+        get: operations["roomDraftGet"];
+        /**
+         * Save or update the caller's unsent draft for a room.
+         * @description Persists draft body, reply link and addressing selection per user and room.
+         */
+        put: operations["roomDraftUpsert"];
+        post?: never;
+        /**
+         * Clear the caller's unsent draft for a room.
+         * @description Deletes any persisted draft for the authenticated principal in this room.
+         */
+        delete: operations["roomDraftDelete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/presence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read ephemeral human presence and server-authored bot availability in words.
+         * @description Returns non-durable human presence separated from bot availability,
+         *     active work, approval waits and pauses. Never advances `room_seq`.
+         */
+        get: operations["roomPresenceGet"];
+        /**
+         * Heartbeat the caller's ephemeral human presence and typing indicator.
+         * @description Updates non-durable human presence (`online`/`away` and `typing`) for
+         *     the caller in an authorized room without writing durable events or
+         *     advancing `room_seq`.
+         */
+        put: operations["roomPresenceUpdate"];
         post?: never;
         delete?: never;
         options?: never;
@@ -415,6 +1043,19 @@ export interface components {
             /** @constant */
             type?: "https://terminalq.local/problems/mandate-conflict";
         };
+        /** @description RFC 9457 room lifecycle, concurrency, invitation, cycle or budget conflict (HTTP 409). */
+        RoomConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "conflicting_idempotency_key" | "stale_revision" | "stale_roster_revision" | "stale_policy_revision" | "invitation_unavailable" | "cycle_rejected" | "budget_exceeded" | "room_read_only" | "room_expired";
+            /** @constant */
+            detail?: "The room operation could not be completed because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/room-conflict";
+        };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -548,6 +1189,24 @@ export interface components {
             /** @description True when this room is the authenticated principal's last selected room. */
             last_selected: boolean;
             updated_at: components["schemas"]["Timestamp"];
+            room_kind?: components["schemas"]["RoomKind"];
+            room_status?: components["schemas"]["RoomStatus"];
+            room_role?: components["schemas"]["RoomMembershipRole"];
+            /** @description Optional room purpose shown in room headers and lists. */
+            purpose?: string | null;
+            reply_policy?: components["schemas"]["RoomReplyPolicy"];
+            /**
+             * Format: date-time
+             * @description Expiry timestamp for temporary rooms; null for persistent rooms.
+             */
+            expires_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Archive timestamp when the room is read-only; null while active.
+             */
+            archived_at?: string | null;
+            unread_counts?: components["schemas"]["UnreadCounts"];
+            execution_limits?: components["schemas"]["RoomExecutionLimits"];
         };
         RoomList: {
             rooms: components["schemas"]["RoomSummary"][];
@@ -560,6 +1219,24 @@ export interface components {
             owner_principal_id: components["schemas"]["Identifier"];
             revision: number;
             created_at: components["schemas"]["Timestamp"];
+            room_kind?: components["schemas"]["RoomKind"];
+            room_status?: components["schemas"]["RoomStatus"];
+            room_role?: components["schemas"]["RoomMembershipRole"];
+            /** @description Optional room purpose statement. */
+            purpose?: string | null;
+            reply_policy?: components["schemas"]["RoomReplyPolicy"];
+            /**
+             * Format: date-time
+             * @description Expiry timestamp for temporary rooms; null for persistent rooms.
+             */
+            expires_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Archive timestamp when archived; null otherwise.
+             */
+            archived_at?: string | null;
+            unread_counts?: components["schemas"]["UnreadCounts"];
+            execution_limits?: components["schemas"]["RoomExecutionLimits"];
         };
         Participant: {
             principal_id: components["schemas"]["Identifier"];
@@ -594,6 +1271,20 @@ export interface components {
              * @enum {string}
              */
             activity_status?: "ready" | "reading" | "dissent" | "watching" | "awaiting_approval" | "paused" | "unavailable";
+            room_role?: components["schemas"]["RoomMembershipRole"];
+            /** @description Inclusive room sequence boundary from which this participant may view history. */
+            history_visible_from_seq?: number;
+            availability_status?: components["schemas"]["BotAvailabilityStatus"];
+            /** @description Server-authored availability status in words. */
+            availability_label?: string | null;
+            /** @description Declared operator identity for bot participants; null for humans. */
+            operator_name?: string | null;
+            /** @description Declared processing destination for bot participants; null for humans. */
+            processing_destination?: string | null;
+            /** @description Declared bot capabilities disclosed prior to room confirmation. */
+            declared_capabilities?: string[];
+            /** @description Effective room permissions granted to this participant. */
+            effective_permissions?: string[];
         };
         Watermark: {
             /** @description Highest committed room event sequence included in this snapshot. */
@@ -704,6 +1395,23 @@ export interface components {
             dissent?: boolean;
             /** @description Optional provenance query inspection text; null or absent hides the query toggle. */
             query?: string | null;
+            /** @description Stable root contribution identifier for one-level reply threads. */
+            root_contribution_id?: string | null;
+            /** @description Immediate parent contribution identifier for replies. */
+            parent_contribution_id?: string | null;
+            /** @description Resolved room participants authorized to view this message. */
+            audience?: components["schemas"]["PrincipalSummary"][];
+            /** @description Explicitly addressed responder principal identifiers for this contribution. */
+            addressed_principal_ids?: components["schemas"]["Identifier"][];
+            /** @description Linked turn identifier triggered by or producing this contribution. */
+            turn_id?: string | null;
+            /** @description Linked bot run identifier that produced this contribution. */
+            bot_run_id?: string | null;
+            handoff?: components["schemas"]["HandoffSummary"];
+            /** @description True when pinned personally by the authenticated caller. */
+            pinned_by_me?: boolean;
+            /** @description True when curated as a shared room pin by the room owner. */
+            pinned_in_room?: boolean;
         };
         BriefingArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -1040,6 +1748,15 @@ export interface components {
             generated_at: components["schemas"]["Timestamp"];
             /** @description Authoritative room starter prompts displayed as quick-file chips. */
             starters?: components["schemas"]["StarterPrompt"][];
+            room_policy?: components["schemas"]["RoomPolicy"];
+            /** @description Currently queued, running or awaiting-approval turns in this room. */
+            active_turns?: components["schemas"]["RoomTurn"][];
+            /** @description Authorized personal and shared room pins visible to the caller. */
+            pins?: components["schemas"]["RoomPin"][];
+            unread?: components["schemas"]["RoomReadState"];
+            draft?: components["schemas"]["RoomDraft"];
+            /** @description Immutable room mandate version summaries for non-destructive comparison. */
+            mandate_versions?: components["schemas"]["MandateVersionSummary"][];
         };
         /** @description Authoritative starter prompt chip for a room profile. */
         StarterPrompt: {
@@ -1100,6 +1817,666 @@ export interface components {
             revision: number;
             updated_at: components["schemas"]["Timestamp"];
         } & (unknown & unknown & unknown);
+        /** @description Principal-scoped idempotency key; identical reuse returns the original committed result. */
+        IdempotencyKey: string;
+        /**
+         * @description Room lifetime policy (persistent or expiring temporary room).
+         * @enum {string}
+         */
+        RoomKind: "persistent" | "temporary";
+        /**
+         * @description Authoritative lifecycle status of a room.
+         * @enum {string}
+         */
+        RoomStatus: "active" | "archived" | "expired";
+        /**
+         * @description Granular room role orthogonal to frozen baseline Principal/Participant role enums.
+         * @enum {string}
+         */
+        RoomMembershipRole: "owner" | "member" | "viewer";
+        /**
+         * @description Default explicit-only addressing or opt-in coordinator-led replies.
+         * @enum {string}
+         */
+        RoomReplyPolicyMode: "explicit_only" | "coordinator_opt_in";
+        /** @description Server-enforced room reply and addressing policy. */
+        RoomReplyPolicy: {
+            mode: components["schemas"]["RoomReplyPolicyMode"];
+            /** @description Optional opted-in coordinator bot principal identifier. */
+            coordinator_principal_id?: string | null;
+            /** @description Whether explicit Broadcast addressing is permitted in this room. */
+            allow_broadcast: boolean;
+            /** @description Whether explicit policy-permitted bot handoffs are permitted in this room. */
+            allow_handoffs: boolean;
+        };
+        /** @description Shared per-room turn execution ceilings; owners may only lower limits below defaults. */
+        RoomExecutionLimits: {
+            /** @description Serialized per-bot active turn limit per room (fixed at 1 in v1). */
+            max_active_turns_per_bot: number;
+            /** @description Maximum direct bot replies scheduled per human message (default 3). */
+            max_bot_replies_per_message: number;
+            /** @description Maximum handoff hop depth per turn (default 2). */
+            max_handoff_hops: number;
+            /** @description Maximum total bot runs across direct replies and handoffs in one turn. */
+            max_runs_per_turn: number;
+            /** @description Maximum tool calls shared across all branches of one turn. */
+            max_tool_calls_per_turn: number;
+            /** @description Shared total token budget across all runs of one turn. */
+            token_budget: number;
+            /** @description Per-run execution timeout ceiling in seconds (default 60). */
+            run_timeout_seconds: number;
+        };
+        /** @description Explicit temporary room expiry and retention exception terms shown before creation. */
+        TemporaryRoomRetention: {
+            /** @description Configured temporary lifetime in hours (default 24). */
+            ttl_hours: number;
+            /** @description Maximum content purge SLA window after expiry (at most 60 minutes). */
+            purge_within_minutes: number;
+            /** @description Disabled by default for temporary rooms until explicit promotion. */
+            durable_memory_enabled: boolean;
+            /** @description True when temporary room content is excluded from workspace backups. */
+            backup_excluded: boolean;
+            /**
+             * @description Confirms only a minimal non-content tombstone remains after purge.
+             * @constant
+             */
+            tombstone_retained: true;
+            /** @description Server-authored plain-language retention and expiry summary. */
+            retention_notice: string;
+        };
+        /** @description Authoritative room policy, concurrency revisions and retention rules. */
+        RoomPolicy: {
+            room_kind: components["schemas"]["RoomKind"];
+            room_status: components["schemas"]["RoomStatus"];
+            reply_policy: components["schemas"]["RoomReplyPolicy"];
+            execution_limits: components["schemas"]["RoomExecutionLimits"];
+            policy_revision: number;
+            roster_revision: number;
+            durable_memory_enabled: boolean;
+            backup_excluded: boolean;
+            /** @description Launch feature flag state for shared multi-human rooms (false at launch per D001). */
+            shared_human_rooms_enabled: boolean;
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: date-time */
+            archived_at?: string | null;
+            temporary_retention?: components["schemas"]["TemporaryRoomRetention"];
+        };
+        /** @description Server-computed separated unread counters bounded by participant history visibility. */
+        UnreadCounts: {
+            unread_replies: number;
+            unread_mentions: number;
+            unread_approvals: number;
+        };
+        /**
+         * @description Bot operational availability status (dissent belongs to contributions, never availability).
+         * @enum {string}
+         */
+        BotAvailabilityStatus: "available" | "queued" | "working" | "awaiting_approval" | "paused" | "unavailable";
+        /**
+         * @description Ephemeral human presence status (non-durable, never advances room_seq).
+         * @enum {string}
+         */
+        HumanPresenceStatus: "online" | "away";
+        /** @description Request payload to create a private persistent or temporary room. */
+        RoomCreateRequest: {
+            title: string;
+            purpose?: string | null;
+            /** @enum {string} */
+            profile: "night_wire" | "general";
+            room_kind: components["schemas"]["RoomKind"];
+            /** @description Optional room roster preset identifier; null creates an empty or custom roster. */
+            preset_id?: string | null;
+            initial_bot_principal_ids?: components["schemas"]["Identifier"][];
+            reply_policy?: components["schemas"]["RoomReplyPolicy"];
+            execution_limits?: components["schemas"]["RoomExecutionLimits"];
+            /** @description Temporary room lifetime in hours (default 24 when room_kind is temporary). */
+            ttl_hours?: number | null;
+            /** @description Must be true when creating a temporary room after reviewing expiry and retention exceptions. */
+            acknowledge_temporary_exceptions?: boolean;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Owner-only partial room metadata or policy update guarded by expected_revision. */
+        RoomUpdateRequest: {
+            title?: string;
+            purpose?: string | null;
+            reply_policy?: components["schemas"]["RoomReplyPolicy"];
+            execution_limits?: components["schemas"]["RoomExecutionLimits"];
+            expected_revision: number;
+            expected_policy_revision?: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown | unknown | unknown | unknown);
+        /** @description Owner-only request to archive an active room to read-only. */
+        RoomArchiveRequest: {
+            reason?: string | null;
+            expected_revision: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Owner-only request to extend an active temporary room's expiry. */
+        RoomRenewRequest: {
+            extend_hours: number;
+            expected_revision: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Owner-only confirmed promotion of an active temporary room to persistent storage. */
+        RoomPromoteRequest: {
+            /** @constant */
+            confirm_promotion: true;
+            enable_durable_memory?: boolean;
+            expected_revision: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Authoritative room descriptor, policy, roster, watermark and caller read state. */
+        RoomDetail: {
+            room: components["schemas"]["RoomDescriptor"];
+            policy: components["schemas"]["RoomPolicy"];
+            members: components["schemas"]["RoomMember"][];
+            revision: number;
+            watermark: components["schemas"]["Watermark"];
+            unread: components["schemas"]["RoomReadState"];
+            temporary_retention?: components["schemas"]["TemporaryRoomRetention"];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Result of archiving or transitioning a room, including atomically cancelled work. */
+        RoomLifecycleResult: {
+            room: components["schemas"]["RoomDescriptor"];
+            policy: components["schemas"]["RoomPolicy"];
+            cancelled_turn_ids: components["schemas"]["Identifier"][];
+            cancelled_run_ids: components["schemas"]["Identifier"][];
+            revoked_invitation_ids: components["schemas"]["Identifier"][];
+            revision: number;
+            occurred_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Minimal non-content tombstone retained after temporary room expiry and purge. */
+        RoomTombstone: {
+            room_id: components["schemas"]["Identifier"];
+            expired_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            purged_at: string | null;
+            policy_reason: string;
+        };
+        /** @description Participant history visibility rule (default future-only or explicit range). */
+        HistoryBoundary: {
+            /** @enum {string} */
+            mode: "future_only" | "explicit_range";
+            visible_from_seq: number;
+            visible_through_seq?: number | null;
+            summary: string;
+        };
+        /** @description Required bot operator, processing destination and permission disclosure before confirmation. */
+        BotCapabilityDisclosure: {
+            operator_name: string;
+            processing_destination: string;
+            requested_capabilities: string[];
+            effective_permissions: string[];
+            /** @constant */
+            personal_resource_access_granted: false;
+            /** @constant */
+            private_publish_permission_granted: false;
+        };
+        /** @description Room participant with granular role, history boundary and bot disclosure metadata. */
+        RoomMember: {
+            principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            kind: "human" | "bot";
+            display_name: string;
+            handle?: string;
+            room_role: components["schemas"]["RoomMembershipRole"];
+            /** @enum {string} */
+            status: "active" | "invited" | "removed";
+            history_visible_from_seq: number;
+            joined_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            removed_at?: string | null;
+            specialty?: string | null;
+            availability_status?: components["schemas"]["BotAvailabilityStatus"];
+            availability_label?: string | null;
+            bot_disclosure?: components["schemas"]["BotCapabilityDisclosure"];
+        };
+        RoomMemberList: {
+            room_id: components["schemas"]["Identifier"];
+            roster_revision: number;
+            members: components["schemas"]["RoomMember"][];
+        };
+        RoomMemberUpdateRequest: {
+            room_role?: components["schemas"]["RoomMembershipRole"];
+            history_visible_from_seq?: number;
+            expected_roster_revision: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown | unknown);
+        RoomMemberRemovalResult: {
+            room_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            removed: boolean;
+            roster_revision: number;
+            room_revision: number;
+            cancelled_turn_ids: components["schemas"]["Identifier"][];
+            cancelled_run_ids: components["schemas"]["Identifier"][];
+            /** @constant */
+            authorship_retained: true;
+            removed_at: components["schemas"]["Timestamp"];
+        };
+        /** @enum {string} */
+        RoomInvitationStatus: "pending" | "accepted" | "revoked" | "expired";
+        /** @description Identity-bound, expiring, revocable room invitation record. */
+        RoomInvitation: {
+            invitation_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            room_title: string;
+            /** @description Non-credential opaque invitation reference code bound to the invitee principal. */
+            invitation_code: string;
+            invitee_principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            invitee_kind: "human" | "bot";
+            invitee_display_name: string;
+            invited_by_principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            room_role: "member" | "viewer";
+            status: components["schemas"]["RoomInvitationStatus"];
+            history_boundary: components["schemas"]["HistoryBoundary"];
+            included_context_summary: string;
+            bot_disclosure?: components["schemas"]["BotCapabilityDisclosure"];
+            owner_confirmed_disclosure: boolean;
+            created_at: components["schemas"]["Timestamp"];
+            expires_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            resolved_at?: string | null;
+        };
+        RoomInvitationList: {
+            room_id: components["schemas"]["Identifier"];
+            invitations: components["schemas"]["RoomInvitation"][];
+        };
+        RoomInvitationCreateRequest: {
+            invitee_principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            invitee_kind: "human" | "bot";
+            /** @enum {string} */
+            room_role: "member" | "viewer";
+            /** @enum {string} */
+            history_mode: "future_only" | "explicit_range";
+            history_visible_from_seq?: number | null;
+            expires_in_hours?: number;
+            confirm_bot_disclosure?: boolean;
+            expected_roster_revision?: number;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        RoomInvitationRevokeRequest: {
+            reason?: string | null;
+            expected_roster_revision?: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        RoomInvitationPreview: {
+            invitation: components["schemas"]["RoomInvitation"];
+            /** @constant */
+            personal_resource_access_granted: false;
+            /** @constant */
+            private_publish_permission_granted: false;
+            can_accept: boolean;
+            unavailable_reason?: string | null;
+        };
+        RoomInvitationAcceptRequest: {
+            /** @constant */
+            confirm_role_and_boundary: true;
+            invitation_code?: string;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        RoomInvitationAcceptResult: {
+            invitation: components["schemas"]["RoomInvitation"];
+            member: components["schemas"]["RoomMember"];
+            room_id: components["schemas"]["Identifier"];
+            roster_revision: number;
+            room_revision: number;
+        };
+        /** @enum {string} */
+        AddressingMode: "default_policy" | "explicit_selection" | "broadcast";
+        AddressingSelection: {
+            mode: components["schemas"]["AddressingMode"];
+            selected_principal_ids?: components["schemas"]["Identifier"][];
+            mention_handles?: string[];
+            broadcast_confirmed?: boolean;
+        };
+        ResolvedRecipient: {
+            principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            kind: "human" | "bot";
+            display_name: string;
+            handle?: string;
+            room_role: components["schemas"]["RoomMembershipRole"];
+            /** @enum {string} */
+            reason: "selected" | "mention" | "coordinator_policy" | "broadcast" | "room_member";
+            eligible_to_respond: boolean;
+            excluded_reason?: string | null;
+        };
+        /** @description History-bounded parent reference; omits text and citations when outside caller visibility. */
+        ParentMessageSummary: {
+            contribution_id: components["schemas"]["Identifier"];
+            root_contribution_id: components["schemas"]["Identifier"];
+            restricted_by_history_boundary: boolean;
+            author?: components["schemas"]["PrincipalSummary"];
+            excerpt?: string | null;
+        };
+        RoomMessagePreviewRequest: {
+            body: string;
+            parent_contribution_id?: string | null;
+            addressing: components["schemas"]["AddressingSelection"];
+            /** @description Optional client presentation filter echoed for audit; never affects audience or responders. */
+            active_display_filter_principal_ids?: components["schemas"]["Identifier"][];
+        };
+        RoomMessagePreviewResult: {
+            room_id: components["schemas"]["Identifier"];
+            roster_revision: number;
+            policy_revision: number;
+            addressing_mode: components["schemas"]["AddressingMode"];
+            audience: components["schemas"]["ResolvedRecipient"][];
+            responders: components["schemas"]["ResolvedRecipient"][];
+            ambiguous_mentions: string[];
+            broadcast_bound_exceeded: boolean;
+            /** @constant */
+            display_filter_ignored: true;
+            estimated_bot_runs: number;
+            parent_summary?: components["schemas"]["ParentMessageSummary"];
+        };
+        RoomMessageCreateRequest: {
+            body: string;
+            parent_contribution_id?: string | null;
+            addressing: components["schemas"]["AddressingSelection"];
+            starter_id?: string | null;
+            expected_roster_revision: number;
+            expected_policy_revision: number;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        RoomMessageCreateResult: {
+            contribution: components["schemas"]["Contribution"];
+            turn?: components["schemas"]["RoomTurn"];
+            room_revision: number;
+            watermark: components["schemas"]["Watermark"];
+            idempotent_replay: boolean;
+        };
+        RoomMessageList: {
+            room_id: components["schemas"]["Identifier"];
+            history_visible_from_seq: number;
+            items: components["schemas"]["Contribution"][];
+            next_cursor?: string | null;
+            total_visible: number;
+            watermark: components["schemas"]["Watermark"];
+        };
+        /** @enum {string} */
+        TurnStatus: "queued" | "running" | "awaiting_approval" | "complete" | "partial" | "failed" | "cancelled";
+        /** @enum {string} */
+        BotRunStatus: "queued" | "running" | "awaiting_approval" | "completed" | "failed" | "timed_out" | "cancelled" | "rejected_stale_generation";
+        MissingContribution: {
+            principal_id: components["schemas"]["Identifier"];
+            display_name: string;
+            /** @enum {string} */
+            reason: "cancelled" | "failed" | "timed_out" | "removed" | "budget_exceeded" | "approval_denied" | "unavailable";
+            detail: string;
+        };
+        BotRun: {
+            run_id: components["schemas"]["Identifier"];
+            turn_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            bot_principal_id: components["schemas"]["Identifier"];
+            bot_display_name: string;
+            status: components["schemas"]["BotRunStatus"];
+            execution_generation: number;
+            queue_position?: number | null;
+            parent_run_id?: string | null;
+            hop_depth: number;
+            input_cutoff_seq: number;
+            contribution_id?: string | null;
+            failure_reason?: string | null;
+            tool_calls_used: number;
+            tokens_used: number;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            completed_at?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+        };
+        HandoffSummary: {
+            handoff_id: components["schemas"]["Identifier"];
+            turn_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            requester_principal_id: components["schemas"]["Identifier"];
+            target_principal_id: components["schemas"]["Identifier"];
+            task: string;
+            parent_run_id: components["schemas"]["Identifier"];
+            originating_message_id: components["schemas"]["Identifier"];
+            child_run_id?: string | null;
+            result_contribution_id?: string | null;
+            hop_depth: number;
+            /** @enum {string} */
+            status: "accepted" | "completed" | "failed" | "cancelled" | "rejected";
+            rejection_reason?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+        };
+        TurnBudgetUsage: {
+            bot_replies_used: number;
+            max_bot_replies: number;
+            max_hop_depth_used: number;
+            max_handoff_hops: number;
+            runs_used: number;
+            max_runs: number;
+            tool_calls_used: number;
+            max_tool_calls: number;
+            tokens_used: number;
+            token_budget: number;
+            elapsed_ms: number;
+            run_timeout_seconds: number;
+        };
+        /** @description Authoritative room turn recording trigger, cutoff, policy versions, runs, handoffs and settlement. */
+        RoomTurn: {
+            turn_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            revision: number;
+            initiator_principal_id: components["schemas"]["Identifier"];
+            trigger_contribution_id: components["schemas"]["Identifier"];
+            root_contribution_id: components["schemas"]["Identifier"];
+            status: components["schemas"]["TurnStatus"];
+            input_cutoff_seq: number;
+            policy_revision: number;
+            roster_revision: number;
+            mandate_version_id?: string | null;
+            rebrief_of_artifact_id?: string | null;
+            planned_bot_principal_ids: components["schemas"]["Identifier"][];
+            runs: components["schemas"]["BotRun"][];
+            handoffs: components["schemas"]["HandoffSummary"][];
+            missing_contributions: components["schemas"]["MissingContribution"][];
+            budget_usage: components["schemas"]["TurnBudgetUsage"];
+            coordinator_synthesis_contribution_id?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            settled_at?: string | null;
+        };
+        RoomTurnList: {
+            room_id: components["schemas"]["Identifier"];
+            turns: components["schemas"]["RoomTurn"][];
+            watermark: components["schemas"]["Watermark"];
+        };
+        RoomCancelRequest: {
+            reason?: string | null;
+            expected_revision?: number;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        BotRunCancelResult: {
+            turn: components["schemas"]["RoomTurn"];
+            cancelled_run_ids: components["schemas"]["Identifier"][];
+            unaffected_run_ids: components["schemas"]["Identifier"][];
+            invalidated_generation: number;
+            room_revision: number;
+        };
+        RoomHandoffCreateRequest: {
+            turn_id: components["schemas"]["Identifier"];
+            parent_run_id: components["schemas"]["Identifier"];
+            target_principal_id: components["schemas"]["Identifier"];
+            task: string;
+            originating_message_id: components["schemas"]["Identifier"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        RoomHandoffResult: {
+            handoff: components["schemas"]["HandoffSummary"];
+            child_run: components["schemas"]["BotRun"];
+            turn: components["schemas"]["RoomTurn"];
+            room_revision: number;
+        };
+        MandateVersionSummary: {
+            artifact_id: components["schemas"]["Identifier"];
+            version: number;
+            revision: number;
+            /** @enum {string} */
+            status: "current" | "superseded";
+            risk_band: string;
+            horizon?: string | null;
+            coverage?: string | null;
+            summary: string;
+            supersedes_artifact_id?: string | null;
+            linked_briefing_artifact_id?: string | null;
+            changed_fields: string[];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        MandateVersionList: {
+            room_id: components["schemas"]["Identifier"];
+            current_artifact_id?: string | null;
+            versions: components["schemas"]["MandateVersionSummary"][];
+        };
+        RoomRebriefRequest: {
+            mandate_artifact_id?: string | null;
+            expected_revision?: number;
+            idempotency_key: components["schemas"]["IdempotencyKey"];
+        };
+        RoomRebriefResult: {
+            turn: components["schemas"]["RoomTurn"];
+            source_briefing_artifact_id: components["schemas"]["Identifier"];
+            mandate_artifact_id: components["schemas"]["Identifier"];
+            changed_inputs: string[];
+            room_revision: number;
+        };
+        RoomSearchHit: {
+            hit_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            kind: "message" | "artifact";
+            entity_id: components["schemas"]["Identifier"];
+            room_seq: number;
+            title: string;
+            snippet: string;
+            author_principal_id?: string | null;
+            author_display_name?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+        };
+        RoomSearchResult: {
+            room_id: components["schemas"]["Identifier"];
+            query: string;
+            history_visible_from_seq: number;
+            total_hits: number;
+            hits: components["schemas"]["RoomSearchHit"][];
+            next_cursor?: string | null;
+        };
+        /** @enum {string} */
+        RoomPinScope: "personal" | "room";
+        RoomPin: {
+            pin_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            scope: components["schemas"]["RoomPinScope"];
+            /** @enum {string} */
+            target_kind: "contribution" | "artifact";
+            target_id: components["schemas"]["Identifier"];
+            target_seq: number;
+            label?: string | null;
+            created_by_principal_id: components["schemas"]["Identifier"];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        RoomPinList: {
+            room_id: components["schemas"]["Identifier"];
+            history_visible_from_seq: number;
+            personal_pins: components["schemas"]["RoomPin"][];
+            room_pins: components["schemas"]["RoomPin"][];
+        };
+        RoomPinCreateRequest: {
+            scope: components["schemas"]["RoomPinScope"];
+            /** @enum {string} */
+            target_kind: "contribution" | "artifact";
+            target_id: components["schemas"]["Identifier"];
+            label?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        RoomPinDeleteResult: {
+            pin_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            scope: components["schemas"]["RoomPinScope"];
+            removed: boolean;
+            room_revision: number;
+        };
+        RoomReadState: {
+            room_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            last_read_seq: number;
+            reading_position_contribution_id?: string | null;
+            unread_counts: components["schemas"]["UnreadCounts"];
+            revision: number;
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        RoomReadStateUpdateRequest: {
+            last_read_seq: number;
+            reading_position_contribution_id?: string | null;
+            mark_all_read?: boolean;
+            expected_revision?: number;
+        };
+        RoomDraft: {
+            room_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            body: string;
+            parent_contribution_id?: string | null;
+            addressing: components["schemas"]["AddressingSelection"];
+            starter_id?: string | null;
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        RoomDraftResponse: {
+            room_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            has_draft: boolean;
+            draft?: components["schemas"]["RoomDraft"];
+        };
+        RoomDraftUpsertRequest: {
+            body: string;
+            parent_contribution_id?: string | null;
+            addressing: components["schemas"]["AddressingSelection"];
+            starter_id?: string | null;
+        };
+        RoomDraftDeleteResult: {
+            room_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            cleared: boolean;
+        };
+        HumanPresenceEntry: {
+            principal_id: components["schemas"]["Identifier"];
+            display_name: string;
+            status: components["schemas"]["HumanPresenceStatus"];
+            typing: boolean;
+            last_seen_at: components["schemas"]["Timestamp"];
+        };
+        BotAvailabilityEntry: {
+            principal_id: components["schemas"]["Identifier"];
+            display_name: string;
+            availability_status: components["schemas"]["BotAvailabilityStatus"];
+            status_text: string;
+            active_turn_id?: string | null;
+            active_run_id?: string | null;
+            queued_turns: number;
+        };
+        RoomPresenceSnapshot: {
+            room_id: components["schemas"]["Identifier"];
+            /** @constant */
+            durable: false;
+            human_presence: components["schemas"]["HumanPresenceEntry"][];
+            bot_availability: components["schemas"]["BotAvailabilityEntry"][];
+            captured_at: components["schemas"]["Timestamp"];
+        };
+        RoomPresenceUpdateRequest: {
+            status: components["schemas"]["HumanPresenceStatus"];
+            typing: boolean;
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -1140,6 +2517,16 @@ export interface components {
             };
             content: {
                 "application/problem+json": components["schemas"]["NotFoundProblem"];
+            };
+        };
+        /** @description Room lifecycle, concurrency, invitation, cycle or budget conflict (HTTP 409). */
+        RoomConflict: {
+            headers: {
+                "Cache-Control": components["headers"]["CacheControlNoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["RoomConflictProblem"];
             };
         };
         /** @description Safe internal failure with stable machine-readable code. */
@@ -1290,6 +2677,237 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomsCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created room detail. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized room detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated room detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomArchiveRequest"];
+            };
+        };
+        responses: {
+            /** @description Room archive lifecycle result. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomLifecycleResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomRenew: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomRenewRequest"];
+            };
+        };
+        responses: {
+            /** @description Renewed temporary room detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPromote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomPromoteRequest"];
+            };
+        };
+        responses: {
+            /** @description Promoted persistent room detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomTombstoneGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Minimal non-content temporary room tombstone. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomTombstone"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };
@@ -1513,6 +3131,996 @@ export interface operations {
                     "application/problem+json": components["schemas"]["StaleRevisionConflictProblem"];
                 };
             };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMembersList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room member list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMemberList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMemberRemove: {
+        parameters: {
+            query?: {
+                /** @description Optional optimistic-concurrency guard against the room roster revision. */
+                expected_roster_revision?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable human or bot principal identifier. */
+                principal_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Participant removal outcome. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMemberRemovalResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMemberUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable human or bot principal identifier. */
+                principal_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomMemberUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated room member. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMember"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomInvitationsList: {
+        parameters: {
+            query?: {
+                /** @description Optional invitation status filter. */
+                status?: components["schemas"]["RoomInvitationStatus"];
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room invitations list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInvitationList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomInvitationCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomInvitationCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Issued room invitation. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInvitation"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomInvitationRevoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable room invitation identifier. */
+                invitation_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomInvitationRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Revoked invitation record. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInvitation"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    invitationGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room invitation identifier. */
+                invitation_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pre-join invitation preview. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInvitationPreview"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    invitationAccept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room invitation identifier. */
+                invitation_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomInvitationAcceptRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted invitation and created membership. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomInvitationAcceptResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMessagePreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomMessagePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Resolved audience and responder preview. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMessagePreviewResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMessagesList: {
+        parameters: {
+            query?: {
+                /** @description Optional root message identifier to filter one thread. */
+                root_contribution_id?: components["schemas"]["Identifier"];
+                /** @description Opaque pagination cursor returned by a previous page. */
+                cursor?: string;
+                /** @description Maximum number of messages to return (1..200). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized room message page. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMessageList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMessageCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomMessageCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Committed message and optional scheduled turn. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomMessageCreateResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomTurnsList: {
+        parameters: {
+            query?: {
+                /** @description Optional turn status filter. */
+                status?: components["schemas"]["TurnStatus"];
+                /** @description Maximum number of turns to return (1..100). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room turn list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomTurnList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomTurnGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable room turn identifier. */
+                turn_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authoritative room turn detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomTurn"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomTurnCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable room turn identifier. */
+                turn_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Cancelled room turn state. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomTurn"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomRunCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable bot run identifier. */
+                run_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomCancelRequest"];
+            };
+        };
+        responses: {
+            /** @description Branch cancellation outcome and updated turn. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotRunCancelResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomHandoffCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomHandoffCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted handoff and scheduled child run. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomHandoffResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomMandateVersionsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immutable mandate version history. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MandateVersionList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomBriefingRebrief: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable room artifact identifier. */
+                artifact_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomRebriefRequest"];
+            };
+        };
+        responses: {
+            /** @description Linked re-brief turn created. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomRebriefResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomSearch: {
+        parameters: {
+            query: {
+                /** @description Search query string. */
+                q: string;
+                /** @description Optional bot display name or handle filter. */
+                bot_name?: string;
+                /** @description Optional inclusive UTC RFC 3339 lower bound. */
+                from_utc?: components["schemas"]["Timestamp"];
+                /** @description Optional inclusive UTC RFC 3339 upper bound. */
+                to_utc?: components["schemas"]["Timestamp"];
+                /** @description Opaque search pagination cursor. */
+                cursor?: string;
+                /** @description Maximum number of search hits to return (1..100). */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized history-bounded search results. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomSearchResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPinsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized personal and shared room pins. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPinList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPinCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomPinCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created room or personal pin. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPin"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPinDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable room or personal pin identifier. */
+                pin_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pin removal result. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPinDeleteResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomReadStateGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Caller room read state. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomReadState"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomReadStateUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomReadStateUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated caller room read state. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomReadState"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDraftGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Caller room draft state. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDraftResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDraftUpsert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomDraftUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved caller room draft. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDraft"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDraftDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Draft deletion result. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomDraftDeleteResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPresenceGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ephemeral room presence and bot availability snapshot. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPresenceSnapshot"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPresenceUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomPresenceUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated ephemeral room presence snapshot. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPresenceSnapshot"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

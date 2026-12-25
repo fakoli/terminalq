@@ -57,7 +57,9 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "night-wire-snapshot.json",
   "preferences.json",
   "problem.json",
+  "room-detail.json",
   "room-snapshot.json",
+  "room-turn.json",
   "rooms.json",
   "session.json",
   "submission.json",
@@ -100,10 +102,46 @@ type ExpectedOperationIds =
   | "sessionBootstrap"
   | "sessionCurrent"
   | "roomsList"
+  | "roomsCreate"
+  | "roomGet"
+  | "roomUpdate"
+  | "roomArchive"
+  | "roomRenew"
+  | "roomPromote"
+  | "roomTombstoneGet"
   | "roomSnapshotGet"
   | "roomMandateUpdate"
   | "roomSubmissionCreate"
   | "roomEventsStream"
+  | "roomMembersList"
+  | "roomMemberUpdate"
+  | "roomMemberRemove"
+  | "roomInvitationsList"
+  | "roomInvitationCreate"
+  | "roomInvitationRevoke"
+  | "invitationGet"
+  | "invitationAccept"
+  | "roomMessagePreview"
+  | "roomMessagesList"
+  | "roomMessageCreate"
+  | "roomTurnsList"
+  | "roomTurnGet"
+  | "roomTurnCancel"
+  | "roomRunCancel"
+  | "roomHandoffCreate"
+  | "roomMandateVersionsList"
+  | "roomBriefingRebrief"
+  | "roomSearch"
+  | "roomPinsList"
+  | "roomPinCreate"
+  | "roomPinDelete"
+  | "roomReadStateGet"
+  | "roomReadStateUpdate"
+  | "roomDraftGet"
+  | "roomDraftUpsert"
+  | "roomDraftDelete"
+  | "roomPresenceGet"
+  | "roomPresenceUpdate"
   | "preferencesGet"
   | "preferencesUpdate";
 
@@ -112,10 +150,36 @@ type ExpectedApiPaths =
   | "/api/v1/session/bootstrap"
   | "/api/v1/session"
   | "/api/v1/rooms"
+  | "/api/v1/rooms/{room_id}"
+  | "/api/v1/rooms/{room_id}/archive"
+  | "/api/v1/rooms/{room_id}/renew"
+  | "/api/v1/rooms/{room_id}/promote"
+  | "/api/v1/rooms/{room_id}/tombstone"
   | "/api/v1/rooms/{room_id}/snapshot"
   | "/api/v1/rooms/{room_id}/mandate"
   | "/api/v1/rooms/{room_id}/submissions"
   | "/api/v1/rooms/{room_id}/events"
+  | "/api/v1/rooms/{room_id}/members"
+  | "/api/v1/rooms/{room_id}/members/{principal_id}"
+  | "/api/v1/rooms/{room_id}/invitations"
+  | "/api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke"
+  | "/api/v1/invitations/{invitation_id}"
+  | "/api/v1/invitations/{invitation_id}/accept"
+  | "/api/v1/rooms/{room_id}/messages/preview"
+  | "/api/v1/rooms/{room_id}/messages"
+  | "/api/v1/rooms/{room_id}/turns"
+  | "/api/v1/rooms/{room_id}/turns/{turn_id}"
+  | "/api/v1/rooms/{room_id}/turns/{turn_id}/cancel"
+  | "/api/v1/rooms/{room_id}/runs/{run_id}/cancel"
+  | "/api/v1/rooms/{room_id}/handoffs"
+  | "/api/v1/rooms/{room_id}/mandate/versions"
+  | "/api/v1/rooms/{room_id}/briefings/{artifact_id}/rebrief"
+  | "/api/v1/rooms/{room_id}/search"
+  | "/api/v1/rooms/{room_id}/pins"
+  | "/api/v1/rooms/{room_id}/pins/{pin_id}"
+  | "/api/v1/rooms/{room_id}/read-state"
+  | "/api/v1/rooms/{room_id}/draft"
+  | "/api/v1/rooms/{room_id}/presence"
   | "/api/v1/preferences";
 
 type _ContractTypeAssertions = [
@@ -404,6 +468,76 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(parsed.rooms[0]?.room_id).toBe("room_night_wire");
   });
 
+  it("accepts valid additive optional RoomSummary fields and rejects invalid optional values", async () => {
+    const goldenRooms = JSON.parse(readFileSync(ROOMS_EXAMPLE_PATH, "utf8")) as {
+      rooms: Array<Record<string, unknown>>;
+    };
+    const roomDetail = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "room-detail.json"), "utf8"),
+    ) as components["schemas"]["RoomDetail"];
+    const baseRoom = goldenRooms.rooms[0]!;
+
+    const enrichedRoom = {
+      ...baseRoom,
+      room_kind: roomDetail.room.room_kind,
+      room_status: roomDetail.room.room_status,
+      room_role: roomDetail.room.room_role,
+      purpose: roomDetail.room.purpose,
+      reply_policy: roomDetail.room.reply_policy,
+      expires_at: roomDetail.room.expires_at,
+      archived_at: roomDetail.room.archived_at,
+      unread_counts: roomDetail.room.unread_counts,
+      execution_limits: roomDetail.room.execution_limits,
+    };
+
+    const okClient = createApiClient({
+      baseUrl: "http://127.0.0.1:7313/api/v1",
+      fetchImplementation: async () =>
+        new Response(JSON.stringify({ rooms: [enrichedRoom] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    const parsed = await okClient.listRooms();
+    expect(parsed.rooms[0]?.room_kind).toBe("persistent");
+    expect(parsed.rooms[0]?.unread_counts?.unread_replies).toBe(1);
+
+    const invalidCases = [
+      {
+        label: "invalid room_kind",
+        room: { ...enrichedRoom, room_kind: "ephemeral" },
+      },
+      {
+        label: "out-of-range execution_limits.max_bot_replies_per_message",
+        room: {
+          ...enrichedRoom,
+          execution_limits: {
+            ...roomDetail.room.execution_limits,
+            max_bot_replies_per_message: 9,
+          },
+        },
+      },
+      {
+        label: "unexpected nested key in reply_policy",
+        room: {
+          ...enrichedRoom,
+          reply_policy: { ...roomDetail.room.reply_policy, extra: true },
+        },
+      },
+    ];
+    for (const invalidCase of invalidCases) {
+      const badClient = createApiClient({
+        baseUrl: "http://127.0.0.1:7313/api/v1",
+        fetchImplementation: async () =>
+          new Response(JSON.stringify({ rooms: [invalidCase.room] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      });
+      await expect(badClient.listRooms(), invalidCase.label).rejects.toBeInstanceOf(ApiPayloadError);
+    }
+  });
+
   it("fails closed when the golden rooms.json fixture drifts from the browser contract", async () => {
     const goldenRooms = JSON.parse(readFileSync(ROOMS_EXAMPLE_PATH, "utf8")) as {
       rooms: Array<Record<string, unknown>>;
@@ -483,6 +617,12 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const nightWireSnapshot = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "night-wire-snapshot.json"), "utf8"),
     ) as RoomSnapshot;
+    const roomDetail = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "room-detail.json"), "utf8"),
+    ) as components["schemas"]["RoomDetail"];
+    const roomTurn = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "room-turn.json"), "utf8"),
+    ) as components["schemas"]["RoomTurn"];
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -527,6 +667,23 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(nwLedger?.kind === "ledger" ? nwLedger.conflict_count : undefined).toBe(1);
     const nwVerdict = nightWireSnapshot.artifacts.find((artifact) => artifact.kind === "verdict");
     expect(nwVerdict?.kind === "verdict" ? nwVerdict.stance_label : undefined).toBe("HOLD & TRIM");
+
+    expect(roomDetail.room.room_id).toBe(snapshot.room.room_id);
+    expect(roomDetail.policy.room_kind).toBe("persistent");
+    expect(roomDetail.policy.reply_policy.mode).toBe("explicit_only");
+    expect(roomDetail.policy.execution_limits.max_active_turns_per_bot).toBe(1);
+    expect(roomDetail.policy.execution_limits.max_bot_replies_per_message).toBe(3);
+    expect(roomDetail.policy.execution_limits.max_handoff_hops).toBe(2);
+    expect(roomDetail.policy.execution_limits.run_timeout_seconds).toBe(60);
+    expect(roomDetail.members.length).toBe(snapshot.participants.length);
+    expect(roomDetail.unread.unread_counts.unread_replies).toBe(1);
+
+    expect(roomTurn.room_id).toBe(snapshot.room.room_id);
+    expect(roomTurn.status).toBe("complete");
+    expect(roomTurn.runs.length).toBe(2);
+    expect(roomTurn.handoffs.length).toBe(1);
+    expect(roomTurn.handoffs[0]?.child_run_id).toBe("run_0002");
+    expect(roomTurn.missing_contributions).toEqual([]);
 
     const sseFrames = parseSseTranscript(
       readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),

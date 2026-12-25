@@ -137,6 +137,22 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
     "SubmissionConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
     "StaleRevisionConflictProblem": (409, {"stale_revision"}, False, None),
     "MandateConflictProblem": (409, {"conflicting_idempotency_key", "stale_revision"}, False, None),
+    "RoomConflictProblem": (
+        409,
+        {
+            "conflicting_idempotency_key",
+            "stale_revision",
+            "stale_roster_revision",
+            "stale_policy_revision",
+            "invitation_unavailable",
+            "cycle_rejected",
+            "budget_exceeded",
+            "room_read_only",
+            "room_expired",
+        },
+        False,
+        None,
+    ),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -149,6 +165,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "SubmissionConflictProblem": "The submission could not be accepted because of a conflict.",
     "StaleRevisionConflictProblem": "The preferences revision is stale.",
     "MandateConflictProblem": "The mandate update could not be accepted because of a conflict.",
+    "RoomConflictProblem": "The room operation could not be completed because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -161,6 +178,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "SubmissionConflictProblem": "https://terminalq.local/problems/submission-conflict",
     "StaleRevisionConflictProblem": "https://terminalq.local/problems/stale-revision-conflict",
     "MandateConflictProblem": "https://terminalq.local/problems/mandate-conflict",
+    "RoomConflictProblem": "https://terminalq.local/problems/room-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -173,6 +191,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "SubmissionConflictProblem": "Conflict",
     "StaleRevisionConflictProblem": "Conflict",
     "MandateConflictProblem": "Conflict",
+    "RoomConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -181,6 +200,28 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "roomSubmissionCreate": {"SubmissionConflictProblem"},
     "preferencesUpdate": {"StaleRevisionConflictProblem"},
     "roomMandateUpdate": {"MandateConflictProblem"},
+    "roomsCreate": {"RoomConflictProblem"},
+    "roomUpdate": {"RoomConflictProblem"},
+    "roomArchive": {"RoomConflictProblem"},
+    "roomRenew": {"RoomConflictProblem"},
+    "roomPromote": {"RoomConflictProblem"},
+    "roomMemberUpdate": {"RoomConflictProblem"},
+    "roomMemberRemove": {"RoomConflictProblem"},
+    "roomInvitationCreate": {"RoomConflictProblem"},
+    "roomInvitationRevoke": {"RoomConflictProblem"},
+    "invitationAccept": {"RoomConflictProblem"},
+    "roomMessagePreview": {"RoomConflictProblem"},
+    "roomMessageCreate": {"RoomConflictProblem"},
+    "roomTurnCancel": {"RoomConflictProblem"},
+    "roomRunCancel": {"RoomConflictProblem"},
+    "roomHandoffCreate": {"RoomConflictProblem"},
+    "roomBriefingRebrief": {"RoomConflictProblem"},
+    "roomPinCreate": {"RoomConflictProblem"},
+    "roomPinDelete": {"RoomConflictProblem"},
+    "roomReadStateUpdate": {"RoomConflictProblem"},
+    "roomDraftUpsert": {"RoomConflictProblem"},
+    "roomDraftDelete": {"RoomConflictProblem"},
+    "roomPresenceUpdate": {"RoomConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -281,6 +322,8 @@ EXAMPLE_SCHEMA_MAP = {
     "problem": "ValidationProblem",
     "mandate-update": "MandateUpdateResult",
     "night-wire-snapshot": "RoomSnapshot",
+    "room-detail": "RoomDetail",
+    "room-turn": "RoomTurn",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [

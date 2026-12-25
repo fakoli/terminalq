@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 44
+EXPECTED_REPO_ADDITIVE_COUNT = 211
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:
@@ -120,6 +120,11 @@ def test_repository_baseline_is_compatible_and_additive() -> None:
     targets = {entry["target"] for entry in report["additive_changes"]}
     assert "roomMandateUpdate" in targets
     assert "sse:event:mandate.updated" in targets
+    assert "roomsCreate" in targets
+    assert "roomTurnGet" in targets
+    assert "sse:event:room.archived" in targets
+    assert "sse:event:bot.run.updated" in targets
+    assert "sse:event:read.state.updated" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -194,7 +199,7 @@ def test_accepts_and_records_additive_operation_schema_parameter_and_header(
         },
     }
     # New protected v1 operation conforming to cookieAuth, no-store, and Problem contract
-    openapi_doc["paths"]["/api/v1/rooms/{room_id}/archive"] = {
+    openapi_doc["paths"]["/api/v1/rooms/{room_id}/archive-status"] = {
         "get": {
             "operationId": "roomArchiveStatusGet",
             "summary": "Return archive status for one authorized room.",
@@ -259,9 +264,9 @@ def test_accepts_and_records_additive_sse_event_and_optional_event_fields(
     # New durable event with matching entity_bindings
     events_doc["events"].append(
         {
-            "name": "room.archived",
+            "name": "room.digest.created",
             "durable": True,
-            "description": "Room was archived by its owner.",
+            "description": "Synthetic room digest created for additive compatibility testing.",
             "payload_schema": {
                 "type": "object",
                 "required": ["room_id", "archived"],
@@ -276,7 +281,7 @@ def test_accepts_and_records_additive_sse_event_and_optional_event_fields(
             },
         }
     )
-    events_doc["entity_bindings"]["room.archived"] = {
+    events_doc["entity_bindings"]["room.digest.created"] = {
         "entity_id_field": "room_id",
         "revision_field": None,
         "rule": "entity_id equals payload.room_id and entity_revision is the room revision.",
@@ -301,7 +306,7 @@ def test_accepts_and_records_additive_sse_event_and_optional_event_fields(
     assert report["compatible"] is True, report["breaking_changes"]
     assert report["status"] == "compatible-additive"
     kinds_targets = {(item["kind"], item["target"]) for item in report["additive_changes"]}
-    assert ("added_event", "sse:event:room.archived") in kinds_targets
+    assert ("added_event", "sse:event:room.digest.created") in kinds_targets
     assert (
         "added_event_optional_property",
         "sse:event:submission.filing.trace_note",

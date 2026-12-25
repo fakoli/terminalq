@@ -32,7 +32,7 @@ info:
     by the browser.
 servers:
 - url: http://127.0.0.1:7313
-  description: Default loopback endpoint; tq start may select another loopback 
+  description: Default loopback endpoint; tq start may select another loopback
     port.
 tags:
 - name: health
@@ -47,6 +47,18 @@ tags:
   description: Per-user navigation state.
 - name: events
   description: Room-scoped server-sent events delivery.
+- name: membership
+  description: Room membership roles, history boundaries and revocable invitations.
+- name: messages
+  description: Threaded room messages, addressing previews and broadcast checks.
+- name: turns
+  description: Serialized bot turns, runs, bounded handoffs, cancellation and re-briefing.
+- name: search
+  description: Authorized history-bounded room search.
+- name: pins
+  description: Personal user pins and owner-curated shared room pins.
+- name: presence
+  description: Per-user read state, drafts, ephemeral human presence and bot availability.
 paths:
   /api/v1/health:
     get:
@@ -94,7 +106,7 @@ paths:
               $ref: '#/components/schemas/BootstrapRequest'
       responses:
         '200':
-          description: Session established; the response sets the session 
+          description: Session established; the response sets the session
             cookie.
           headers:
             Set-Cookie:
@@ -113,7 +125,7 @@ paths:
         '400':
           $ref: '#/components/responses/ValidationProblem'
         '401':
-          description: Bootstrap secret was invalid, expired or already 
+          description: Bootstrap secret was invalid, expired or already
             consumed.
           headers:
             Cache-Control:
@@ -133,7 +145,7 @@ paths:
       operationId: sessionCurrent
       tags: [session]
       summary: Return the currently authenticated principal and session.
-      description: Protected. Requires a valid `tq_session` cookie and allowed 
+      description: Protected. Requires a valid `tq_session` cookie and allowed
         host and origin.
       security:
       - cookieAuth: []
@@ -180,6 +192,290 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomsCreate
+      tags: [rooms]
+      summary: Create a private persistent or temporary room.
+      description: |
+        Creates a new private room owned by the authenticated human principal
+        with name, purpose, preset or empty roster, reply policy, execution
+        limits and lifetime. Temporary rooms require explicit acknowledgement
+        of expiry and retention exceptions and disable durable memory by
+        default. Identical retries with the same principal-scoped
+        `idempotency_key` return the original room; conflicting key reuse fails
+        closed with HTTP `409`.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCreateRequest'
+      responses:
+        '201':
+          description: Created room detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}:
+    get:
+      operationId: roomGet
+      tags: [rooms]
+      summary: Read authoritative detail and policy for one authorized room.
+      description: |
+        Returns the room descriptor, policy, execution limits, authorized
+        roster, watermark and caller read state. Unauthorized or expired rooms
+        fail closed without disclosing private content.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Authorized room detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      operationId: roomUpdate
+      tags: [rooms]
+      summary: Update room metadata, reply policy or execution limits.
+      description: |
+        Owner-only update of room title, purpose, reply policy or execution
+        limits (owners may only lower limits within workspace ceilings). Stale
+        revisions, conflicting idempotency keys or read-only/expired room states
+        fail closed with HTTP `409`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomUpdateRequest'
+      responses:
+        '200':
+          description: Updated room detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/archive:
+    post:
+      operationId: roomArchive
+      tags: [rooms]
+      summary: Archive an active room into read-only history.
+      description: |
+        Owner-only transition to archived read-only state. Cancels active runs
+        and pending invitations atomically while preserving authorized read-only
+        history and prior authorship.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomArchiveRequest'
+      responses:
+        '200':
+          description: Room archive lifecycle result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomLifecycleResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/renew:
+    post:
+      operationId: roomRenew
+      tags: [rooms]
+      summary: Renew a temporary room's expiry deadline before expiration.
+      description: |
+        Owner-only extension of an active temporary room's `expires_at`
+        deadline. Fails closed with HTTP `409` if the room is already expired,
+        archived or persistent, or if `expected_revision` is stale.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomRenewRequest'
+      responses:
+        '200':
+          description: Renewed temporary room detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/promote:
+    post:
+      operationId: roomPromote
+      tags: [rooms]
+      summary: Promote an active temporary room to persistent after owner confirmation.
+      description: |
+        Owner-only promotion of an active temporary room to persistent storage.
+        Requires explicit `confirm_promotion: true` and fails closed with HTTP
+        `409` once expired or archived or on stale revisions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomPromoteRequest'
+      responses:
+        '200':
+          description: Promoted persistent room detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/tombstone:
+    get:
+      operationId: roomTombstoneGet
+      tags: [rooms]
+      summary: Read the minimal non-content tombstone for an expired temporary room.
+      description: |
+        Returns only non-content lifecycle metadata (`room_id`, `expired_at`,
+        `purged_at`, `policy_reason`) for an authorized owner inspecting an
+        expired temporary room after content purge.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Minimal non-content temporary room tombstone.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomTombstone'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -468,6 +764,1264 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/members:
+    get:
+      operationId: roomMembersList
+      tags: [membership]
+      summary: List room members, roles, history boundaries and bot disclosures.
+      description: |
+        Returns authorized room members along with the room's authoritative
+        `roster_revision`, each participant's `room_role`,
+        `history_visible_from_seq`, and bot capability disclosure metadata.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Room member list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMemberList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/members/{principal_id}:
+    patch:
+      operationId: roomMemberUpdate
+      tags: [membership]
+      summary: Update a room member's role or history visibility boundary.
+      description: |
+        Owner-only update of a participant's room role (bots may only be
+        `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+        Guarded by `expected_roster_revision`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: principal_id
+        in: path
+        required: true
+        description: Stable human or bot principal identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomMemberUpdateRequest'
+      responses:
+        '200':
+          description: Updated room member.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMember'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: roomMemberRemove
+      tags: [membership]
+      summary: Remove a participant, close active streams and cancel active work.
+      description: |
+        Owner-only removal of a human or bot participant. Closes active streams
+        for the removed participant, blocks subsequent reads, cancels active and
+        queued work by or for the participant, and retains prior message
+        authorship.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: principal_id
+        in: path
+        required: true
+        description: Stable human or bot principal identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: expected_roster_revision
+        in: query
+        required: false
+        description: Optional optimistic-concurrency guard against the room roster revision.
+        schema:
+          type: integer
+          minimum: 0
+      responses:
+        '200':
+          description: Participant removal outcome.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMemberRemovalResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/invitations:
+    get:
+      operationId: roomInvitationsList
+      tags: [membership]
+      summary: List invitations issued for a room.
+      description: Owner-only list of pending, accepted, revoked and expired invitations for a room.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: status
+        in: query
+        required: false
+        description: Optional invitation status filter.
+        schema:
+          $ref: '#/components/schemas/RoomInvitationStatus'
+      responses:
+        '200':
+          description: Room invitations list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomInvitationList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomInvitationCreate
+      tags: [membership]
+      summary: Issue an identity-bound, expiring, revocable room invitation.
+      description: |
+        Owner-only creation of an identity-bound room invitation specifying
+        role (`member` or `viewer`), history boundary (default `future_only`)
+        and expiry. Bot invitations require operator, processing destination,
+        requested capabilities and effective permissions disclosure confirmation.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomInvitationCreateRequest'
+      responses:
+        '201':
+          description: Issued room invitation.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomInvitation'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke:
+    post:
+      operationId: roomInvitationRevoke
+      tags: [membership]
+      summary: Revoke a pending room invitation.
+      description: Owner-only revocation of a pending invitation before acceptance.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: invitation_id
+        in: path
+        required: true
+        description: Stable room invitation identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomInvitationRevokeRequest'
+      responses:
+        '200':
+          description: Revoked invitation record.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomInvitation'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/invitations/{invitation_id}:
+    get:
+      operationId: invitationGet
+      tags: [membership]
+      summary: Inspect an invitation's role, history boundary and disclosure terms before joining.
+      description: |
+        Returns pre-join disclosure for the bound invitee or issuing owner,
+        including role, history visibility boundary, included context summary
+        and confirmation that joining grants neither personal resource access
+        nor permission to publish private results.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: invitation_id
+        in: path
+        required: true
+        description: Stable room invitation identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Pre-join invitation preview.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomInvitationPreview'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/invitations/{invitation_id}/accept:
+    post:
+      operationId: invitationAccept
+      tags: [membership]
+      summary: Accept an identity-bound room invitation after confirming terms.
+      description: |
+        Admits the bound invitee into the room with the recorded role and
+        history boundary. Expired, revoked or already-consumed invitations fail
+        closed with HTTP `409` (`invitation_unavailable`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: invitation_id
+        in: path
+        required: true
+        description: Stable room invitation identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomInvitationAcceptRequest'
+      responses:
+        '200':
+          description: Accepted invitation and created membership.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomInvitationAcceptResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/messages/preview:
+    post:
+      operationId: roomMessagePreview
+      tags: [messages]
+      summary: Preview resolved audience and expected bot responders before sending.
+      description: |
+        Read-only preview that resolves who will see a message (`audience`)
+        separately from who is expected to act (`responders`), returning
+        authoritative `roster_revision` and `policy_revision` guards, any
+        ambiguous `@mentions`, and an explicit bounded Broadcast recipient list
+        without mutating room state. Display filtering never changes audience or
+        responders.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomMessagePreviewRequest'
+      responses:
+        '200':
+          description: Resolved audience and responder preview.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMessagePreviewResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/messages:
+    get:
+      operationId: roomMessagesList
+      tags: [messages]
+      summary: List authorized threaded room messages within the caller's history boundary.
+      description: |
+        Returns messages at or above the caller's `history_visible_from_seq` in
+        authoritative order, optionally filtered by root thread or cursor.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: root_contribution_id
+        in: query
+        required: false
+        description: Optional root message identifier to filter one thread.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor returned by a previous page.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of messages to return (1..200).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+      responses:
+        '200':
+          description: Authorized room message page.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMessageList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomMessageCreate
+      tags: [messages]
+      summary: Commit a threaded room message and atomic turn scheduling intent.
+      description: |
+        Atomically commits the message (preserving root and immediate parent
+        one-level reply links), scheduling intent (`Turn` + planned `BotRun`
+        rows when bots are addressed), idempotency record and durable events.
+        Stale `expected_roster_revision`, stale `expected_policy_revision`,
+        conflicting idempotency keys, or archived/expired rooms fail closed with
+        HTTP `409`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomMessageCreateRequest'
+      responses:
+        '201':
+          description: Committed message and optional scheduled turn.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomMessageCreateResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/turns:
+    get:
+      operationId: roomTurnsList
+      tags: [turns]
+      summary: List active and settled turns for an authorized room.
+      description: Returns room turns visible within the caller's history boundary.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: status
+        in: query
+        required: false
+        description: Optional turn status filter.
+        schema:
+          $ref: '#/components/schemas/TurnStatus'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of turns to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      responses:
+        '200':
+          description: Room turn list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomTurnList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/turns/{turn_id}:
+    get:
+      operationId: roomTurnGet
+      tags: [turns]
+      summary: Inspect one turn, its bot runs, handoffs, budget usage and settlement.
+      description: Returns the complete server-authored state of a single authorized room turn.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: turn_id
+        in: path
+        required: true
+        description: Stable room turn identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Authoritative room turn detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomTurn'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/turns/{turn_id}/cancel:
+    post:
+      operationId: roomTurnCancel
+      tags: [turns]
+      summary: Cancel an entire turn including queued, running and awaiting-approval runs.
+      description: |
+        Initiator or room owner cancels the turn atomically, invalidating active
+        run generations while retaining already-committed replies and rejecting
+        late results.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: turn_id
+        in: path
+        required: true
+        description: Stable room turn identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCancelRequest'
+      responses:
+        '200':
+          description: Cancelled room turn state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomTurn'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/runs/{run_id}/cancel:
+    post:
+      operationId: roomRunCancel
+      tags: [turns]
+      summary: Cancel one bot run branch and its descendants without disrupting independent branches.
+      description: |
+        Initiator or room owner stops a single run branch and its descendant
+        handoff runs while allowing sibling branches in the same turn to
+        complete independently.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: run_id
+        in: path
+        required: true
+        description: Stable bot run identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCancelRequest'
+      responses:
+        '200':
+          description: Branch cancellation outcome and updated turn.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotRunCancelResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/handoffs:
+    post:
+      operationId: roomHandoffCreate
+      tags: [turns]
+      summary: Record an explicit, policy-permitted bot handoff within an active turn.
+      description: |
+        Adds a target bot run to a running turn under shared turn limits.
+        Reciprocal or transitive cycles fail closed with HTTP `409`
+        (`cycle_rejected`); fan-out, hop, run, call, token or timeout ceiling
+        violations fail closed with HTTP `409` (`budget_exceeded`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomHandoffCreateRequest'
+      responses:
+        '201':
+          description: Accepted handoff and scheduled child run.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomHandoffResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/mandate/versions:
+    get:
+      operationId: roomMandateVersionsList
+      tags: [turns]
+      summary: List immutable room mandate versions and linked briefings.
+      description: |
+        Returns all authorized mandate versions in descending version order so
+        readers can compare prior mandates and syntheses without mutating
+        history.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Immutable mandate version history.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MandateVersionList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/briefings/{artifact_id}/rebrief:
+    post:
+      operationId: roomBriefingRebrief
+      tags: [turns]
+      summary: Start a linked re-brief turn for a selected synthesis under the current mandate.
+      description: |
+        Creates a new turn linked to the selected briefing artifact and target
+        mandate version without rewriting the original briefing, mandate,
+        evidence or verdict.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: artifact_id
+        in: path
+        required: true
+        description: Stable room artifact identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomRebriefRequest'
+      responses:
+        '201':
+          description: Linked re-brief turn created.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomRebriefResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/search:
+    get:
+      operationId: roomSearch
+      tags: [search]
+      summary: Search authorized room messages, artifacts and bot attribution.
+      description: |
+        History-bounded room search over message text, artifact titles and body,
+        bot names and UTC date range. Results strictly respect membership and
+        `history_visible_from_seq` without leaking restricted snippets or counts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: q
+        in: query
+        required: true
+        description: Search query string.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 200
+      - name: bot_name
+        in: query
+        required: false
+        description: Optional bot display name or handle filter.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 120
+      - name: from_utc
+        in: query
+        required: false
+        description: Optional inclusive UTC RFC 3339 lower bound.
+        schema:
+          $ref: '#/components/schemas/Timestamp'
+      - name: to_utc
+        in: query
+        required: false
+        description: Optional inclusive UTC RFC 3339 upper bound.
+        schema:
+          $ref: '#/components/schemas/Timestamp'
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque search pagination cursor.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of search hits to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      responses:
+        '200':
+          description: Authorized history-bounded search results.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomSearchResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/pins:
+    get:
+      operationId: roomPinsList
+      tags: [pins]
+      summary: List personal and owner-curated shared room pins visible to the caller.
+      description: |
+        Returns the caller's personal pins and shared room pins, omitting any
+        pinned reference below the caller's `history_visible_from_seq`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Authorized personal and shared room pins.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPinList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomPinCreate
+      tags: [pins]
+      summary: Pin a visible contribution or artifact personally or for the room.
+      description: |
+        Any authorized participant may create a `personal` pin on an item within
+        their history boundary; only the room owner may create a shared `room`
+        pin.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomPinCreateRequest'
+      responses:
+        '201':
+          description: Created room or personal pin.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPin'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/pins/{pin_id}:
+    delete:
+      operationId: roomPinDelete
+      tags: [pins]
+      summary: Remove a personal pin or an owner-curated shared room pin.
+      description: |
+        Participants may delete their own `personal` pins; only room owners may
+        delete shared `room` pins.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: pin_id
+        in: path
+        required: true
+        description: Stable room or personal pin identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Pin removal result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPinDeleteResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/read-state:
+    get:
+      operationId: roomReadStateGet
+      tags: [presence]
+      summary: Read the caller's monotonic room read cursor and separated unread counts.
+      description: |
+        Returns `last_read_seq`, saved reading position and server-computed
+        `unread_replies`, `unread_mentions` and `unread_approvals` bounded by
+        the caller's `history_visible_from_seq`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Caller room read state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomReadState'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: roomReadStateUpdate
+      tags: [presence]
+      summary: Advance the caller's read cursor or save reading position for a room.
+      description: |
+        Advances read state monotonically through viewed messages or explicit
+        mark-read without switching rooms or stealing focus.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomReadStateUpdateRequest'
+      responses:
+        '200':
+          description: Updated caller room read state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomReadState'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/draft:
+    get:
+      operationId: roomDraftGet
+      tags: [presence]
+      summary: Read the caller's persisted unsent draft for a room.
+      description: Returns the caller's private per-room draft if present.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Caller room draft state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDraftResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: roomDraftUpsert
+      tags: [presence]
+      summary: Save or update the caller's unsent draft for a room.
+      description: Persists draft body, reply link and addressing selection per user and room.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomDraftUpsertRequest'
+      responses:
+        '200':
+          description: Saved caller room draft.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDraft'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: roomDraftDelete
+      tags: [presence]
+      summary: Clear the caller's unsent draft for a room.
+      description: Deletes any persisted draft for the authenticated principal in this room.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Draft deletion result.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomDraftDeleteResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/presence:
+    get:
+      operationId: roomPresenceGet
+      tags: [presence]
+      summary: Read ephemeral human presence and server-authored bot availability in words.
+      description: |
+        Returns non-durable human presence separated from bot availability,
+        active work, approval waits and pauses. Never advances `room_seq`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Ephemeral room presence and bot availability snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPresenceSnapshot'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: roomPresenceUpdate
+      tags: [presence]
+      summary: Heartbeat the caller's ephemeral human presence and typing indicator.
+      description: |
+        Updates non-durable human presence (`online`/`away` and `typing`) for
+        the caller in an authorized room without writing durable events or
+        advancing `room_seq`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomPresenceUpdateRequest'
+      responses:
+        '200':
+          description: Updated ephemeral room presence snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPresenceSnapshot'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     cookieAuth:
@@ -482,7 +2036,7 @@ components:
         URLs or JS-readable storage. The cookie is scoped Path=/api/v1.
   headers:
     CacheControlNoStore:
-      description: Sensitive responses must never be cached; Cache-Control is 
+      description: Sensitive responses must never be cached; Cache-Control is
         always no-store.
       schema:
         type: string
@@ -497,7 +2051,7 @@ components:
         $ref: '#/components/schemas/Identifier'
   responses:
     ValidationProblem:
-      description: Request validation failed; fields are identified without 
+      description: Request validation failed; fields are identified without
         echoing input values.
       headers:
         Cache-Control:
@@ -516,7 +2070,7 @@ components:
           schema:
             $ref: '#/components/schemas/UnauthorizedProblem'
     Forbidden:
-      description: Disallowed host or origin, or the authenticated principal 
+      description: Disallowed host or origin, or the authenticated principal
         lacks authorization.
       headers:
         Cache-Control:
@@ -526,7 +2080,7 @@ components:
           schema:
             $ref: '#/components/schemas/ForbiddenProblem'
     NotFound:
-      description: Resource does not exist or is not visible to the 
+      description: Resource does not exist or is not visible to the
         authenticated principal.
       headers:
         Cache-Control:
@@ -535,6 +2089,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/NotFoundProblem'
+    RoomConflict:
+      description: Room lifecycle, concurrency, invitation, cycle or budget conflict (HTTP 409).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/RoomConflictProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -545,7 +2108,7 @@ components:
           schema:
             $ref: '#/components/schemas/InternalProblem'
     Unavailable:
-      description: Store or required local service is unavailable; writes stop 
+      description: Store or required local service is unavailable; writes stop
         without exposing private content.
       headers:
         Cache-Control:
@@ -578,13 +2141,13 @@ components:
           minLength: 1
           maxLength: 120
           pattern: '^[$A-Za-z_][A-Za-z0-9_.\[\]-]*$'
-          description: JSON pointer or request field name that failed 
+          description: JSON pointer or request field name that failed
             validation; never the submitted value.
           example: prompt
         code:
           type: string
           pattern: '^[a-z][a-z0-9_.]*$'
-          description: Stable field-level validation code such as `required` or 
+          description: Stable field-level validation code such as `required` or
             `too_long`.
           example: required
         message:
@@ -592,7 +2155,7 @@ components:
           minLength: 1
           maxLength: 240
           pattern: '^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$'
-          description: Safe explanation that never echoes submitted values, 
+          description: Safe explanation that never echoes submitted values,
             credentials or sensitive input.
           example: prompt is required
     Problem:
@@ -615,7 +2178,7 @@ components:
           example: Unauthorized
           minLength: 1
           maxLength: 120
-          pattern: 
+          pattern:
             ^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$
         status:
           type: integer
@@ -625,12 +2188,12 @@ components:
           example: 401
         detail:
           type: string
-          description: Safe explanatory text with no sensitive input that never 
+          description: Safe explanatory text with no sensitive input that never
             echoes submitted values or credentials.
           example: A valid application session is required.
           minLength: 1
           maxLength: 240
-          pattern: 
+          pattern:
             ^(?!.*(?:[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Cc][Oo][Oo][Kk][Ii][Ee]|[Bb][Ee][Aa][Rr][Ee][Rr]))(?!.*(?:[Ss][Uu][Bb][Mm][Ii][Tt][Tt][Ee][Dd]\s+[Vv][Aa][Ll][Uu][Ee]|[Vv][Aa][Ll][Uu][Ee]\s+[Ww][Aa][Ss])).*$
         code:
           type: string
@@ -644,14 +2207,14 @@ components:
           example: unauthorized
         instance:
           type: string
-          description: Request instance identifier (path or diagnostic handle), 
+          description: Request instance identifier (path or diagnostic handle),
             never a credential.
           example: /api/v1/rooms
           pattern: ^/[A-Za-z0-9_./-]*$
           maxLength: 240
         errors:
           type: array
-          description: Field-level validation failures, present for validation 
+          description: Field-level validation failures, present for validation
             problems.
           minItems: 1
           items:
@@ -671,7 +2234,7 @@ components:
           code:
             const: validation_error
           detail:
-            const: Request validation failed; field identifiers and safe 
+            const: Request validation failed; field identifiers and safe
               messages are listed in errors.
           errors:
             type: array
@@ -683,7 +2246,7 @@ components:
           type:
             const: https://terminalq.local/problems/validation-error
     UnauthorizedProblem:
-      description: RFC 9457 authentication failure for protected operations 
+      description: RFC 9457 authentication failure for protected operations
         (HTTP 401).
       allOf:
       - $ref: '#/components/schemas/Problem'
@@ -703,7 +2266,7 @@ components:
           required:
           - errors
     BootstrapUnauthorizedProblem:
-      description: RFC 9457 bootstrap exchange failure (HTTP 401); 
+      description: RFC 9457 bootstrap exchange failure (HTTP 401);
         invalid_bootstrap_secret is bootstrap-only.
       allOf:
       - $ref: '#/components/schemas/Problem'
@@ -761,7 +2324,7 @@ components:
           required:
           - errors
     SubmissionConflictProblem:
-      description: RFC 9457 conflicting idempotency key reuse or stale 
+      description: RFC 9457 conflicting idempotency key reuse or stale
         conditional submission revision (HTTP 409).
       allOf:
       - $ref: '#/components/schemas/Problem'
@@ -819,6 +2382,34 @@ components:
         not:
           required:
           - errors
+    RoomConflictProblem:
+      description: RFC 9457 room lifecycle, concurrency, invitation, cycle or budget conflict (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum:
+            - conflicting_idempotency_key
+            - stale_revision
+            - stale_roster_revision
+            - stale_policy_revision
+            - invitation_unavailable
+            - cycle_rejected
+            - budget_exceeded
+            - room_read_only
+            - room_expired
+          detail:
+            const: The room operation could not be completed because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/room-conflict
+        not:
+          required:
+          - errors
     InternalProblem:
       description: RFC 9457 safe internal failure (HTTP 500).
       allOf:
@@ -859,9 +2450,9 @@ components:
           - errors
     Health:
       type: object
-      description: Server-owned readiness report shared by health endpoints, 
+      description: Server-owned readiness report shared by health endpoints,
         diagnostics and chrome.
-      required: [status, mode, app_version, schema_version, startup_stage, 
+      required: [status, mode, app_version, schema_version, startup_stage,
           synthetic, live_configured, remediation, generated_at]
       properties:
         status:
@@ -890,11 +2481,11 @@ components:
           description: True when operating in deterministic synthetic mode.
         live_configured:
           type: boolean
-          description: True only when live mode has its required local 
+          description: True only when live mode has its required local
             dependencies configured.
         remediation:
           type: array
-          description: Actionable remediation steps; empty when no action is 
+          description: Actionable remediation steps; empty when no action is
             needed.
           items:
             type: string
@@ -972,11 +2563,11 @@ components:
         role:
           type: string
           enum: [owner, member, bot]
-          description: Ownership role of this principal within the local 
+          description: Ownership role of this principal within the local
             workspace.
         owner_principal_id:
           type: [string, 'null']
-          description: For bot principals, the human principal that owns the 
+          description: For bot principals, the human principal that owns the
             bot; null for humans.
     Session:
       type: object
@@ -1001,7 +2592,7 @@ components:
           $ref: '#/components/schemas/Timestamp'
     RoomSummary:
       type: object
-      required: [room_id, title, profile, revision, role, participant_count, 
+      required: [room_id, title, profile, revision, role, participant_count,
           contribution_count, last_selected, updated_at]
       properties:
         room_id:
@@ -1035,6 +2626,32 @@ components:
             selected room.
         updated_at:
           $ref: '#/components/schemas/Timestamp'
+        room_kind:
+          $ref: '#/components/schemas/RoomKind'
+        room_status:
+          $ref: '#/components/schemas/RoomStatus'
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        purpose:
+          type: [string, 'null']
+          maxLength: 500
+          description: Optional room purpose shown in room headers and lists.
+        reply_policy:
+          $ref: '#/components/schemas/RoomReplyPolicy'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Expiry timestamp for temporary rooms; null for persistent rooms.
+        archived_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Archive timestamp when the room is read-only; null while active.
+        unread_counts:
+          $ref: '#/components/schemas/UnreadCounts'
+        execution_limits:
+          $ref: '#/components/schemas/RoomExecutionLimits'
       additionalProperties: false
     RoomList:
       type: object
@@ -1047,7 +2664,7 @@ components:
       additionalProperties: false
     RoomDescriptor:
       type: object
-      required: [room_id, title, profile, owner_principal_id, revision, 
+      required: [room_id, title, profile, owner_principal_id, revision,
           created_at]
       properties:
         room_id:
@@ -1064,6 +2681,32 @@ components:
           minimum: 0
         created_at:
           $ref: '#/components/schemas/Timestamp'
+        room_kind:
+          $ref: '#/components/schemas/RoomKind'
+        room_status:
+          $ref: '#/components/schemas/RoomStatus'
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        purpose:
+          type: [string, 'null']
+          maxLength: 500
+          description: Optional room purpose statement.
+        reply_policy:
+          $ref: '#/components/schemas/RoomReplyPolicy'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Expiry timestamp for temporary rooms; null for persistent rooms.
+        archived_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          description: Archive timestamp when archived; null otherwise.
+        unread_counts:
+          $ref: '#/components/schemas/UnreadCounts'
+        execution_limits:
+          $ref: '#/components/schemas/RoomExecutionLimits'
       additionalProperties: false
     Participant:
       type: object
@@ -1109,6 +2752,40 @@ components:
           type: string
           enum: [ready, reading, dissent, watching, awaiting_approval, paused, unavailable]
           description: Live desk activity indicator orthogonal to frozen room membership status.
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+          description: Inclusive room sequence boundary from which this participant may view history.
+        availability_status:
+          $ref: '#/components/schemas/BotAvailabilityStatus'
+        availability_label:
+          type: [string, 'null']
+          maxLength: 80
+          description: Server-authored availability status in words.
+        operator_name:
+          type: [string, 'null']
+          maxLength: 120
+          description: Declared operator identity for bot participants; null for humans.
+        processing_destination:
+          type: [string, 'null']
+          maxLength: 160
+          description: Declared processing destination for bot participants; null for humans.
+        declared_capabilities:
+          type: array
+          description: Declared bot capabilities disclosed prior to room confirmation.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        effective_permissions:
+          type: array
+          description: Effective room permissions granted to this participant.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
       additionalProperties: false
     Watermark:
       type: object
@@ -1117,14 +2794,14 @@ components:
         event_seq:
           type: integer
           minimum: 0
-          description: Highest committed room event sequence included in this 
+          description: Highest committed room event sequence included in this
             snapshot.
         captured_at:
           $ref: '#/components/schemas/Timestamp'
       additionalProperties: false
     DissentItem:
       type: object
-      required: [dissent_id, contributor, label, position, rationale, 
+      required: [dissent_id, contributor, label, position, rationale,
           evidence_ids]
       properties:
         dissent_id:
@@ -1148,7 +2825,7 @@ components:
       additionalProperties: false
     EvidenceItem:
       type: object
-      required: [evidence_id, room_id, source_name, source_kind, title, locator, 
+      required: [evidence_id, room_id, source_name, source_kind, title, locator,
           excerpt, observation_time, retrieved_at]
       properties:
         evidence_id:
@@ -1169,7 +2846,7 @@ components:
             never a credential.
         excerpt:
           type: string
-          description: Expandable excerpt shown when a reader inspects the 
+          description: Expandable excerpt shown when a reader inspects the
             evidence.
         observation_time:
           $ref: '#/components/schemas/Timestamp'
@@ -1222,7 +2899,7 @@ components:
           pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
         scope_explanation:
           type: [string, 'null']
-          description: Honest scope explanation for unsupported synthetic 
+          description: Honest scope explanation for unsupported synthetic
             prompts; null when filed.
         starter_id:
           type: [string, 'null']
@@ -1273,7 +2950,7 @@ components:
       additionalProperties: false
     Contribution:
       type: object
-      required: [contribution_id, room_id, order, author, kind, title, summary, 
+      required: [contribution_id, room_id, order, author, kind, title, summary,
           body, status, revision, created_at, evidence_ids]
       properties:
         contribution_id:
@@ -1289,7 +2966,7 @@ components:
         kind:
           type: string
           enum: [message, dispatch, synthesis]
-          description: Human messages are compact rows; bot contributions are 
+          description: Human messages are compact rows; bot contributions are
             dispatch cards; syntheses are the briefing lede.
         title:
           type: string
@@ -1332,10 +3009,45 @@ components:
         query:
           type: [string, 'null']
           description: Optional provenance query inspection text; null or absent hides the query toggle.
+        root_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Stable root contribution identifier for one-level reply threads.
+        parent_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Immediate parent contribution identifier for replies.
+        audience:
+          type: array
+          description: Resolved room participants authorized to view this message.
+          items:
+            $ref: '#/components/schemas/PrincipalSummary'
+        addressed_principal_ids:
+          type: array
+          uniqueItems: true
+          description: Explicitly addressed responder principal identifiers for this contribution.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        turn_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Linked turn identifier triggered by or producing this contribution.
+        bot_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Linked bot run identifier that produced this contribution.
+        handoff:
+          $ref: '#/components/schemas/HandoffSummary'
+        pinned_by_me:
+          type: boolean
+          description: True when pinned personally by the authenticated caller.
+        pinned_in_room:
+          type: boolean
+          description: True when curated as a shared room pin by the room owner.
       additionalProperties: false
     BriefingArtifact:
       type: object
-      required: [artifact_id, room_id, kind, revision, created_at, title, lede, 
+      required: [artifact_id, room_id, kind, revision, created_at, title, lede,
           version, status, contribution_ids, evidence_ids]
       properties:
         artifact_id:
@@ -1358,7 +3070,7 @@ components:
         version:
           type: integer
           minimum: 1
-          description: Versioned re-brief count; re-briefs supersede earlier 
+          description: Versioned re-brief count; re-briefs supersede earlier
             versions.
         status:
           type: string
@@ -1392,7 +3104,7 @@ components:
       additionalProperties: false
     MandateTarget:
       type: object
-      required: [target_id, label, target_pct, target_display, status_label, 
+      required: [target_id, label, target_pct, target_display, status_label,
           detail]
       properties:
         target_id:
@@ -1467,7 +3179,7 @@ components:
             $ref: '#/components/schemas/MandateSelectOption'
     MandateArtifact:
       type: object
-      required: [artifact_id, room_id, kind, revision, created_at, mandate_text, 
+      required: [artifact_id, room_id, kind, revision, created_at, mandate_text,
           risk_band, cap, targets, status]
       properties:
         artifact_id:
@@ -1621,7 +3333,7 @@ components:
               type: string
     Position:
       type: object
-      required: [position_id, symbol, name, weight_pct, weight_display, 
+      required: [position_id, symbol, name, weight_pct, weight_display,
           market_value, market_value_display, status_label]
       properties:
         position_id:
@@ -1743,7 +3455,7 @@ components:
               type: number
     BookArtifact:
       type: object
-      required: [artifact_id, room_id, kind, revision, created_at, as_of, 
+      required: [artifact_id, room_id, kind, revision, created_at, as_of,
           positions, totals, warnings, status]
       properties:
         artifact_id:
@@ -1768,7 +3480,7 @@ components:
           $ref: '#/components/schemas/BookTotals'
         warnings:
           type: array
-          description: Server-provided warnings rendered verbatim, including 
+          description: Server-provided warnings rendered verbatim, including
             missing-data notes.
           items:
             type: string
@@ -1784,7 +3496,7 @@ components:
       additionalProperties: false
     LedgerEntry:
       type: object
-      required: [entry_id, recorded_at, label, detail, status_label, amount, 
+      required: [entry_id, recorded_at, label, detail, status_label, amount,
           amount_display]
       properties:
         entry_id:
@@ -1829,7 +3541,7 @@ components:
             $ref: '#/components/schemas/Identifier'
     LedgerArtifact:
       type: object
-      required: [artifact_id, room_id, kind, revision, created_at, entries, 
+      required: [artifact_id, room_id, kind, revision, created_at, entries,
           status]
       properties:
         artifact_id:
@@ -1871,7 +3583,7 @@ components:
       additionalProperties: false
     VerdictArtifact:
       type: object
-      required: [artifact_id, room_id, kind, revision, created_at, verdict, 
+      required: [artifact_id, room_id, kind, revision, created_at, verdict,
           verdict_code, confidence_label, dissent, status]
       properties:
         artifact_id:
@@ -1888,7 +3600,7 @@ components:
           $ref: '#/components/schemas/Timestamp'
         verdict:
           type: string
-          description: Server-provided verdict text rendered verbatim without 
+          description: Server-provided verdict text rendered verbatim without
             frontend interpretation.
         verdict_code:
           type: string
@@ -1988,8 +3700,8 @@ components:
     SnapshotCounts:
       type: object
       description: Server-computed counts rendered verbatim by the browser.
-      required: [participants, human_participants, bot_participants, 
-          contributions, messages, dispatches, syntheses, evidence_items, 
+      required: [participants, human_participants, bot_participants,
+          contributions, messages, dispatches, syntheses, evidence_items,
           dissent_items]
       properties:
         participants:
@@ -2026,7 +3738,7 @@ components:
         Authoritative room state with authorized participants, ordered
         contributions, structured artifacts, expandable evidence, server
         counts and an event watermark captured consistently.
-      required: [room, mode, synthetic, revision, watermark, participants, 
+      required: [room, mode, synthetic, revision, watermark, participants,
           contributions, artifacts, evidence, counts, generated_at]
       properties:
         room:
@@ -2071,6 +3783,27 @@ components:
           description: Authoritative room starter prompts displayed as quick-file chips.
           items:
             $ref: '#/components/schemas/StarterPrompt'
+        room_policy:
+          $ref: '#/components/schemas/RoomPolicy'
+        active_turns:
+          type: array
+          description: Currently queued, running or awaiting-approval turns in this room.
+          items:
+            $ref: '#/components/schemas/RoomTurn'
+        pins:
+          type: array
+          description: Authorized personal and shared room pins visible to the caller.
+          items:
+            $ref: '#/components/schemas/RoomPin'
+        unread:
+          $ref: '#/components/schemas/RoomReadState'
+        draft:
+          $ref: '#/components/schemas/RoomDraft'
+        mandate_versions:
+          type: array
+          description: Immutable room mandate version summaries for non-destructive comparison.
+          items:
+            $ref: '#/components/schemas/MandateVersionSummary'
       additionalProperties: false
     StarterPrompt:
       type: object
@@ -2107,7 +3840,7 @@ components:
         expected_revision:
           type: integer
           minimum: 0
-          description: Optional compare-and-swap guard against the room 
+          description: Optional compare-and-swap guard against the room
             revision.
         starter_id:
           type: [string, 'null']
@@ -2122,7 +3855,7 @@ components:
       additionalProperties: false
     SubmissionResult:
       type: object
-      required: [submission_id, room_id, status, scope_explanation, revision, 
+      required: [submission_id, room_id, status, scope_explanation, revision,
           filing, dispatches, artifact_ids, lede, generated_at]
       properties:
         submission_id:
@@ -2221,35 +3954,35 @@ components:
       properties:
         last_selected_room_id:
           type: [string, 'null']
-          description: Room identifier to remember for this principal, or null 
+          description: Room identifier to remember for this principal, or null
             to clear.
           pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
         expected_revision:
           type: integer
           minimum: 0
-          description: Optional compare-and-swap guard against the preference 
+          description: Optional compare-and-swap guard against the preference
             revision.
       additionalProperties: false
     Preferences:
       type: object
-      required: [principal_id, last_selected_room_id, last_selected_status, 
+      required: [principal_id, last_selected_room_id, last_selected_status,
           unavailable_notice, revision, updated_at]
       properties:
         principal_id:
           $ref: '#/components/schemas/Identifier'
         last_selected_room_id:
           type: [string, 'null']
-          description: Persisted last selected room identifier for this 
+          description: Persisted last selected room identifier for this
             principal.
           pattern: ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$
         last_selected_status:
           type: string
           enum: [available, unavailable, none]
-          description: Server-evaluated availability of the saved room under 
+          description: Server-evaluated availability of the saved room under
             current authorization.
         unavailable_notice:
           type: [string, 'null']
-          description: Safe notice when the saved room is unavailable; contains 
+          description: Safe notice when the saved room is unavailable; contains
             no private content.
         revision:
           type: integer
@@ -2297,3 +4030,1741 @@ components:
               type: 'null'
             unavailable_notice:
               type: 'null'
+    IdempotencyKey:
+      type: string
+      minLength: 8
+      maxLength: 128
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$'
+      description: Principal-scoped idempotency key; identical reuse returns the original committed result.
+    RoomKind:
+      type: string
+      enum: [persistent, temporary]
+      description: Room lifetime policy (persistent or expiring temporary room).
+    RoomStatus:
+      type: string
+      enum: [active, archived, expired]
+      description: Authoritative lifecycle status of a room.
+    RoomMembershipRole:
+      type: string
+      enum: [owner, member, viewer]
+      description: Granular room role orthogonal to frozen baseline Principal/Participant role enums.
+    RoomReplyPolicyMode:
+      type: string
+      enum: [explicit_only, coordinator_opt_in]
+      description: Default explicit-only addressing or opt-in coordinator-led replies.
+    RoomReplyPolicy:
+      type: object
+      additionalProperties: false
+      description: Server-enforced room reply and addressing policy.
+      required: [mode, allow_broadcast, allow_handoffs]
+      properties:
+        mode:
+          $ref: '#/components/schemas/RoomReplyPolicyMode'
+        coordinator_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional opted-in coordinator bot principal identifier.
+        allow_broadcast:
+          type: boolean
+          description: Whether explicit Broadcast addressing is permitted in this room.
+        allow_handoffs:
+          type: boolean
+          description: Whether explicit policy-permitted bot handoffs are permitted in this room.
+    RoomExecutionLimits:
+      type: object
+      additionalProperties: false
+      description: Shared per-room turn execution ceilings; owners may only lower limits below defaults.
+      required:
+      - max_active_turns_per_bot
+      - max_bot_replies_per_message
+      - max_handoff_hops
+      - max_runs_per_turn
+      - max_tool_calls_per_turn
+      - token_budget
+      - run_timeout_seconds
+      properties:
+        max_active_turns_per_bot:
+          type: integer
+          minimum: 1
+          maximum: 1
+          description: Serialized per-bot active turn limit per room (fixed at 1 in v1).
+        max_bot_replies_per_message:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Maximum direct bot replies scheduled per human message (default 3).
+        max_handoff_hops:
+          type: integer
+          minimum: 0
+          maximum: 2
+          description: Maximum handoff hop depth per turn (default 2).
+        max_runs_per_turn:
+          type: integer
+          minimum: 1
+          maximum: 12
+          description: Maximum total bot runs across direct replies and handoffs in one turn.
+        max_tool_calls_per_turn:
+          type: integer
+          minimum: 0
+          maximum: 64
+          description: Maximum tool calls shared across all branches of one turn.
+        token_budget:
+          type: integer
+          minimum: 256
+          maximum: 200000
+          description: Shared total token budget across all runs of one turn.
+        run_timeout_seconds:
+          type: integer
+          minimum: 5
+          maximum: 60
+          description: Per-run execution timeout ceiling in seconds (default 60).
+    TemporaryRoomRetention:
+      type: object
+      additionalProperties: false
+      description: Explicit temporary room expiry and retention exception terms shown before creation.
+      required:
+      - ttl_hours
+      - purge_within_minutes
+      - durable_memory_enabled
+      - backup_excluded
+      - tombstone_retained
+      - retention_notice
+      properties:
+        ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          description: Configured temporary lifetime in hours (default 24).
+        purge_within_minutes:
+          type: integer
+          minimum: 1
+          maximum: 60
+          description: Maximum content purge SLA window after expiry (at most 60 minutes).
+        durable_memory_enabled:
+          type: boolean
+          description: Disabled by default for temporary rooms until explicit promotion.
+        backup_excluded:
+          type: boolean
+          description: True when temporary room content is excluded from workspace backups.
+        tombstone_retained:
+          type: boolean
+          const: true
+          description: Confirms only a minimal non-content tombstone remains after purge.
+        retention_notice:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Server-authored plain-language retention and expiry summary.
+    RoomPolicy:
+      type: object
+      additionalProperties: false
+      description: Authoritative room policy, concurrency revisions and retention rules.
+      required:
+      - room_kind
+      - room_status
+      - reply_policy
+      - execution_limits
+      - policy_revision
+      - roster_revision
+      - durable_memory_enabled
+      - backup_excluded
+      - shared_human_rooms_enabled
+      properties:
+        room_kind:
+          $ref: '#/components/schemas/RoomKind'
+        room_status:
+          $ref: '#/components/schemas/RoomStatus'
+        reply_policy:
+          $ref: '#/components/schemas/RoomReplyPolicy'
+        execution_limits:
+          $ref: '#/components/schemas/RoomExecutionLimits'
+        policy_revision:
+          type: integer
+          minimum: 0
+        roster_revision:
+          type: integer
+          minimum: 0
+        durable_memory_enabled:
+          type: boolean
+        backup_excluded:
+          type: boolean
+        shared_human_rooms_enabled:
+          type: boolean
+          description: Launch feature flag state for shared multi-human rooms (false at launch per D001).
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        archived_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        temporary_retention:
+          $ref: '#/components/schemas/TemporaryRoomRetention'
+    UnreadCounts:
+      type: object
+      additionalProperties: false
+      description: Server-computed separated unread counters bounded by participant history visibility.
+      required: [unread_replies, unread_mentions, unread_approvals]
+      properties:
+        unread_replies:
+          type: integer
+          minimum: 0
+        unread_mentions:
+          type: integer
+          minimum: 0
+        unread_approvals:
+          type: integer
+          minimum: 0
+    BotAvailabilityStatus:
+      type: string
+      enum: [available, queued, working, awaiting_approval, paused, unavailable]
+      description: Bot operational availability status (dissent belongs to contributions, never availability).
+    HumanPresenceStatus:
+      type: string
+      enum: [online, away]
+      description: Ephemeral human presence status (non-durable, never advances room_seq).
+    RoomCreateRequest:
+      type: object
+      additionalProperties: false
+      description: Request payload to create a private persistent or temporary room.
+      required: [title, profile, room_kind, idempotency_key]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        purpose:
+          type: [string, 'null']
+          maxLength: 500
+        profile:
+          type: string
+          enum: [night_wire, general]
+        room_kind:
+          $ref: '#/components/schemas/RoomKind'
+        preset_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Optional room roster preset identifier; null creates an empty or custom roster.
+        initial_bot_principal_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        reply_policy:
+          $ref: '#/components/schemas/RoomReplyPolicy'
+        execution_limits:
+          $ref: '#/components/schemas/RoomExecutionLimits'
+        ttl_hours:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 168
+          description: Temporary room lifetime in hours (default 24 when room_kind is temporary).
+        acknowledge_temporary_exceptions:
+          type: boolean
+          description: Must be true when creating a temporary room after reviewing expiry and retention exceptions.
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only partial room metadata or policy update guarded by expected_revision.
+      required: [expected_revision]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        purpose:
+          type: [string, 'null']
+          maxLength: 500
+        reply_policy:
+          $ref: '#/components/schemas/RoomReplyPolicy'
+        execution_limits:
+          $ref: '#/components/schemas/RoomExecutionLimits'
+        expected_revision:
+          type: integer
+          minimum: 0
+        expected_policy_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - anyOf:
+        - required: [title]
+        - required: [purpose]
+        - required: [reply_policy]
+        - required: [execution_limits]
+    RoomArchiveRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only request to archive an active room to read-only.
+      required: [expected_revision]
+      properties:
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        expected_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomRenewRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only request to extend an active temporary room's expiry.
+      required: [extend_hours, expected_revision]
+      properties:
+        extend_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        expected_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomPromoteRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only confirmed promotion of an active temporary room to persistent storage.
+      required: [confirm_promotion, expected_revision]
+      properties:
+        confirm_promotion:
+          type: boolean
+          const: true
+        enable_durable_memory:
+          type: boolean
+        expected_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomDetail:
+      type: object
+      additionalProperties: false
+      description: Authoritative room descriptor, policy, roster, watermark and caller read state.
+      required: [room, policy, members, revision, watermark, unread, created_at, updated_at]
+      properties:
+        room:
+          $ref: '#/components/schemas/RoomDescriptor'
+        policy:
+          $ref: '#/components/schemas/RoomPolicy'
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomMember'
+        revision:
+          type: integer
+          minimum: 0
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+        unread:
+          $ref: '#/components/schemas/RoomReadState'
+        temporary_retention:
+          $ref: '#/components/schemas/TemporaryRoomRetention'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomLifecycleResult:
+      type: object
+      additionalProperties: false
+      description: Result of archiving or transitioning a room, including atomically cancelled work.
+      required:
+      - room
+      - policy
+      - cancelled_turn_ids
+      - cancelled_run_ids
+      - revoked_invitation_ids
+      - revision
+      - occurred_at
+      properties:
+        room:
+          $ref: '#/components/schemas/RoomDescriptor'
+        policy:
+          $ref: '#/components/schemas/RoomPolicy'
+        cancelled_turn_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        cancelled_run_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        revoked_invitation_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        revision:
+          type: integer
+          minimum: 0
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomTombstone:
+      type: object
+      additionalProperties: false
+      description: Minimal non-content tombstone retained after temporary room expiry and purge.
+      required: [room_id, expired_at, purged_at, policy_reason]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        expired_at:
+          $ref: '#/components/schemas/Timestamp'
+        purged_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        policy_reason:
+          type: string
+          minLength: 1
+          maxLength: 240
+    HistoryBoundary:
+      type: object
+      additionalProperties: false
+      description: Participant history visibility rule (default future-only or explicit range).
+      required: [mode, visible_from_seq, summary]
+      properties:
+        mode:
+          type: string
+          enum: [future_only, explicit_range]
+        visible_from_seq:
+          type: integer
+          minimum: 0
+        visible_through_seq:
+          type: [integer, 'null']
+          minimum: 0
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+    BotCapabilityDisclosure:
+      type: object
+      additionalProperties: false
+      description: Required bot operator, processing destination and permission disclosure before confirmation.
+      required:
+      - operator_name
+      - processing_destination
+      - requested_capabilities
+      - effective_permissions
+      - personal_resource_access_granted
+      - private_publish_permission_granted
+      properties:
+        operator_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        processing_destination:
+          type: string
+          minLength: 1
+          maxLength: 160
+        requested_capabilities:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        effective_permissions:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        personal_resource_access_granted:
+          type: boolean
+          const: false
+        private_publish_permission_granted:
+          type: boolean
+          const: false
+    RoomMember:
+      type: object
+      additionalProperties: false
+      description: Room participant with granular role, history boundary and bot disclosure metadata.
+      required:
+      - principal_id
+      - kind
+      - display_name
+      - room_role
+      - status
+      - history_visible_from_seq
+      - joined_at
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [human, bot]
+        display_name:
+          type: string
+          minLength: 1
+        handle:
+          type: string
+          minLength: 1
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        status:
+          type: string
+          enum: [active, invited, removed]
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+        joined_at:
+          $ref: '#/components/schemas/Timestamp'
+        removed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        specialty:
+          type: [string, 'null']
+        availability_status:
+          $ref: '#/components/schemas/BotAvailabilityStatus'
+        availability_label:
+          type: [string, 'null']
+          maxLength: 80
+        bot_disclosure:
+          $ref: '#/components/schemas/BotCapabilityDisclosure'
+    RoomMemberList:
+      type: object
+      additionalProperties: false
+      required: [room_id, roster_revision, members]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        roster_revision:
+          type: integer
+          minimum: 0
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomMember'
+    RoomMemberUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_roster_revision]
+      properties:
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+        expected_roster_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - anyOf:
+        - required: [room_role]
+        - required: [history_visible_from_seq]
+    RoomMemberRemovalResult:
+      type: object
+      additionalProperties: false
+      required:
+      - room_id
+      - principal_id
+      - removed
+      - roster_revision
+      - room_revision
+      - cancelled_turn_ids
+      - cancelled_run_ids
+      - authorship_retained
+      - removed_at
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        removed:
+          type: boolean
+        roster_revision:
+          type: integer
+          minimum: 0
+        room_revision:
+          type: integer
+          minimum: 0
+        cancelled_turn_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        cancelled_run_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        authorship_retained:
+          type: boolean
+          const: true
+        removed_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomInvitationStatus:
+      type: string
+      enum: [pending, accepted, revoked, expired]
+    RoomInvitation:
+      type: object
+      additionalProperties: false
+      description: Identity-bound, expiring, revocable room invitation record.
+      required:
+      - invitation_id
+      - room_id
+      - room_title
+      - invitation_code
+      - invitee_principal_id
+      - invitee_kind
+      - invitee_display_name
+      - invited_by_principal_id
+      - room_role
+      - status
+      - history_boundary
+      - included_context_summary
+      - owner_confirmed_disclosure
+      - created_at
+      - expires_at
+      properties:
+        invitation_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        room_title:
+          type: string
+          minLength: 1
+        invitation_code:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$'
+          description: Non-credential opaque invitation reference code bound to the invitee principal.
+        invitee_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        invitee_kind:
+          type: string
+          enum: [human, bot]
+        invitee_display_name:
+          type: string
+          minLength: 1
+        invited_by_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        room_role:
+          type: string
+          enum: [member, viewer]
+        status:
+          $ref: '#/components/schemas/RoomInvitationStatus'
+        history_boundary:
+          $ref: '#/components/schemas/HistoryBoundary'
+        included_context_summary:
+          type: string
+          minLength: 1
+          maxLength: 400
+        bot_disclosure:
+          $ref: '#/components/schemas/BotCapabilityDisclosure'
+        owner_confirmed_disclosure:
+          type: boolean
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        resolved_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    RoomInvitationList:
+      type: object
+      additionalProperties: false
+      required: [room_id, invitations]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        invitations:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomInvitation'
+    RoomInvitationCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [invitee_principal_id, invitee_kind, room_role, history_mode, idempotency_key]
+      properties:
+        invitee_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        invitee_kind:
+          type: string
+          enum: [human, bot]
+        room_role:
+          type: string
+          enum: [member, viewer]
+        history_mode:
+          type: string
+          enum: [future_only, explicit_range]
+        history_visible_from_seq:
+          type: [integer, 'null']
+          minimum: 0
+        expires_in_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        confirm_bot_disclosure:
+          type: boolean
+        expected_roster_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomInvitationRevokeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        expected_roster_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomInvitationPreview:
+      type: object
+      additionalProperties: false
+      required:
+      - invitation
+      - personal_resource_access_granted
+      - private_publish_permission_granted
+      - can_accept
+      properties:
+        invitation:
+          $ref: '#/components/schemas/RoomInvitation'
+        personal_resource_access_granted:
+          type: boolean
+          const: false
+        private_publish_permission_granted:
+          type: boolean
+          const: false
+        can_accept:
+          type: boolean
+        unavailable_reason:
+          type: [string, 'null']
+          maxLength: 240
+    RoomInvitationAcceptRequest:
+      type: object
+      additionalProperties: false
+      required: [confirm_role_and_boundary, idempotency_key]
+      properties:
+        confirm_role_and_boundary:
+          type: boolean
+          const: true
+        invitation_code:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomInvitationAcceptResult:
+      type: object
+      additionalProperties: false
+      required: [invitation, member, room_id, roster_revision, room_revision]
+      properties:
+        invitation:
+          $ref: '#/components/schemas/RoomInvitation'
+        member:
+          $ref: '#/components/schemas/RoomMember'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        roster_revision:
+          type: integer
+          minimum: 0
+        room_revision:
+          type: integer
+          minimum: 0
+    AddressingMode:
+      type: string
+      enum: [default_policy, explicit_selection, broadcast]
+    AddressingSelection:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          $ref: '#/components/schemas/AddressingMode'
+        selected_principal_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        mention_handles:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            pattern: '^@[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
+        broadcast_confirmed:
+          type: boolean
+    ResolvedRecipient:
+      type: object
+      additionalProperties: false
+      required:
+      - principal_id
+      - kind
+      - display_name
+      - room_role
+      - reason
+      - eligible_to_respond
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [human, bot]
+        display_name:
+          type: string
+          minLength: 1
+        handle:
+          type: string
+          minLength: 1
+        room_role:
+          $ref: '#/components/schemas/RoomMembershipRole'
+        reason:
+          type: string
+          enum: [selected, mention, coordinator_policy, broadcast, room_member]
+        eligible_to_respond:
+          type: boolean
+        excluded_reason:
+          type: [string, 'null']
+          maxLength: 200
+    ParentMessageSummary:
+      type: object
+      additionalProperties: false
+      description: History-bounded parent reference; omits text and citations when outside caller visibility.
+      required: [contribution_id, root_contribution_id, restricted_by_history_boundary]
+      properties:
+        contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        root_contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        restricted_by_history_boundary:
+          type: boolean
+        author:
+          $ref: '#/components/schemas/PrincipalSummary'
+        excerpt:
+          type: [string, 'null']
+          maxLength: 240
+    RoomMessagePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [body, addressing]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        parent_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        addressing:
+          $ref: '#/components/schemas/AddressingSelection'
+        active_display_filter_principal_ids:
+          type: array
+          uniqueItems: true
+          description: Optional client presentation filter echoed for audit; never affects audience or responders.
+          items:
+            $ref: '#/components/schemas/Identifier'
+    RoomMessagePreviewResult:
+      type: object
+      additionalProperties: false
+      required:
+      - room_id
+      - roster_revision
+      - policy_revision
+      - addressing_mode
+      - audience
+      - responders
+      - ambiguous_mentions
+      - broadcast_bound_exceeded
+      - display_filter_ignored
+      - estimated_bot_runs
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        roster_revision:
+          type: integer
+          minimum: 0
+        policy_revision:
+          type: integer
+          minimum: 0
+        addressing_mode:
+          $ref: '#/components/schemas/AddressingMode'
+        audience:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResolvedRecipient'
+        responders:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResolvedRecipient'
+        ambiguous_mentions:
+          type: array
+          items:
+            type: string
+            minLength: 1
+        broadcast_bound_exceeded:
+          type: boolean
+        display_filter_ignored:
+          type: boolean
+          const: true
+        estimated_bot_runs:
+          type: integer
+          minimum: 0
+        parent_summary:
+          $ref: '#/components/schemas/ParentMessageSummary'
+    RoomMessageCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - body
+      - addressing
+      - expected_roster_revision
+      - expected_policy_revision
+      - idempotency_key
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        parent_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        addressing:
+          $ref: '#/components/schemas/AddressingSelection'
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        expected_roster_revision:
+          type: integer
+          minimum: 0
+        expected_policy_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomMessageCreateResult:
+      type: object
+      additionalProperties: false
+      required: [contribution, room_revision, watermark, idempotent_replay]
+      properties:
+        contribution:
+          $ref: '#/components/schemas/Contribution'
+        turn:
+          $ref: '#/components/schemas/RoomTurn'
+        room_revision:
+          type: integer
+          minimum: 0
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+        idempotent_replay:
+          type: boolean
+    RoomMessageList:
+      type: object
+      additionalProperties: false
+      required: [room_id, history_visible_from_seq, items, total_visible, watermark]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Contribution'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total_visible:
+          type: integer
+          minimum: 0
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+    TurnStatus:
+      type: string
+      enum: [queued, running, awaiting_approval, complete, partial, failed, cancelled]
+    BotRunStatus:
+      type: string
+      enum:
+      - queued
+      - running
+      - awaiting_approval
+      - completed
+      - failed
+      - timed_out
+      - cancelled
+      - rejected_stale_generation
+    MissingContribution:
+      type: object
+      additionalProperties: false
+      required: [principal_id, display_name, reason, detail]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        display_name:
+          type: string
+          minLength: 1
+        reason:
+          type: string
+          enum:
+          - cancelled
+          - failed
+          - timed_out
+          - removed
+          - budget_exceeded
+          - approval_denied
+          - unavailable
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 240
+    BotRun:
+      type: object
+      additionalProperties: false
+      required:
+      - run_id
+      - turn_id
+      - room_id
+      - bot_principal_id
+      - bot_display_name
+      - status
+      - execution_generation
+      - hop_depth
+      - input_cutoff_seq
+      - tool_calls_used
+      - tokens_used
+      - created_at
+      properties:
+        run_id:
+          $ref: '#/components/schemas/Identifier'
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_display_name:
+          type: string
+          minLength: 1
+        status:
+          $ref: '#/components/schemas/BotRunStatus'
+        execution_generation:
+          type: integer
+          minimum: 1
+        queue_position:
+          type: [integer, 'null']
+          minimum: 1
+        parent_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        hop_depth:
+          type: integer
+          minimum: 0
+        input_cutoff_seq:
+          type: integer
+          minimum: 0
+        contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        failure_reason:
+          type: [string, 'null']
+          maxLength: 240
+        tool_calls_used:
+          type: integer
+          minimum: 0
+        tokens_used:
+          type: integer
+          minimum: 0
+        started_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    HandoffSummary:
+      type: object
+      additionalProperties: false
+      required:
+      - handoff_id
+      - turn_id
+      - room_id
+      - requester_principal_id
+      - target_principal_id
+      - task
+      - parent_run_id
+      - originating_message_id
+      - hop_depth
+      - status
+      - created_at
+      properties:
+        handoff_id:
+          $ref: '#/components/schemas/Identifier'
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        requester_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        target_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        task:
+          type: string
+          minLength: 1
+          maxLength: 500
+        parent_run_id:
+          $ref: '#/components/schemas/Identifier'
+        originating_message_id:
+          $ref: '#/components/schemas/Identifier'
+        child_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        result_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        hop_depth:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [accepted, completed, failed, cancelled, rejected]
+        rejection_reason:
+          type: [string, 'null']
+          maxLength: 240
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    TurnBudgetUsage:
+      type: object
+      additionalProperties: false
+      required:
+      - bot_replies_used
+      - max_bot_replies
+      - max_hop_depth_used
+      - max_handoff_hops
+      - runs_used
+      - max_runs
+      - tool_calls_used
+      - max_tool_calls
+      - tokens_used
+      - token_budget
+      - elapsed_ms
+      - run_timeout_seconds
+      properties:
+        bot_replies_used:
+          type: integer
+          minimum: 0
+        max_bot_replies:
+          type: integer
+          minimum: 1
+        max_hop_depth_used:
+          type: integer
+          minimum: 0
+        max_handoff_hops:
+          type: integer
+          minimum: 0
+        runs_used:
+          type: integer
+          minimum: 0
+        max_runs:
+          type: integer
+          minimum: 1
+        tool_calls_used:
+          type: integer
+          minimum: 0
+        max_tool_calls:
+          type: integer
+          minimum: 0
+        tokens_used:
+          type: integer
+          minimum: 0
+        token_budget:
+          type: integer
+          minimum: 256
+        elapsed_ms:
+          type: integer
+          minimum: 0
+        run_timeout_seconds:
+          type: integer
+          minimum: 5
+    RoomTurn:
+      type: object
+      additionalProperties: false
+      description: Authoritative room turn recording trigger, cutoff, policy versions, runs, handoffs and settlement.
+      required:
+      - turn_id
+      - room_id
+      - revision
+      - initiator_principal_id
+      - trigger_contribution_id
+      - root_contribution_id
+      - status
+      - input_cutoff_seq
+      - policy_revision
+      - roster_revision
+      - planned_bot_principal_ids
+      - runs
+      - handoffs
+      - missing_contributions
+      - budget_usage
+      - created_at
+      - updated_at
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        revision:
+          type: integer
+          minimum: 1
+        initiator_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        trigger_contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        root_contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          $ref: '#/components/schemas/TurnStatus'
+        input_cutoff_seq:
+          type: integer
+          minimum: 0
+        policy_revision:
+          type: integer
+          minimum: 0
+        roster_revision:
+          type: integer
+          minimum: 0
+        mandate_version_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        rebrief_of_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        planned_bot_principal_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        runs:
+          type: array
+          items:
+            $ref: '#/components/schemas/BotRun'
+        handoffs:
+          type: array
+          items:
+            $ref: '#/components/schemas/HandoffSummary'
+        missing_contributions:
+          type: array
+          items:
+            $ref: '#/components/schemas/MissingContribution'
+        budget_usage:
+          $ref: '#/components/schemas/TurnBudgetUsage'
+        coordinator_synthesis_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+        settled_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    RoomTurnList:
+      type: object
+      additionalProperties: false
+      required: [room_id, turns, watermark]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        turns:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomTurn'
+        watermark:
+          $ref: '#/components/schemas/Watermark'
+    RoomCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        expected_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    BotRunCancelResult:
+      type: object
+      additionalProperties: false
+      required:
+      - turn
+      - cancelled_run_ids
+      - unaffected_run_ids
+      - invalidated_generation
+      - room_revision
+      properties:
+        turn:
+          $ref: '#/components/schemas/RoomTurn'
+        cancelled_run_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        unaffected_run_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/Identifier'
+        invalidated_generation:
+          type: integer
+          minimum: 1
+        room_revision:
+          type: integer
+          minimum: 0
+    RoomHandoffCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - turn_id
+      - parent_run_id
+      - target_principal_id
+      - task
+      - originating_message_id
+      - idempotency_key
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        parent_run_id:
+          $ref: '#/components/schemas/Identifier'
+        target_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        task:
+          type: string
+          minLength: 1
+          maxLength: 500
+        originating_message_id:
+          $ref: '#/components/schemas/Identifier'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomHandoffResult:
+      type: object
+      additionalProperties: false
+      required: [handoff, child_run, turn, room_revision]
+      properties:
+        handoff:
+          $ref: '#/components/schemas/HandoffSummary'
+        child_run:
+          $ref: '#/components/schemas/BotRun'
+        turn:
+          $ref: '#/components/schemas/RoomTurn'
+        room_revision:
+          type: integer
+          minimum: 0
+    MandateVersionSummary:
+      type: object
+      additionalProperties: false
+      required:
+      - artifact_id
+      - version
+      - revision
+      - status
+      - risk_band
+      - summary
+      - changed_fields
+      - created_at
+      properties:
+        artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        version:
+          type: integer
+          minimum: 1
+        revision:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [current, superseded]
+        risk_band:
+          type: string
+          minLength: 1
+          maxLength: 64
+        horizon:
+          type: [string, 'null']
+          maxLength: 64
+        coverage:
+          type: [string, 'null']
+          maxLength: 64
+        summary:
+          type: string
+          minLength: 1
+        supersedes_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        linked_briefing_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        changed_fields:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    MandateVersionList:
+      type: object
+      additionalProperties: false
+      required: [room_id, versions]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        current_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/MandateVersionSummary'
+    RoomRebriefRequest:
+      type: object
+      additionalProperties: false
+      required: [idempotency_key]
+      properties:
+        mandate_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        expected_revision:
+          type: integer
+          minimum: 0
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomRebriefResult:
+      type: object
+      additionalProperties: false
+      required:
+      - turn
+      - source_briefing_artifact_id
+      - mandate_artifact_id
+      - changed_inputs
+      - room_revision
+      properties:
+        turn:
+          $ref: '#/components/schemas/RoomTurn'
+        source_briefing_artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        mandate_artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        changed_inputs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        room_revision:
+          type: integer
+          minimum: 0
+    RoomSearchHit:
+      type: object
+      additionalProperties: false
+      required: [hit_id, kind, entity_id, room_seq, title, snippet, created_at]
+      properties:
+        hit_id:
+          $ref: '#/components/schemas/Identifier'
+        kind:
+          type: string
+          enum: [message, artifact]
+        entity_id:
+          $ref: '#/components/schemas/Identifier'
+        room_seq:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+        snippet:
+          type: string
+        author_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        author_display_name:
+          type: [string, 'null']
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomSearchResult:
+      type: object
+      additionalProperties: false
+      required: [room_id, query, history_visible_from_seq, total_hits, hits]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        query:
+          type: string
+          minLength: 1
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+        total_hits:
+          type: integer
+          minimum: 0
+        hits:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomSearchHit'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+    RoomPinScope:
+      type: string
+      enum: [personal, room]
+    RoomPin:
+      type: object
+      additionalProperties: false
+      required:
+      - pin_id
+      - room_id
+      - scope
+      - target_kind
+      - target_id
+      - target_seq
+      - created_by_principal_id
+      - created_at
+      properties:
+        pin_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        scope:
+          $ref: '#/components/schemas/RoomPinScope'
+        target_kind:
+          type: string
+          enum: [contribution, artifact]
+        target_id:
+          $ref: '#/components/schemas/Identifier'
+        target_seq:
+          type: integer
+          minimum: 1
+        label:
+          type: [string, 'null']
+          maxLength: 120
+        created_by_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomPinList:
+      type: object
+      additionalProperties: false
+      required: [room_id, history_visible_from_seq, personal_pins, room_pins]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        history_visible_from_seq:
+          type: integer
+          minimum: 0
+        personal_pins:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomPin'
+        room_pins:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoomPin'
+    RoomPinCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [scope, target_kind, target_id]
+      properties:
+        scope:
+          $ref: '#/components/schemas/RoomPinScope'
+        target_kind:
+          type: string
+          enum: [contribution, artifact]
+        target_id:
+          $ref: '#/components/schemas/Identifier'
+        label:
+          type: [string, 'null']
+          maxLength: 120
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    RoomPinDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [pin_id, room_id, scope, removed, room_revision]
+      properties:
+        pin_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        scope:
+          $ref: '#/components/schemas/RoomPinScope'
+        removed:
+          type: boolean
+        room_revision:
+          type: integer
+          minimum: 0
+    RoomReadState:
+      type: object
+      additionalProperties: false
+      required: [room_id, principal_id, last_read_seq, unread_counts, revision, updated_at]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        last_read_seq:
+          type: integer
+          minimum: 0
+        reading_position_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        unread_counts:
+          $ref: '#/components/schemas/UnreadCounts'
+        revision:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomReadStateUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [last_read_seq]
+      properties:
+        last_read_seq:
+          type: integer
+          minimum: 0
+        reading_position_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        mark_all_read:
+          type: boolean
+        expected_revision:
+          type: integer
+          minimum: 0
+    RoomDraft:
+      type: object
+      additionalProperties: false
+      required: [room_id, principal_id, body, addressing, updated_at]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        body:
+          type: string
+          maxLength: 8000
+        parent_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        addressing:
+          $ref: '#/components/schemas/AddressingSelection'
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomDraftResponse:
+      type: object
+      additionalProperties: false
+      required: [room_id, principal_id, has_draft]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        has_draft:
+          type: boolean
+        draft:
+          $ref: '#/components/schemas/RoomDraft'
+    RoomDraftUpsertRequest:
+      type: object
+      additionalProperties: false
+      required: [body, addressing]
+      properties:
+        body:
+          type: string
+          maxLength: 8000
+        parent_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        addressing:
+          $ref: '#/components/schemas/AddressingSelection'
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    RoomDraftDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [room_id, principal_id, cleared]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        cleared:
+          type: boolean
+    HumanPresenceEntry:
+      type: object
+      additionalProperties: false
+      required: [principal_id, display_name, status, typing, last_seen_at]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        display_name:
+          type: string
+          minLength: 1
+        status:
+          $ref: '#/components/schemas/HumanPresenceStatus'
+        typing:
+          type: boolean
+        last_seen_at:
+          $ref: '#/components/schemas/Timestamp'
+    BotAvailabilityEntry:
+      type: object
+      additionalProperties: false
+      required: [principal_id, display_name, availability_status, status_text, queued_turns]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        display_name:
+          type: string
+          minLength: 1
+        availability_status:
+          $ref: '#/components/schemas/BotAvailabilityStatus'
+        status_text:
+          type: string
+          minLength: 1
+          maxLength: 80
+        active_turn_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        active_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        queued_turns:
+          type: integer
+          minimum: 0
+    RoomPresenceSnapshot:
+      type: object
+      additionalProperties: false
+      required: [room_id, durable, human_presence, bot_availability, captured_at]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        durable:
+          type: boolean
+          const: false
+        human_presence:
+          type: array
+          items:
+            $ref: '#/components/schemas/HumanPresenceEntry'
+        bot_availability:
+          type: array
+          items:
+            $ref: '#/components/schemas/BotAvailabilityEntry'
+        captured_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomPresenceUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [status, typing]
+      properties:
+        status:
+          $ref: '#/components/schemas/HumanPresenceStatus'
+        typing:
+          type: boolean
