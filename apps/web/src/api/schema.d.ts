@@ -1462,6 +1462,82 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portfolio/imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Validate and persist a local live portfolio, target-mix and watchlist import.
+         * @description Ingests a schema-validated local CSV or JSON holdings book (plus
+         *     optional target-mix and watchlist) into the isolated `live/` SQLite
+         *     store and associates it with an owner-scoped read-only `ServiceBinding`
+         *     referenced by `provider_binding_id` and `vault_ref` with zero automatic
+         *     bot or room grants. Fails closed with HTTP `400` (`ValidationProblem`,
+         *     never `422`) on malformed CSV/JSON, mixed currencies, invalid or future
+         *     `as_of` dates or target sums outside `100.0 +/- 0.1`, and HTTP `409`
+         *     (`PortfolioImportConflictProblem`) on conflicting `idempotency_key`
+         *     reuse, stale revisions, synthetic-mode invocation or revoked bindings.
+         */
+        post: operations["portfolioImportCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portfolio/imports/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the authenticated owner's latest committed live portfolio import.
+         * @description Returns the latest owner-scoped portfolio import committed to the
+         *     isolated `live/` SQLite store along with its linked read-only
+         *     `provider_binding_id` and opaque `vault_ref`. Never falls back to
+         *     synthetic demo holdings; returns HTTP `404` when no live book has been
+         *     imported.
+         */
+        get: operations["portfolioImportLatestGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/live/providers/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Report credential-free readiness, freshness and conflict status for live providers.
+         * @description Synthesizes operational readiness across the local portfolio store,
+         *     read-only Market Quotes/OHLCV, Macro (FRED), SEC EDGAR and local Anvil
+         *     inference providers. Exposes only opaque `provider_binding_id` /
+         *     `vault_ref` handles and redacted diagnostic categories; never returns
+         *     credentials, raw upstream payloads or private holdings.
+         */
+        get: operations["liveProvidersStatusGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1687,6 +1763,19 @@ export interface components {
             /** @constant */
             type?: "https://terminalq.local/problems/privacy-conflict";
         };
+        /** @description RFC 9457 portfolio import idempotency, revision, mode or revoked-binding conflict (HTTP 409). */
+        PortfolioImportConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "conflicting_idempotency_key" | "stale_revision" | "mode_conflict" | "binding_revoked";
+            /** @constant */
+            detail?: "The portfolio import could not be completed because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/portfolio-import-conflict";
+        };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
             /** @constant */
@@ -1747,6 +1836,8 @@ export interface components {
             /** @description Actionable remediation steps; empty when no action is needed. */
             remediation: string[];
             generated_at: components["schemas"]["Timestamp"];
+            /** @description Optional additive readiness summaries for configured live read-only financial data and local Anvil inference providers; omitted in synthetic mode. */
+            live_providers?: components["schemas"]["ProviderHealthSummary"][];
         };
         BootstrapRequest: {
             /** @description One-time bootstrap secret presented by tq start; consumed on exchange. */
@@ -1942,6 +2033,14 @@ export interface components {
             memory_citation?: components["schemas"]["MemoryCitation"];
             /** @description Optional safe redaction reason when private or removed evidence details are withheld from restricted readers. */
             redacted_reason?: string | null;
+            /** @description Optional additive freshness state (`fresh`, `stale`, `unavailable`) for live or cached financial observations. */
+            freshness_status?: components["schemas"]["EvidenceFreshnessStatus"];
+            /** @description Optional additive cache provenance (`live_fetch`, `cache_hit`, `stale_cache`, `not_applicable`) for live provider observations. */
+            cache_status?: components["schemas"]["EvidenceCacheStatus"];
+            /** @description Optional additive stable live provider identifier (for example `market_quotes`, `fred_macro`, `sec_edgar`, `local_portfolio`). */
+            provider_id?: components["schemas"]["LiveProviderId"];
+            /** @description Optional additive conflict-group identifier linking cross-provider evidence observations that disagree on a metric. */
+            conflict_group_id?: string | null;
         };
         FilingStep: {
             step_id: components["schemas"]["Identifier"];
@@ -4187,6 +4286,243 @@ export interface components {
             local_only_processing?: boolean;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
+        /**
+         * @description Freshness classification for a live or cached financial evidence observation.
+         * @enum {string}
+         */
+        EvidenceFreshnessStatus: "fresh" | "stale" | "unavailable";
+        /**
+         * @description Cache provenance status indicating whether an observation was fetched live, served from fresh cache, served from stale cache or not cached.
+         * @enum {string}
+         */
+        EvidenceCacheStatus: "live_fetch" | "cache_hit" | "stale_cache" | "not_applicable";
+        /**
+         * @description Stable lowercase identifier for a read-only live financial data or local inference provider.
+         * @example sec_edgar
+         */
+        LiveProviderId: string;
+        /**
+         * @description Category of read-only live financial data adapter or local Anvil inference provider.
+         * @enum {string}
+         */
+        LiveProviderKind: "local_portfolio" | "market_quotes" | "macro_fred" | "sec_edgar" | "local_anvil";
+        /**
+         * @description Operational readiness state of a live read-only provider.
+         * @enum {string}
+         */
+        LiveProviderStatus: "healthy" | "stale" | "degraded" | "unconfigured" | "unavailable";
+        /**
+         * @description Transport boundary classification for a live provider.
+         * @enum {string}
+         */
+        LiveProviderEndpointKind: "local_store" | "loopback_local" | "external_readonly";
+        /** @description Credential-free operational readiness summary for a live read-only provider shared by Health.live_providers and GET /api/v1/live/providers/status. */
+        ProviderHealthSummary: {
+            provider_id: components["schemas"]["LiveProviderId"];
+            provider_kind: components["schemas"]["LiveProviderKind"];
+            /** @description Safe human-readable provider label. */
+            display_name: string;
+            status: components["schemas"]["LiveProviderStatus"];
+            freshness_status: components["schemas"]["EvidenceFreshnessStatus"];
+            cache_status: components["schemas"]["EvidenceCacheStatus"];
+            /**
+             * @description Live providers in v1 are strictly read-only with zero brokerage or write access.
+             * @constant
+             */
+            read_only: true;
+            /** @description True when required local book, binding or loopback endpoint configuration is present. */
+            configured: boolean;
+            /** @description Optional owner-scoped ServiceBinding identifier associated with this provider. */
+            provider_binding_id?: string | null;
+            /** @description Optional opaque credential-broker vault handle; never a raw key or secret. */
+            vault_ref?: string | null;
+            endpoint_kind?: components["schemas"]["LiveProviderEndpointKind"];
+            /**
+             * Format: date-time
+             * @description Timestamp of the most recent valid observation retrieved from this provider, or null when never observed.
+             */
+            last_observation_at?: string | null;
+            /**
+             * Format: date-time
+             * @description Timestamp of the most recent successful probe or read, or null if none succeeded.
+             */
+            last_success_at?: string | null;
+            checked_at: components["schemas"]["Timestamp"];
+            /** @description Age in seconds of the latest observation relative to checked_at, or null when unavailable. */
+            staleness_seconds?: number | null;
+            /** @description Count of active cross-provider conflict rows involving this provider. */
+            conflict_count?: number;
+            /** @description Redacted machine-readable failure or degradation category; never raw upstream payloads. */
+            diagnostic_code?: string | null;
+            /** @description Safe redacted status explanation free of holdings, prompts and credentials. */
+            diagnostic_summary?: string | null;
+        } & (unknown & unknown & unknown & unknown);
+        /** @description Credential-free live provider readiness, freshness and conflict overview for the authenticated principal. */
+        LiveProvidersStatus: {
+            /**
+             * @description Active operating mode reported by the server.
+             * @enum {string}
+             */
+            mode: "synthetic" | "live";
+            /**
+             * @description Always false; live mode never silently falls back to synthetic demo holdings or fixtures.
+             * @constant
+             */
+            synthetic_fallback_allowed: false;
+            /**
+             * @description Aggregate readiness across configured live providers.
+             * @enum {string}
+             */
+            overall_status: "ok" | "degraded" | "unconfigured";
+            /** @description True only when an owner-scoped local portfolio import exists in the isolated live store. */
+            portfolio_configured: boolean;
+            /**
+             * @description Always true by default; paid external AI/data APIs are disabled in v1.
+             * @constant
+             */
+            paid_api_disabled: true;
+            /** @description Total active cross-provider conflict count across live providers. */
+            conflict_count: number;
+            providers: components["schemas"]["ProviderHealthSummary"][];
+            /** @description Safe actionable remediation steps when live providers or local book are unconfigured or degraded. */
+            remediation: string[];
+            generated_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Input serialization format for a local live portfolio import request.
+         * @enum {string}
+         */
+        PortfolioImportSourceFormat: "json" | "csv";
+        /**
+         * @description Explicit holding asset class controlling deterministic single-name concentration cap eligibility (`single_name_equity` -> `cap_eligible: true`; ETFs, bonds and cash -> `cap_eligible: false`).
+         * @enum {string}
+         */
+        PortfolioAssetClass: "single_name_equity" | "equity_etf" | "fixed_income_etf" | "bond" | "cash";
+        /**
+         * @description Three-letter uppercase ISO 4217 currency code shared across all holdings in one imported book.
+         * @example USD
+         */
+        PortfolioCurrency: string;
+        /**
+         * Format: date
+         * @description Non-future ISO calendar date (`YYYY-MM-DD`) representing the valuation date of an imported local book.
+         * @example 2026-12-20
+         */
+        PortfolioDate: string;
+        /**
+         * @description Uppercase ticker or cash symbol in an imported local portfolio or watchlist.
+         * @example MSFT
+         */
+        PortfolioSymbol: string;
+        /** @description Single validated holding entry supplied in a structured JSON portfolio import. */
+        PortfolioHoldingInput: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            name: string;
+            asset_class: components["schemas"]["PortfolioAssetClass"];
+            quantity: number;
+            market_value: number;
+            currency: components["schemas"]["PortfolioCurrency"];
+            cost_basis?: number | null;
+            sector?: string | null;
+        };
+        /** @description Target asset-allocation weights whose components must sum to 100.0 within +/- 0.1 percentage points. */
+        PortfolioTargetMixInput: {
+            equity_pct: number;
+            fixed_income_pct: number;
+            cash_pct: number;
+            single_name_cap_pct?: number | null;
+        };
+        /** @description Server-validated portfolio target allocation summary persisted with a live portfolio import. */
+        PortfolioTargetMixSummary: {
+            equity_pct: number;
+            fixed_income_pct: number;
+            cash_pct: number;
+            total_pct: number;
+            single_name_cap_pct?: number | null;
+            display: string;
+        };
+        /** @description Optional watchlist symbol imported alongside a local portfolio book. */
+        PortfolioWatchlistInputItem: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            label: string;
+            note?: string | null;
+        };
+        /** @description Owner-scoped local live portfolio import payload supporting structured JSON holdings or bounded RFC 4180 CSV content. Fails closed with HTTP 400 on validation errors and HTTP 409 on idempotency, revision, mode or revoked-binding conflicts. */
+        PortfolioImportRequest: {
+            source_format: components["schemas"]["PortfolioImportSourceFormat"];
+            /** @description Human-readable safe display label for the imported local portfolio book. */
+            account_label: string;
+            as_of: components["schemas"]["PortfolioDate"];
+            currency: components["schemas"]["PortfolioCurrency"];
+            /** @description Structured holdings list required when `source_format` is `json`. */
+            holdings?: components["schemas"]["PortfolioHoldingInput"][];
+            /** @description Bounded UTF-8 RFC 4180 CSV payload required when `source_format` is `csv`. */
+            holdings_csv?: string;
+            target_mix?: components["schemas"]["PortfolioTargetMixInput"];
+            watchlist?: components["schemas"]["PortfolioWatchlistInputItem"][];
+            /** @description Optional authorized room identifier to emit the durable `portfolio.imported` notification into. */
+            room_id?: string | null;
+            /** @description Optional existing owner-scoped read-only ServiceBinding identifier to refresh rather than creating a new binding. */
+            provider_binding_id?: string | null;
+            /** @description Optional optimistic-concurrency revision of the latest live portfolio import. */
+            expected_revision?: number | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown & unknown);
+        /** @description Server-validated holding with deterministic `terminalq-finance` weight and cap-eligibility computation. */
+        PortfolioImportedHolding: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            name: string;
+            asset_class: components["schemas"]["PortfolioAssetClass"];
+            /** @description Deterministic single-name concentration cap eligibility (`true` for `single_name_equity`, `false` for ETFs, bonds and cash). */
+            cap_eligible: boolean;
+            quantity: number;
+            market_value: number;
+            market_value_display: string;
+            weight_pct: number;
+            weight_display: string;
+            currency: components["schemas"]["PortfolioCurrency"];
+            cost_basis?: number | null;
+            sector?: string | null;
+            flags: string[];
+        } & (unknown & unknown);
+        /** @description Owner-scoped committed local live portfolio import linked to a read-only ServiceBinding with zero automatic bot grants. */
+        PortfolioImportRecord: {
+            import_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            provider_binding_id: components["schemas"]["Identifier"];
+            vault_ref: components["schemas"]["VaultRef"];
+            /**
+             * @description Portfolio imports commit exclusively to the isolated live SQLite store.
+             * @constant
+             */
+            mode: "live";
+            source_format: components["schemas"]["PortfolioImportSourceFormat"];
+            account_label: string;
+            as_of: components["schemas"]["PortfolioDate"];
+            currency: components["schemas"]["PortfolioCurrency"];
+            revision: number;
+            content_sha256: components["schemas"]["Sha256Hex"];
+            holding_count: number;
+            cap_eligible_count: number;
+            watchlist_count: number;
+            total_market_value: number;
+            total_market_value_display: string;
+            /** @constant */
+            read_only: true;
+            /**
+             * @description Importing a local book grants zero automatic bot or room access; owners grant read scopes explicitly.
+             * @constant
+             */
+            auto_granted_bot_count: 0;
+            target_mix?: components["schemas"]["PortfolioTargetMixSummary"];
+            cap_status: components["schemas"]["BookCapStatus"];
+            holdings: components["schemas"]["PortfolioImportedHolding"][];
+            watchlist_symbols: components["schemas"]["PortfolioSymbol"][];
+            warnings: string[];
+            imported_at: components["schemas"]["Timestamp"];
+            /** @description True when an identical idempotency_key replay returned the already-committed import record. */
+            idempotency_replayed?: boolean;
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -4257,6 +4593,16 @@ export interface components {
             };
             content: {
                 "application/problem+json": components["schemas"]["PrivacyConflictProblem"];
+            };
+        };
+        /** @description Portfolio import idempotency, revision, mode or revoked-binding conflict (HTTP 409). */
+        PortfolioImportConflict: {
+            headers: {
+                "Cache-Control": components["headers"]["CacheControlNoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["PortfolioImportConflictProblem"];
             };
         };
         /** @description Safe internal failure with stable machine-readable code. */
@@ -6991,6 +7337,98 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    portfolioImportCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PortfolioImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Committed local live portfolio import metadata and server-computed holdings summary. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortfolioImportRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["PortfolioImportConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    portfolioImportLatestGet: {
+        parameters: {
+            query?: {
+                /** @description Optional owner-scoped ServiceBinding identifier filter. */
+                provider_binding_id?: components["schemas"]["Identifier"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Latest committed live portfolio import for the authenticated owner. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortfolioImportRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    liveProvidersStatusGet: {
+        parameters: {
+            query?: {
+                /** @description Optional filter narrowing results to one live provider category. */
+                provider_kind?: components["schemas"]["LiveProviderKind"];
+                /** @description Optional filter narrowing results to one operational provider status. */
+                status?: components["schemas"]["LiveProviderStatus"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Credential-free live provider readiness and conflict report. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiveProvidersStatus"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

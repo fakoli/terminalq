@@ -1,0 +1,92 @@
+{
+  "import_id": "pimp_live_0001",
+  "owner_principal_id": "prn_owner_human",
+  "provider_binding_id": "bnd_portfolio_001",
+  "vault_ref": "vlt_live_portfolio_001",
+  "mode": "live",
+  "source_format": "csv",
+  "account_label": "Local Test Portfolio Book (Read-Only)",
+  "as_of": "2026-12-20",
+  "currency": "USD",
+  "revision": 1,
+  "content_sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+  "holding_count": 3,
+  "cap_eligible_count": 1,
+  "watchlist_count": 2,
+  "total_market_value": 100000.0,
+  "total_market_value_display": "$100,000.00",
+  "read_only": true,
+  "auto_granted_bot_count": 0,
+  "target_mix": {
+    "equity_pct": 84.0,
+    "fixed_income_pct": 15.0,
+    "cash_pct": 1.0,
+    "total_pct": 100.0,
+    "single_name_cap_pct": 15.0,
+    "display": "Target 84% eq · 15% FI · 1% cash"
+  },
+  "cap_status": {
+    "status": "over",
+    "text": "MSFT 18.0% (+3.0 pts over 15% cap)",
+    "symbol": "MSFT",
+    "weight_pct": 18.0,
+    "cap_pct": 15.0,
+    "over_pts": 3.0
+  },
+  "holdings": [
+    {
+      "symbol": "MSFT",
+      "name": "Microsoft Corp.",
+      "asset_class": "single_name_equity",
+      "cap_eligible": true,
+      "quantity": 40.0,
+      "market_value": 18000.0,
+      "market_value_display": "$18,000.00",
+      "weight_pct": 18.0,
+      "weight_display": "18.0%",
+      "currency": "USD",
+      "cost_basis": 14200.0,
+      "sector": "Information Technology",
+      "flags": [
+        "cap"
+      ]
+    },
+    {
+      "symbol": "VTI",
+      "name": "Vanguard Total Stock Market ETF",
+      "asset_class": "equity_etf",
+      "cap_eligible": false,
+      "quantity": 250.0,
+      "market_value": 67000.0,
+      "market_value_display": "$67,000.00",
+      "weight_pct": 67.0,
+      "weight_display": "67.0%",
+      "currency": "USD",
+      "cost_basis": 58500.0,
+      "sector": "Broad Market",
+      "flags": []
+    },
+    {
+      "symbol": "SGOV",
+      "name": "iShares 0-3 Month Treasury Bond ETF",
+      "asset_class": "fixed_income_etf",
+      "cap_eligible": false,
+      "quantity": 150.0,
+      "market_value": 15000.0,
+      "market_value_display": "$15,000.00",
+      "weight_pct": 15.0,
+      "weight_display": "15.0%",
+      "currency": "USD",
+      "cost_basis": 14985.0,
+      "sector": "Short Treasury",
+      "flags": []
+    }
+  ],
+  "watchlist_symbols": [
+    "NVDA",
+    "TLT"
+  ],
+  "warnings": [],
+  "imported_at": "2026-12-20T22:00:00Z",
+  "idempotency_replayed": false
+}
