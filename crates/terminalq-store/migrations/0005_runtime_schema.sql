@@ -959,7 +959,9 @@ CREATE TABLE approvals (
             status = 'approved'
             AND uses_consumed = 0
             AND authorizer_principal_id IS NOT NULL
+            AND decision IS NOT NULL
             AND decision = 'approve'
+            AND decision_policy_revision IS NOT NULL
             AND decision_policy_revision = policy_revision
             AND decided_at IS NOT NULL
         )
@@ -967,7 +969,9 @@ CREATE TABLE approvals (
             status = 'denied'
             AND uses_consumed = 0
             AND authorizer_principal_id IS NOT NULL
+            AND decision IS NOT NULL
             AND decision = 'deny'
+            AND decision_policy_revision IS NOT NULL
             AND decision_policy_revision = policy_revision
             AND decided_at IS NOT NULL
         )
@@ -975,7 +979,9 @@ CREATE TABLE approvals (
             status = 'consumed'
             AND uses_consumed = 1
             AND authorizer_principal_id IS NOT NULL
+            AND decision IS NOT NULL
             AND decision = 'approve'
+            AND decision_policy_revision IS NOT NULL
             AND decision_policy_revision = policy_revision
             AND decided_at IS NOT NULL
         )
@@ -991,7 +997,9 @@ CREATE TABLE approvals (
                 )
                 OR (
                     authorizer_principal_id IS NOT NULL
+                    AND decision IS NOT NULL
                     AND decision = 'approve'
+                    AND decision_policy_revision IS NOT NULL
                     AND decision_policy_revision = policy_revision
                     AND decided_at IS NOT NULL
                 )
@@ -1166,6 +1174,15 @@ BEGIN
     SELECT RAISE(ABORT, 'bots cannot be deleted; disable them to preserve historical receipts');
 END;
 
+CREATE TRIGGER bots_no_replace_insert
+BEFORE INSERT ON bots
+WHEN EXISTS (
+    SELECT 1 FROM bots WHERE bot_id = NEW.bot_id OR principal_id = NEW.principal_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'bots cannot be overwritten via INSERT OR REPLACE');
+END;
+
 -- Bot versions: operator must be human; historical versions are strictly immutable and undeletable.
 CREATE TRIGGER bot_versions_operator_is_human_insert
 BEFORE INSERT ON bot_versions
@@ -1213,6 +1230,15 @@ BEGIN
     SELECT RAISE(ABORT, 'bot room grant identity is immutable, granter must be human and policy_revision monotonic');
 END;
 
+CREATE TRIGGER bot_room_grants_no_replace_insert
+BEFORE INSERT ON bot_room_grants
+WHEN EXISTS (
+    SELECT 1 FROM bot_room_grants WHERE room_id = NEW.room_id AND bot_id = NEW.bot_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'bot room grants cannot be overwritten via INSERT OR REPLACE');
+END;
+
 -- Bot runs: verify bot/human principals, parent/root lineage, monotonic generations/revisions,
 -- non-expanding remaining budgets and strict finite-state transitions.
 CREATE TRIGGER bot_runs_principals_and_bot_match_insert
@@ -1248,7 +1274,10 @@ WHEN NEW.run_id IS NOT OLD.run_id
     OR NEW.execution_mode IS NOT OLD.execution_mode
     OR NEW.selected_harness_id IS NOT OLD.selected_harness_id
     OR NEW.selected_model_id IS NOT OLD.selected_model_id
+    OR NEW.destination_kind IS NOT OLD.destination_kind
+    OR NEW.destination_json IS NOT OLD.destination_json
     OR NEW.created_at IS NOT OLD.created_at
+    OR NEW.policy_revision < OLD.policy_revision
     OR NEW.revision < OLD.revision
     OR NEW.execution_generation < OLD.execution_generation
     OR NEW.elapsed_ms < OLD.elapsed_ms
@@ -1258,9 +1287,30 @@ WHEN NEW.run_id IS NOT OLD.run_id
     OR NEW.remaining_tokens > OLD.remaining_tokens
     OR NEW.remaining_tool_calls > OLD.remaining_tool_calls
     OR NEW.remaining_handoffs > OLD.remaining_handoffs
+    OR NEW.has_uncertain_external_effect < OLD.has_uncertain_external_effect
     OR (
         OLD.status IN ('completed', 'failed', 'cancelled', 'timed_out', 'interrupted')
-        AND NEW.status IS NOT OLD.status
+        AND (
+            NEW.status IS NOT OLD.status
+            OR NEW.completed_at IS NOT OLD.completed_at
+            OR NEW.completion_outcome IS NOT OLD.completion_outcome
+            OR NEW.failure_code IS NOT OLD.failure_code
+            OR NEW.failure_detail IS NOT OLD.failure_detail
+            OR NEW.context_receipt_json IS NOT OLD.context_receipt_json
+            OR NEW.contribution_id IS NOT OLD.contribution_id
+            OR NEW.actual_harness_id IS NOT OLD.actual_harness_id
+            OR NEW.actual_model_id IS NOT OLD.actual_model_id
+            OR NEW.started_at IS NOT OLD.started_at
+            OR NEW.remaining_time_ms IS NOT OLD.remaining_time_ms
+            OR NEW.remaining_tokens IS NOT OLD.remaining_tokens
+            OR NEW.remaining_tool_calls IS NOT OLD.remaining_tool_calls
+            OR NEW.remaining_handoffs IS NOT OLD.remaining_handoffs
+            OR NEW.elapsed_ms IS NOT OLD.elapsed_ms
+            OR NEW.tokens_used IS NOT OLD.tokens_used
+            OR NEW.tool_calls_used IS NOT OLD.tool_calls_used
+            OR NEW.has_uncertain_external_effect IS NOT OLD.has_uncertain_external_effect
+            OR NEW.policy_revision IS NOT OLD.policy_revision
+        )
     )
     OR (
         OLD.status = 'queued'
@@ -1280,7 +1330,16 @@ WHEN NEW.run_id IS NOT OLD.run_id
         AND NEW.execution_generation <= OLD.execution_generation
     )
 BEGIN
-    SELECT RAISE(ABORT, 'bot run identity is immutable, budgets cannot expand and transitions/generations must be monotonic');
+    SELECT RAISE(ABORT, 'bot run identity and terminal outcomes are immutable, budgets cannot expand and transitions/generations must be monotonic');
+END;
+
+CREATE TRIGGER bot_runs_no_replace_insert
+BEFORE INSERT ON bot_runs
+WHEN EXISTS (
+    SELECT 1 FROM bot_runs WHERE run_id = NEW.run_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'bot runs cannot be overwritten via INSERT OR REPLACE');
 END;
 
 -- Execution leases: must match active BotRun generation and never regress.
@@ -1307,6 +1366,15 @@ WHEN NEW.run_id IS NOT OLD.run_id
         NOT IN ('queued', 'running', 'awaiting_approval')
 BEGIN
     SELECT RAISE(ABORT, 'bot run lease must remain bound to an active run at its current execution_generation');
+END;
+
+CREATE TRIGGER bot_run_leases_no_replace_insert
+BEFORE INSERT ON bot_run_leases
+WHEN EXISTS (
+    SELECT 1 FROM bot_run_leases WHERE run_id = NEW.run_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'bot run leases cannot be overwritten via INSERT OR REPLACE');
 END;
 
 -- Tool manifests: human operator approval; contract fields immutable; undeletable.
@@ -1347,7 +1415,17 @@ BEGIN
     SELECT RAISE(ABORT, 'tool manifests cannot be deleted; disable them to preserve historical receipts');
 END;
 
--- Tool calls: bot version and execution mode must match owning BotRun; immutable identity/args.
+CREATE TRIGGER tool_manifests_no_replace_insert
+BEFORE INSERT ON tool_manifests
+WHEN EXISTS (
+    SELECT 1 FROM tool_manifests WHERE tool_id = NEW.tool_id AND version = NEW.version
+)
+BEGIN
+    SELECT RAISE(ABORT, 'tool manifests are immutable and cannot be overwritten via INSERT OR REPLACE');
+END;
+
+-- Tool calls: bot version, execution mode, active run and current generation must match owning BotRun;
+-- immutable identity/args and locked terminal receipts (except monotonic post-revocation redaction).
 CREATE TRIGGER tool_calls_bot_matches_run_insert
 BEFORE INSERT ON tool_calls
 WHEN NEW.bot_id IS NOT (
@@ -1359,8 +1437,14 @@ WHEN NEW.bot_id IS NOT (
     OR NEW.execution_mode IS NOT (
         SELECT execution_mode FROM bot_runs WHERE run_id = NEW.run_id AND turn_id = NEW.turn_id AND room_id = NEW.room_id
     )
+    OR NEW.execution_generation IS NOT (
+        SELECT execution_generation FROM bot_runs WHERE run_id = NEW.run_id AND turn_id = NEW.turn_id AND room_id = NEW.room_id
+    )
+    OR (
+        SELECT status FROM bot_runs WHERE run_id = NEW.run_id AND turn_id = NEW.turn_id AND room_id = NEW.room_id
+    ) NOT IN ('queued', 'running', 'awaiting_approval')
 BEGIN
-    SELECT RAISE(ABORT, 'tool call bot version and execution mode must match its owning bot run');
+    SELECT RAISE(ABORT, 'tool call must match an active owning bot run at its current execution_generation');
 END;
 
 CREATE TRIGGER tool_calls_immutable_and_monotonic_update
@@ -1379,15 +1463,45 @@ WHEN NEW.tool_call_id IS NOT OLD.tool_call_id
     OR NEW.requested_at IS NOT OLD.requested_at
     OR NEW.revision < OLD.revision
     OR NEW.post_revocation_redacted < OLD.post_revocation_redacted
+    OR (
+        OLD.status IN ('completed', 'denied', 'failed', 'cancelled', 'timed_out', 'uncertain')
+        AND (
+            NEW.status IS NOT OLD.status
+            OR NEW.safe_input_summary IS NOT OLD.safe_input_summary
+            OR NEW.outcome_summary IS NOT OLD.outcome_summary
+            OR NEW.approval_id IS NOT OLD.approval_id
+            OR NEW.evidence_ids_json IS NOT OLD.evidence_ids_json
+            OR NEW.calculation_lineage_json IS NOT OLD.calculation_lineage_json
+            OR NEW.isolation_json IS NOT OLD.isolation_json
+            OR NEW.tokens_used IS NOT OLD.tokens_used
+            OR NEW.duration_ms IS NOT OLD.duration_ms
+            OR NEW.estimated_cost_micros IS NOT OLD.estimated_cost_micros
+            OR NEW.currency IS NOT OLD.currency
+            OR NEW.quota_bucket IS NOT OLD.quota_bucket
+            OR NEW.warnings_json IS NOT OLD.warnings_json
+            OR NEW.started_at IS NOT OLD.started_at
+            OR NEW.completed_at IS NOT OLD.completed_at
+        )
+    )
 BEGIN
-    SELECT RAISE(ABORT, 'tool call binding is immutable and revision/redaction state must be monotonic');
+    SELECT RAISE(ABORT, 'tool call binding and terminal receipt fields are immutable and revision/redaction must be monotonic');
+END;
+
+CREATE TRIGGER tool_calls_no_replace_insert
+BEFORE INSERT ON tool_calls
+WHEN EXISTS (
+    SELECT 1 FROM tool_calls WHERE tool_call_id = NEW.tool_call_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'tool calls cannot be overwritten via INSERT OR REPLACE');
 END;
 
 -- Approvals: human owner/authorizer/private-disclosure principals only, exact invocation binding,
--- immutable binding fields, single-use monotonic transitions, and no deletion.
+-- immutable binding and review summaries, single-use monotonic transitions, and no deletion/replace.
 CREATE TRIGGER approvals_human_principals_insert
 BEFORE INSERT ON approvals
-WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'human'
+WHEN NEW.status = 'consumed'
+    OR (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'human'
     OR (
         NEW.authorizer_principal_id IS NOT NULL
         AND (SELECT kind FROM principals WHERE id = NEW.authorizer_principal_id) IS NOT 'human'
@@ -1395,6 +1509,14 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'hum
     OR (
         NEW.disclosure_principal_id IS NOT NULL
         AND (SELECT kind FROM principals WHERE id = NEW.disclosure_principal_id) IS NOT 'human'
+    )
+    OR (
+        NEW.disclosure_audience_kind = 'private_owner'
+        AND NEW.disclosure_principal_id IS NOT NEW.owner_principal_id
+    )
+    OR (
+        NEW.disclosure_audience_kind = 'room'
+        AND NEW.disclosure_room_id IS NOT NEW.room_id
     )
     OR NEW.requester_bot_id IS NOT (
         SELECT bot_id
@@ -1422,7 +1544,7 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'hum
         WHERE tool_call_id = NEW.tool_call_id AND run_id = NEW.run_id AND room_id = NEW.room_id
     )
 BEGIN
-    SELECT RAISE(ABORT, 'approvals require human owner/authorizer and exact tool-call invocation binding');
+    SELECT RAISE(ABORT, 'approvals require human owner/authorizer, non-consumed initial state and exact tool-call invocation binding');
 END;
 
 CREATE TRIGGER approvals_human_authorizer_and_immutable_binding_update
@@ -1439,6 +1561,7 @@ WHEN (
     OR NEW.tool_call_id IS NOT OLD.tool_call_id
     OR NEW.requester_bot_id IS NOT OLD.requester_bot_id
     OR NEW.requester_bot_version IS NOT OLD.requester_bot_version
+    OR NEW.requester_display_name IS NOT OLD.requester_display_name
     OR NEW.owner_principal_id IS NOT OLD.owner_principal_id
     OR NEW.acting_principal_id IS NOT OLD.acting_principal_id
     OR NEW.tool_id IS NOT OLD.tool_id
@@ -1452,6 +1575,10 @@ WHEN (
     OR NEW.destination_json IS NOT OLD.destination_json
     OR NEW.policy_revision IS NOT OLD.policy_revision
     OR NEW.max_uses IS NOT OLD.max_uses
+    OR NEW.purpose IS NOT OLD.purpose
+    OR NEW.action_summary IS NOT OLD.action_summary
+    OR NEW.affected_resource_summary IS NOT OLD.affected_resource_summary
+    OR NEW.safe_input_summary IS NOT OLD.safe_input_summary
     OR NEW.expires_at IS NOT OLD.expires_at
     OR NEW.created_at IS NOT OLD.created_at
     OR NEW.revision < OLD.revision
@@ -1487,6 +1614,15 @@ BEGIN
     SELECT RAISE(ABORT, 'approval records cannot be deleted');
 END;
 
+CREATE TRIGGER approvals_no_replace_insert
+BEFORE INSERT ON approvals
+WHEN EXISTS (
+    SELECT 1 FROM approvals WHERE approval_id = NEW.approval_id OR binding_ref = NEW.binding_ref
+)
+BEGIN
+    SELECT RAISE(ABORT, 'approval records cannot be overwritten via INSERT OR REPLACE');
+END;
+
 -- Runtime audit records: human authorizer when present; strictly append-only.
 CREATE TRIGGER runtime_audit_records_authorizer_is_human_insert
 BEFORE INSERT ON runtime_audit_records
@@ -1506,4 +1642,13 @@ CREATE TRIGGER runtime_audit_records_append_only_delete
 BEFORE DELETE ON runtime_audit_records
 BEGIN
     SELECT RAISE(ABORT, 'runtime audit records are append-only and cannot be deleted');
+END;
+
+CREATE TRIGGER runtime_audit_records_no_replace_insert
+BEFORE INSERT ON runtime_audit_records
+WHEN EXISTS (
+    SELECT 1 FROM runtime_audit_records WHERE audit_event_id = NEW.audit_event_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'runtime audit records are append-only and cannot be overwritten via INSERT OR REPLACE');
 END;

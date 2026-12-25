@@ -719,10 +719,10 @@ fn parse_event_payload(
                 }
             }
             if let Some(summary) = safe_input_summary.0.as_deref()
-                && !(1..=500).contains(&summary.chars().count())
+                && (summary.trim().is_empty() || !(1..=500).contains(&summary.chars().count()))
             {
                 return Err(MutationError::InvalidMutation(
-                    "toolcall.status safe_input_summary must be between 1 and 500 characters",
+                    "toolcall.status safe_input_summary must be non-blank and between 1 and 500 characters",
                 ));
             }
             if let Some(summary) = outcome_summary.as_deref()
@@ -813,10 +813,10 @@ fn parse_event_payload(
                 "approval.requested revision must be at least one",
             )?;
             if let Some(purpose) = purpose.0.as_deref()
-                && !(1..=400).contains(&purpose.chars().count())
+                && (purpose.trim().is_empty() || !(1..=400).contains(&purpose.chars().count()))
             {
                 return Err(MutationError::InvalidMutation(
-                    "approval.requested purpose must be between 1 and 400 characters",
+                    "approval.requested purpose must be non-blank and between 1 and 400 characters",
                 ));
             }
             Ok(EventBinding::EntityRevision(
@@ -831,17 +831,16 @@ fn parse_event_payload(
                         "approval.resolved payload must match contracts/events.yaml",
                     )
                 })?;
-            let _ = (&payload.status, &payload.decision);
             let ApprovalResolvedPayload {
                 approval_id,
                 run_id,
                 tool_call_id,
-                status: _,
+                status,
                 revision,
                 policy_revision,
                 uses_consumed,
                 authorizer_principal_id,
-                decision: _,
+                decision,
                 resolved_at,
             } = payload;
             validate_contract_identifier(
@@ -870,6 +869,34 @@ fn parse_event_payload(
                     authorizer,
                     "approval.resolved authorizer_principal_id must match the contract identifier pattern",
                 )?;
+            }
+            let coherent = match status {
+                ApprovalResolvedEventStatus::Approved => {
+                    uses_consumed == 0
+                        && authorizer_principal_id.is_some()
+                        && matches!(decision, Some(ApprovalEventDecisionKind::Approve))
+                }
+                ApprovalResolvedEventStatus::Denied => {
+                    uses_consumed == 0
+                        && authorizer_principal_id.is_some()
+                        && matches!(decision, Some(ApprovalEventDecisionKind::Deny))
+                }
+                ApprovalResolvedEventStatus::Consumed => {
+                    uses_consumed == 1
+                        && authorizer_principal_id.is_some()
+                        && matches!(decision, Some(ApprovalEventDecisionKind::Approve))
+                }
+                ApprovalResolvedEventStatus::Cancelled | ApprovalResolvedEventStatus::Expired => {
+                    uses_consumed == 0
+                        && ((authorizer_principal_id.is_none() && decision.is_none())
+                            || (authorizer_principal_id.is_some()
+                                && matches!(decision, Some(ApprovalEventDecisionKind::Approve))))
+                }
+            };
+            if !coherent {
+                return Err(MutationError::InvalidMutation(
+                    "approval.resolved status, uses_consumed, decision and authorizer must be mutually consistent",
+                ));
             }
             if let Some(resolved_at) = resolved_at.0.as_deref() {
                 validate_utc_timestamp(

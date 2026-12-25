@@ -609,17 +609,11 @@ fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
         .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?;
     let entity_revision = Revision::from_i64(entity_revision)
         .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
-    if !matches!(
+    let is_declared_event_type = matches!(
         event_type.as_str(),
-        "submission.filing"
-            | "contribution.created"
-            | "artifact.published"
-            | "mandate.updated"
-            | "botrun.status"
-            | "toolcall.status"
-            | "approval.requested"
-            | "approval.resolved"
-    ) {
+        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
+    ) || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
+    if !is_declared_event_type {
         return Err(EventStoreError::CorruptData("undeclared event type"));
     }
     if !matches!(cause_kind.as_str(), "submission" | "mutation" | "system") {

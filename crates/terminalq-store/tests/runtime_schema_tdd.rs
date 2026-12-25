@@ -10,7 +10,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
+use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::STORE_SCHEMA_VERSION;
 use terminalq_store::events::{
@@ -805,12 +805,25 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
     .await
     .expect("insert valid pending single-use approval");
 
-    // Bot authorizer on UPDATE fails closed; stale policy_revision fails closed;
-    // mutating binding fields fails closed; jumping pending -> consumed fails closed.
+    // Bot authorizer on UPDATE fails closed; NULL decision/decision_policy_revision fail closed (3VL guard);
+    // stale policy_revision fails closed; mutating binding or review summary fields fails closed;
+    // jumping pending -> consumed fails closed.
     for (label, sql) in [
         (
             "bot authorizer on UPDATE",
             "UPDATE approvals SET status = 'approved', revision = 2, authorizer_principal_id = 'bot_vigil', decision = 'approve', decision_policy_revision = 1, decided_at = '2026-01-10T09:02:00Z', updated_at = '2026-01-10T09:02:00Z' WHERE approval_id = 'apr_1'",
+        ),
+        (
+            "NULL decision on approved UPDATE (3VL guard)",
+            "UPDATE approvals SET status = 'approved', revision = 2, authorizer_principal_id = 'prn_owner', decision = NULL, decision_policy_revision = 1, decided_at = '2026-01-10T09:02:00Z', updated_at = '2026-01-10T09:02:00Z' WHERE approval_id = 'apr_1'",
+        ),
+        (
+            "NULL decision_policy_revision on approved UPDATE (3VL guard)",
+            "UPDATE approvals SET status = 'approved', revision = 2, authorizer_principal_id = 'prn_owner', decision = 'approve', decision_policy_revision = NULL, decided_at = '2026-01-10T09:02:00Z', updated_at = '2026-01-10T09:02:00Z' WHERE approval_id = 'apr_1'",
+        ),
+        (
+            "NULL decision on denied UPDATE (3VL guard)",
+            "UPDATE approvals SET status = 'denied', revision = 2, authorizer_principal_id = 'prn_owner', decision = NULL, decision_policy_revision = 1, decided_at = '2026-01-10T09:02:00Z', updated_at = '2026-01-10T09:02:00Z' WHERE approval_id = 'apr_1'",
         ),
         (
             "stale decision_policy_revision",
@@ -821,6 +834,14 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
             "UPDATE approvals SET canonical_args_digest = 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd' WHERE approval_id = 'apr_1'",
         ),
         (
+            "mutating approval purpose summary",
+            "UPDATE approvals SET purpose = 'Rewritten purpose' WHERE approval_id = 'apr_1'",
+        ),
+        (
+            "mutating approval safe_input_summary",
+            "UPDATE approvals SET safe_input_summary = 'Rewritten input' WHERE approval_id = 'apr_1'",
+        ),
+        (
             "jumping pending -> consumed",
             "UPDATE approvals SET status = 'consumed', uses_consumed = 1, revision = 2, authorizer_principal_id = 'prn_owner', decision = 'approve', decision_policy_revision = 1, decided_at = '2026-01-10T09:02:00Z', updated_at = '2026-01-10T09:02:00Z' WHERE approval_id = 'apr_1'",
         ),
@@ -828,6 +849,84 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
         assert!(
             sqlx::query(sql).execute(&pool).await.is_err(),
             "approval UPDATE invariant must fail closed: {label}"
+        );
+    }
+
+    // Direct consumed INSERT, NULL decision/policy_revision INSERT (3VL), and mismatched disclosure binding fail closed.
+    for (label, sql) in [
+        (
+            "direct consumed INSERT",
+            "INSERT INTO approvals (
+                 approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id,
+                 requester_bot_id, requester_bot_version, requester_display_name,
+                 owner_principal_id, acting_principal_id, tool_id, tool_version,
+                 canonical_args_digest, target_resource_id, disclosure_audience_kind,
+                 disclosure_principal_id, disclosure_room_id, destination_kind, destination_json,
+                 policy_revision, max_uses, uses_consumed, purpose, action_summary,
+                 affected_resource_summary, safe_input_summary, status, revision,
+                 authorizer_principal_id, decision, decision_policy_revision, decision_note,
+                 decided_at, expires_at, created_at, updated_at
+             ) VALUES (
+                 'apr_direct_consumed', 'bind_direct_consumed', 'room_alpha', 'turn_1', 'run_root_1', 'tc_1',
+                 'bot_quill', 1, 'Quill Analyst',
+                 'prn_owner', 'prn_owner', 'portfolio_inspect', '1.0.0',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'res_portfolio_1', 'private_owner',
+                 'prn_owner', NULL, 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 1, 1, 'Inspect', 'Read', 'Holdings', 'acct_1', 'consumed', 1,
+                 'prn_owner', 'approve', 1, NULL,
+                 '2026-01-10T09:01:30Z', '2026-01-10T09:15:00Z', '2026-01-10T09:01:10Z', '2026-01-10T09:01:30Z'
+             )",
+        ),
+        (
+            "approved INSERT with NULL decision (3VL guard)",
+            "INSERT INTO approvals (
+                 approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id,
+                 requester_bot_id, requester_bot_version, requester_display_name,
+                 owner_principal_id, acting_principal_id, tool_id, tool_version,
+                 canonical_args_digest, target_resource_id, disclosure_audience_kind,
+                 disclosure_principal_id, disclosure_room_id, destination_kind, destination_json,
+                 policy_revision, max_uses, uses_consumed, purpose, action_summary,
+                 affected_resource_summary, safe_input_summary, status, revision,
+                 authorizer_principal_id, decision, decision_policy_revision, decision_note,
+                 decided_at, expires_at, created_at, updated_at
+             ) VALUES (
+                 'apr_null_dec', 'bind_null_dec', 'room_alpha', 'turn_1', 'run_root_1', 'tc_1',
+                 'bot_quill', 1, 'Quill Analyst',
+                 'prn_owner', 'prn_owner', 'portfolio_inspect', '1.0.0',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'res_portfolio_1', 'private_owner',
+                 'prn_owner', NULL, 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 1, 0, 'Inspect', 'Read', 'Holdings', 'acct_1', 'approved', 1,
+                 'prn_owner', NULL, NULL, NULL,
+                 '2026-01-10T09:01:30Z', '2026-01-10T09:15:00Z', '2026-01-10T09:01:10Z', '2026-01-10T09:01:30Z'
+             )",
+        ),
+        (
+            "private_owner disclosure to non-owner human",
+            "INSERT INTO approvals (
+                 approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id,
+                 requester_bot_id, requester_bot_version, requester_display_name,
+                 owner_principal_id, acting_principal_id, tool_id, tool_version,
+                 canonical_args_digest, target_resource_id, disclosure_audience_kind,
+                 disclosure_principal_id, disclosure_room_id, destination_kind, destination_json,
+                 policy_revision, max_uses, uses_consumed, purpose, action_summary,
+                 affected_resource_summary, safe_input_summary, status, revision,
+                 authorizer_principal_id, decision, decision_policy_revision, decision_note,
+                 decided_at, expires_at, created_at, updated_at
+             ) VALUES (
+                 'apr_wrong_disc', 'bind_wrong_disc', 'room_alpha', 'turn_1', 'run_root_1', 'tc_1',
+                 'bot_quill', 1, 'Quill Analyst',
+                 'prn_owner', 'prn_owner', 'portfolio_inspect', '1.0.0',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'res_portfolio_1', 'private_owner',
+                 'prn_member', NULL, 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 1, 0, 'Inspect', 'Read', 'Holdings', 'acct_1', 'pending', 1,
+                 NULL, NULL, NULL, NULL,
+                 NULL, '2026-01-10T09:15:00Z', '2026-01-10T09:01:10Z', '2026-01-10T09:01:10Z'
+             )",
+        ),
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&pool).await.is_err(),
+            "approval INSERT invariant must fail closed: {label}"
         );
     }
 
@@ -870,7 +969,114 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
         "approvals cannot be deleted"
     );
 
-    // 4. Cancelling the run advances generation and fences stale lease renewal.
+    // 4. tool_calls generation fencing, terminal locks, and bot_runs destination/uncertainty/terminal locks.
+    // Stale execution_generation on tool_calls INSERT fails closed.
+    assert!(
+        sqlx::query(
+            "INSERT INTO tool_calls (
+                 tool_call_id, run_id, turn_id, room_id, bot_id, bot_version,
+                 tool_id, tool_version, status, revision, execution_generation, execution_mode,
+                 canonical_args_digest, safe_input_summary, isolation_json, requested_at
+             ) VALUES (
+                 'tc_stale_gen', 'run_root_1', 'turn_1', 'room_alpha', 'bot_quill', 1,
+                 'portfolio_inspect', '1.0.0', 'requested', 1, 99, 'synthetic',
+                 ?, 'Stale generation tool call',
+                 '{\"backend\":\"synthetic\",\"network_egress\":\"none\",\"read_only_root_fs\":true}',
+                 '2026-01-10T09:02:06Z'
+             )",
+        )
+        .bind(SAMPLE_DIGEST_C)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "tool_calls INSERT with mismatched execution_generation must fail closed"
+    );
+
+    // Complete tc_1, then verify terminal fields cannot be rewritten while monotonic post_revocation_redacted succeeds.
+    sqlx::query(
+        "UPDATE tool_calls
+         SET status = 'completed', revision = 2, outcome_summary = 'Returned 3 holdings',
+             completed_at = '2026-01-10T09:02:10Z'
+         WHERE tool_call_id = 'tc_1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("completing tool call succeeds");
+
+    for (label, sql) in [
+        (
+            "tool_calls leaving terminal status",
+            "UPDATE tool_calls SET status = 'running', revision = 3, completed_at = NULL WHERE tool_call_id = 'tc_1'",
+        ),
+        (
+            "tool_calls mutating terminal outcome_summary",
+            "UPDATE tool_calls SET outcome_summary = 'Tampered outcome', revision = 3 WHERE tool_call_id = 'tc_1'",
+        ),
+        (
+            "tool_calls mutating terminal tokens_used",
+            "UPDATE tool_calls SET tokens_used = 999, revision = 3 WHERE tool_call_id = 'tc_1'",
+        ),
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&pool).await.is_err(),
+            "terminal tool_calls invariant must fail closed: {label}"
+        );
+    }
+    sqlx::query(
+        "UPDATE tool_calls SET post_revocation_redacted = 1, revision = 3 WHERE tool_call_id = 'tc_1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("monotonic post_revocation_redacted 0 -> 1 succeeds on terminal tool_calls");
+    assert!(
+        sqlx::query(
+            "UPDATE tool_calls SET post_revocation_redacted = 0, revision = 4 WHERE tool_call_id = 'tc_1'",
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "reverting post_revocation_redacted 1 -> 0 must fail closed"
+    );
+
+    // bot_runs destination immutability, policy_revision monotonicity, and has_uncertain_external_effect monotonicity.
+    for (label, sql) in [
+        (
+            "changing destination_kind mid-run",
+            "UPDATE bot_runs SET destination_kind = 'external' WHERE run_id = 'run_root_1'",
+        ),
+        (
+            "changing destination_json mid-run",
+            "UPDATE bot_runs SET destination_json = '{\"kind\":\"external\",\"destination_id\":\"ext_1\"}' WHERE run_id = 'run_root_1'",
+        ),
+        (
+            "regressing policy_revision mid-run",
+            "UPDATE bot_runs SET policy_revision = 0 WHERE run_id = 'run_root_1'",
+        ),
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&pool).await.is_err(),
+            "active bot_runs invariant must fail closed: {label}"
+        );
+    }
+
+    // Setting has_uncertain_external_effect = 1 succeeds, then clearing it back to 0 fails closed.
+    sqlx::query(
+        "UPDATE bot_runs SET has_uncertain_external_effect = 1 WHERE run_id = 'run_root_1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("setting has_uncertain_external_effect = 1 succeeds");
+    assert!(
+        sqlx::query(
+            "UPDATE bot_runs SET has_uncertain_external_effect = 0 WHERE run_id = 'run_root_1'"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "clearing has_uncertain_external_effect 1 -> 0 must fail closed"
+    );
+
+    // Cancelling the run advances generation and fences stale lease renewal, new tool calls, and terminal rewrites.
     sqlx::query(
         "UPDATE bot_runs
          SET status = 'cancelled', revision = 3, execution_generation = 2,
@@ -890,6 +1096,35 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
         .await
         .is_err(),
         "stale lease renewal after run cancellation/generation bump must fail closed"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO tool_calls (
+                 tool_call_id, run_id, turn_id, room_id, bot_id, bot_version,
+                 tool_id, tool_version, status, revision, execution_generation, execution_mode,
+                 canonical_args_digest, safe_input_summary, isolation_json, requested_at
+             ) VALUES (
+                 'tc_after_cancel', 'run_root_1', 'turn_1', 'room_alpha', 'bot_quill', 1,
+                 'portfolio_inspect', '1.0.0', 'requested', 1, 2, 'synthetic',
+                 ?, 'Post-cancel tool call',
+                 '{\"backend\":\"synthetic\",\"network_egress\":\"none\",\"read_only_root_fs\":true}',
+                 '2026-01-10T09:03:05Z'
+             )",
+        )
+        .bind(SAMPLE_DIGEST_C)
+        .execute(&pool)
+        .await
+        .is_err(),
+        "tool_calls INSERT on terminal bot_runs must fail closed"
+    );
+    assert!(
+        sqlx::query(
+            "UPDATE bot_runs SET completion_outcome = 'complete', failure_detail = 'tampered' WHERE run_id = 'run_root_1'",
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "mutating terminal bot_runs outcome fields must fail closed"
     );
 
     // 5. Tool manifests are immutable (except disablement) and undeletable.
@@ -985,6 +1220,166 @@ async fn database_invariants_reject_bot_version_overwrites_negative_budgets_stan
             .is_err(),
         "deleting append-only runtime_audit_records must fail closed"
     );
+
+    // 7. INSERT OR REPLACE fails closed across all v5 immutable/append-only/fenced tables
+    //    even under SQLite's default recursive_triggers = OFF.
+    for (label, sql) in [
+        (
+            "INSERT OR REPLACE on runtime_audit_records",
+            "INSERT OR REPLACE INTO runtime_audit_records (
+                 audit_event_id, room_id, principal_id, authorizer_principal_id,
+                 action_kind, policy_decision, policy_revision, outcome_code,
+                 outcome_summary, redacted, occurred_at
+             ) VALUES (
+                 'aud_1', 'room_alpha', 'prn_owner', 'prn_owner',
+                 'approval_decided', 'allow', 1, 'tampered',
+                 'Overwritten via replace', 1, '2026-01-10T09:05:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on approvals by approval_id",
+            "INSERT OR REPLACE INTO approvals (
+                 approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id,
+                 requester_bot_id, requester_bot_version, requester_display_name,
+                 owner_principal_id, acting_principal_id, tool_id, tool_version,
+                 canonical_args_digest, target_resource_id, disclosure_audience_kind,
+                 disclosure_principal_id, disclosure_room_id, destination_kind, destination_json,
+                 policy_revision, max_uses, uses_consumed, purpose, action_summary,
+                 affected_resource_summary, safe_input_summary, status, revision,
+                 authorizer_principal_id, decision, decision_policy_revision, decision_note,
+                 decided_at, expires_at, created_at, updated_at
+             ) VALUES (
+                 'apr_1', 'bind_replace_1', 'room_alpha', 'turn_1', 'run_root_1', 'tc_1',
+                 'bot_quill', 1, 'Quill Analyst',
+                 'prn_owner', 'prn_owner', 'portfolio_inspect', '1.0.0',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'res_portfolio_1', 'private_owner',
+                 'prn_owner', NULL, 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 1, 0, 'Reset single-use', 'Read', 'Holdings', 'acct_1', 'pending', 1,
+                 NULL, NULL, NULL, NULL,
+                 NULL, '2026-01-10T09:15:00Z', '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on approvals by binding_ref",
+            "INSERT OR REPLACE INTO approvals (
+                 approval_id, binding_ref, room_id, turn_id, run_id, tool_call_id,
+                 requester_bot_id, requester_bot_version, requester_display_name,
+                 owner_principal_id, acting_principal_id, tool_id, tool_version,
+                 canonical_args_digest, target_resource_id, disclosure_audience_kind,
+                 disclosure_principal_id, disclosure_room_id, destination_kind, destination_json,
+                 policy_revision, max_uses, uses_consumed, purpose, action_summary,
+                 affected_resource_summary, safe_input_summary, status, revision,
+                 authorizer_principal_id, decision, decision_policy_revision, decision_note,
+                 decided_at, expires_at, created_at, updated_at
+             ) VALUES (
+                 'apr_replace_ref', 'bind_1', 'room_alpha', 'turn_1', 'run_root_1', 'tc_1',
+                 'bot_quill', 1, 'Quill Analyst',
+                 'prn_owner', 'prn_owner', 'portfolio_inspect', '1.0.0',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'res_portfolio_1', 'private_owner',
+                 'prn_owner', NULL, 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 1, 0, 'Reset via binding_ref', 'Read', 'Holdings', 'acct_1', 'pending', 1,
+                 NULL, NULL, NULL, NULL,
+                 NULL, '2026-01-10T09:15:00Z', '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on tool_manifests",
+            "INSERT OR REPLACE INTO tool_manifests (
+                 tool_id, version, revision, status, display_name, description, effect_class,
+                 required_scopes_json, service_dependencies_json, allowed_destinations_json,
+                 approval_required, input_schema_digest, output_schema_digest,
+                 input_schema_summary, output_schema_summary, resource_limits_json,
+                 container_isolation_required, approved_by_principal_id,
+                 created_at, updated_at, disabled_at
+             ) VALUES (
+                 'portfolio_inspect', '1.0.0', 1, 'enabled', 'Tampered',
+                 'Overwritten manifest', 'read_only',
+                 '[]', '[]', '[\"local_anvil\"]',
+                 0, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 'in', 'out', '{}', 1, 'prn_owner',
+                 '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z', NULL
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on bots by bot_id",
+            "INSERT OR REPLACE INTO bots (
+                 bot_id, principal_id, operator_principal_id, status, current_version, revision,
+                 created_at, updated_at, disabled_at
+             ) VALUES (
+                 'bot_quill', 'bot_quill', 'prn_owner', 'active', 1, 1,
+                 '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z', NULL
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on bots by principal_id",
+            "INSERT OR REPLACE INTO bots (
+                 bot_id, principal_id, operator_principal_id, status, current_version, revision,
+                 created_at, updated_at, disabled_at
+             ) VALUES (
+                 'bot_alias', 'bot_quill', 'prn_owner', 'active', 1, 1,
+                 '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z', NULL
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on bot_room_grants",
+            "INSERT OR REPLACE INTO bot_room_grants (
+                 room_id, bot_id, policy_revision, granted_capabilities_json, denied_capabilities_json,
+                 allowed_tool_ids_json, effective_processing_policy_json,
+                 personal_resource_access_granted, private_publish_permission_granted,
+                 granted_by_principal_id, updated_at
+             ) VALUES (
+                 'room_alpha', 'bot_quill', 0, '[]', '[]',
+                 '[]', '{}', 1, 1, 'prn_owner', '2026-01-10T09:05:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on bot_runs",
+            "INSERT OR REPLACE INTO bot_runs (
+                 run_id, turn_id, room_id, bot_id, bot_version, bot_principal_id,
+                 initiating_principal_id, parent_run_id, root_run_id, status, revision,
+                 execution_generation, execution_mode, selected_harness_id, selected_model_id,
+                 destination_kind, destination_json, policy_revision,
+                 remaining_time_ms, remaining_tokens, remaining_tool_calls, remaining_handoffs,
+                 created_at, updated_at
+             ) VALUES (
+                 'run_root_1', 'turn_1', 'room_alpha', 'bot_quill', 1, 'bot_quill',
+                 'prn_owner', NULL, 'run_root_1', 'queued', 1, 1, 'synthetic', 'synthetic',
+                 'synthetic-desk-v1', 'local', '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}',
+                 1, 60000, 16000, 8, 2, '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on bot_run_leases",
+            "INSERT OR REPLACE INTO bot_run_leases (
+                 run_id, room_id, lease_owner, execution_generation,
+                 acquired_at, heartbeat_at, expires_at
+             ) VALUES (
+                 'run_root_1', 'room_alpha', 'worker-hijack', 2,
+                 '2026-01-10T09:05:00Z', '2026-01-10T09:05:00Z', '2026-01-10T09:06:00Z'
+             )",
+        ),
+        (
+            "INSERT OR REPLACE on tool_calls",
+            "INSERT OR REPLACE INTO tool_calls (
+                 tool_call_id, run_id, turn_id, room_id, bot_id, bot_version,
+                 tool_id, tool_version, status, revision, execution_generation, execution_mode,
+                 canonical_args_digest, safe_input_summary, isolation_json, requested_at
+             ) VALUES (
+                 'tc_1', 'run_root_1', 'turn_1', 'room_alpha', 'bot_quill', 1,
+                 'portfolio_inspect', '1.0.0', 'requested', 1, 2, 'synthetic',
+                 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                 'Replaced receipt',
+                 '{\"backend\":\"synthetic\",\"network_egress\":\"none\",\"read_only_root_fs\":true}',
+                 '2026-01-10T09:05:00Z'
+             )",
+        ),
+    ] {
+        assert!(
+            sqlx::query(sql).execute(&pool).await.is_err(),
+            "no-replace guard must fail closed: {label}"
+        );
+    }
 
     pool.close().await;
 }
@@ -1251,6 +1646,56 @@ async fn durable_runtime_sse_events_persist_and_replay_in_order_while_malformed_
                 "status": "pending", "revision": 1, "policy_revision": 1, "uses_consumed": 0
             }),
         ),
+        (
+            "approval.resolved consumed with uses_consumed = 0",
+            "approval.resolved",
+            json!({
+                "approval_id": "apr_1", "run_id": "run_1", "tool_call_id": "tc_1",
+                "status": "consumed", "revision": 1, "policy_revision": 1, "uses_consumed": 0,
+                "authorizer_principal_id": "prn_owner", "decision": "approve"
+            }),
+        ),
+        (
+            "approval.resolved consumed with deny decision",
+            "approval.resolved",
+            json!({
+                "approval_id": "apr_1", "run_id": "run_1", "tool_call_id": "tc_1",
+                "status": "consumed", "revision": 1, "policy_revision": 1, "uses_consumed": 1,
+                "authorizer_principal_id": "prn_owner", "decision": "deny"
+            }),
+        ),
+        (
+            "approval.resolved approved without authorizer",
+            "approval.resolved",
+            json!({
+                "approval_id": "apr_1", "run_id": "run_1", "tool_call_id": "tc_1",
+                "status": "approved", "revision": 1, "policy_revision": 1, "uses_consumed": 0,
+                "authorizer_principal_id": null, "decision": "approve"
+            }),
+        ),
+        (
+            "toolcall.status whitespace-only safe_input_summary",
+            "toolcall.status",
+            json!({
+                "tool_call_id": "tc_1", "run_id": "run_1", "turn_id": "turn_1", "bot_id": "bot_1",
+                "tool_id": "portfolio_inspect", "tool_version": "1.0.0", "status": "running",
+                "revision": 1, "execution_generation": 1, "execution_mode": "synthetic",
+                "safe_input_summary": "   \t\n  "
+            }),
+        ),
+        (
+            "approval.requested whitespace-only purpose",
+            "approval.requested",
+            json!({
+                "approval_id": "apr_1", "run_id": "run_1", "tool_call_id": "tc_1",
+                "requester_bot_id": "bot_1", "owner_principal_id": "prn_owner",
+                "tool_id": "portfolio_inspect", "tool_version": "1.0.0",
+                "canonical_args_digest": SAMPLE_DIGEST_C, "target_resource_id": "res_1",
+                "disclosure_audience_kind": "private_owner", "destination_kind": "local",
+                "policy_revision": 1, "max_uses": 1, "expires_at": "2026-01-10T09:15:00Z",
+                "revision": 1, "purpose": "   "
+            }),
+        ),
     ];
     for (label, event_type, payload) in bad_cases {
         let err = NewEvent::new(
@@ -1311,8 +1756,6 @@ async fn durable_runtime_sse_events_persist_and_replay_in_order_while_malformed_
         "expected CorruptData on revision mismatch, got {err:?}"
     );
 
-    // Silence unused import check for Revision if needed; assert revision binding helper.
-    assert_eq!(Revision::new(1).expect("rev 1").get(), 1);
     pool.close().await;
 }
 
@@ -1355,13 +1798,21 @@ async fn tampered_v5_schema_objects_fail_closed_in_migrations_and_startup() {
 
     for (idx, (label, tamper_sql)) in cases.iter().enumerate() {
         let path = dir.path().join(format!("tampered-{idx}.sqlite3"));
-        let pool = startup::open_local(&path, false)
+        let init_pool = startup::open_local(&path, false)
             .await
             .expect("initialize clean v5 store");
+        init_pool.close().await;
+
+        let pool = connect(&path, false).await;
         sqlx::raw_sql(tamper_sql)
             .execute(&pool)
             .await
             .expect("apply tamper sql");
+        // Checkpoint and switch to rollback journal so no WAL sidecars exist before rejection checks.
+        sqlx::query("PRAGMA journal_mode = DELETE")
+            .execute(&pool)
+            .await
+            .expect("switch tampered store to DELETE journal mode");
 
         let inspect_err = migrations::inspect(&pool)
             .await
@@ -1370,11 +1821,34 @@ async fn tampered_v5_schema_objects_fail_closed_in_migrations_and_startup() {
             matches!(inspect_err, MigrationError::IncompatibleSchema { .. }),
             "expected IncompatibleSchema for {label}, got {inspect_err:?}"
         );
+        let migrate_err = migrations::migrate(&pool)
+            .await
+            .expect_err(&format!("migrations::migrate must reject {label}"));
+        assert!(
+            matches!(migrate_err, MigrationError::IncompatibleSchema { .. }),
+            "expected IncompatibleSchema from migrate for {label}, got {migrate_err:?}"
+        );
         pool.close().await;
+
+        let before_bytes = std::fs::read(&path).expect("read tampered store bytes before open");
+        let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+        assert!(
+            !wal_path.exists(),
+            "wal sidecar must not exist before startup::open_local for {label}"
+        );
 
         assert!(
             startup::open_local(&path, false).await.is_err(),
             "startup::open_local must reject {label}"
+        );
+        let after_bytes = std::fs::read(&path).expect("read tampered store bytes after open");
+        assert_eq!(
+            before_bytes, after_bytes,
+            "startup::open_local must not mutate tampered database bytes for {label}"
+        );
+        assert!(
+            !wal_path.exists(),
+            "startup::open_local must not leave a -wal sidecar on tampered store for {label}"
         );
     }
 }
