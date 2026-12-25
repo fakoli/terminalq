@@ -1,0 +1,108 @@
+/* TerminalQ Night Wire — Impeccable visual design tokens.
+ * Source of truth: docs/provenance/DESIGN.md
+ * Flat ink on warm carbon. Sharp 0px corners, flat hairlines, zero elevation layers.
+ */
+
+:root {
+  /* Warm carbon grounds */
+  --nw-carbon: #0E0C09;
+  --nw-rail-bg: #120F0B;
+  --nw-panel-bg: #161208;
+  --nw-card-bg: #19140C;
+  --nw-ask-bg: #0D0A07;
+  --nw-input-bg: #0B0906;
+  --nw-hover-bg: #171209;
+  --nw-agent-hover-bg: #1A160F;
+  --nw-agent-selected-bg: #221B11;
+  --nw-mark-bg: #141009;
+  --nw-skeleton-fill: #241D13;
+  --nw-skeleton-stroke: rgba(233, 222, 203, 0.12);
+
+  /* Solid amber masthead band */
+  --nw-masthead: #E89842;
+  --nw-masthead-ink: #18110A;
+  --nw-mast-rule: #6C4719;
+  --nw-mast-ink-dim: #402A10;
+  --nw-mast-badge-rule: #4F3313;
+  --nw-mast-ink-soft: #241709;
+  --nw-clock-mark: #1F1408;
+
+  /* Signal amber & reading ink */
+  --nw-amber: #F0A44C;
+  --nw-amber-dim: #B98647;
+  --nw-bone: #E9DECB;
+  --nw-bone-2: #D2C6B2;
+  --nw-dim: #B6A790;
+  --nw-micro: #B3A288;
+  --nw-dim-strong: #5D5140;
+  --nw-placeholder: #8B7C64;
+
+  /* Semantic inks & flat tints */
+  --nw-system-blue: #8FB2D6;
+  --nw-system-blue-border: rgba(143, 178, 214, 0.4);
+  --nw-positive-green: #59C07F;
+  --nw-positive-green-hover: #7EDBA4;
+  --nw-positive-border: rgba(98, 201, 138, 0.4);
+  --nw-action-ink: #0C1F14;
+  --nw-dissent-red: #F07A64;
+  --nw-dissent-ink: #E8C9BF;
+  --nw-dissent-detent-ink: #1B0D09;
+  --nw-dissent-tint: rgba(240, 122, 100, 0.06);
+  --nw-dissent-card-tint: rgba(240, 122, 100, 0.045);
+  --nw-dissent-card-hover: rgba(240, 122, 100, 0.08);
+  --nw-dissent-border: rgba(240, 122, 100, 0.55);
+  --nw-dissent-flag-border: rgba(240, 122, 100, 0.45);
+  --nw-watching: #7D725F;
+  --nw-scroll-thumb: #6A4B28;
+
+  /* Flat hairlines & zero-radius geometry */
+  --nw-hairline: rgba(233, 222, 203, 0.16);
+  --nw-hairline-subtle: rgba(233, 222, 203, 0.09);
+  --nw-hairline-amber: rgba(240, 164, 76, 0.42);
+  --nw-radius: 0px;
+
+  /* Typography voices */
+  --nw-font-serif: "Spectral", Georgia, "Times New Roman", serif;
+  --nw-font-editorial: var(--nw-font-serif);
+  --nw-font-sans: "Archivo", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --nw-font-ui: var(--nw-font-sans);
+  --nw-font-mono: "Azeret Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Type ramp: 24 -> 21 -> 18 -> 17 -> 14 -> 13.5 -> 13 -> 12 -> 11.5 -> 11 */
+  --nw-size-lede: 24px;
+  --nw-size-wordmark: 21px;
+  --nw-size-question: 18px;
+  --nw-size-dispatch-head: 17px;
+  --nw-size-question-compact: 17px;
+  --nw-size-ui-base: 14px;
+  --nw-size-body: 13.5px;
+  --nw-size-compact: 13px;
+  --nw-size-note: 12px;
+  --nw-size-data: 11.5px;
+  --nw-size-label: 11px;
+
+  /* Spacing scale */
+  --nw-space-xs: 4px;
+  --nw-space-sm: 8px;
+  --nw-space-md: 12px;
+  --nw-space-lg: 16px;
+  --nw-space-xl: 24px;
+
+  /* Shell & dispatch rail geometry */
+  --nw-masthead-height: 46px;
+  --nw-masthead-height-narrow: 40px;
+  --nw-col-desk: 236px;
+  --nw-col-side: 290px;
+  --nw-col-desk-medium: 204px;
+  --nw-col-side-medium: 262px;
+  --nw-dispatch-inset: 62px;
+  --nw-dispatch-inset-mobile: 52px;
+  --nw-dispatch-rail-x: 29px;
+  --nw-dispatch-rail-x-mobile: 23px;
+  --nw-detent-size: 21px;
+  --nw-detent-x: 19px;
+  --nw-detent-x-mobile: 13px;
+  --nw-mark-size: 28px;
+  --nw-mark-size-mobile: 24px;
+  --nw-dot-size: 6px;
+}
