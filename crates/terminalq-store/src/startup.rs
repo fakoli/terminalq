@@ -10,9 +10,17 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::OnceCell;
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 static INSPECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static CANONICAL_V1: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V2_LEGACY: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V2_VERSIONED: OnceCell<Vec<(String, String, String, String)>> =
+    OnceCell::const_new();
+static CANONICAL_V3: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V4: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
 /// provisioning and direct startup. The contract room snapshot pins the room
@@ -51,6 +59,27 @@ const V2_VERSIONED_TABLES: &[&str] = &[
     "durable_event_retention_floors",
 ];
 const V3_TABLES: &[&str] = &["event_dispatch_cursors"];
+const V4_TABLES: &[&str] = &[
+    "room_settings",
+    "room_tombstones",
+    "room_member_details",
+    "room_invitations",
+    "room_messages",
+    "room_mandate_versions",
+    "room_turns",
+    "room_bot_runs",
+    "room_handoffs",
+    "room_rebrief_links",
+    "room_search_documents",
+    "room_search_fts",
+    "room_search_fts_config",
+    "room_search_fts_data",
+    "room_search_fts_docsize",
+    "room_search_fts_idx",
+    "room_pins",
+    "room_read_states",
+    "room_drafts",
+];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
     "room_mutation_heads",
@@ -64,6 +93,110 @@ const REQUIRED_INDEXES: &[(&str, &str)] = &[
     ("resource_states_room_idx", "resource_states"),
 ];
 const V2_INDEXES: &[(&str, &str)] = &[("user_preferences_last_room_idx", "user_preferences")];
+const V4_INDEXES: &[(&str, &str)] = &[
+    ("room_settings_status_expires_idx", "room_settings"),
+    ("room_settings_coordinator_idx", "room_settings"),
+    ("room_tombstones_pending_purge_idx", "room_tombstones"),
+    ("room_member_details_principal_idx", "room_member_details"),
+    ("room_member_details_room_status_idx", "room_member_details"),
+    ("room_member_details_room_handle_idx", "room_member_details"),
+    ("room_invitations_room_status_idx", "room_invitations"),
+    ("room_invitations_invitee_status_idx", "room_invitations"),
+    ("room_messages_room_seq_idx", "room_messages"),
+    ("room_messages_room_root_idx", "room_messages"),
+    ("room_messages_room_turn_idx", "room_messages"),
+    ("room_mandate_versions_current_idx", "room_mandate_versions"),
+    (
+        "room_mandate_versions_room_version_idx",
+        "room_mandate_versions",
+    ),
+    ("room_turns_room_status_idx", "room_turns"),
+    ("room_turns_room_trigger_idx", "room_turns"),
+    ("room_bot_runs_one_active_per_bot_room_idx", "room_bot_runs"),
+    ("room_bot_runs_turn_idx", "room_bot_runs"),
+    ("room_bot_runs_queue_idx", "room_bot_runs"),
+    ("room_handoffs_turn_idx", "room_handoffs"),
+    ("room_handoffs_room_parent_run_idx", "room_handoffs"),
+    ("room_rebrief_links_room_source_idx", "room_rebrief_links"),
+    ("room_rebrief_links_room_mandate_idx", "room_rebrief_links"),
+    (
+        "room_search_documents_room_seq_idx",
+        "room_search_documents",
+    ),
+    (
+        "room_search_documents_room_author_idx",
+        "room_search_documents",
+    ),
+    ("room_pins_personal_target_idx", "room_pins"),
+    ("room_pins_room_target_idx", "room_pins"),
+    ("room_pins_room_scope_seq_idx", "room_pins"),
+    ("room_read_states_principal_idx", "room_read_states"),
+    ("room_drafts_principal_idx", "room_drafts"),
+];
+const V4_TRIGGERS: &[(&str, &str)] = &[
+    ("rooms_default_settings", "rooms"),
+    ("room_members_default_details", "room_members"),
+    ("room_settings_coordinator_is_bot_insert", "room_settings"),
+    ("room_settings_coordinator_is_bot_update", "room_settings"),
+    ("room_settings_revisions_monotonic", "room_settings"),
+    ("room_tombstones_immutable_metadata", "room_tombstones"),
+    (
+        "room_member_details_owner_invariants_insert",
+        "room_member_details",
+    ),
+    (
+        "room_member_details_owner_invariants_update",
+        "room_member_details",
+    ),
+    (
+        "room_member_details_protect_owner_delete",
+        "room_member_details",
+    ),
+    (
+        "room_member_details_human_no_bot_fields_insert",
+        "room_member_details",
+    ),
+    (
+        "room_member_details_human_no_bot_fields_update",
+        "room_member_details",
+    ),
+    (
+        "room_invitations_inviter_is_human_owner",
+        "room_invitations",
+    ),
+    ("room_invitations_bot_disclosure_insert", "room_invitations"),
+    ("room_invitations_bot_disclosure_update", "room_invitations"),
+    ("room_invitations_revision_monotonic", "room_invitations"),
+    ("room_messages_one_level_thread_root", "room_messages"),
+    ("room_messages_same_room_links_insert", "room_messages"),
+    ("room_messages_same_room_links_update", "room_messages"),
+    (
+        "room_messages_immutable_identity_and_author",
+        "room_messages",
+    ),
+    (
+        "room_mandate_versions_immutable_content",
+        "room_mandate_versions",
+    ),
+    ("room_turns_initiator_is_human", "room_turns"),
+    ("room_turns_immutable_plan_and_monotonic_rev", "room_turns"),
+    ("room_bot_runs_bot_is_bot_insert", "room_bot_runs"),
+    (
+        "room_bot_runs_immutable_and_monotonic_update",
+        "room_bot_runs",
+    ),
+    ("room_handoffs_principals_are_bots", "room_handoffs"),
+    (
+        "room_handoffs_immutable_identity_and_bounds",
+        "room_handoffs",
+    ),
+    ("room_search_documents_fts_insert", "room_search_documents"),
+    ("room_search_documents_fts_delete", "room_search_documents"),
+    ("room_search_documents_fts_update", "room_search_documents"),
+    ("room_pins_room_scope_requires_owner_insert", "room_pins"),
+    ("room_pins_room_scope_requires_owner_update", "room_pins"),
+    ("room_read_states_monotonic_cursor", "room_read_states"),
+];
 const REQUIRED_TRIGGERS: &[(&str, &str)] = &[
     ("rooms_owner_is_human", "rooms"),
     ("rooms_owner_immutable", "rooms"),
@@ -772,6 +905,9 @@ fn validate_exact_application_tables(
         if schema_version >= 3 {
             expected.extend_from_slice(V3_TABLES);
         }
+        if schema_version >= 4 {
+            expected.extend_from_slice(V4_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -826,6 +962,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 4 {
+        for name in V4_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -834,11 +975,21 @@ async fn validate_required_schema(
             require_schema_object(pool, "index", name, table).await?;
         }
     }
+    if schema_version >= 4 {
+        for (name, table) in V4_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
     if has_v2_versioned {
         for (name, table) in V2_VERSIONED_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
+    if schema_version >= 4 {
+        for (name, table) in V4_TRIGGERS.iter().copied() {
             require_schema_object(pool, "trigger", name, table).await?;
         }
     }
@@ -880,6 +1031,27 @@ async fn validate_required_schema(
             .fetch_optional(pool)
             .await?;
     }
+    if schema_version >= 4 {
+        for probe in [
+            "SELECT room_id, profile, purpose, preset_id, room_kind, room_status, reply_policy_mode, coordinator_principal_id, allow_broadcast, allow_handoffs, max_active_turns_per_bot, max_bot_replies_per_message, max_handoff_hops, max_runs_per_turn, max_tool_calls_per_turn, token_budget, run_timeout_seconds, policy_revision, roster_revision, durable_memory_enabled, backup_excluded, shared_human_rooms_enabled, temporary_ttl_hours, purge_within_minutes, expires_at, archived_at, updated_at FROM room_settings LIMIT 0",
+            "SELECT room_id, expired_at, purged_at, policy_reason FROM room_tombstones LIMIT 0",
+            "SELECT room_id, principal_id, room_role, status, history_visible_from_seq, handle, specialty, availability_status, availability_label, operator_name, processing_destination, requested_capabilities_json, effective_permissions_json, personal_resource_access_granted, private_publish_permission_granted, joined_at, removed_at FROM room_member_details LIMIT 0",
+            "SELECT invitation_id, room_id, invitation_code, invitee_principal_id, invited_by_principal_id, room_role, status, revision, history_mode, history_visible_from_seq, history_visible_through_seq, history_boundary_summary, included_context_summary, bot_disclosure_json, owner_confirmed_disclosure, revoke_reason, created_at, expires_at, resolved_at FROM room_invitations LIMIT 0",
+            "SELECT contribution_id, room_id, room_seq, message_order, revision, author_principal_id, contribution_kind, title, body, summary, status, stance, root_contribution_id, parent_contribution_id, addressing_mode, audience_json, addressed_principal_ids_json, turn_id, bot_run_id, handoff_id, starter_id, created_at FROM room_messages LIMIT 0",
+            "SELECT artifact_id, room_id, version, revision, status, risk_band, horizon, coverage, summary, supersedes_artifact_id, linked_briefing_artifact_id, changed_fields_json, created_by_principal_id, created_at FROM room_mandate_versions LIMIT 0",
+            "SELECT turn_id, room_id, revision, initiator_principal_id, trigger_contribution_id, root_contribution_id, status, input_cutoff_seq, policy_revision, roster_revision, mandate_version_id, rebrief_of_artifact_id, planned_bot_principal_ids_json, missing_contributions_json, max_bot_replies, max_handoff_hops, max_runs, max_tool_calls, token_budget, run_timeout_seconds, bot_replies_used, max_hop_depth_used, runs_used, tool_calls_used, tokens_used, elapsed_ms, coordinator_synthesis_contribution_id, created_at, updated_at, settled_at FROM room_turns LIMIT 0",
+            "SELECT run_id, turn_id, room_id, bot_principal_id, status, revision, execution_generation, queue_position, parent_run_id, hop_depth, input_cutoff_seq, contribution_id, failure_reason, tool_calls_used, tokens_used, started_at, completed_at, created_at FROM room_bot_runs LIMIT 0",
+            "SELECT handoff_id, turn_id, room_id, requester_principal_id, target_principal_id, task, parent_run_id, originating_message_id, child_run_id, result_contribution_id, hop_depth, status, rejection_reason, created_at FROM room_handoffs LIMIT 0",
+            "SELECT rebrief_id, room_id, source_briefing_artifact_id, mandate_artifact_id, turn_id, result_briefing_artifact_id, changed_inputs_json, created_by_principal_id, created_at FROM room_rebrief_links LIMIT 0",
+            "SELECT doc_id, hit_id, room_id, kind, entity_id, room_seq, author_principal_id, author_display_name, title, body, created_at FROM room_search_documents LIMIT 0",
+            "SELECT title, body, author_display_name FROM room_search_fts LIMIT 0",
+            "SELECT pin_id, room_id, scope, owner_principal_id, target_kind, target_id, target_seq, revision, label, created_by_principal_id, created_at FROM room_pins LIMIT 0",
+            "SELECT room_id, principal_id, last_read_seq, reading_position_contribution_id, unread_replies, unread_mentions, unread_approvals, revision, updated_at FROM room_read_states LIMIT 0",
+            "SELECT room_id, principal_id, body, parent_contribution_id, addressing_json, starter_id, updated_at FROM room_drafts LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -888,32 +1060,51 @@ async fn validate_schema_object_definitions(
     schema_version: u32,
     include_v2_versioned: bool,
 ) -> Result<(), sqlx::Error> {
-    let canonical = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await?;
-    for migration in MIGRATOR
-        .iter()
-        .filter(|migration| migration.version <= i64::from(schema_version))
-    {
-        sqlx::raw_sql(migration.sql.as_ref())
-            .execute(&canonical)
-            .await?;
-        if migration.version == 2 && include_v2_versioned {
-            sqlx::raw_sql(crate::migrations::VERSIONED_MIGRATION)
-                .execute(&canonical)
-                .await?;
-        }
-    }
-
-    let expected = application_schema_objects(&canonical).await?;
+    let expected =
+        canonical_application_schema_objects(schema_version, include_v2_versioned).await?;
     let actual = application_schema_objects(pool).await?;
-    canonical.close().await;
-    if expected == actual {
+    if expected == &actual {
         Ok(())
     } else {
         Err(incompatible_schema())
     }
+}
+
+async fn canonical_application_schema_objects(
+    schema_version: u32,
+    include_v2_versioned: bool,
+) -> Result<&'static Vec<(String, String, String, String)>, sqlx::Error> {
+    let cell = match (schema_version, include_v2_versioned) {
+        (1, _) => &CANONICAL_V1,
+        (2, false) => &CANONICAL_V2_LEGACY,
+        (2, true) => &CANONICAL_V2_VERSIONED,
+        (3, _) => &CANONICAL_V3,
+        (4, _) => &CANONICAL_V4,
+        _ => return Err(incompatible_schema()),
+    };
+    cell.get_or_try_init(|| async move {
+        let canonical = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        for migration in MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= i64::from(schema_version))
+        {
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&canonical)
+                .await?;
+            if migration.version == 2 && include_v2_versioned {
+                sqlx::raw_sql(crate::migrations::VERSIONED_MIGRATION)
+                    .execute(&canonical)
+                    .await?;
+            }
+        }
+        let objects = application_schema_objects(&canonical).await?;
+        canonical.close().await;
+        Ok(objects)
+    })
+    .await
 }
 
 async fn application_schema_objects(
@@ -987,17 +1178,22 @@ fn normalize_schema_sql(sql: String) -> String {
 }
 
 async fn validate_migration_ledger_definition(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let canonical = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
+    let expected = CANONICAL_LEDGER
+        .get_or_try_init(|| async {
+            let canonical = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await?;
+            sqlx::raw_sql(MIGRATION_LEDGER_SQL)
+                .execute(&canonical)
+                .await?;
+            let objects = ledger_schema_objects(&canonical).await?;
+            canonical.close().await;
+            Ok::<_, sqlx::Error>(objects)
+        })
         .await?;
-    sqlx::raw_sql(MIGRATION_LEDGER_SQL)
-        .execute(&canonical)
-        .await?;
-    let expected = ledger_schema_objects(&canonical).await?;
     let actual = ledger_schema_objects(pool).await?;
-    canonical.close().await;
-    if expected == actual {
+    if expected == &actual {
         Ok(())
     } else {
         Err(incompatible_schema())

@@ -335,7 +335,10 @@ async fn prior_v0_and_v1_schema_images_upgrade_without_losing_data() {
                 .fetch_all(&upgraded)
                 .await
                 .expect("migration ledger");
-        assert_eq!(migrations, vec![1, 2, 3]);
+        assert_eq!(
+            migrations,
+            (1..=i64::from(terminalq_store::STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+        );
         let dispatch_table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_schema \
              WHERE type = 'table' AND name = 'event_dispatch_cursors'",
@@ -354,38 +357,109 @@ async fn managed_v2_store_applies_forward_dispatch_migration_and_preserves_data(
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     let root = scratch("managed-v2");
-    let store = root.join("store.sqlite3");
-    let initialized = terminalq_store::startup::open_local(&store, true)
+    let reference = root.join("reference.sqlite3");
+    let initialized = terminalq_store::startup::open_local(&reference, true)
         .await
-        .expect("initialize current store");
-    sqlx::query("UPDATE rooms SET title = 'Preserved V2' WHERE id = 'room_night_wire'")
-        .execute(&initialized)
-        .await
-        .expect("seed preserved value");
+        .expect("initialize reference current store");
+    let sqlx_rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, checksum FROM _sqlx_migrations WHERE version <= 2 ORDER BY version",
+    )
+    .fetch_all(&initialized)
+    .await
+    .expect("read v1-v2 sqlx migration ledger");
+    let versioned_rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, name, checksum FROM terminalq_schema_migrations WHERE version <= 2 ORDER BY version",
+    )
+    .fetch_all(&initialized)
+    .await
+    .expect("read v1-v2 versioned migration ledger");
     initialized.close().await;
 
-    let downgrade = SqlitePoolOptions::new()
+    let store = root.join("store.sqlite3");
+    let v2 = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&store)
+                .create_if_missing(true)
                 .foreign_keys(true),
         )
         .await
-        .expect("open v2 fixture");
-    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
-        .execute(&downgrade)
+        .expect("create managed v2 fixture");
+    sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
+        .execute(&v2)
         .await
-        .expect("remove future migration marker");
-    sqlx::query("DROP TABLE event_dispatch_cursors")
-        .execute(&downgrade)
+        .expect("apply v1 schema");
+    sqlx::raw_sql(include_str!("../migrations/0002_preferences.sql"))
+        .execute(&v2)
         .await
-        .expect("restore v2 schema image");
+        .expect("apply v2 preferences schema");
+    sqlx::raw_sql(include_str!("../schema/0002_versioned_migrations.sql"))
+        .execute(&v2)
+        .await
+        .expect("apply v2 versioned schema");
+    sqlx::raw_sql(
+        "CREATE TABLE _sqlx_migrations (
+             version BIGINT PRIMARY KEY,
+             description TEXT NOT NULL,
+             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+             success BOOLEAN NOT NULL,
+             checksum BLOB NOT NULL,
+             execution_time BIGINT NOT NULL
+         );",
+    )
+    .execute(&v2)
+    .await
+    .expect("create sqlx ledger");
+    for (version, description, checksum) in sqlx_rows {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (?, ?, TRUE, ?, 0)",
+        )
+        .bind(version)
+        .bind(description)
+        .bind(checksum)
+        .execute(&v2)
+        .await
+        .expect("seed v2 sqlx ledger row");
+    }
+    for (version, name, checksum) in versioned_rows {
+        sqlx::query(
+            "INSERT INTO terminalq_schema_migrations (version, name, checksum)
+             VALUES (?, ?, ?)",
+        )
+        .bind(version)
+        .bind(name)
+        .bind(checksum)
+        .execute(&v2)
+        .await
+        .expect("seed v2 versioned ledger row");
+    }
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES (?, 'human', ?, ?)",
+    )
+    .bind(terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID)
+    .bind(terminalq_store::startup::SEED_OWNER_DISPLAY_NAME)
+    .bind(terminalq_store::startup::SEED_CREATED_AT)
+    .execute(&v2)
+    .await
+    .expect("seed owner");
+    sqlx::query(
+        "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+         VALUES (?, ?, 'Preserved V2', ?)",
+    )
+    .bind(terminalq_store::startup::SEED_ROOM_ID)
+    .bind(terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID)
+    .bind(terminalq_store::startup::SEED_CREATED_AT)
+    .execute(&v2)
+    .await
+    .expect("seed preserved v2 room");
     sqlx::query("PRAGMA user_version = 2")
-        .execute(&downgrade)
+        .execute(&v2)
         .await
-        .expect("restore v2 version");
-    downgrade.close().await;
+        .expect("mark v2 version");
+    v2.close().await;
 
     let upgraded = terminalq_store::startup::open_local(&store, false)
         .await
@@ -400,7 +474,10 @@ async fn managed_v2_store_applies_forward_dispatch_migration_and_preserves_data(
             .fetch_all(&upgraded)
             .await
             .expect("upgraded ledger");
-    assert_eq!(versions, vec![1, 2, 3]);
+    assert_eq!(
+        versions,
+        (1..=i64::from(terminalq_store::STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+    );
     upgraded.close().await;
     let _ = std::fs::remove_dir_all(root);
 }

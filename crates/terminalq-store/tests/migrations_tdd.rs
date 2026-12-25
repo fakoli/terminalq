@@ -255,7 +255,10 @@ async fn upgrades_supported_v1_without_losing_state_ownership_revisions_or_event
 
     assert_eq!(report.from_version, 1);
     assert_eq!(report.to_version, terminalq_store::STORE_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![2, 3]);
+    assert_eq!(
+        report.applied_versions,
+        (2..=terminalq_store::STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(committed_snapshot(&pool).await, before);
     assert_eq!(
         inspect(&pool)
@@ -282,7 +285,10 @@ async fn fresh_database_applies_all_versions_and_repeated_migration_is_a_noop() 
     let first = migrate(&pool).await.expect("initialize fresh database");
     assert_eq!(first.from_version, 0);
     assert_eq!(first.to_version, terminalq_store::STORE_SCHEMA_VERSION);
-    assert_eq!(first.applied_versions, vec![1, 2, 3]);
+    assert_eq!(
+        first.applied_versions,
+        (1..=terminalq_store::STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     let second = migrate(&pool).await.expect("repeat migration");
     assert_eq!(second.from_version, terminalq_store::STORE_SCHEMA_VERSION);
@@ -639,7 +645,10 @@ async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
     let report = migrate(&pool).await.expect("upgrade with update history");
     assert_eq!(report.from_version, 1);
     assert_eq!(report.to_version, terminalq_store::STORE_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![2, 3]);
+    assert_eq!(
+        report.applied_versions,
+        (2..=terminalq_store::STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert_eq!(
         inspect(&pool)
             .await
@@ -681,12 +690,11 @@ async fn preference_store_open_initializes_without_synthetic_sqlx_migrations_tab
             .version,
         terminalq_store::STORE_SCHEMA_VERSION
     );
-    let has_sqlx_table: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE name = '_sqlx_migrations'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .expect("check sqlite_schema for _sqlx_migrations");
+    let has_sqlx_table: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name = '_sqlx_migrations'")
+            .fetch_one(store.pool())
+            .await
+            .expect("check sqlite_schema for _sqlx_migrations");
     assert_eq!(
         has_sqlx_table, 0,
         "PreferenceStore::open must use migrate() without creating a synthetic _sqlx_migrations table"

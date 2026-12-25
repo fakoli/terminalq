@@ -361,7 +361,10 @@ async fn fresh_provisioning_is_published_once_and_is_idempotent() {
             .fetch_all(&pool)
             .await
             .expect("read migration ledger");
-    assert_eq!(migrations, vec![1, 2, 3]);
+    assert_eq!(
+        migrations,
+        (1..=i64::from(terminalq_store::STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+    );
     let seed: (String, String) =
         sqlx::query_as("SELECT display_name, created_at FROM principals WHERE id = ?")
             .bind(terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID)

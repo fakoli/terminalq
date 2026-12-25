@@ -263,7 +263,10 @@ async fn application_upgrade_retains_verified_pre_upgrade_recovery() {
         .expect("application initialization must back up before upgrading");
     assert_eq!(initialization.migration.from_version, 1);
     assert_eq!(initialization.migration.to_version, STORE_SCHEMA_VERSION);
-    assert_eq!(initialization.migration.applied_versions, vec![2, 3]);
+    assert_eq!(
+        initialization.migration.applied_versions,
+        (2..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let recovery = initialization
         .recovery_backup
         .expect("supported upgrade must retain a recovery artifact");
@@ -276,7 +279,10 @@ async fn application_upgrade_retains_verified_pre_upgrade_recovery() {
     retained.close().await;
 
     let upgraded = connect_read_only(&store_path).await;
-    assert_eq!(inspect(&upgraded).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&upgraded).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(recovery_snapshot(&upgraded).await, before);
 }
 
@@ -388,7 +394,10 @@ async fn older_verified_backup_is_refused_without_losing_post_upgrade_work() {
     );
 
     let unchanged = connect(&store_path, false).await;
-    assert_eq!(inspect(&unchanged).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&unchanged).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
@@ -958,7 +967,10 @@ async fn busy_current_destination_is_not_misclassified_as_damaged_or_downgraded(
     destination.close().await;
 
     let reopened = connect_read_only(&destination_path).await;
-    assert_eq!(inspect(&reopened).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&reopened).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     reopened.close().await;
 }
 
@@ -2608,7 +2620,10 @@ async fn concurrent_fresh_initialization_serializes_and_creates_a_private_store(
         0o600
     );
     let reopened = connect_read_only(&store_path).await;
-    assert_eq!(inspect(&reopened).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&reopened).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
 }
 
 #[tokio::test]
@@ -2830,14 +2845,20 @@ async fn backup_and_upgrade_accept_legitimate_create_then_update_history() {
         .expect("upgrade must accept legitimate create+update history");
     assert_eq!(initialization.migration.from_version, 1);
     assert_eq!(initialization.migration.to_version, STORE_SCHEMA_VERSION);
-    assert_eq!(initialization.migration.applied_versions, vec![2, 3]);
+    assert_eq!(
+        initialization.migration.applied_versions,
+        (2..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let recovery = initialization
         .recovery_backup
         .expect("upgrade retains its pre-upgrade backup");
     assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
 
     let upgraded = connect_read_only(&store_path).await;
-    assert_eq!(inspect(&upgraded).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&upgraded).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     let upgraded_history: (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT revision FROM resource_states WHERE resource_id = 'res_brief'),
                 (SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'),
@@ -2912,7 +2933,10 @@ async fn older_same_schema_version_two_backup_is_refused_without_discarding_newe
     );
 
     let unchanged = connect_read_only(&destination_path).await;
-    assert_eq!(inspect(&unchanged).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&unchanged).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
@@ -3109,7 +3133,10 @@ async fn pruned_newer_version_two_destination_refuses_older_backup_with_more_ret
     );
 
     let unchanged = connect_read_only(&destination_path).await;
-    assert_eq!(inspect(&unchanged).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&unchanged).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
@@ -3197,7 +3224,10 @@ async fn fully_pruned_newer_version_two_destination_refuses_older_backup() {
     );
 
     let unchanged = connect_read_only(&destination_path).await;
-    assert_eq!(inspect(&unchanged).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&unchanged).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
@@ -3356,7 +3386,10 @@ async fn fully_pruned_stores_have_migration_and_backup_history_parity() {
     v2.close().await;
 
     let v2_read_only = connect_read_only(&v2_path).await;
-    assert_eq!(inspect(&v2_read_only).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&v2_read_only).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     v2_read_only.close().await;
     let v2_backup = create_verified_backup(&v2_path, &v2_backup_path)
         .await
@@ -3396,7 +3429,10 @@ async fn fully_pruned_stores_have_migration_and_backup_history_parity() {
     assert_eq!(verify_backup(&recovery.path).await.unwrap(), recovery);
 
     let upgraded = connect_read_only(&v1_path).await;
-    assert_eq!(inspect(&upgraded).await.unwrap().version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        inspect(&upgraded).await.unwrap().version,
+        STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT first_retained_sequence FROM durable_event_retention_floors
@@ -3454,7 +3490,9 @@ async fn fully_pruned_v2_rejects_head_revision_exceeding_last_event_sequence() {
 async fn partially_pruned_v2_with_only_unreceipted_updates_is_verified_and_bounded() {
     let directory = TestDirectory::new();
     let store_path = directory.path().join("partially-pruned-updates-v2.sqlite3");
-    let backup_path = directory.path().join("partially-pruned-updates-v2.backup.sqlite3");
+    let backup_path = directory
+        .path()
+        .join("partially-pruned-updates-v2.backup.sqlite3");
 
     let pool = connect(&store_path, true).await;
     migrate(&pool).await.expect("initialize v2 store");
@@ -3535,9 +3573,11 @@ async fn initialize_and_restore_reject_symlink_before_creating_maintenance_lock(
         "initialize_application_store must reject symlink before creating maintenance lock"
     );
 
-    assert!(initialize_application_store_for_runtime(&symlink_store)
-        .await
-        .is_err());
+    assert!(
+        initialize_application_store_for_runtime(&symlink_store)
+            .await
+            .is_err()
+    );
     assert!(
         !lock_path.exists(),
         "initialize_application_store_for_runtime must reject symlink before creating maintenance lock"

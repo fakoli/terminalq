@@ -21,7 +21,7 @@ const SQLITE_BUSY: i32 = 5;
 const SQLITE_LOCKED: i32 = 6;
 const SQLITE_CORRUPT: i32 = 11;
 const SQLITE_NOTADB: i32 = 26;
-const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_secs(1);
+const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Verification status of a published backup or raw recovery artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]

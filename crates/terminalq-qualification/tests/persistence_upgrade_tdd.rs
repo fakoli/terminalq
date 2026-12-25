@@ -938,7 +938,10 @@ async fn fresh_migration_reaches_store_schema_version_and_is_idempotent() {
         .expect("initialize fresh application store");
     assert_eq!(first_init.migration.from_version, 0);
     assert_eq!(first_init.migration.to_version, STORE_SCHEMA_VERSION);
-    assert_eq!(first_init.migration.applied_versions, vec![1, 2, 3]);
+    assert_eq!(
+        first_init.migration.applied_versions,
+        (1..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     assert!(first_init.recovery_backup.is_none());
 
     // Repeated startup initialization must be a no-op without creating unnecessary recovery backups.
@@ -1044,7 +1047,10 @@ async fn supported_v1_and_v2_upgrades_preserve_state_ownership_authorization_and
         .expect("production startup must back up and upgrade v1 -> v3");
     assert_eq!(v1_init.migration.from_version, 1);
     assert_eq!(v1_init.migration.to_version, STORE_SCHEMA_VERSION);
-    assert_eq!(v1_init.migration.applied_versions, vec![2, 3]);
+    assert_eq!(
+        v1_init.migration.applied_versions,
+        (2..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let v1_recovery = v1_init
         .recovery_backup
         .expect("supported v1 upgrade must retain verified pre-upgrade recovery backup");
@@ -1148,7 +1154,10 @@ async fn supported_v1_and_v2_upgrades_preserve_state_ownership_authorization_and
         .expect("production startup must back up and upgrade v2 -> v3");
     assert_eq!(v2_init.migration.from_version, 2);
     assert_eq!(v2_init.migration.to_version, STORE_SCHEMA_VERSION);
-    assert_eq!(v2_init.migration.applied_versions, vec![3]);
+    assert_eq!(
+        v2_init.migration.applied_versions,
+        (3..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let v2_recovery = v2_init
         .recovery_backup
         .expect("supported v2 upgrade must retain verified pre-upgrade recovery backup");
@@ -2286,7 +2295,9 @@ async fn restore_rejects_unsupported_downgrade_without_discarding_post_upgrade_w
     match downgrade_result {
         Err(BackupError::Verification(message)) => {
             assert!(
-                message.contains("older schema version 1 cannot replace existing schema version 3"),
+                message.contains(&format!(
+                    "older schema version 1 cannot replace existing schema version {STORE_SCHEMA_VERSION}"
+                )),
                 "unexpected downgrade rejection message: {message}"
             );
         }
