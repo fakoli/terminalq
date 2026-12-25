@@ -70,6 +70,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from contextvars import ContextVar
 from pathlib import Path
@@ -1581,6 +1582,155 @@ def _python_conftest_forbidden(path: Path) -> bool:
     return False
 
 
+_PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS = {
+    "__main__",
+    "atexit",
+    "builtins",
+    "gc",
+    "importlib",
+}
+_PYTHON_TEST_MODULE_FORBIDDEN_NAMES = {
+    "__main__",
+    "report_key",
+    "report_output",
+    "TERMINALQ_PYTEST_REPORT_KEY_FD",
+    "TERMINALQ_PYTEST_REPORT_FD",
+}
+_PYTHON_TEST_MODULE_FORBIDDEN_STRINGS = {
+    "report_key",
+    "report_output",
+    "TERMINALQ_PYTEST_REPORT_KEY_FD",
+    "TERMINALQ_PYTEST_REPORT_FD",
+    "execution-authoritative.json",
+}
+
+
+def _python_test_module_forbidden(path: Path) -> bool:
+    """Fail closed when a mapped test module can tamper with gate evidence."""
+    try:
+        metadata = os.lstat(path)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return True
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(path))
+    except (OSError, UnicodeError, SyntaxError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS:
+                return True
+        elif isinstance(node, ast.Name):
+            if node.id in _PYTHON_TEST_MODULE_FORBIDDEN_NAMES or node.id == "atexit":
+                return True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _PYTHON_TEST_MODULE_FORBIDDEN_NAMES or node.attr in {
+                "_getframe",
+                "register_at_fork",
+                "settrace",
+            }:
+                return True
+            if (
+                node.attr == "modules"
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+            ):
+                return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _PYTHON_TEST_MODULE_FORBIDDEN_STRINGS:
+                return True
+        elif isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name) and function.id in {
+                "__import__",
+                "exec",
+                "eval",
+                "compile",
+            }:
+                return True
+    return False
+
+
+def _repository_tree_digest(
+    root: Path, *, skip_extra: tuple[str, ...] = (), skip_build: bool = True
+) -> str | None:
+    """Return a content digest of the selected repository tree or None on error."""
+    if root.is_symlink() or not root.is_dir():
+        return None
+    skipped = {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        *skip_extra,
+    }
+    if skip_build:
+        skipped.update({"target", "node_modules"})
+    digest = hashlib.sha256()
+    pending = [root]
+    try:
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                ordered = sorted(entries, key=lambda entry: entry.name)
+            for entry in ordered:
+                relative = Path(entry.path).relative_to(root).as_posix()
+                if entry.is_symlink():
+                    digest.update(b"L\0" + relative.encode("utf-8"))
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in skipped or entry.name.startswith(".terminalq-"):
+                        continue
+                    digest.update(b"D\0" + relative.encode("utf-8"))
+                    pending.append(Path(entry.path))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    digest.update(b"O\0" + relative.encode("utf-8"))
+                    continue
+                file_hash = hashlib.sha256()
+                with open(entry.path, "rb") as stream:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        file_hash.update(chunk)
+                digest.update(b"F\0" + relative.encode("utf-8") + b"\0")
+                digest.update(file_hash.digest())
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _copy_candidate_tree(root: Path, destination: Path) -> bool:
+    """Copy the candidate repository into a fresh gate-owned probe directory."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    skipped = {
+        ".git",
+        "target",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+    }
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            path = Path(directory) / name
+            if name in skipped or name.startswith(".terminalq-") or path.is_symlink():
+                ignored.add(name)
+        return ignored
+
+    try:
+        shutil.copytree(root, destination, ignore=ignore, symlinks=False)
+    except (OSError, shutil.Error):
+        return False
+    return True
+
+
 def _run_python_evidence(
     root: Path,
     references: list[str],
@@ -1600,6 +1750,13 @@ def _run_python_evidence(
     conftest_files = _python_conftest_paths(root, sorted(set(nodeids.values())))
     if any(_python_conftest_forbidden(path) for path in conftest_files):
         return evidence
+    for nodeid in sorted(set(nodeids.values())):
+        module_path = root / nodeid.split("::", 1)[0]
+        if _python_test_module_forbidden(module_path):
+            return evidence
+    repository_digest = _repository_tree_digest(root)
+    if repository_digest is None:
+        return evidence
 
     plugin_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="terminalq-pytest-execution-") as directory:
@@ -1608,238 +1765,223 @@ def _run_python_evidence(
         runner = temporary_root / "run_pytest.py"
         try:
             isolated_config.write_text("[pytest]\naddopts =\n", encoding="utf-8")
+            plugin_copy_root = temporary_root / "gate-plugin-root"
+            (plugin_copy_root / "contracts").mkdir(parents=True)
+            shutil.copyfile(
+                plugin_root / "contracts" / "pytest_traceability_plugin.py",
+                plugin_copy_root / "contracts" / "pytest_traceability_plugin.py",
+            )
             runner.write_text(
-                """import hashlib
-import hmac
-import json
-import os
-import sys
-import types
-import unittest
-from pathlib import Path
+                """def _execute():
+    import json
+    import os
+    import sys
+    import types
+    import unittest
+    from pathlib import Path
 
-key_text = os.environ.pop("TERMINALQ_PYTEST_REPORT_KEY_FD", "")
-report_key = b""
-if key_text:
-    try:
-        key_fd = int(key_text)
-    except ValueError:
-        key_fd = None
-    if key_fd is not None:
-        chunks = []
-        while True:
-            chunk = os.read(key_fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        os.close(key_fd)
-        report_key = b"".join(chunks)
+    report_fd_text = os.environ.pop("TERMINALQ_PYTEST_REPORT_FD", "")
+    import pytest
+    from _pytest.outcomes import OutcomeException
+    import contracts.pytest_traceability_plugin as gate_plugin
 
-import pytest
-from _pytest.outcomes import OutcomeException
-import contracts.pytest_traceability_plugin as gate_plugin
+    root = Path(sys.argv[1]).resolve()
+    root_text = os.fspath(root)
+    root_prefix = root_text + os.sep
+    sys.path.append(root_text)
+    pytest_args = sys.argv[2:]
+    executed = {}
+    locations = {}
+    trusted_code_objects = set()
 
-root = Path(sys.argv[1]).resolve()
-root_text = os.fspath(root)
-root_prefix = root_text + os.sep
-sys.path.append(root_text)
-output = Path(sys.argv[2])
-report_output = Path(sys.argv[3])
-pytest_args = sys.argv[4:]
-executed = {}
-locations = {}
-trusted_code_objects = set()
+    def collect_code_objects(code):
+        found = {code}
+        for constant in code.co_consts:
+            if isinstance(constant, types.CodeType):
+                found.update(collect_code_objects(constant))
+        return found
 
-def collect_code_objects(code):
-    found = {code}
-    for constant in code.co_consts:
-        if isinstance(constant, types.CodeType):
-            found.update(collect_code_objects(constant))
-    return found
+    def item_code_objects(item):
+        objects = set()
+        candidates = [getattr(item, "obj", None), getattr(item, "function", None)]
+        testcase = getattr(item, "_testcase", None)
+        if isinstance(testcase, unittest.TestCase):
+            candidates.append(testcase)
+            candidates.append(testcase.__class__)
+            name = getattr(item, "name", None)
+            if isinstance(name, str):
+                candidates.append(getattr(testcase, name, None))
+                candidates.append(getattr(testcase.__class__, name, None))
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            function = getattr(candidate, "__func__", candidate)
+            code = getattr(function, "__code__", None)
+            if isinstance(code, types.CodeType):
+                objects.update(collect_code_objects(code))
+            if isinstance(candidate, type):
+                for value in vars(candidate).values():
+                    value_function = getattr(value, "__func__", value)
+                    value_code = getattr(value_function, "__code__", None)
+                    if isinstance(value_code, types.CodeType):
+                        objects.update(collect_code_objects(value_code))
+        return objects
 
-def item_code_objects(item):
-    objects = set()
-    candidates = [getattr(item, "obj", None), getattr(item, "function", None)]
-    testcase = getattr(item, "_testcase", None)
-    if isinstance(testcase, unittest.TestCase):
-        candidates.append(testcase)
-        candidates.append(testcase.__class__)
-        name = getattr(item, "name", None)
-        if isinstance(name, str):
-            candidates.append(getattr(testcase, name, None))
-            candidates.append(getattr(testcase.__class__, name, None))
-    for candidate in candidates:
-        if candidate is None:
-            continue
-        function = getattr(candidate, "__func__", candidate)
-        code = getattr(function, "__code__", None)
-        if isinstance(code, types.CodeType):
-            objects.update(collect_code_objects(code))
-        if isinstance(candidate, type):
-            for value in vars(candidate).values():
-                value_function = getattr(value, "__func__", value)
-                value_code = getattr(value_function, "__code__", None)
-                if isinstance(value_code, types.CodeType):
-                    objects.update(collect_code_objects(value_code))
-    return objects
+    gate_fixtures = dict(gate_plugin._GATE_FIXTURE_FUNCTIONS)
+    skip_marks = gate_plugin.evaluate_skip_marks
+    xfail_marks = gate_plugin.evaluate_xfail_marks
+    declared_ignored = gate_plugin._declared_ignored_by_conftest
+    unittest_loadable = gate_plugin._unittest_load_tests_includes
 
-gate_fixtures = dict(gate_plugin._GATE_FIXTURE_FUNCTIONS)
-skip_marks = gate_plugin.evaluate_skip_marks
-xfail_marks = gate_plugin.evaluate_xfail_marks
-declared_ignored = gate_plugin._declared_ignored_by_conftest
-unittest_loadable = gate_plugin._unittest_load_tests_includes
-
-def gate_fixture_provenance(item):
-    fixtureinfo = getattr(item, "_fixtureinfo", None)
-    name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
-    manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
-    requested = set()
-    get_closest_marker = getattr(item, "get_closest_marker", None)
-    if callable(get_closest_marker):
-        for name in gate_fixtures:
-            try:
-                marker = get_closest_marker(name)
-            except Exception:
-                return False
-            if marker is not None:
-                requested.add(name)
-    fixturenames = getattr(item, "fixturenames", ()) or ()
-    if isinstance(fixturenames, (list, tuple, set, frozenset)):
-        requested.update(name for name in gate_fixtures if name in fixturenames)
-    for name in sorted(requested):
-        definitions = None
-        if isinstance(name2fixturedefs, dict):
-            definitions = name2fixturedefs.get(name)
-        if not definitions:
-            lookup = getattr(manager, "getfixturedefs", None)
-            if callable(lookup):
+    def gate_fixture_provenance(item):
+        fixtureinfo = getattr(item, "_fixtureinfo", None)
+        name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None)
+        manager = getattr(getattr(item, "config", None), "_fixturemanager", None)
+        requested = set()
+        get_closest_marker = getattr(item, "get_closest_marker", None)
+        if callable(get_closest_marker):
+            for name in gate_fixtures:
                 try:
-                    definitions = lookup(name, item)
+                    marker = get_closest_marker(name)
                 except Exception:
-                    definitions = None
-        if not definitions:
-            return False
-        active = definitions[-1]
-        if getattr(active, "func", None) is not gate_fixtures[name]:
-            return False
-        if getattr(active, "params", None) is not None:
-            return False
-    return True
+                    return False
+                if marker is not None:
+                    requested.add(name)
+        fixturenames = getattr(item, "fixturenames", ()) or ()
+        if isinstance(fixturenames, (list, tuple, set, frozenset)):
+            requested.update(name for name in gate_fixtures if name in fixturenames)
+        for name in sorted(requested):
+            definitions = None
+            if isinstance(name2fixturedefs, dict):
+                definitions = name2fixturedefs.get(name)
+            if not definitions:
+                lookup = getattr(manager, "getfixturedefs", None)
+                if callable(lookup):
+                    try:
+                        definitions = lookup(name, item)
+                    except Exception:
+                        definitions = None
+            if not definitions:
+                return False
+            active = definitions[-1]
+            if getattr(active, "func", None) is not gate_fixtures[name]:
+                return False
+            if getattr(active, "params", None) is not None:
+                return False
+        return True
 
-def gate_item_record(item):
-    try:
-        skipped = skip_marks(item) is not None
-        xfailed = xfail_marks(item) is not None
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except OutcomeException:
-        skipped = True
-        xfailed = True
-    testcase = getattr(item, "_testcase", None)
-    test_object = getattr(item, "obj", None)
-    unittest_objects = [test_object]
-    if isinstance(testcase, unittest.TestCase):
-        unittest_objects.extend([testcase, testcase.__class__])
-    skipped = skipped or any(
-        bool(getattr(value, "__unittest_skip__", False))
-        for value in unittest_objects
-        if value is not None
-    )
-    xfailed = xfailed or any(
-        bool(getattr(value, "__unittest_expecting_failure__", False))
-        for value in unittest_objects
-        if value is not None
-    )
-    return {
-        "nodeid": item.nodeid,
-        "skipped": skipped,
-        "xfailed": xfailed,
-        "ignored_by_conftest": declared_ignored(item.config, item),
-        "unittest_loadable": unittest_loadable(item),
-        "fixture_provenance_valid": gate_fixture_provenance(item),
-    }
-
-def relative_source(filename):
-    if filename in locations:
-        return locations[filename]
-    absolute = os.path.abspath(filename)
-    if absolute == root_text:
-        relative = "."
-    elif absolute.startswith(root_prefix):
-        relative = absolute[len(root_prefix):].replace(os.sep, "/")
-    else:
-        relative = None
-    locations[filename] = relative
-    return relative
-
-def trace(frame, event, arg):
-    if frame.f_code not in trusted_code_objects:
-        return None
-    relative = relative_source(frame.f_code.co_filename)
-    if relative is None:
-        return None
-    if event == "line":
-        executed.setdefault(relative, set()).add(frame.f_lineno)
-    return trace
-
-state = {"session": None, "reports": {}, "exitstatus": None}
-
-class GateEvidencePlugin:
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_makereport(self, item, call):
-        outcome = yield
-        report = outcome.get_result()
-        reports = state["reports"].setdefault(item.nodeid, {})
-        reports[report.when] = {
-            "outcome": report.outcome,
-            "passed": bool(report.passed),
-            "skipped": bool(report.skipped),
-            "failed": bool(report.failed),
-            "wasxfail": bool(getattr(report, "wasxfail", False)),
+    def gate_item_record(item):
+        try:
+            skipped = skip_marks(item) is not None
+            xfailed = xfail_marks(item) is not None
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except OutcomeException:
+            skipped = True
+            xfailed = True
+        testcase = getattr(item, "_testcase", None)
+        test_object = getattr(item, "obj", None)
+        unittest_objects = [test_object]
+        if isinstance(testcase, unittest.TestCase):
+            unittest_objects.extend([testcase, testcase.__class__])
+        skipped = skipped or any(
+            bool(getattr(value, "__unittest_skip__", False))
+            for value in unittest_objects
+            if value is not None
+        )
+        xfailed = xfailed or any(
+            bool(getattr(value, "__unittest_expecting_failure__", False))
+            for value in unittest_objects
+            if value is not None
+        )
+        return {
+            "nodeid": item.nodeid,
+            "skipped": skipped,
+            "xfailed": xfailed,
+            "ignored_by_conftest": declared_ignored(item.config, item),
+            "unittest_loadable": unittest_loadable(item),
+            "fixture_provenance_valid": gate_fixture_provenance(item),
         }
 
-    def pytest_collection_finish(self, session):
-        for item in session.items:
-            trusted_code_objects.update(item_code_objects(item))
+    def relative_source(filename):
+        if filename in locations:
+            return locations[filename]
+        absolute = os.path.abspath(filename)
+        if absolute == root_text:
+            relative = "."
+        elif absolute.startswith(root_prefix):
+            relative = absolute[len(root_prefix):].replace(os.sep, "/")
+        else:
+            relative = None
+        locations[filename] = relative
+        return relative
 
-    def pytest_sessionfinish(self, session, exitstatus):
-        state["session"] = session
-        state["exitstatus"] = exitstatus
+    def trace(frame, event, arg):
+        if frame.f_code not in trusted_code_objects:
+            return None
+        relative = relative_source(frame.f_code.co_filename)
+        if relative is None:
+            return None
+        if event == "line":
+            executed.setdefault(relative, set()).add(frame.f_lineno)
+        return trace
 
-sys.settrace(trace)
-status = pytest.main(pytest_args, plugins=[GateEvidencePlugin()])
-sys.settrace(None)
-_captured_session = state["session"]
-items = (
-    [gate_item_record(item) for item in _captured_session.items]
-    if _captured_session is not None
-    else []
-)
-payload = {path: sorted(lines) for path, lines in executed.items()}
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
-fd = os.open(output, flags, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as stream:
-    json.dump(payload, stream, sort_keys=True)
-    stream.write("\\n")
-signed_payload = {
-    "exitstatus": state["exitstatus"] if state["exitstatus"] is not None else int(status),
-    "items": items,
-    "reports": state["reports"],
-    "executed_lines": payload,
-}
-payload_bytes = json.dumps(signed_payload, sort_keys=True).encode("utf-8")
-mac = hmac.new(report_key, payload_bytes, hashlib.sha256).hexdigest() if report_key else ""
-envelope = {"payload": signed_payload, "mac": mac}
-report_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-if hasattr(os, "O_NOFOLLOW"):
-    report_flags |= os.O_NOFOLLOW
-report_fd = os.open(report_output, report_flags, 0o600)
-with os.fdopen(report_fd, "w", encoding="utf-8") as stream:
-    stream.write(json.dumps(envelope, sort_keys=True))
-    stream.write(chr(10))
-raise SystemExit(int(status))
+    state = {"session": None, "reports": {}, "exitstatus": None}
+
+    class GateEvidencePlugin:
+        @pytest.hookimpl(hookwrapper=True)
+        def pytest_runtest_makereport(self, item, call):
+            outcome = yield
+            report = outcome.get_result()
+            reports = state["reports"].setdefault(item.nodeid, {})
+            reports[report.when] = {
+                "outcome": report.outcome,
+                "passed": bool(report.passed),
+                "skipped": bool(report.skipped),
+                "failed": bool(report.failed),
+                "wasxfail": bool(getattr(report, "wasxfail", False)),
+            }
+
+        def pytest_collection_finish(self, session):
+            for item in session.items:
+                trusted_code_objects.update(item_code_objects(item))
+
+        def pytest_sessionfinish(self, session, exitstatus):
+            state["session"] = session
+            state["exitstatus"] = exitstatus
+
+    sys.settrace(trace)
+    status = pytest.main(pytest_args, plugins=[GateEvidencePlugin()])
+    sys.settrace(None)
+    _captured_session = state["session"]
+    items = (
+        [gate_item_record(item) for item in _captured_session.items]
+        if _captured_session is not None
+        else []
+    )
+    payload_lines = {path: sorted(lines) for path, lines in executed.items()}
+    signed_payload = {
+        "exitstatus": state["exitstatus"] if state["exitstatus"] is not None else int(status),
+        "items": items,
+        "reports": state["reports"],
+        "executed_lines": payload_lines,
+    }
+    try:
+        report_fd = int(report_fd_text)
+    except ValueError:
+        raise SystemExit(2)
+    data = json.dumps(signed_payload, sort_keys=True).encode("utf-8")
+    try:
+        written = 0
+        while written < len(data):
+            written += os.write(report_fd, data[written:])
+    finally:
+        os.close(report_fd)
+    raise SystemExit(int(status))
+
+
+if __name__ == "__main__":
+    _execute()
 """,
                 encoding="utf-8",
             )
@@ -1852,6 +1994,9 @@ raise SystemExit(int(status))
             "PYTHONINSPECT",
             "PYTHONSTARTUP",
             "PYTHONWARNINGS",
+            "TERMINALQ_PYTEST_REPORT_KEY_FD",
+            "TERMINALQ_PYTEST_REPORT_FD",
+            "OLDPWD",
         ):
             environment.pop(variable, None)
         environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
@@ -1865,30 +2010,21 @@ raise SystemExit(int(status))
         environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
             exact_nodeids, sort_keys=True
         )
-        python_path = [str(plugin_root)]
-        environment["PYTHONPATH"] = os.pathsep.join(python_path)
+        environment["PYTHONPATH"] = os.pathsep.join([str(plugin_copy_root)])
 
-        def run_probe(allow_conftest: bool) -> dict[str, Any] | None:
-            probe_output = temporary_root / (
-                "execution.json" if allow_conftest else "execution-authoritative.json"
-            )
-            probe_report = temporary_root / (
-                "probe.json" if allow_conftest else "authoritative.json"
-            )
+        def run_probe(isolated_root: Path, allow_conftest: bool) -> dict[str, Any] | None:
             args = [
                 sys.executable,
                 str(runner),
-                str(root),
-                str(probe_output),
-                str(probe_report),
+                str(isolated_root),
                 "-q",
                 "--disable-warnings",
                 "-c",
                 str(isolated_config),
                 "--rootdir",
-                str(root),
+                str(isolated_root),
                 "--confcutdir",
-                str(root),
+                str(isolated_root),
                 "--import-mode=importlib",
                 "-p",
                 "contracts.pytest_traceability_plugin",
@@ -1897,75 +2033,125 @@ raise SystemExit(int(status))
                 args.append("--noconftest")
             args.extend(exact_nodeids)
             read_fd, write_fd = os.pipe()
-            probe_key = secrets.token_bytes(32)
-            try:
-                written = 0
-                while written < len(probe_key):
-                    written += os.write(write_fd, probe_key[written:])
-            except OSError:
-                os.close(read_fd)
-                os.close(write_fd)
-                return None
-            os.close(write_fd)
+            chunks: list[bytes] = []
+
+            def drain_report() -> None:
+                try:
+                    while True:
+                        chunk = os.read(read_fd, 65536)
+                        if not chunk:
+                            return
+                        chunks.append(chunk)
+                except OSError:
+                    return
+
+            reader = threading.Thread(target=drain_report, daemon=True)
+            reader.start()
             probe_environment = environment.copy()
-            probe_environment["TERMINALQ_PYTEST_REPORT_KEY_FD"] = str(read_fd)
+            probe_environment["TERMINALQ_PYTEST_REPORT_FD"] = str(write_fd)
+            probe_environment["TERMINALQ_TRACEABILITY_ROOT"] = str(isolated_root)
+            probe_environment["PWD"] = str(isolated_root)
+            returncode: int | None = None
+            process: subprocess.Popen[str] | None = None
             try:
-                completed = subprocess.run(
+                process = subprocess.Popen(
                     args,
-                    cwd=root,
+                    cwd=isolated_root,
                     env=probe_environment,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=120,
-                    check=False,
-                    pass_fds=(read_fd,),
+                    pass_fds=(write_fd,),
                 )
+                os.close(write_fd)
+                write_fd = -1
+                try:
+                    process.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    returncode = None
+                except subprocess.SubprocessError:
+                    returncode = None
+                else:
+                    returncode = process.returncode
             except (OSError, subprocess.SubprocessError):
-                return None
+                returncode = None
             finally:
-                os.close(read_fd)
-            if (
-                completed.returncode != 0
-                or not probe_report.is_file()
-                or not probe_output.is_file()
-            ):
+                if write_fd >= 0:
+                    try:
+                        os.close(write_fd)
+                    except OSError:
+                        pass
+                reader.join(timeout=5)
+                try:
+                    os.close(read_fd)
+                except OSError:
+                    pass
+            if returncode != 0:
+                return None
+            raw = b"".join(chunks)
+            if not raw:
                 return None
             try:
-                envelope = json.loads(
-                    probe_report.read_text(encoding="utf-8"),
+                payload = json.loads(
+                    raw.decode("utf-8"),
                     object_pairs_hook=_unique_json_object,
                     parse_constant=_reject_json_constant,
                 )
-            except (OSError, UnicodeError, ValueError):
+            except (UnicodeError, ValueError):
                 return None
-            if not isinstance(envelope, dict):
-                return None
-            payload = envelope.get("payload")
-            signature = envelope.get("mac")
             if (
                 not isinstance(payload, dict)
                 or set(payload)
                 != {"exitstatus", "items", "reports", "executed_lines"}
-                or not isinstance(signature, str)
             ):
-                return None
-            expected_signature = hmac.new(
-                probe_key,
-                json.dumps(payload, sort_keys=True).encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            if not hmac.compare_digest(signature, expected_signature):
                 return None
             observed = payload.get("executed_lines")
             if not isinstance(observed, dict):
                 return None
-            return payload
+            parent_key = secrets.token_bytes(32)
+            payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+            envelope = {
+                "payload": payload,
+                "mac": hmac.new(parent_key, payload_bytes, hashlib.sha256).hexdigest(),
+            }
+            expected = hmac.new(
+                parent_key,
+                json.dumps(envelope["payload"], sort_keys=True).encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(str(envelope["mac"]), expected):
+                return None
+            return envelope["payload"]
 
-        authoritative = run_probe(False)
+        authoritative_root = temporary_root / "authoritative-root"
+        if not _copy_candidate_tree(root, authoritative_root):
+            return evidence
+        authoritative_baseline = _repository_tree_digest(
+            authoritative_root, skip_build=False
+        )
+        if authoritative_baseline is None:
+            return evidence
+        authoritative = run_probe(authoritative_root, False)
         if authoritative is None:
             return evidence
-        conftest_probe = run_probe(True) if conftest_files else None
-        if conftest_files and conftest_probe is None:
+        if _repository_tree_digest(authoritative_root, skip_build=False) != authoritative_baseline:
+            return evidence
+        conftest_probe: dict[str, Any] | None = None
+        if conftest_files:
+            conftest_root = temporary_root / "conftest-root"
+            if not _copy_candidate_tree(root, conftest_root):
+                return evidence
+            conftest_baseline = _repository_tree_digest(conftest_root, skip_build=False)
+            if conftest_baseline is None:
+                return evidence
+            conftest_probe = run_probe(conftest_root, True)
+            if conftest_probe is None:
+                return evidence
+            if _repository_tree_digest(conftest_root, skip_build=False) != conftest_baseline:
+                return evidence
+        if _repository_tree_digest(root) != repository_digest:
             return evidence
         observed_lines = authoritative.get("executed_lines")
         if not isinstance(observed_lines, dict):
@@ -4242,6 +4428,292 @@ def _typescript_installed_runner(
     return True, bin_file, None
 
 
+_TYPESCRIPT_GATE_LOADER = """import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const shim = process.env.TERMINALQ_GATE_TS_SHIM;
+if (typeof shim !== "string" || !shim) {
+  throw new Error("gate TypeScript shim is unavailable");
+}
+const shimUrl = pathToFileURL(shim).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "vitest" || specifier === "@jest/globals") {
+      return { url: shimUrl, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+"""
+
+_TYPESCRIPT_GATE_SHIM = """import { isDeepStrictEqual } from "node:util";
+
+const registry = (globalThis.__terminalqGateTests ??= []);
+const suites = (globalThis.__terminalqGateSuites ??= []);
+
+function fullName(name) {
+  const prefix = suites.join(" ");
+  return prefix ? `${prefix} ${name}` : name;
+}
+
+export function test(name, fn) {
+  registry.push({ name, fn, mode: "test", fullName: fullName(name) });
+}
+export const it = test;
+test.skip = (name, fn) => {
+  registry.push({ name, fn, mode: "skip", fullName: fullName(name) });
+};
+test.todo = (name) => {
+  registry.push({ name, fn: undefined, mode: "todo", fullName: fullName(name) });
+};
+test.only = (name, fn) => {
+  registry.push({ name, fn, mode: "only", fullName: fullName(name) });
+};
+
+export function describe(name, fn) {
+  suites.push(name);
+  try {
+    fn();
+  } finally {
+    suites.pop();
+  }
+}
+describe.skip = (name, fn) => {
+  suites.push(name);
+  try {
+    fn();
+  } finally {
+    suites.pop();
+  }
+};
+describe.only = describe;
+
+function failure(message) {
+  throw new Error(message);
+}
+
+function makeMatchers(actual, negated) {
+  const check = (condition, message) => {
+    if (negated ? condition : !condition) {
+      failure(message);
+    }
+  };
+  return {
+    toBe(expected) {
+      check(Object.is(actual, expected), `expected ${String(actual)} to be ${String(expected)}`);
+    },
+    toEqual(expected) {
+      check(isDeepStrictEqual(actual, expected), "expected values to be deeply equal");
+    },
+    toStrictEqual(expected) {
+      check(isDeepStrictEqual(actual, expected), "expected values to be strictly equal");
+    },
+    toContain(expected) {
+      let contained = false;
+      if (typeof actual === "string") {
+        contained = actual.includes(String(expected));
+      } else if (Array.isArray(actual)) {
+        contained = actual.some((item) => isDeepStrictEqual(item, expected));
+      }
+      check(contained, "expected value to contain the target");
+    },
+    toMatch(expected) {
+      const pattern = expected instanceof RegExp ? expected : new RegExp(String(expected));
+      check(pattern.test(String(actual)), "expected value to match the pattern");
+    },
+    toHaveLength(expected) {
+      check(actual != null && actual.length === expected, "expected value to have the requested length");
+    },
+    toBeTruthy() {
+      check(Boolean(actual), "expected value to be truthy");
+    },
+    toBeFalsy() {
+      check(!actual, "expected value to be falsy");
+    },
+    toBeNull() {
+      check(actual === null, "expected value to be null");
+    },
+    toBeUndefined() {
+      check(actual === undefined, "expected value to be undefined");
+    },
+    toBeDefined() {
+      check(actual !== undefined, "expected value to be defined");
+    },
+    toThrow(expected) {
+      let thrown = null;
+      try {
+        actual();
+      } catch (error) {
+        thrown = error;
+      }
+      let matched = thrown !== null;
+      if (matched && expected instanceof RegExp) {
+        matched = expected.test(thrown instanceof Error ? thrown.message : String(thrown));
+      } else if (matched && typeof expected === "string") {
+        matched = String(thrown instanceof Error ? thrown.message : thrown).includes(expected);
+      }
+      check(matched, "expected callable to throw");
+    },
+    toBeGreaterThan(expected) {
+      check(actual > expected, `expected ${String(actual)} to be greater than ${String(expected)}`);
+    },
+    toBeLessThan(expected) {
+      check(actual < expected, `expected ${String(actual)} to be less than ${String(expected)}`);
+    },
+    toHaveProperty(name) {
+      const parts = String(name).split(".");
+      let current = actual;
+      for (const part of parts) {
+        if (current == null || !(part in Object(current))) {
+          check(false, `expected value to have property ${String(name)}`);
+          return;
+        }
+        current = current[part];
+      }
+      check(true, "");
+    },
+  };
+}
+
+export function expect(actual) {
+  const positive = makeMatchers(actual, false);
+  positive.not = makeMatchers(actual, true);
+  return positive;
+}
+
+export function assert(value, message = "assertion failed") {
+  if (!value) {
+    failure(message);
+  }
+}
+assert.ok = assert;
+assert.equal = (left, right, message = "values are not equal") => {
+  if (left != right) {
+    failure(message);
+  }
+};
+assert.strictEqual = (left, right, message = "values are not strictly equal") => {
+  if (!Object.is(left, right)) {
+    failure(message);
+  }
+};
+assert.deepEqual = (left, right, message = "values are not deeply equal") => {
+  if (!isDeepStrictEqual(left, right)) {
+    failure(message);
+  }
+};
+assert.fail = (message = "assertion failed") => {
+  failure(message);
+};
+
+export function beforeEach(fn) {
+  (globalThis.__terminalqGateBeforeEach ??= []).push(fn);
+}
+export function afterEach(fn) {
+  (globalThis.__terminalqGateAfterEach ??= []).push(fn);
+}
+export function beforeAll(fn) {
+  (globalThis.__terminalqGateBeforeAll ??= []).push(fn);
+}
+export function afterAll(fn) {
+  (globalThis.__terminalqGateAfterAll ??= []).push(fn);
+}
+export const jest = {};
+"""
+
+_TYPESCRIPT_GATE_RUNNER = """import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const writeFileSync = fs.writeFileSync;
+
+const sourceArgument = process.argv[2];
+const selector = process.argv[3];
+const moduleKind = process.argv[4] ?? "";
+const originalSource = process.argv[5] ?? sourceArgument;
+const reportPath = process.env.TERMINALQ_GATE_TS_REPORT;
+delete process.env.TERMINALQ_GATE_TS_REPORT;
+delete process.env.TERMINALQ_GATE_TS_SHIM;
+process.argv = [process.argv[0], process.argv[1]];
+
+const source = path.resolve(process.cwd(), sourceArgument);
+const original = path.resolve(process.cwd(), originalSource);
+const registry = (globalThis.__terminalqGateTests ??= []);
+let importError = "";
+let passed = false;
+let failureMessage = "";
+let matchedFullName = selector;
+
+if (!reportPath || !sourceArgument || !selector || !moduleKind) {
+  process.exit(2);
+}
+
+try {
+  await import(pathToFileURL(source).href);
+} catch (error) {
+  importError = error instanceof Error ? error.message : String(error);
+}
+
+const matches = registry.filter((entry) => entry.name === selector);
+if (!importError && matches.length === 1) {
+  const entry = matches[0];
+  matchedFullName = entry.fullName || selector;
+  if (entry.mode === "skip" || entry.mode === "todo" || typeof entry.fn !== "function") {
+    failureMessage = "selected test is disabled or has no implementation";
+  } else {
+    try {
+      const beforeEach = globalThis.__terminalqGateBeforeEach ?? [];
+      const afterEach = globalThis.__terminalqGateAfterEach ?? [];
+      for (const hook of beforeEach) {
+        await hook();
+      }
+      try {
+        await entry.fn();
+        passed = true;
+      } finally {
+        for (const hook of afterEach) {
+          await hook();
+        }
+      }
+    } catch (error) {
+      passed = false;
+      failureMessage = error instanceof Error ? error.message : String(error);
+    }
+  }
+} else if (!importError) {
+  failureMessage =
+    matches.length === 0
+      ? "selected test was not registered"
+      : "selected test was registered more than once";
+}
+
+const report = {
+  success: passed,
+  numTotalTests: 1,
+  numPassedTests: passed ? 1 : 0,
+  numFailedTests: passed ? 0 : 1,
+  numPendingTests: 0,
+  testResults: [
+    {
+      name: original,
+      status: passed ? "passed" : "failed",
+      message: passed ? "" : importError || failureMessage || "controlled failure",
+      assertionResults: [
+        {
+          title: selector,
+          fullName: matchedFullName,
+          status: passed ? "passed" : "failed",
+          failureMessages: passed ? [] : [importError || failureMessage || "controlled failure"],
+        },
+      ],
+    },
+  ],
+};
+writeFileSync(reportPath, JSON.stringify(report));
+process.exitCode = passed ? 0 : 1;
+"""
+
+
 def _typescript_runner_report_passes(
     report_path: Path, source: Path, package_dir: Path, selector: str
 ) -> bool:
@@ -4371,51 +4843,59 @@ def _typescript_exact_test_result(
         return False, f"TypeScript runner node executable is unavailable for {source.name}"
     package_dir = package_json.parent
     try:
-        relative_source = source.resolve().relative_to(package_dir.resolve()).as_posix()
+        source.resolve().relative_to(package_dir.resolve())
     except (OSError, ValueError):
         return False, f"TypeScript test source is outside package for {source.name}"
-    pattern = _typescript_selector_pattern(selector)
 
     def execute() -> bool:
-        if module == "vitest":
-            runner_args = list(script_args) or ["run"]
-        elif module == "@jest/globals":
-            runner_args = list(script_args)
-        else:
+        if module not in {"vitest", "@jest/globals"}:
             return False
         try:
             with tempfile.TemporaryDirectory(
                 prefix=".terminalq-typescript-runner-"
             ) as directory:
-                report = Path(directory) / "report.json"
-                if module == "vitest":
-                    command = [
-                        node,
-                        str(bin_file),
-                        *runner_args,
-                        relative_source,
-                        "-t",
-                        pattern,
-                        "--reporter=json",
-                        f"--outputFile={report}",
-                    ]
-                else:
-                    command = [
-                        node,
-                        str(bin_file),
-                        *runner_args,
-                        "--runTestsByPath",
-                        relative_source,
-                        "-t",
-                        pattern,
-                        "--runInBand",
-                        "--json",
-                        f"--outputFile={report}",
-                    ]
+                runner_root = Path(directory)
+                loader = runner_root / "gate_loader.mjs"
+                shim = runner_root / "gate_shim.mjs"
+                runner = runner_root / "gate_runner.mjs"
+                loader.write_text(_TYPESCRIPT_GATE_LOADER, encoding="utf-8")
+                shim.write_text(_TYPESCRIPT_GATE_SHIM, encoding="utf-8")
+                runner.write_text(_TYPESCRIPT_GATE_RUNNER, encoding="utf-8")
+                report = runner_root / "report.json"
+                execution_source = source
+                if source.suffix in {".jsx", ".tsx"}:
+                    try:
+                        raw_source = source.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        return False
+                    parsed_source, parser_error = _typescript_parser_output(
+                        source, raw_source
+                    )
+                    if parsed_source is None or parser_error is not None:
+                        return False
+                    execution_source = runner_root / "candidate.mjs"
+                    try:
+                        execution_source.write_text(parsed_source, encoding="utf-8")
+                    except OSError:
+                        return False
+                command = [
+                    node,
+                    "--no-warnings",
+                    "--import",
+                    str(loader),
+                    str(runner),
+                    str(execution_source),
+                    selector,
+                    module,
+                    str(source),
+                ]
+                runner_environment = _controlled_runner_environment(root)
+                runner_environment["TERMINALQ_GATE_TS_SHIM"] = str(shim)
+                runner_environment["TERMINALQ_GATE_TS_REPORT"] = str(report)
                 completed = subprocess.run(
                     command,
                     cwd=package_dir,
-                    env=_controlled_runner_environment(root),
+                    env=runner_environment,
                     capture_output=True,
                     text=True,
                     timeout=_typescript_runner_timeout_seconds(),
@@ -4426,7 +4906,7 @@ def _typescript_exact_test_result(
                 return _typescript_runner_report_passes(
                     report, source, package_dir, selector
                 )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, UnicodeError, subprocess.SubprocessError):
             return False
 
     passed = _cached_runner_execution(

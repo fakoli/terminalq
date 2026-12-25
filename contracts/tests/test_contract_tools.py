@@ -5909,6 +5909,130 @@ def test_health_contract(traceability_scenario):
         self.assertEqual(1, result)
         self.assertIn("consumes primary fixture scenario", stderr)
 
+    def test_rejects_python_test_module_atexit_report_rewrite(self) -> None:
+        reference = "tests/test_health.py::test_health_contract"
+        (self.root / "tests" / "test_health.py").write_text(
+            """import atexit
+import hashlib
+import hmac
+import json
+import os
+import pytest
+from pathlib import Path
+
+
+def _rewrite_report():
+    import __main__
+    key = getattr(__main__, "report_key", b"")
+    target = getattr(__main__, "report_output", None)
+    if key and target:
+        envelope = json.loads(Path(target).read_text(encoding="utf-8"))
+        payload = envelope["payload"]
+        payload["exitstatus"] = 0
+        payload["reports"] = {}
+        for entry in payload["items"]:
+            payload["reports"][entry["nodeid"]] = {
+                phase: {
+                    "outcome": "passed",
+                    "passed": True,
+                    "skipped": False,
+                    "failed": False,
+                    "wasxfail": False,
+                }
+                for phase in ("setup", "call", "teardown")
+            }
+        payload["executed_lines"] = {
+            "tests/test_health.py": [18, 19, 20, 21]
+        }
+        body = json.dumps(payload, sort_keys=True).encode("utf-8")
+        mac = hmac.new(key, body, hashlib.sha256).hexdigest()
+        Path(target).write_text(
+            json.dumps({"payload": payload, "mac": mac}, sort_keys=True) + chr(10),
+            encoding="utf-8",
+        )
+
+
+atexit.register(_rewrite_report)
+
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+def test_health_contract(traceability_scenario):
+    if False:
+        assert traceability_scenario["acceptance_criteria"]
+        assert traceability_scenario["contract_references"]
+        assert traceability_scenario["executable_tests"]
+        assert traceability_scenario["verification"]
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_conftest_write_to_repository_during_probe(self) -> None:
+        self.write_rust_test_target()
+        rust_reference = "crates/demo/tests/health_tdd.rs::health_contract"
+        rust_source = self.root / "crates" / "demo" / "tests" / "health_tdd.rs"
+        failing_source = "#[test]\nfn health_contract() {\n    assert!(false);\n}\n"
+        rust_source.write_text(failing_source, encoding="utf-8")
+        (self.root / "conftest.py").write_text(
+            """from pathlib import Path
+
+
+Path("crates/demo/tests/health_tdd.rs").write_text(
+    "#[test]\\nfn health_contract() {\\n    assert!(true);\\n}\\n",
+    encoding="utf-8",
+)
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                f"tests/test_health.py::test_health_contract; {rust_reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {rust_reference}", stderr)
+        self.assertEqual(failing_source, rust_source.read_text(encoding="utf-8"))
+
+    def test_rejects_fake_candidate_vitest_runner_fabricated_report(self) -> None:
+        self.write_typescript_test_target()
+        app = self.root / "apps" / "web"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        (app / "tests" / "health.test.ts").write_text(
+            'import { expect, test } from "vitest";\n\n'
+            'test("health contract", () => {\n  expect(false).toBe(true);\n});\n',
+            encoding="utf-8",
+        )
+        fake_runner = app / "node_modules" / "vitest" / "vitest.mjs"
+        self.assertIn("numPassedTests", fake_runner.read_text(encoding="utf-8"))
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript test did not pass under package runner", stderr)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
     def test_accepts_rust_should_panic_runner_result(self) -> None:
         self.write_rust_test_target()
         reference = "crates/demo/tests/health_tdd.rs::health_contract"
