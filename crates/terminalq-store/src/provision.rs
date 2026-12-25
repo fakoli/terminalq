@@ -185,9 +185,60 @@ fn configure_private_nofollow(options: &mut OpenOptions) {
 }
 
 async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
+    let wal_path = sidecar_path(path, "-wal");
+    let shm_path = sidecar_path(path, "-shm");
+    let wal_preexisting = wal_path.exists();
+    let shm_preexisting = shm_path.exists();
     let pool = crate::startup::open_local(path, true).await?;
+    let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_one(&pool)
+        .await?;
+    if checkpoint.0 != 0 || checkpoint.1 != checkpoint.2 {
+        pool.close().await;
+        return Err(sqlx::Error::Protocol(format!(
+            "synthetic store checkpoint did not complete cleanly: busy={}, log={}, checkpointed={}",
+            checkpoint.0, checkpoint.1, checkpoint.2
+        )));
+    }
     pool.close().await;
+
+    // SQLite may leave a zero-length WAL and a reused SHM after closing the
+    // last connection on some platforms/timings. A freshly provisioned store
+    // must be self-contained: remove sidecars that did not exist before this
+    // provisioning once the WAL proves fully checkpointed.
+    if !wal_preexisting {
+        match std::fs::metadata(&wal_path) {
+            Ok(metadata) => {
+                if metadata.len() != 0 {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "synthetic store WAL retained {} uncheckpointed bytes",
+                        metadata.len()
+                    )));
+                }
+                match std::fs::remove_file(&wal_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(sqlx::Error::Io(error)),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(sqlx::Error::Io(error)),
+        }
+    }
+    if !shm_preexisting {
+        match std::fs::remove_file(&shm_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(sqlx::Error::Io(error)),
+        }
+    }
     Ok(())
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
 }
 
 fn validate_provision_lock(metadata: &std::fs::Metadata) -> std::io::Result<()> {

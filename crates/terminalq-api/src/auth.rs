@@ -16,7 +16,8 @@ const SESSION_ID_BYTES: usize = 16;
 /// Stable local owner identity shared by authentication and durable provisioning.
 pub const LOCAL_OWNER_PRINCIPAL_ID: &str = "prn_owner_human";
 /// Display name reconciled for the authenticated local owner at startup.
-pub const LOCAL_OWNER_DISPLAY_NAME: &str = "Local Owner";
+/// Matches the deterministic synthetic owner seed and contract examples.
+pub const LOCAL_OWNER_DISPLAY_NAME: &str = terminalq_store::startup::SEED_OWNER_DISPLAY_NAME;
 
 /// Safe authentication failure. No variant carries submitted credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,9 +7,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static MIGRATOR: Migrator = sqlx::migrate!();
+static INSPECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Stable local owner identity and deterministic seed values shared by setup
 /// provisioning and direct startup. The contract room snapshot pins the room
@@ -174,21 +176,13 @@ fn open_private_store_file(path: &Path) -> Result<File, io::Error> {
 pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool, sqlx::Error> {
     drop(open_private_store_file(path).map_err(sqlx::Error::Io)?);
 
-    // Inspect with a read-only connection before enabling WAL or running a
-    // migration. Unknown, future, partial, or tampered stores must fail without
-    // mutating their database image or journal mode.
-    let inspect = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .read_only(true)
-                .foreign_keys(true),
-        )
-        .await?;
-    let plan = inspect_schema_before_open(&inspect).await;
-    inspect.close().await;
-    let plan = plan?;
+    // Inspect a private copy before enabling WAL or running a migration.
+    // Unknown, future, partial, or tampered stores must fail without mutating
+    // their database image, journal mode or WAL sidecars. Opening a WAL store
+    // directly can create `-wal`/`-shm` next to the original image, so the copy
+    // carries the database and any recovery sidecars into a private directory
+    // and SQLite recovers only that disposable copy.
+    let plan = inspect_store_before_open(path).await?;
 
     let connect = SqliteConnectOptions::new()
         .filename(path)
@@ -238,6 +232,164 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
         .await?;
     }
     Ok(pool)
+}
+
+struct InspectionCopy {
+    directory: PathBuf,
+    store: PathBuf,
+}
+
+impl InspectionCopy {
+    fn create(source: &Path) -> io::Result<Self> {
+        let directory = create_private_inspection_directory()?;
+        let store = directory.join("store.sqlite3");
+        if let Err(error) = copy_store_files(source, &store) {
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err(error);
+        }
+        Ok(Self { directory, store })
+    }
+
+    fn store_path(&self) -> &Path {
+        &self.store
+    }
+}
+
+impl Drop for InspectionCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn create_private_inspection_directory() -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..64 {
+        let sequence = INSPECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(
+            ".terminalq-store-inspect-{}-{sequence}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate a private store inspection directory",
+    ))
+}
+
+fn copy_store_files(source: &Path, destination: &Path) -> io::Result<()> {
+    copy_regular_file(source, destination, "synthetic store")?;
+    for suffix in ["-wal", "-journal"] {
+        let source_sidecar = appended_path(source, suffix);
+        match std::fs::symlink_metadata(&source_sidecar) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(unsafe_path("store recovery sidecars must be regular files"));
+                }
+                let destination_sidecar = appended_path(destination, suffix);
+                copy_regular_file(&source_sidecar, &destination_sidecar, "store sidecar")?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn copy_regular_file(source: &Path, destination: &Path, label: &'static str) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(source)?;
+    validate_regular_single_link(&metadata, label)?;
+    let mut source_options = OpenOptions::new();
+    source_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        source_options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut source_file = source_options.open(source)?;
+    if !source_file.metadata()?.is_file() {
+        return Err(unsafe_path(label));
+    }
+    let mut destination_options = OpenOptions::new();
+    destination_options.write(true).create_new(true);
+    configure_private_nofollow(&mut destination_options);
+    let mut destination_file = destination_options.open(destination)?;
+    io::copy(&mut source_file, &mut destination_file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        destination_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn appended_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut suffixed = path.as_os_str().to_os_string();
+    suffixed.push(suffix);
+    PathBuf::from(suffixed)
+}
+
+fn unsafe_path(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn configure_private_nofollow(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+}
+
+fn validate_regular_single_link(
+    metadata: &std::fs::Metadata,
+    message: &'static str,
+) -> io::Result<()> {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(unsafe_path(message));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(unsafe_path(message));
+        }
+    }
+    Ok(())
+}
+
+async fn inspect_store_before_open(path: &Path) -> Result<StoreOpenPlan, sqlx::Error> {
+    let copy = InspectionCopy::create(path).map_err(sqlx::Error::Io)?;
+    let inspect = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(copy.store_path())
+                .foreign_keys(true),
+        )
+        .await;
+    let result = match inspect {
+        Ok(pool) => {
+            let plan = inspect_schema_before_open(&pool).await;
+            pool.close().await;
+            plan
+        }
+        Err(error) => Err(error),
+    };
+    drop(copy);
+    result
 }
 
 /// Installs a fresh database schema, migration ledger and compatibility

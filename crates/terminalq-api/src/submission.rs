@@ -10,7 +10,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use terminalq_domain::identity::PrincipalId;
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
+use terminalq_store::preferences::{PreferenceError, PreferenceStore};
+use terminalq_store::startup::SEED_ROOM_ID;
 use terminalq_store::tx::MutationError;
 
 pub use terminalq_runtime::night_wire::{SubmissionResult, SubmissionStatus};
@@ -237,9 +240,14 @@ fn safe_submission_instance(room_id: &str) -> String {
 struct SubmissionRouteState {
     auth: AuthState,
     service: Option<NightWireSubmissionService>,
+    preferences: Option<PreferenceStore>,
 }
 
-pub(crate) fn router(auth: AuthState, service: Option<NightWireSubmissionService>) -> Router {
+pub(crate) fn router(
+    auth: AuthState,
+    service: Option<NightWireSubmissionService>,
+    preferences: Option<PreferenceStore>,
+) -> Router {
     let includes_snapshot = service.is_some();
     let router = Router::new().route("/api/v1/rooms/{room_id}/submissions", post(submit));
     let router = if includes_snapshot {
@@ -247,7 +255,11 @@ pub(crate) fn router(auth: AuthState, service: Option<NightWireSubmissionService
     } else {
         router
     };
-    router.with_state(SubmissionRouteState { auth, service })
+    router.with_state(SubmissionRouteState {
+        auth,
+        service,
+        preferences,
+    })
 }
 
 async fn snapshot(
@@ -266,9 +278,10 @@ async fn snapshot(
     };
     let instance = safe_room_instance(&room_id, "snapshot");
     let instance = instance.as_str();
-    if routes::parse_contract_room_id(&room_id).is_err() {
-        return invalid_room_problem(instance, "invalid_identifier");
-    }
+    let parsed_room_id = match routes::parse_contract_room_id(&room_id) {
+        Ok(room_id) => room_id,
+        Err(_) => return invalid_room_problem(instance, "invalid_identifier"),
+    };
     if uri.query().is_some() {
         return routes::validation(
             instance,
@@ -277,15 +290,33 @@ async fn snapshot(
             "Query parameters are not allowed for this operation.",
         );
     }
-    let Some(service) = state.service.as_ref() else {
-        return submission_problem(instance, SubmissionError::SyntheticModeRequired);
+    if room_id == SEED_ROOM_ID {
+        let Some(service) = state.service.as_ref() else {
+            return submission_problem(instance, SubmissionError::SyntheticModeRequired);
+        };
+        return match service
+            .room_snapshot(&room_id, session.principal.principal_id)
+            .await
+        {
+            Ok(snapshot) => routes::json_response(StatusCode::OK, snapshot),
+            Err(error) => snapshot_submission_problem(instance, error),
+        };
+    }
+
+    let Some(preferences) = state.preferences.as_ref() else {
+        return room_not_found(instance);
     };
-    match service
-        .room_snapshot(&room_id, session.principal.principal_id)
+    let principal = match PrincipalId::parse(session.principal.principal_id) {
+        Ok(principal) => principal,
+        Err(_) => return room_not_found(instance),
+    };
+    match preferences
+        .authorized_room_snapshot(&principal, &parsed_room_id)
         .await
     {
-        Ok(snapshot) => routes::json_response(StatusCode::OK, snapshot),
-        Err(error) => submission_problem(instance, error),
+        Ok(Some(snapshot)) => routes::json_response(StatusCode::OK, snapshot),
+        Ok(None) => room_not_found(instance),
+        Err(error) => snapshot_preference_error(instance, error),
     }
 }
 
@@ -387,17 +418,44 @@ fn request_validation_problem(instance: &str, error: SubmissionRequestError) -> 
     }
 }
 
+fn snapshot_submission_problem(instance: &str, error: SubmissionError) -> Response {
+    match error {
+        SubmissionError::ActorNotRoomMember | SubmissionError::RoomNotFound => {
+            room_not_found(instance)
+        }
+        other => submission_problem(instance, other),
+    }
+}
+
+fn room_not_found(instance: &str) -> Response {
+    routes::problem(
+        StatusCode::NOT_FOUND,
+        "https://terminalq.local/problems/not-found",
+        "Not found",
+        "The requested resource is not available.",
+        "room_not_found",
+        instance,
+    )
+}
+
+fn snapshot_preference_error(instance: &str, error: PreferenceError) -> Response {
+    match error {
+        PreferenceError::RoomNotFound | PreferenceError::RoomForbidden => room_not_found(instance),
+        _ => routes::problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "https://terminalq.local/problems/unavailable",
+            "Service unavailable",
+            "The store is temporarily unavailable.",
+            "store_unavailable",
+            instance,
+        ),
+    }
+}
+
 fn submission_problem(instance: &str, error: SubmissionError) -> Response {
     match error {
         SubmissionError::ActorNotRoomMember => routes::forbidden("forbidden", instance),
-        SubmissionError::RoomNotFound | SubmissionError::RoomMismatch => routes::problem(
-            StatusCode::NOT_FOUND,
-            "https://terminalq.local/problems/not-found",
-            "Not found",
-            "The requested resource is not available.",
-            "room_not_found",
-            instance,
-        ),
+        SubmissionError::RoomNotFound | SubmissionError::RoomMismatch => room_not_found(instance),
         SubmissionError::IdempotencyConflict => conflict(instance, "conflicting_idempotency_key"),
         SubmissionError::StaleRevision { .. } => conflict(instance, "stale_revision"),
         SubmissionError::InvalidRequest => routes::validation(

@@ -38,6 +38,17 @@ fn run_tq(args: &[&str]) -> std::process::Output {
 
 const INITIAL_MIGRATION: &str = include_str!("../../terminalq-store/migrations/0001_initial.sql");
 
+fn remove_store_sidecars(path: &std::path::Path) {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+        match std::fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove stale SQLite sidecar {sidecar:?}: {error}"),
+        }
+    }
+}
+
 fn create_sqlite(path: &std::path::Path, sql: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -541,6 +552,7 @@ fn start_fails_before_browser_or_readiness_for_invalid_store_shapes() {
         if shape != "corrupt" {
             std::fs::remove_file(&store).expect("replace provisioned store with invalid fixture");
         }
+        remove_store_sidecars(&store);
         match shape {
             "corrupt" => {
                 std::fs::write(&store, b"not a sqlite database").expect("write corrupt database")

@@ -20,7 +20,7 @@ use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeErr
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
-use terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT;
+use terminalq_runtime::submission::{NIGHT_WIRE_STARTER_PROMPT, ProgressSchedule};
 use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
 use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
@@ -1326,10 +1326,12 @@ async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history()
 async fn public_sse_observes_staged_submission_progress_and_interim_snapshot() {
     let config = production_config("submission-public-progress");
     std::fs::create_dir_all(&config.live_root).expect("create isolated live state root");
+    let gate = Arc::new(tokio::sync::Notify::new());
     let services = initialize_services(&config)
         .await
         .expect("initialize production services")
-        .start_dispatcher();
+        .start_dispatcher()
+        .with_progress_schedule(ProgressSchedule::Gate(Arc::clone(&gate)));
     let secret = "d".repeat(64);
     let app = router_with_auth_and_services(
         config.clone(),
@@ -1441,7 +1443,12 @@ async fn public_sse_observes_staged_submission_progress_and_interim_snapshot() {
         "{active}"
     );
     assert!(active.contains("\"status\":\"active\""), "{active}");
+    assert!(
+        !submission.is_finished(),
+        "deterministic progress gate must hold finalization until the interim observation completes"
+    );
 
+    gate.notify_one();
     let submission = submission.await.expect("submission task");
     assert_eq!(submission.status(), StatusCode::OK);
 

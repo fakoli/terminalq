@@ -290,6 +290,90 @@ async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_com
 }
 
 #[tokio::test]
+async fn startup_reconciliation_finalizes_orphaned_staged_progress() {
+    let test_store = initialized_store("reconcile-orphan", 0).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let capability = SyntheticSubmissionStore::from_isolated_paths(
+        &test_store.store_path,
+        &test_store.live_store_path,
+    )
+    .expect("bind configured synthetic store");
+    let service = NightWireSubmissionService::with_progress_schedule(
+        capability,
+        ProgressSchedule::Gate(Arc::clone(&gate)),
+    );
+    let submission_service = service.clone();
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    let submission = tokio::spawn(async move {
+        submission_service
+            .submit(command(
+                NIGHT_WIRE_STARTER_PROMPT,
+                "night-wire:orphan",
+                Some(0),
+            ))
+            .await
+    });
+
+    let mut staged_active = false;
+    for _ in 0..1000 {
+        let events = test_store
+            .store
+            .committed_events(&room, 0)
+            .await
+            .expect("poll committed progress");
+        if events.iter().any(|event| {
+            let payload: Value = serde_json::from_str(event.payload_json()).expect("event payload");
+            payload["status"] == "active"
+        }) {
+            staged_active = true;
+            break;
+        }
+        if submission.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        staged_active,
+        "staged progress must be durable before reconciliation"
+    );
+    assert!(!submission.is_finished());
+    submission.abort();
+    let _ = submission.await;
+
+    let recovery = test_store.service();
+    let reconciled = recovery
+        .reconcile_orphaned_progress()
+        .await
+        .expect("startup reconciliation finalizes orphaned progress");
+    assert_eq!(reconciled, 1);
+    let snapshot = recovery
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("authoritative snapshot after reconciliation");
+    assert_eq!(snapshot.revision, 5);
+    let filing = snapshot.filing.expect("reconciled filing state");
+    assert!(
+        filing.completed_at.is_some(),
+        "reconciled filing must be complete"
+    );
+    let events = test_store
+        .store
+        .committed_events(&room, 0)
+        .await
+        .expect("finalized durable events");
+    assert_eq!(events.len(), 12);
+    assert_eq!(
+        recovery
+            .reconcile_orphaned_progress()
+            .await
+            .expect("reconciliation is idempotent"),
+        0
+    );
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
+#[tokio::test]
 async fn committed_revision_uses_the_final_receipt_and_replay_keeps_the_original_revision() {
     let test_store = initialized_store("revision", 3).await;
     let service = test_store.service();

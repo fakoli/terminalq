@@ -7,13 +7,15 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use terminalq_api::auth::{AuthState, SessionPrincipal};
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
-use terminalq_api::server::router_with_auth;
+use terminalq_api::server::{initialize_services, router_with_auth, router_with_auth_and_services};
 use terminalq_api::submission::SubmissionResult;
 use terminalq_domain::room::RoomId;
-use terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT;
+use terminalq_runtime::submission::{NIGHT_WIRE_STARTER_PROMPT, ProgressSchedule};
+use terminalq_store::startup::{SEED_CREATED_AT, SEED_OWNER_DISPLAY_NAME, SEED_ROOM_ID};
 use terminalq_store::tx::AtomicMutationStore;
 use tower::ServiceExt;
 
@@ -125,6 +127,72 @@ async fn authenticated_app(principal: SessionPrincipal, mode: Mode) -> TestApp {
         cookie,
         root,
     }
+}
+
+struct ProductionTestApp {
+    config: AppConfig,
+    app: Router,
+    cookie: String,
+    root: PathBuf,
+}
+
+async fn production_app(label: &str, schedule: Option<ProgressSchedule>) -> ProductionTestApp {
+    let nonce = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-api-production-{label}-{}-{nonce}",
+        std::process::id()
+    ));
+    let config = AppConfig::new(&root, Mode::Synthetic);
+    std::fs::create_dir_all(&config.active_root()).expect("create production synthetic root");
+    std::fs::create_dir_all(&config.live_root).expect("create production live root");
+    let services = initialize_services(&config)
+        .await
+        .expect("initialize production services")
+        .start_dispatcher();
+    let services = match schedule {
+        Some(schedule) => services.with_progress_schedule(schedule),
+        None => services,
+    };
+    let auth = AuthState::from_bootstrap_secret(SECRET, Mode::Synthetic);
+    let app =
+        router_with_auth_and_services(config.clone(), LiveDependencies::default(), auth, services);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"secret":"{SECRET}"}}"#)))
+                .unwrap(),
+        )
+        .await
+        .expect("bootstrap response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("cookie header")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string();
+    ProductionTestApp {
+        config,
+        app,
+        cookie,
+        root,
+    }
+}
+
+fn remove_production_root(test: ProductionTestApp) {
+    let root = test.root.clone();
+    drop(test);
+    std::fs::remove_dir_all(root).expect("remove production scratch directory");
 }
 
 fn owner() -> SessionPrincipal {
@@ -911,4 +979,258 @@ async fn live_mode_router_has_no_synthetic_store_capability_and_does_not_write()
     assert_eq!(problem["code"], "store_unavailable");
     assert_room_unchanged(&test.store, "room_night_wire").await;
     remove_test_root(test);
+}
+
+#[tokio::test]
+async fn production_initialize_services_session_and_snapshot_match_golden_owner_parity() {
+    let test = production_app("owner-parity", None).await;
+    let golden_session: Value =
+        serde_json::from_str(include_str!("../../../contracts/examples/session.json"))
+            .expect("golden session example");
+    let golden_snapshot: Value = serde_json::from_str(include_str!(
+        "../../../contracts/examples/room-snapshot.json"
+    ))
+    .expect("golden room snapshot example");
+
+    let session_response = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/session")
+                .header(HOST, "127.0.0.1:7313")
+                .header(COOKIE, &test.cookie)
+                .body(Body::empty())
+                .expect("session request"),
+        )
+        .await
+        .expect("session response");
+    assert_eq!(session_response.status(), StatusCode::OK);
+    let session: Value = serde_json::from_slice(
+        &to_bytes(session_response.into_body(), 64 * 1024)
+            .await
+            .expect("session body"),
+    )
+    .expect("session JSON");
+    assert_eq!(
+        session["principal"]["display_name"],
+        golden_session["principal"]["display_name"]
+    );
+    assert_eq!(
+        session["principal"]["display_name"],
+        SEED_OWNER_DISPLAY_NAME
+    );
+
+    let (status, snapshot) = get_snapshot(test.app.clone(), &test.cookie, SEED_ROOM_ID).await;
+    assert_eq!(status, StatusCode::OK);
+    let owner = snapshot["participants"]
+        .as_array()
+        .expect("snapshot participants")
+        .iter()
+        .find(|participant| participant["principal_id"] == "prn_owner_human")
+        .expect("seeded owner participant");
+    let golden_owner = golden_snapshot["participants"]
+        .as_array()
+        .expect("golden participants")
+        .iter()
+        .find(|participant| participant["principal_id"] == "prn_owner_human")
+        .expect("golden owner participant");
+    assert_eq!(owner["display_name"], golden_owner["display_name"]);
+    assert_eq!(owner["display_name"], SEED_OWNER_DISPLAY_NAME);
+    assert_eq!(owner["joined_at"], SEED_CREATED_AT);
+    assert_eq!(snapshot["room"]["created_at"], SEED_CREATED_AT);
+
+    let pool = terminalq_store::startup::open_local(&test.config.store_path(), true)
+        .await
+        .expect("inspect provisioned owner");
+    let owner_row: (String, String) =
+        sqlx::query_as("SELECT display_name, created_at FROM principals WHERE id = ?")
+            .bind("prn_owner_human")
+            .fetch_one(&pool)
+            .await
+            .expect("read durable owner seed");
+    assert_eq!(owner_row.0, SEED_OWNER_DISPLAY_NAME);
+    assert_eq!(owner_row.1, SEED_CREATED_AT);
+    pool.close().await;
+
+    remove_production_root(test);
+}
+
+#[tokio::test]
+async fn production_snapshot_route_scopes_synthesizer_and_preserves_other_rooms() {
+    let test = production_app("snapshot-scope", None).await;
+    let pool = terminalq_store::startup::open_local(&test.config.store_path(), true)
+        .await
+        .expect("open production store for scope fixture");
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_other_human', 'human', 'Other Owner', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed other room owner");
+    sqlx::query(
+        "INSERT INTO rooms (id, owner_principal_id, title, created_at) \
+         VALUES ('room_other', 'prn_other_human', 'Other Room', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed other room");
+    sqlx::query(
+        "INSERT INTO room_members (room_id, principal_id, role) \
+         VALUES ('room_other', 'prn_owner_human', 'member')",
+    )
+    .execute(&pool)
+    .await
+    .expect("grant local owner membership in other room");
+    let persisted_snapshot = json!({
+        "room": {
+            "room_id": "room_other",
+            "title": "Other Room",
+            "profile": "other_profile",
+            "owner_principal_id": "prn_other_human",
+            "revision": 3,
+            "created_at": "2026-01-10T09:00:00Z"
+        },
+        "mode": "synthetic",
+        "synthetic": true,
+        "revision": 3,
+        "preserved": {"marker": "OTHER-ROOM-PERSISTED"}
+    });
+    sqlx::query(
+        "INSERT INTO room_snapshots (room_id, revision, snapshot_json, updated_at) \
+         VALUES ('room_other', 3, ?, '2026-01-15T14:30:00Z')",
+    )
+    .bind(persisted_snapshot.to_string())
+    .execute(&pool)
+    .await
+    .expect("persist other-room snapshot");
+
+    let (status, snapshot) = get_snapshot(test.app.clone(), &test.cookie, "room_other").await;
+    assert_eq!(status, StatusCode::OK, "other room snapshot: {snapshot}");
+    assert_eq!(snapshot, persisted_snapshot);
+    assert_eq!(snapshot["room"]["profile"], "other_profile");
+    assert_eq!(snapshot["preserved"]["marker"], "OTHER-ROOM-PERSISTED");
+
+    sqlx::query(
+        "DELETE FROM room_members WHERE room_id = 'room_other' AND principal_id = 'prn_owner_human'",
+    )
+    .execute(&pool)
+    .await
+    .expect("revoke other-room membership");
+    let (status, problem) = get_snapshot(test.app.clone(), &test.cookie, "room_other").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(problem["code"], "room_not_found");
+    assert!(!problem.to_string().contains("OTHER-ROOM-PERSISTED"));
+    pool.close().await;
+
+    let outsider_test = authenticated_app(outsider(), Mode::Synthetic).await;
+    let (status, problem) = get_snapshot(
+        outsider_test.app.clone(),
+        &outsider_test.cookie,
+        SEED_ROOM_ID,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(problem["code"], "room_not_found");
+    remove_test_root(outsider_test);
+
+    remove_production_root(test);
+}
+
+#[tokio::test]
+async fn disconnected_submission_request_still_finalizes_staged_progress() {
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let test = production_app(
+        "disconnect-finalize",
+        Some(ProgressSchedule::Gate(std::sync::Arc::clone(&gate))),
+    )
+    .await;
+    let pool = terminalq_store::startup::open_local(&test.config.store_path(), true)
+        .await
+        .expect("inspect staged submission store");
+    let app = test.app.clone();
+    let cookie = test.cookie.clone();
+    let request_future = app.oneshot(
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rooms/room_night_wire/submissions")
+            .header(HOST, "127.0.0.1:7313")
+            .header(ORIGIN, "http://127.0.0.1:7313")
+            .header(COOKIE, cookie)
+            .header(CONTENT_TYPE, "application/json")
+            .body(request(
+                NIGHT_WIRE_STARTER_PROMPT,
+                "disconnect-key:0001",
+                json!(0),
+            ))
+            .expect("submission request"),
+    );
+    let request_task = tokio::spawn(async move { request_future.await });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let staged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM resource_states \
+             WHERE json_valid(state_json) \
+               AND json_extract(state_json, '$.kind') = 'submission_progress'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("poll staged progress state");
+        if staged == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "staged progress was not committed before the gate"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    request_task.abort();
+    let _ = request_task.await;
+    let still_staged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource_states \
+         WHERE json_valid(state_json) \
+           AND json_extract(state_json, '$.kind') = 'submission_progress'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("verify staged progress remains held");
+    assert_eq!(still_staged, 1);
+
+    gate.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let finalized: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM resource_states \
+             WHERE json_valid(state_json) \
+               AND json_extract(state_json, '$.kind') = 'submission' \
+               AND json_extract(state_json, '$.result.filing.status') = 'filed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("poll finalized submission state");
+        if finalized == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "disconnected submission request left staged progress orphaned"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let staged_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource_states \
+         WHERE json_valid(state_json) \
+           AND json_extract(state_json, '$.kind') = 'submission_progress'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("verify staged progress was finalized");
+    assert_eq!(staged_after, 0);
+    pool.close().await;
+    remove_production_root(test);
 }

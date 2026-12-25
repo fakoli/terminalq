@@ -361,10 +361,23 @@ impl NightWireSubmissionService {
             // The progress events are durable before finalization begins. Wait
             // on the configured schedule so R013/SSE readers can observe
             // pending/active work in order before the completed snapshot lands.
-            self.progress_schedule.wait().await;
-            self.store
-                .finalize_staged_resource_atomically(final_update, linked_creates)
+            // Spawn finalization so dropping the request future (client
+            // disconnect or timeout) cannot cancel the durable completion.
+            let store = self.store.clone();
+            let schedule = self.progress_schedule.clone();
+            let finalization = tokio::spawn(async move {
+                schedule.wait().await;
+                store
+                    .finalize_staged_resource_atomically(final_update, linked_creates)
+                    .await
+            });
+            finalization
                 .await
+                .map_err(|error| {
+                    SubmissionError::Script(format!(
+                        "submission finalization task stopped unexpectedly: {error}"
+                    ))
+                })?
                 .map_err(map_mutation_error)?
         } else {
             self.store
@@ -396,6 +409,69 @@ impl NightWireSubmissionService {
             ));
         }
         Ok(result)
+    }
+
+    /// Finalizes durable staged progress whose original request disappeared
+    /// before finalization (for example after a process crash or disconnect).
+    /// Reconstruction uses only the persisted idempotency identity and fixture.
+    pub async fn reconcile_orphaned_progress(&self) -> Result<usize, SubmissionError> {
+        let fixture = night_wire_submission_fixture()?;
+        let records = self
+            .store
+            .staged_progress_records(SUBMIT_OPERATION, "submission_progress")
+            .await
+            .map_err(map_mutation_error)?;
+        let mut reconciled = 0;
+        for record in records {
+            if record.room_id != fixture.room_id {
+                return Err(SubmissionError::Script(
+                    "staged progress belongs to a non-scripted room".to_string(),
+                ));
+            }
+            let room_id =
+                RoomId::parse(&record.room_id).map_err(|_| SubmissionError::InvalidRequest)?;
+            let actor_principal_id = PrincipalId::parse(&record.principal_id)
+                .map_err(|_| SubmissionError::InvalidRequest)?;
+            let idempotency_key = IdempotencyKey::parse(&record.idempotency_key)
+                .map_err(|_| SubmissionError::InvalidRequest)?;
+            let digest: [u8; 32] =
+                record
+                    .request_fingerprint
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        SubmissionError::Script(
+                            "staged progress request fingerprint has invalid length".to_string(),
+                        )
+                    })?;
+            let fingerprint = RequestFingerprint::from_sha256(digest);
+            let identifiers = SubmissionIdentifiers::new(
+                &record.room_id,
+                &record.principal_id,
+                &record.idempotency_key,
+            );
+            if identifiers.submission_id != record.resource_id {
+                return Err(SubmissionError::Script(
+                    "staged progress resource identity does not match its idempotency scope"
+                        .to_string(),
+                ));
+            }
+            let (_progress, final_update, linked_creates) = supported_stages(
+                &fixture,
+                &identifiers,
+                &room_id,
+                &actor_principal_id,
+                &idempotency_key,
+                &fingerprint,
+                None,
+            )?;
+            self.store
+                .finalize_staged_resource_atomically(final_update, linked_creates)
+                .await
+                .map_err(map_mutation_error)?;
+            reconciled += 1;
+        }
+        Ok(reconciled)
     }
 
     /// Reconstructs the authoritative room snapshot from one consistent store read.

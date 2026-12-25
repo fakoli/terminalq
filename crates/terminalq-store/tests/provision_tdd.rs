@@ -56,6 +56,39 @@ fn make_file_private(path: &Path) {
     }
 }
 
+fn assert_no_store_sidecars(path: &Path, context: &str) {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+        assert!(
+            !sidecar.exists(),
+            "{context}: unexpected SQLite sidecar {sidecar:?}"
+        );
+    }
+}
+
+async fn create_rejected_wal_fixture(path: &Path, sql: &str) {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal),
+        )
+        .await
+        .expect("create WAL rejected-store fixture");
+    sqlx::raw_sql(sql)
+        .execute(&pool)
+        .await
+        .expect("apply WAL rejected-store fixture");
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await
+        .expect("checkpoint WAL rejected-store fixture");
+    pool.close().await;
+    assert_no_store_sidecars(path, "closed rejected WAL fixture");
+}
+
 async fn assert_external_unchanged(path: &Path) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -254,9 +287,11 @@ async fn fresh_provisioning_is_published_once_and_is_idempotent() {
     provision_night_wire_store(&store)
         .await
         .expect("provision fresh store");
+    assert_no_store_sidecars(&store, "fresh provisioning");
     provision_night_wire_store(&store)
         .await
         .expect("repeat provisioning");
+    assert_no_store_sidecars(&store, "repeat provisioning");
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -398,6 +433,67 @@ async fn provisioning_rejects_foreign_and_partial_stores_without_mutation() {
             );
         }
         verify.close().await;
+        std::fs::remove_dir_all(root).expect("remove scratch root");
+    }
+}
+
+#[tokio::test]
+async fn provisioning_rejects_wal_foreign_partial_and_future_stores_without_mutation() {
+    for (label, fixture) in [
+        (
+            "wal-foreign",
+            "CREATE TABLE external_sentinel (value TEXT NOT NULL); \
+             INSERT INTO external_sentinel (value) VALUES ('unchanged');",
+        ),
+        (
+            "wal-partial-ledger",
+            "CREATE TABLE _sqlx_migrations (\
+                 version BIGINT PRIMARY KEY, \
+                 description TEXT NOT NULL, \
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
+                 success BOOLEAN NOT NULL, \
+                 checksum BLOB NOT NULL, \
+                 execution_time BIGINT NOT NULL\
+             );",
+        ),
+        (
+            "wal-partial-tables",
+            "CREATE TABLE principals (\
+                 id TEXT NOT NULL PRIMARY KEY, \
+                 kind TEXT NOT NULL, \
+                 display_name TEXT NOT NULL, \
+                 created_at TEXT NOT NULL\
+             );",
+        ),
+        (
+            "wal-future",
+            "CREATE TABLE future_only (value TEXT NOT NULL); PRAGMA user_version = 99;",
+        ),
+    ] {
+        let root = scratch_root(label);
+        let synthetic_root = root.join("synthetic");
+        let store = synthetic_root.join("store.sqlite3");
+        create_private_dir(&synthetic_root);
+        create_rejected_wal_fixture(&store, fixture).await;
+        make_file_private(&store);
+        let header = std::fs::read(&store).expect("read rejected WAL-store header");
+        assert!(
+            header.len() >= 20 && header[18] == 2 && header[19] == 2,
+            "{label} fixture must retain its WAL header"
+        );
+        assert_no_store_sidecars(&store, &format!("{label} before rejection"));
+        let original = header;
+
+        provision_night_wire_store(&store)
+            .await
+            .expect_err("WAL foreign, partial and future stores must fail closed");
+
+        assert_eq!(
+            std::fs::read(&store).expect("read preserved rejected WAL-store image"),
+            original,
+            "{label} database must not be mutated"
+        );
+        assert_no_store_sidecars(&store, &format!("{label} after rejection"));
         std::fs::remove_dir_all(root).expect("remove scratch root");
     }
 }

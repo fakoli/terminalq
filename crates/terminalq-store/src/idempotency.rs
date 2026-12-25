@@ -18,6 +18,11 @@ impl RequestFingerprint {
         Self(Sha256::digest(request.as_ref()).into())
     }
 
+    /// Reconstructs a stored fingerprint digest without rehashing the payload.
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

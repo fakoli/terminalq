@@ -673,6 +673,18 @@ pub struct AtomicMutationStore {
     dispatcher: Option<EventDispatchHandle>,
 }
 
+/// Stored idempotency identity for a resource that still carries staged
+/// progress state. Startup can reconstruct deterministic finalization from
+/// these durable fields without trusting in-memory request state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedProgressRecord {
+    pub resource_id: String,
+    pub principal_id: String,
+    pub room_id: String,
+    pub idempotency_key: String,
+    pub request_fingerprint: Vec<u8>,
+}
+
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
         Self {
@@ -876,6 +888,44 @@ impl AtomicMutationStore {
             })
         })
         .transpose()
+    }
+
+    /// Lists durable staged-progress resources together with the idempotency
+    /// identity that created them. Used for startup reconciliation of work
+    /// whose request future was cancelled after committing staged progress.
+    pub async fn staged_progress_records(
+        &self,
+        operation: &str,
+        state_kind: &str,
+    ) -> Result<Vec<StagedProgressRecord>, MutationError> {
+        let rows: Vec<(String, String, String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT r.id, i.principal_id, i.room_id, i.idempotency_key, i.request_fingerprint \
+             FROM resources r \
+             JOIN resource_states s ON s.resource_id = r.id \
+             JOIN idempotency_records i ON i.resource_id = r.id AND i.operation = ? \
+             WHERE r.room_id = i.room_id \
+               AND json_valid(s.state_json) \
+               AND json_extract(s.state_json, '$.kind') = ? \
+             ORDER BY r.id, i.principal_id, i.idempotency_key",
+        )
+        .bind(operation)
+        .bind(state_kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(resource_id, principal_id, room_id, idempotency_key, request_fingerprint)| {
+                    StagedProgressRecord {
+                        resource_id,
+                        principal_id,
+                        room_id,
+                        idempotency_key,
+                        request_fingerprint,
+                    }
+                },
+            )
+            .collect())
     }
 
     /// Returns the current room revision only after checking room visibility.
