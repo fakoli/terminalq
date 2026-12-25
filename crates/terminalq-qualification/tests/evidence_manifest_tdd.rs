@@ -152,14 +152,20 @@ fn sample_required_specs() -> Vec<RequiredCheckSpec> {
     ]
 }
 
-fn sample_release_inventory(release_id: &str) -> ReleaseCapabilityInventory {
-    let bytes = serde_json::to_vec(&json!({
+fn sample_release_inventory_bytes(release_id: &str, extra_capabilities: &[&str]) -> Vec<u8> {
+    let mut capabilities: Vec<&str> = REQUIRED_RELEASE_LIVE_CAPABILITIES.to_vec();
+    capabilities.extend_from_slice(extra_capabilities);
+    serde_json::to_vec(&json!({
         "schema_version": 1,
         "release_id": release_id,
         "inventory_complete": true,
-        "live_capabilities": REQUIRED_RELEASE_LIVE_CAPABILITIES,
+        "live_capabilities": capabilities,
     }))
-    .expect("serialize release inventory");
+    .expect("serialize release inventory")
+}
+
+fn sample_release_inventory(release_id: &str) -> ReleaseCapabilityInventory {
+    let bytes = sample_release_inventory_bytes(release_id, &[]);
     ReleaseCapabilityInventory::from_manifest_bytes(&bytes).expect("valid release inventory")
 }
 
@@ -208,7 +214,10 @@ async fn release_manifest_binds_candidate_identity_real_scenario_outcome_and_unv
     )
     .expect("build contract report artifact");
 
-    let inventory = sample_release_inventory("rc-2026.12.25");
+    let inventory_bytes =
+        sample_release_inventory_bytes("rc-2026.12.25", &["broker-order-routing"]);
+    let inventory = ReleaseCapabilityInventory::from_manifest_bytes(&inventory_bytes)
+        .expect("valid extended release inventory");
 
     let manifest =
         EvidenceManifestBuilder::new(sample_build("rc-2026.12.25"), sample_configuration())
@@ -248,7 +257,8 @@ async fn release_manifest_binds_candidate_identity_real_scenario_outcome_and_unv
             ))
             .add_artifact(outcome_artifact.clone())
             .add_artifact(contract_report)
-            .with_release_capability_inventory(&inventory)
+            .with_synthetic_capability_inventory_bytes(&inventory_bytes)
+            .expect("bind extended synthetic capability inventory")
             .build()
             .expect("build complete synthetic release evidence manifest");
 
@@ -292,10 +302,12 @@ async fn release_manifest_binds_candidate_identity_real_scenario_outcome_and_unv
         Some(inventory.manifest_sha256())
     );
     let mut expected_unverified: Vec<&str> = REQUIRED_RELEASE_LIVE_CAPABILITIES.to_vec();
+    expected_unverified.push("broker-order-routing");
     expected_unverified.sort();
     assert_eq!(
         manifest.summary().unverified_capabilities,
-        expected_unverified
+        expected_unverified,
+        "extended release capability inventory must preserve every declared capability as unverified"
     );
     assert!(!manifest.summary().has_required_gaps);
     assert!(manifest.blocking_checks().is_empty());
@@ -905,7 +917,7 @@ fn immutable_file_emission_prevents_overwrite_and_roundtrips_with_strict_tamper_
         Err(EvidenceError::Parse(_))
     ));
 
-    // 5. Duplicate JSON keys rejected before deserialization.
+    // 5. Duplicate JSON keys rejected before deserialization via BOTH from_json_str AND serde Deserialize.
     let duplicate_key_json = raw_json.replacen(
         "\"schema_version\": 1,",
         "\"schema_version\": 1, \"schema_version\": 1,",
@@ -914,6 +926,36 @@ fn immutable_file_emission_prevents_overwrite_and_roundtrips_with_strict_tamper_
     assert!(matches!(
         EvidenceManifest::from_json_str(&duplicate_key_json),
         Err(EvidenceError::Parse(_))
+    ));
+    assert!(
+        serde_json::from_str::<EvidenceManifest>(&duplicate_key_json).is_err(),
+        "serde Deserialize must reject duplicate top-level keys"
+    );
+
+    let duplicate_setting_json = raw_json.replacen(
+        "\"heartbeat_interval_ms\": 50,",
+        "\"heartbeat_interval_ms\": 50, \"heartbeat_interval_ms\": 50,",
+        1,
+    );
+    assert!(
+        serde_json::from_str::<EvidenceManifest>(&duplicate_setting_json).is_err(),
+        "serde Deserialize must reject duplicate keys inside configuration.settings"
+    );
+
+    let duplicate_label_json = raw_json.replacen(
+        "\"runner\": \"ci-offline\"",
+        "\"runner\": \"ci-offline\", \"runner\": \"ci-offline\"",
+        1,
+    );
+    assert!(
+        serde_json::from_str::<EvidenceManifest>(&duplicate_label_json).is_err(),
+        "serde Deserialize must reject duplicate keys inside environments[].labels"
+    );
+
+    // 5b. Loading a directory instead of a regular file fails closed.
+    assert!(matches!(
+        EvidenceManifest::load_file(dir.path()),
+        Err(EvidenceError::UnsafePath(_))
     ));
 
     // 6. Claiming live verification without live_verification_executed rejected.
@@ -947,23 +989,34 @@ fn rejects_secrets_external_urls_path_traversal_and_broken_references() {
         Err(EvidenceError::ForbiddenContent(_))
     ));
 
-    // Forbidden secret token substring in text field.
-    let bearer_err =
-        EvidenceManifestBuilder::new(sample_build("rc-secret"), sample_configuration())
-            .contract_revisions(sample_contract_pins())
-            .fixture_revisions(sample_fixture_pins())
-            .add_environment(synthetic_linux_env())
-            .add_check(CheckEvidence::failed(
-                "contract-validation",
-                ["R001"],
-                true,
-                "linux-ci-synthetic",
-                "./scripts/validate-contracts",
-                "leaked header Bearer super-secret-value",
-            ))
-            .build()
-            .expect_err("bearer token in failure reason must be rejected");
-    assert!(matches!(bearer_err, EvidenceError::ForbiddenContent(_)));
+    // Forbidden secret token substrings (including tab/newline whitespace and headers) in text fields.
+    for secret_sample in [
+        "leaked header Bearer super-secret-value",
+        "leaked header Bearer\tsuper-secret-value",
+        "leaked header Bearer\nsuper-secret-value",
+        "leaked header Authorization: Basic abc",
+        "leaked query token=super-secret-value",
+    ] {
+        let secret_err =
+            EvidenceManifestBuilder::new(sample_build("rc-secret"), sample_configuration())
+                .contract_revisions(sample_contract_pins())
+                .fixture_revisions(sample_fixture_pins())
+                .add_environment(synthetic_linux_env())
+                .add_check(CheckEvidence::failed(
+                    "contract-validation",
+                    ["R001"],
+                    true,
+                    "linux-ci-synthetic",
+                    "./scripts/validate-contracts",
+                    secret_sample,
+                ))
+                .build()
+                .expect_err("secret pattern in failure reason must be rejected");
+        assert!(
+            matches!(secret_err, EvidenceError::ForbiddenContent(_)),
+            "expected ForbiddenContent for {secret_sample:?}, got {secret_err:?}"
+        );
+    }
 
     // External URL rejected.
     let url_err = ConfigurationIdentity::new(
@@ -974,22 +1027,39 @@ fn rejects_secrets_external_urls_path_traversal_and_broken_references() {
     );
     assert!(matches!(url_err, Err(EvidenceError::ForbiddenContent(_))));
 
-    // Unsafe path traversal rejected on pins and artifacts.
-    assert!(matches!(
-        RevisionPin::from_bytes("bad", "../secrets.txt", "1", b"x"),
-        Err(EvidenceError::UnsafePath(_))
-    ));
-    assert!(matches!(
-        ArtifactRecord::from_bytes(
-            "bad-abs",
-            ArtifactKind::LogExcerpt,
-            "/etc/passwd",
-            "text/plain",
-            ArtifactOrigin::Synthetic,
-            b"x",
-        ),
-        Err(EvidenceError::UnsafePath(_))
-    ));
+    // Unsafe path traversal and non-normalized '.' segments rejected on pins and artifacts.
+    for unsafe_path in [
+        "../secrets.txt",
+        "./contracts/openapi.yaml",
+        "contracts/./openapi.yaml",
+        "contracts/openapi.yaml/.",
+        "contracts//openapi.yaml",
+        "contracts/openapi.yaml/",
+        "/etc/passwd",
+        "contracts\\openapi.yaml",
+    ] {
+        assert!(
+            matches!(
+                RevisionPin::from_bytes("bad", unsafe_path, "1", b"x"),
+                Err(EvidenceError::UnsafePath(_))
+            ),
+            "expected UnsafePath for pin path {unsafe_path:?}"
+        );
+        assert!(
+            matches!(
+                ArtifactRecord::from_bytes(
+                    "bad-path",
+                    ArtifactKind::LogExcerpt,
+                    unsafe_path,
+                    "text/plain",
+                    ArtifactOrigin::Synthetic,
+                    b"x",
+                ),
+                Err(EvidenceError::UnsafePath(_))
+            ),
+            "expected UnsafePath for artifact path {unsafe_path:?}"
+        );
+    }
 
     // Unresolved environment reference rejected.
     let missing_env = EvidenceManifestBuilder::new(sample_build("rc-ref"), sample_configuration())

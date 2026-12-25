@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static STAGING_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -38,11 +38,13 @@ static STAGING_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const EVIDENCE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 const MAX_EVIDENCE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CAPABILITY_INVENTORY_BYTES: u64 = 64 * 1024;
 const MAX_HASHED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_COLLECTION_ITEMS: usize = 512;
 
 const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "-----begin ",
+    "authorization:",
     "bearer ",
     "ghp_",
     "gho_",
@@ -57,6 +59,7 @@ const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
     "apikey=",
     "access_token=",
     "client_secret=",
+    "token=",
 ];
 
 /// Fail-closed error returned while constructing, validating, reading or
@@ -200,12 +203,12 @@ impl BuildIdentity {
                     .to_owned(),
             ));
         }
-        if let Some(web_lock) = &self.web_lock_sha256
-            && !is_sha256_hex(web_lock)
-        {
-            return Err(EvidenceError::InvalidManifest(
-                "build.web_lock_sha256 must be a 64-character lowercase hex SHA-256".to_owned(),
-            ));
+        if let Some(web_lock) = &self.web_lock_sha256 {
+            if !is_sha256_hex(web_lock) {
+                return Err(EvidenceError::InvalidManifest(
+                    "build.web_lock_sha256 must be a 64-character lowercase hex SHA-256".to_owned(),
+                ));
+            }
         }
         if !is_safe_slug(&self.build_profile) {
             return Err(EvidenceError::InvalidManifest(format!(
@@ -233,7 +236,7 @@ struct ConfigurationDigestProjection<'a> {
     qualification_mode: &'a str,
     scenario_seed: &'a str,
     feature_flags: &'a BTreeMap<String, bool>,
-    settings: BTreeMap<&'a str, Value>,
+    settings: &'a BTreeMap<String, Value>,
 }
 
 impl ConfigurationIdentity {
@@ -272,11 +275,7 @@ impl ConfigurationIdentity {
             qualification_mode: &self.qualification_mode,
             scenario_seed: &self.scenario_seed,
             feature_flags: &self.feature_flags,
-            settings: self
-                .settings
-                .iter()
-                .map(|(k, v)| (k.as_str(), canonicalize_json(v)))
-                .collect(),
+            settings: &self.settings,
         };
         canonical_sha256(&projection).map_err(|error| EvidenceError::Parse(error.to_string()))
     }
@@ -709,13 +708,13 @@ impl CheckEvidence {
         validate_strictly_sorted_unique("check.requirement_ids", &self.requirement_ids)?;
         validate_strictly_sorted_unique("check.artifact_ids", &self.artifact_ids)?;
 
-        if let Some(env_id) = &self.environment_id
-            && !declared_environments.contains(env_id.as_str())
-        {
-            return Err(EvidenceError::MissingReference {
-                kind: "environment",
-                id: env_id.clone(),
-            });
+        if let Some(env_id) = &self.environment_id {
+            if !declared_environments.contains(env_id.as_str()) {
+                return Err(EvidenceError::MissingReference {
+                    kind: "environment",
+                    id: env_id.clone(),
+                });
+            }
         }
         for artifact_id in &self.artifact_ids {
             if !declared_artifacts.contains(artifact_id.as_str()) {
@@ -728,13 +727,13 @@ impl CheckEvidence {
         if let Some(command) = &self.command {
             validate_non_empty_text("check.command", command, 512)?;
         }
-        if let Some(outcome_sha256) = &self.outcome_sha256
-            && !is_sha256_hex(outcome_sha256)
-        {
-            return Err(EvidenceError::InvalidManifest(format!(
-                "check {:?} has invalid outcome_sha256",
-                self.check_id
-            )));
+        if let Some(outcome_sha256) = &self.outcome_sha256 {
+            if !is_sha256_hex(outcome_sha256) {
+                return Err(EvidenceError::InvalidManifest(format!(
+                    "check {:?} has invalid outcome_sha256",
+                    self.check_id
+                )));
+            }
         }
         if let Some(diagnosis) = &self.diagnosis {
             validate_non_empty_text("check.diagnosis", diagnosis, 1024)?;
@@ -951,11 +950,23 @@ pub struct CapabilityCoverage {
     pub unverified_capabilities: Vec<UnverifiedCapabilityRecord>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityInventoryManifestDoc {
+    #[allow(dead_code)]
+    schema_version: u32,
+    #[allow(dead_code)]
+    release_id: String,
+    #[allow(dead_code)]
+    inventory_complete: bool,
+    live_capabilities: Vec<String>,
+}
+
 impl CapabilityCoverage {
     /// Builds default synthetic-only capability coverage where no live
-    /// capability is claimed verified and every source-controlled live
-    /// capability is explicitly listed as unverified.
-    pub fn synthetic_only(inventory: Option<&ReleaseCapabilityInventory>) -> Self {
+    /// capability is claimed verified and every baseline source-controlled
+    /// live capability is explicitly listed as unverified.
+    pub fn synthetic_only() -> Self {
         let mut unverified_capabilities: Vec<UnverifiedCapabilityRecord> =
             REQUIRED_RELEASE_LIVE_CAPABILITIES
                 .iter()
@@ -968,10 +979,80 @@ impl CapabilityCoverage {
         unverified_capabilities.sort_by(|left, right| left.capability.cmp(&right.capability));
         Self {
             live_verification_executed: false,
-            capability_inventory_sha256: inventory.map(|item| item.manifest_sha256().to_owned()),
+            capability_inventory_sha256: None,
             verified_capabilities: Vec::new(),
             unverified_capabilities,
         }
+    }
+
+    /// Validates an authoritative release capability inventory manifest via
+    /// [`ReleaseCapabilityInventory::from_manifest_bytes`] and emits EVERY
+    /// declared capability (including any extra per-run capabilities beyond
+    /// [`REQUIRED_RELEASE_LIVE_CAPABILITIES`]) as explicitly unverified while
+    /// binding the exact inventory SHA-256 digest and returning the bound
+    /// `release_id`.
+    pub fn synthetic_only_from_inventory_bytes(
+        bytes: &[u8],
+    ) -> Result<(String, Self), EvidenceError> {
+        let inventory = ReleaseCapabilityInventory::from_manifest_bytes(bytes)
+            .map_err(|error| EvidenceError::InvalidManifest(error.to_string()))?;
+        let raw = std::str::from_utf8(bytes).map_err(|error| {
+            EvidenceError::Parse(format!(
+                "release capability inventory is not valid UTF-8: {error}"
+            ))
+        })?;
+        let value = parse_strict_json_value(raw).map_err(|error| {
+            EvidenceError::Parse(format!("invalid capability inventory JSON: {error}"))
+        })?;
+        let document: CapabilityInventoryManifestDoc =
+            serde_json::from_value(value).map_err(|error| {
+                EvidenceError::Parse(format!("invalid capability inventory schema: {error}"))
+            })?;
+
+        let mut unverified_capabilities: Vec<UnverifiedCapabilityRecord> = document
+            .live_capabilities
+            .into_iter()
+            .map(|capability| UnverifiedCapabilityRecord {
+                capability,
+                reason: UnverifiedReason::NotAuthorized,
+                detail: "live verification was not authorized; synthetic qualification does not verify live capabilities".to_owned(),
+            })
+            .collect();
+        unverified_capabilities.sort_by(|left, right| left.capability.cmp(&right.capability));
+
+        let coverage = Self {
+            live_verification_executed: false,
+            capability_inventory_sha256: Some(inventory.manifest_sha256().to_owned()),
+            verified_capabilities: Vec::new(),
+            unverified_capabilities,
+        };
+        coverage.validate()?;
+        Ok((inventory.release_id().to_owned(), coverage))
+    }
+
+    /// Loads an authoritative release capability inventory file from disk with
+    /// bounded regular-file I/O and delegates to
+    /// [`Self::synthetic_only_from_inventory_bytes`].
+    pub fn synthetic_only_from_inventory_file(
+        path: &Path,
+    ) -> Result<(String, Self), EvidenceError> {
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(EvidenceError::UnsafePath(format!(
+                "capability inventory path {} is not a regular file",
+                path.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CAPABILITY_INVENTORY_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CAPABILITY_INVENTORY_BYTES {
+            return Err(EvidenceError::TooLarge {
+                path: Some(path.to_path_buf()),
+                max_bytes: MAX_CAPABILITY_INVENTORY_BYTES,
+            });
+        }
+        Self::synthetic_only_from_inventory_bytes(&bytes)
     }
 
     /// Adds an extra declared unverified capability (beyond the baseline
@@ -1117,13 +1198,13 @@ impl CapabilityCoverage {
     }
 
     fn validate(&self) -> Result<(), EvidenceError> {
-        if let Some(digest) = &self.capability_inventory_sha256
-            && !is_sha256_hex(digest)
-        {
-            return Err(EvidenceError::InvalidManifest(
-                "capabilities.capability_inventory_sha256 must be a valid SHA-256 hex digest"
-                    .to_owned(),
-            ));
+        if let Some(digest) = &self.capability_inventory_sha256 {
+            if !is_sha256_hex(digest) {
+                return Err(EvidenceError::InvalidManifest(
+                    "capabilities.capability_inventory_sha256 must be a valid SHA-256 hex digest"
+                        .to_owned(),
+                ));
+            }
         }
 
         if !self.live_verification_executed && !self.verified_capabilities.is_empty() {
@@ -1147,8 +1228,12 @@ impl CapabilityCoverage {
             }
         }
 
+        validate_strictly_sorted_by(
+            &self.verified_capabilities,
+            |record| record.capability.as_str(),
+            "verified_capabilities must be strictly sorted and unique",
+        )?;
         let mut verified_ids = BTreeSet::new();
-        let mut prev_verified: Option<&str> = None;
         for record in &self.verified_capabilities {
             if !is_safe_capability_id(&record.capability) {
                 return Err(EvidenceError::InvalidManifest(format!(
@@ -1156,14 +1241,6 @@ impl CapabilityCoverage {
                     record.capability
                 )));
             }
-            if let Some(prev) = prev_verified
-                && record.capability.as_str() <= prev
-            {
-                return Err(EvidenceError::InvalidManifest(
-                    "verified_capabilities must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_verified = Some(record.capability.as_str());
             if record.capability != LOCAL_ANVIL_CAPABILITY {
                 return Err(EvidenceError::InvalidManifest(format!(
                     "unsupported verified live capability {:?}; only {LOCAL_ANVIL_CAPABILITY:?} is authorized by release policy",
@@ -1207,8 +1284,12 @@ impl CapabilityCoverage {
             verified_ids.insert(record.capability.as_str());
         }
 
+        validate_strictly_sorted_by(
+            &self.unverified_capabilities,
+            |record| record.capability.as_str(),
+            "unverified_capabilities must be strictly sorted and unique",
+        )?;
         let mut unverified_ids = BTreeSet::new();
-        let mut prev_unverified: Option<&str> = None;
         for record in &self.unverified_capabilities {
             if !is_safe_capability_id(&record.capability) {
                 return Err(EvidenceError::InvalidManifest(format!(
@@ -1216,14 +1297,6 @@ impl CapabilityCoverage {
                     record.capability
                 )));
             }
-            if let Some(prev) = prev_unverified
-                && record.capability.as_str() <= prev
-            {
-                return Err(EvidenceError::InvalidManifest(
-                    "unverified_capabilities must be strictly sorted and unique".to_owned(),
-                ));
-            }
-            prev_unverified = Some(record.capability.as_str());
             validate_non_empty_text("unverified_capabilities.detail", &record.detail, 512)?;
             if verified_ids.contains(record.capability.as_str()) {
                 return Err(EvidenceError::InvalidManifest(format!(
@@ -1369,8 +1442,10 @@ struct EvidenceManifestWire {
 /// Reviewable, immutable, content-addressed release evidence manifest.
 ///
 /// Fields are read-only after construction so in-memory manifests cannot be
-/// silently mutated. Deserialization always re-validates every invariant,
-/// digest, identifier and summary rollup fail-closed.
+/// silently mutated. Deserialization strictly rejects duplicate object keys,
+/// unknown fields, forbidden credentials/URLs and tampered digests fail-closed;
+/// callers parsing untrusted input who also want the 4 MiB byte cap should use
+/// [`Self::from_json_str`] or [`Self::load_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceManifest {
     inner: EvidenceManifestWire,
@@ -1390,7 +1465,10 @@ impl<'de> Deserialize<'de> for EvidenceManifest {
     where
         D: Deserializer<'de>,
     {
-        let wire = EvidenceManifestWire::deserialize(deserializer)?;
+        let StrictValue(value) = StrictValue::deserialize(deserializer)?;
+        validate_safe_json_value(&value).map_err(de::Error::custom)?;
+        let wire: EvidenceManifestWire =
+            serde_json::from_value(value).map_err(de::Error::custom)?;
         let manifest = Self { inner: wire };
         manifest.verify_integrity().map_err(de::Error::custom)?;
         Ok(manifest)
@@ -1417,10 +1495,16 @@ impl EvidenceManifest {
         Ok(manifest)
     }
 
-    /// Loads and verifies an evidence manifest from disk with bounded I/O.
+    /// Loads and verifies an evidence manifest from disk with bounded regular-file I/O.
     pub fn load_file(path: impl AsRef<Path>) -> Result<Self, EvidenceError> {
         let path = path.as_ref();
         let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(EvidenceError::UnsafePath(format!(
+                "manifest path {} is not a regular file",
+                path.display()
+            )));
+        }
         let mut bytes = Vec::new();
         file.take(MAX_EVIDENCE_MANIFEST_BYTES + 1)
             .read_to_end(&mut bytes)?;
@@ -1481,34 +1565,26 @@ impl EvidenceManifest {
             )));
         }
 
+        validate_strictly_sorted_by(
+            &wire.environments,
+            |env| env.environment_id.as_str(),
+            "environments must be strictly sorted and unique by environment_id",
+        )?;
         let mut declared_environments = BTreeSet::new();
-        let mut prev_env: Option<&str> = None;
         for env in &wire.environments {
             env.validate()?;
-            if let Some(prev) = prev_env
-                && env.environment_id.as_str() <= prev
-            {
-                return Err(EvidenceError::InvalidManifest(
-                    "environments must be strictly sorted and unique by environment_id".to_owned(),
-                ));
-            }
-            prev_env = Some(env.environment_id.as_str());
             declared_environments.insert(env.environment_id.as_str());
         }
 
+        validate_strictly_sorted_by(
+            &wire.artifacts,
+            |artifact| artifact.artifact_id.as_str(),
+            "artifacts must be strictly sorted and unique by artifact_id",
+        )?;
         let mut declared_artifacts = BTreeSet::new();
         let mut seen_artifact_paths = BTreeSet::new();
-        let mut prev_artifact: Option<&str> = None;
         for artifact in &wire.artifacts {
             artifact.validate()?;
-            if let Some(prev) = prev_artifact
-                && artifact.artifact_id.as_str() <= prev
-            {
-                return Err(EvidenceError::InvalidManifest(
-                    "artifacts must be strictly sorted and unique by artifact_id".to_owned(),
-                ));
-            }
-            prev_artifact = Some(artifact.artifact_id.as_str());
             if !seen_artifact_paths.insert(artifact.path.as_str()) {
                 return Err(EvidenceError::DuplicateIdentifier {
                     kind: "artifact path",
@@ -1523,18 +1599,14 @@ impl EvidenceManifest {
                 "checks must not be empty".to_owned(),
             ));
         }
+        validate_strictly_sorted_by(
+            &wire.checks,
+            |check| check.check_id.as_str(),
+            "checks must be strictly sorted and unique by check_id",
+        )?;
         let mut required_count = 0usize;
-        let mut prev_check: Option<&str> = None;
         for check in &wire.checks {
             check.validate(&declared_environments, &declared_artifacts)?;
-            if let Some(prev) = prev_check
-                && check.check_id.as_str() <= prev
-            {
-                return Err(EvidenceError::InvalidManifest(
-                    "checks must be strictly sorted and unique by check_id".to_owned(),
-                ));
-            }
-            prev_check = Some(check.check_id.as_str());
             if check.required {
                 required_count += 1;
             }
@@ -1750,16 +1822,30 @@ impl EvidenceManifest {
             tmp_file.write_all(pretty.as_bytes())?;
             tmp_file.sync_all()?;
             drop(tmp_file);
+            #[cfg(unix)]
             make_readonly(&tmp_path)?;
             match fs::hard_link(&tmp_path, path) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    #[cfg(not(unix))]
+                    {
+                        fs::remove_file(&tmp_path)?;
+                        make_readonly(path)?;
+                    }
+                    Ok(())
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Err(EvidenceError::AlreadyExists(path.to_path_buf()))
                 }
                 Err(error) => Err(EvidenceError::Io(error)),
             }
         })();
+        #[cfg(unix)]
         let _ = fs::remove_file(&tmp_path);
+        #[cfg(not(unix))]
+        if tmp_path.exists() {
+            let _ = clear_readonly(&tmp_path);
+            let _ = fs::remove_file(&tmp_path);
+        }
         write_result
     }
 
@@ -1800,7 +1886,7 @@ impl EvidenceManifestBuilder {
             required_checks: Vec::new(),
             checks: Vec::new(),
             artifacts: Vec::new(),
-            capabilities: CapabilityCoverage::synthetic_only(None),
+            capabilities: CapabilityCoverage::synthetic_only(),
             expected_inventory_release_id: None,
         }
     }
@@ -1868,15 +1954,31 @@ impl EvidenceManifestBuilder {
         self
     }
 
-    /// Binds a synthetic-only release capability inventory without claiming any
-    /// live verification.
-    pub fn with_release_capability_inventory(
+    /// Binds an authoritative synthetic-only release capability inventory
+    /// manifest (bytes) without claiming any live verification, emitting every
+    /// declared capability in `unverified_capabilities` and enforcing
+    /// release-ID parity against `build.release_id`.
+    pub fn with_synthetic_capability_inventory_bytes(
         mut self,
-        inventory: &ReleaseCapabilityInventory,
-    ) -> Self {
-        self.capabilities = CapabilityCoverage::synthetic_only(Some(inventory));
-        self.expected_inventory_release_id = Some(inventory.release_id().to_owned());
-        self
+        bytes: &[u8],
+    ) -> Result<Self, EvidenceError> {
+        let (release_id, coverage) =
+            CapabilityCoverage::synthetic_only_from_inventory_bytes(bytes)?;
+        self.capabilities = coverage;
+        self.expected_inventory_release_id = Some(release_id);
+        Ok(self)
+    }
+
+    /// Loads and binds an authoritative synthetic-only release capability
+    /// inventory manifest file without claiming any live verification.
+    pub fn with_synthetic_capability_inventory_file(
+        mut self,
+        path: &Path,
+    ) -> Result<Self, EvidenceError> {
+        let (release_id, coverage) = CapabilityCoverage::synthetic_only_from_inventory_file(path)?;
+        self.capabilities = coverage;
+        self.expected_inventory_release_id = Some(release_id);
+        Ok(self)
     }
 
     /// Replaces the builder's capability coverage with a caller-constructed
@@ -1902,14 +2004,14 @@ impl EvidenceManifestBuilder {
     /// checks as explicit [`CheckStatus::Missing`] entries, computes stable
     /// candidate and manifest identifiers/digests, and verifies all invariants.
     pub fn build(self) -> Result<EvidenceManifest, EvidenceError> {
-        if let Some(expected_release_id) = &self.expected_inventory_release_id
-            && expected_release_id != &self.build.release_id
-        {
-            return Err(EvidenceError::IntegrityMismatch {
-                field: "build.release_id",
-                expected: self.build.release_id.clone(),
-                actual: expected_release_id.clone(),
-            });
+        if let Some(expected_release_id) = &self.expected_inventory_release_id {
+            if expected_release_id != &self.build.release_id {
+                return Err(EvidenceError::IntegrityMismatch {
+                    field: "build.release_id",
+                    expected: self.build.release_id.clone(),
+                    actual: expected_release_id.clone(),
+                });
+            }
         }
 
         let configuration = self.configuration.canonicalized()?;
@@ -2077,18 +2179,14 @@ fn validate_revision_pins(
             "{kind}_revisions exceeds maximum bound of {MAX_COLLECTION_ITEMS}"
         )));
     }
-    let mut prev_id: Option<&str> = None;
+    validate_strictly_sorted_by(
+        pins,
+        |pin| pin.id.as_str(),
+        &format!("{kind}_revisions must be strictly sorted and unique by id"),
+    )?;
     let mut seen_paths = BTreeSet::new();
     for pin in pins {
         pin.validate(kind)?;
-        if let Some(prev) = prev_id
-            && pin.id.as_str() <= prev
-        {
-            return Err(EvidenceError::InvalidManifest(format!(
-                "{kind}_revisions must be strictly sorted and unique by id"
-            )));
-        }
-        prev_id = Some(pin.id.as_str());
         if !seen_paths.insert(pin.path.as_str()) {
             return Err(EvidenceError::DuplicateIdentifier {
                 kind: "revision path",
@@ -2170,19 +2268,25 @@ fn sort_unique_strings(values: impl IntoIterator<Item = impl Into<String>>) -> V
     items
 }
 
-fn validate_strictly_sorted_unique(field: &str, values: &[String]) -> Result<(), EvidenceError> {
-    let mut prev: Option<&str> = None;
-    for value in values {
-        if let Some(previous) = prev
-            && value.as_str() <= previous
-        {
-            return Err(EvidenceError::InvalidManifest(format!(
-                "{field} must be strictly sorted and contain unique values"
-            )));
+fn validate_strictly_sorted_by<'a, T>(
+    items: &'a [T],
+    key: impl Fn(&'a T) -> &'a str,
+    message: &str,
+) -> Result<(), EvidenceError> {
+    for pair in items.windows(2) {
+        if key(&pair[1]) <= key(&pair[0]) {
+            return Err(EvidenceError::InvalidManifest(message.to_owned()));
         }
-        prev = Some(value.as_str());
     }
     Ok(())
+}
+
+fn validate_strictly_sorted_unique(field: &str, values: &[String]) -> Result<(), EvidenceError> {
+    validate_strictly_sorted_by(
+        values,
+        String::as_str,
+        &format!("{field} must be strictly sorted and contain unique values"),
+    )
 }
 
 fn validate_requirement_ids(
@@ -2228,9 +2332,21 @@ fn validate_non_empty_text(field: &str, value: &str, max_len: usize) -> Result<(
 }
 
 fn validate_safe_text_content(text: &str) -> Result<(), EvidenceError> {
-    let lowered = text.to_ascii_lowercase();
+    let mut normalized = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            prev_ws = false;
+        }
+    }
     for pattern in FORBIDDEN_SECRET_SUBSTRINGS {
-        if lowered.contains(pattern) {
+        if normalized.contains(pattern) {
             return Err(EvidenceError::ForbiddenContent(format!(
                 "manifest text matched forbidden secret pattern {pattern:?}"
             )));
@@ -2298,35 +2414,19 @@ fn validate_safe_relative_path(path: &str) -> Result<(), EvidenceError> {
             "path {path:?} must be a normalized POSIX relative path"
         )));
     }
-    if path.ends_with('/') || path.contains("//") {
-        return Err(EvidenceError::UnsafePath(format!(
-            "path {path:?} must be normalized without empty segments"
-        )));
-    }
-    let parsed = Path::new(path);
     let mut segment_count = 0usize;
-    for component in parsed.components() {
-        match component {
-            Component::Normal(segment) => {
-                let text = segment.to_str().ok_or_else(|| {
-                    EvidenceError::UnsafePath("path segment is not valid UTF-8".to_owned())
-                })?;
-                if text.is_empty() || text.chars().any(char::is_control) {
-                    return Err(EvidenceError::UnsafePath(format!(
-                        "path {path:?} contains invalid segment"
-                    )));
-                }
-                segment_count += 1;
-            }
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err(EvidenceError::UnsafePath(format!(
-                    "path {path:?} must not contain traversal or root components"
-                )));
-            }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(EvidenceError::UnsafePath(format!(
+                "path {path:?} must be normalized without empty, '.' or '..' segments"
+            )));
         }
+        if segment.chars().any(char::is_control) {
+            return Err(EvidenceError::UnsafePath(format!(
+                "path {path:?} contains forbidden control characters"
+            )));
+        }
+        segment_count += 1;
     }
     if segment_count == 0 {
         return Err(EvidenceError::UnsafePath(
@@ -2350,13 +2450,12 @@ fn read_bounded_repo_file(
             "path {relative_path:?} escapes root directory"
         )));
     }
-    let metadata = fs::metadata(&canonical_target)?;
-    if !metadata.is_file() {
+    let file = File::open(&canonical_target)?;
+    if !file.metadata()?.is_file() {
         return Err(EvidenceError::UnsafePath(format!(
             "path {relative_path:?} is not a regular file"
         )));
     }
-    let file = File::open(&canonical_target)?;
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
@@ -2404,6 +2503,14 @@ fn make_readonly(path: &Path) -> Result<(), EvidenceError> {
 fn make_readonly(path: &Path) -> Result<(), EvidenceError> {
     let mut permissions = fs::metadata(path)?.permissions();
     permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn clear_readonly(path: &Path) -> Result<(), EvidenceError> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(false);
     fs::set_permissions(path, permissions)?;
     Ok(())
 }
@@ -2458,94 +2565,92 @@ fn is_safe_slug(value: &str) -> bool {
         && !bytes.windows(2).any(|pair| pair == b"..")
 }
 
-fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
-    struct StrictValue(Value);
+struct StrictValue(Value);
 
-    impl<'de> Deserialize<'de> for StrictValue {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            struct StrictVisitor;
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
 
-            impl<'de> Visitor<'de> for StrictVisitor {
-                type Value = Value;
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = Value;
 
-                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    formatter.write_str("any valid JSON value without duplicate object keys")
-                }
-
-                fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                    Ok(Value::Bool(value))
-                }
-
-                fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                    Ok(Value::from(value))
-                }
-
-                fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                    Ok(Value::from(value))
-                }
-
-                fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-                where
-                    E: de::Error,
-                {
-                    serde_json::Number::from_f64(value)
-                        .map(Value::Number)
-                        .ok_or_else(|| de::Error::custom("non-finite JSON number"))
-                }
-
-                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                    Ok(Value::String(value.to_owned()))
-                }
-
-                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                    Ok(Value::String(value))
-                }
-
-                fn visit_none<E>(self) -> Result<Self::Value, E> {
-                    Ok(Value::Null)
-                }
-
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(Value::Null)
-                }
-
-                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-                where
-                    A: SeqAccess<'de>,
-                {
-                    let mut items = Vec::new();
-                    while let Some(StrictValue(element)) = seq.next_element()? {
-                        items.push(element);
-                    }
-                    Ok(Value::Array(items))
-                }
-
-                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                where
-                    A: MapAccess<'de>,
-                {
-                    let mut object = Map::new();
-                    while let Some((key, StrictValue(val))) =
-                        map.next_entry::<String, StrictValue>()?
-                    {
-                        if object.contains_key(&key) {
-                            return Err(de::Error::custom(format!(
-                                "duplicate JSON object key {key:?}"
-                            )));
-                        }
-                        object.insert(key, val);
-                    }
-                    Ok(Value::Object(object))
-                }
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
             }
 
-            deserializer.deserialize_any(StrictVisitor).map(StrictValue)
-        }
-    }
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(Value::Bool(value))
+            }
 
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Value::from(value))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Value::from(value))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Value::String(value))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(StrictValue(element)) = seq.next_element()? {
+                    items.push(element);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut object = Map::new();
+                while let Some((key, StrictValue(val))) = map.next_entry::<String, StrictValue>()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate JSON object key {key:?}"
+                        )));
+                    }
+                    object.insert(key, val);
+                }
+                Ok(Value::Object(object))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor).map(StrictValue)
+    }
+}
+
+fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
     let parsed: StrictValue = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     Ok(parsed.0)
 }
