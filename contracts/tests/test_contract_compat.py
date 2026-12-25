@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 366
+EXPECTED_REPO_ADDITIVE_COUNT = 397
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:
@@ -157,6 +157,10 @@ def test_repository_baseline_is_compatible_and_additive() -> None:
     assert "sse:event:disclosure.resolved" in targets
     assert "sse:event:memory.updated" in targets
     assert "sse:event:deletion.progressed" in targets
+    assert "portfolioImportCreate" in targets
+    assert "portfolioImportLatestGet" in targets
+    assert "liveProvidersStatusGet" in targets
+    assert "sse:event:portfolio.imported" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:

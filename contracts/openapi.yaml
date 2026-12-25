@@ -11465,7 +11465,7 @@ components:
           type: string
           minLength: 1
           maxLength: 262144
-          description: Bounded UTF-8 RFC 4180 CSV payload required when `source_format` is `csv`.
+          description: Bounded RFC 4180 CSV payload required when `source_format` is `csv` (JSON Schema `maxLength` bounds Unicode characters; server-side ingestion enforces the 256 KiB UTF-8 byte cap).
         target_mix:
           $ref: '#/components/schemas/PortfolioTargetMixInput'
         watchlist:

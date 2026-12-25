@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 79 OpenAPI operations and all 27 SSE frame types declared in
+All 82 OpenAPI operations and all 28 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
 Operations and additive SSE events without a dedicated golden payload or
 transcript frame yet are explicitly marked as schema-validated only until their

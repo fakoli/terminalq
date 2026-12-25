@@ -4456,7 +4456,7 @@ export interface components {
             currency: components["schemas"]["PortfolioCurrency"];
             /** @description Structured holdings list required when `source_format` is `json`. */
             holdings?: components["schemas"]["PortfolioHoldingInput"][];
-            /** @description Bounded UTF-8 RFC 4180 CSV payload required when `source_format` is `csv`. */
+            /** @description Bounded RFC 4180 CSV payload required when `source_format` is `csv` (JSON Schema `maxLength` bounds Unicode characters; server-side ingestion enforces the 256 KiB UTF-8 byte cap). */
             holdings_csv?: string;
             target_mix?: components["schemas"]["PortfolioTargetMixInput"];
             watchlist?: components["schemas"]["PortfolioWatchlistInputItem"][];
