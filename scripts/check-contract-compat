@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Enforce additive-only v1 contract compatibility and major-version bump rules.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec uv run --quiet --script "${repo_root}/contracts/check_compat.py" --root "${repo_root}" "$@"
