@@ -1,6 +1,9 @@
-import type { KeyboardEvent } from "react";
+import type { MouseEvent } from "react";
 
 import type { components } from "../api/schema";
+import type { WireProblem } from "./mentions";
+
+export type BookProblemView = WireProblem;
 
 export interface BookPositionView {
   readonly position_id: string;
@@ -49,35 +52,26 @@ export interface BookArtifactView {
   readonly target_mix_display?: string;
 }
 
-export interface BookProblemView {
-  readonly type: string;
-  readonly title: string;
-  readonly status: number;
-  readonly detail: string;
-  readonly code: string;
-  readonly instance: string;
-}
-
 // Compile-time schema alignment checks against generated OpenAPI types.
 type AssertAssignable<Source, Target> = Source extends Target ? true : never;
 export type BookSchemaContractChecks = readonly [
   AssertAssignable<components["schemas"]["BookArtifact"], BookArtifactView>,
   AssertAssignable<components["schemas"]["Position"], BookPositionView>,
   AssertAssignable<components["schemas"]["BookCapStatus"], BookCapStatusView>,
-  AssertAssignable<components["schemas"]["Problem"], BookProblemView>,
+  AssertAssignable<components["schemas"]["Problem"], WireProblem>,
 ];
 
 export interface BookPanelProps {
   /** Authoritative BookArtifact from the server (null while loading or unavailable). */
   readonly book: BookArtifactView | null;
   /**
-   * Callback invoked when a holding row is activated (click / Enter / Space).
+   * Callback invoked when a holding row or symbol button is activated.
    * Receives `prompt` (`Brief the desk on {SYMBOL}.`) and `symbol`.
    * Callers populate and focus the ask input without auto-submitting.
    */
   readonly onSelectSymbol?: (prompt: string, symbol: string) => void;
   /** Optional RFC 9457 Problem rendered when the book failed to load. */
-  readonly error?: BookProblemView | null;
+  readonly error?: WireProblem | null;
   /** Optional retry handler shown when `book === null` and `error` is present. */
   readonly onRetry?: () => void;
   /** True during first-paint skeleton loading when `book === null`. */
@@ -166,28 +160,18 @@ export function buildBookPrefillPrompt(symbol: string): string {
   return `Brief the desk on ${symbol}.`;
 }
 
-function resolveLastDisplay(position: BookPositionView): string {
-  if (position.last_price === null) {
+function resolveQuoteDisplay(
+  numericValue: number | null | undefined,
+  displayText: string | undefined,
+): string {
+  if (numericValue === null) {
     return EM_DASH;
   }
-  if (position.last_display && position.last_display.trim().length > 0) {
-    return position.last_display;
+  if (displayText && displayText.trim().length > 0) {
+    return displayText;
   }
-  if (position.last_price !== undefined) {
-    return String(position.last_price);
-  }
-  return EM_DASH;
-}
-
-function resolveChangeDisplay(position: BookPositionView): string {
-  if (position.change_pct === null) {
-    return EM_DASH;
-  }
-  if (position.change_display && position.change_display.trim().length > 0) {
-    return position.change_display;
-  }
-  if (position.change_pct !== undefined) {
-    return String(position.change_pct);
+  if (numericValue !== undefined) {
+    return String(numericValue);
   }
   return EM_DASH;
 }
@@ -239,11 +223,11 @@ export function BookPanel({
     onSelectSymbol?.(buildBookPrefillPrompt(symbol), symbol);
   };
 
-  const handleRowKeyDown = (event: KeyboardEvent<HTMLTableRowElement>, symbol: string) => {
-    if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
-      event.preventDefault();
-      handleRowActivate(symbol);
+  const handleRowClick = (event: MouseEvent<HTMLTableRowElement>, symbol: string) => {
+    if (event.target instanceof Element && event.target.closest("button")) {
+      return;
     }
+    handleRowActivate(symbol);
   };
 
   if (!book) {
@@ -266,7 +250,9 @@ export function BookPanel({
           </div>
         ) : error ? (
           <div className="nightwire-side-problem" role="status">
-            <span className="nightwire-side-problem-title">Book unavailable</span>
+            <span className="nightwire-side-problem-title">
+              {error.title || "Book unavailable"}
+            </span>
             <span className="nightwire-side-problem-detail">{error.detail}</span>
             {onRetry ? (
               <div>
@@ -332,8 +318,8 @@ export function BookPanel({
           </thead>
           <tbody>
             {book.positions.map((position) => {
-              const lastText = resolveLastDisplay(position);
-              const chgText = resolveChangeDisplay(position);
+              const lastText = resolveQuoteDisplay(position.last_price, position.last_display);
+              const chgText = resolveQuoteDisplay(position.change_pct, position.change_display);
               const chgTone = resolveChangeToneClass(position, chgText);
               const chgClassName = chgTone
                 ? `nightwire-book-num ${chgTone}`
@@ -344,15 +330,20 @@ export function BookPanel({
                 <tr
                   key={position.position_id}
                   className="nightwire-book-row"
-                  tabIndex={0}
-                  role="button"
                   data-symbol={position.symbol}
-                  title={rowLabel}
-                  aria-label={rowLabel}
-                  onClick={() => handleRowActivate(position.symbol)}
-                  onKeyDown={(event) => handleRowKeyDown(event, position.symbol)}
+                  onClick={(event) => handleRowClick(event, position.symbol)}
                 >
-                  <td className="nightwire-book-sym">{position.symbol}</td>
+                  <td className="nightwire-book-sym">
+                    <button
+                      type="button"
+                      className="nightwire-book-row-btn"
+                      title={rowLabel}
+                      aria-label={rowLabel}
+                      onClick={() => handleRowActivate(position.symbol)}
+                    >
+                      {position.symbol}
+                    </button>
+                  </td>
                   <td className="nightwire-book-num">
                     {position.weight_display || EM_DASH}
                   </td>

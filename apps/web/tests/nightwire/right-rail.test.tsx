@@ -205,6 +205,26 @@ describe("MandatePanel (R015 / AC 1)", () => {
     expect(coverageSelect.value).toBe("eu_only");
   });
 
+  it("allows selecting option index 0 via a disabled placeholder when optional horizon or coverage is absent", () => {
+    const onUpdateMandate = vi.fn();
+    const unsetHorizonMandate: MandateArtifact = {
+      ...BASE_MANDATE,
+      horizon: undefined,
+      coverage: undefined,
+    };
+
+    render(<MandatePanel mandate={unsetHorizonMandate} onUpdateMandate={onUpdateMandate} />);
+
+    const horizonSelect = screen.getByLabelText("Horizon") as HTMLSelectElement;
+    expect(horizonSelect.value).toBe("");
+    expect(horizonSelect.options[0]?.disabled).toBe(true);
+    expect(horizonSelect.options[0]?.value).toBe("");
+    expect(horizonSelect.options[1]?.value).toBe("5y");
+
+    fireEvent.change(horizonSelect, { target: { value: "5y" } });
+    expect(onUpdateMandate).toHaveBeenCalledWith({ horizon: "5y" });
+  });
+
   it("disables selects during in-flight PATCH, invokes onUpdateMandate with changed field only, flashes summary amber on success, and restores focus", async () => {
     vi.useFakeTimers();
     mockReducedMotion(false);
@@ -268,6 +288,48 @@ describe("MandatePanel (R015 / AC 1)", () => {
     );
   });
 
+  it("keeps pendingSelection stable while external isUpdating is true for void-returning handlers", () => {
+    function SyncParentHarness() {
+      const [isUpdating, setIsUpdating] = useState(false);
+      const [mandate, setMandate] = useState<MandateArtifact>(BASE_MANDATE);
+
+      const handleUpdate = (_patch: MandateUpdatePatch): void => {
+        setIsUpdating(true);
+      };
+
+      return (
+        <>
+          <MandatePanel
+            mandate={mandate}
+            isUpdating={isUpdating}
+            onUpdateMandate={handleUpdate}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setMandate(MANDATE_UPDATE_FIXTURE.mandate);
+              setIsUpdating(false);
+            }}
+          >
+            finish
+          </button>
+        </>
+      );
+    }
+
+    render(<SyncParentHarness />);
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    fireEvent.change(riskSelect, { target: { value: "conservative" } });
+
+    expect(riskSelect.disabled).toBe(true);
+    expect(riskSelect.value).toBe("conservative");
+
+    fireEvent.click(screen.getByRole("button", { name: "finish" }));
+    expect(riskSelect.disabled).toBe(false);
+    expect(riskSelect.value).toBe("conservative");
+  });
+
   it("suppresses the summary amber flash when prefers-reduced-motion is active", () => {
     mockReducedMotion(true);
 
@@ -282,6 +344,51 @@ describe("MandatePanel (R015 / AC 1)", () => {
     const statusEl = container.querySelector(".nightwire-mandate-status");
     expect(statusEl?.textContent).toBe("Conservative · 10% cap · 10Y · US+DM");
     expect(statusEl?.classList.contains("is-flash")).toBe(false);
+  });
+
+  it("ignores stale PATCH settlements and suppresses flash across room switches", async () => {
+    mockReducedMotion(false);
+
+    let rejectRoom1!: (err: unknown) => void;
+    const onUpdateMandate = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRoom1 = reject;
+        }),
+    );
+
+    const room2Mandate: MandateArtifact = {
+      ...MANDATE_UPDATE_FIXTURE.mandate,
+      room_id: "room_other_desk",
+      artifact_id: "mandate_other_0001",
+      summary: "Conservative · 10% cap · 5Y · US",
+    };
+
+    const { container, rerender } = render(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} />,
+    );
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    riskSelect.focus();
+    fireEvent.change(riskSelect, { target: { value: "active" } });
+    expect(riskSelect.disabled).toBe(true);
+
+    // Navigate to a different room while Room 1's PATCH is still in flight.
+    rerender(<MandatePanel mandate={room2Mandate} onUpdateMandate={onUpdateMandate} />);
+
+    expect(riskSelect.disabled).toBe(false);
+    expect(riskSelect.value).toBe("conservative");
+    expect(container.querySelector(".nightwire-mandate-status.is-flash")).toBeNull();
+
+    // Room 1's stale rejection must not bleed an error or steal focus into Room 2.
+    await act(async () => {
+      rejectRoom1(CONFLICT_PROBLEM);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(riskSelect.disabled).toBe(false);
+    expect(riskSelect.value).toBe("conservative");
   });
 
   it("reverts the select, renders the inline RFC 9457 Problem, and preserves keyboard focus on PATCH error", async () => {
@@ -330,6 +437,47 @@ describe("MandatePanel (R015 / AC 1)", () => {
     expect(container.querySelector(".nightwire-mandate-status.is-flash")).toBeNull();
   });
 
+  it("handles malformed error payloads without crashing and clears local errors when parent error prop resets", async () => {
+    const malformedPayload = {
+      type: "https://terminalq.local/problems/bad",
+      title: "Bad payload",
+      status: 400,
+      detail: "Malformed errors field",
+      code: "validation_error",
+      instance: "/api/v1/rooms/room_night_wire/mandate",
+      errors: "not-an-array",
+    };
+
+    const onUpdateMandate = vi.fn(() => Promise.reject(malformedPayload));
+
+    const { rerender } = render(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} error={null} />,
+    );
+
+    const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
+    fireEvent.change(riskSelect, { target: { value: "active" } });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Mandate update failed");
+    });
+    expect(riskSelect.value).toBe("balanced");
+
+    // Parent setting and then clearing its error prop must not resurrect stale local errors.
+    rerender(
+      <MandatePanel
+        mandate={BASE_MANDATE}
+        onUpdateMandate={onUpdateMandate}
+        error={CONFLICT_PROBLEM}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain(CONFLICT_PROBLEM.detail);
+
+    rerender(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} error={null} />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("also reverts and preserves focus on HTTP 409 MandateConflictProblem and renders loading/empty states", async () => {
     const onUpdateMandate = vi.fn(() => Promise.reject(CONFLICT_PROBLEM));
     const onRetry = vi.fn();
@@ -364,7 +512,7 @@ describe("MandatePanel (R015 / AC 1)", () => {
 });
 
 describe("BookPanel (R015 / AC 2)", () => {
-  it("renders THE BOOK header, verbatim tabular mono SYMBOL/WEIGHT/LAST/CHG rows, green positive, red negative, em-dash nulls, amber/green cap flag, and verbatim target_mix_display", () => {
+  it("renders THE BOOK header, native semantic table rows with focusable symbol buttons, green positive, red negative, em-dash nulls, amber/green cap flag, and verbatim target_mix_display", () => {
     const { rerender } = render(<BookPanel book={BASE_BOOK} onSelectSymbol={vi.fn()} />);
 
     expect(screen.getByRole("heading", { level: 2, name: "The book" })).toBeTruthy();
@@ -376,21 +524,27 @@ describe("BookPanel (R015 / AC 2)", () => {
     const headers = within(table).getAllByRole("columnheader");
     expect(headers.map((h) => h.textContent)).toEqual(["Symbol", "Weight", "Last", "Chg"]);
 
-    // AAPL: positive green change
-    const aaplRow = screen.getByRole("button", { name: "Brief the desk on AAPL" });
-    expect(aaplRow.getAttribute("tabindex")).toBe("0");
+    // Native table row semantics preserved: 1 header row + 7 data rows.
+    const rows = within(table).getAllByRole("row");
+    expect(rows).toHaveLength(8);
+
+    // AAPL: positive green change + semantic native <button> inside symbol cell
+    const aaplBtn = screen.getByRole("button", { name: "Brief the desk on AAPL" });
+    expect(aaplBtn.tagName).toBe("BUTTON");
+    const aaplRow = aaplBtn.closest("tr")!;
+    expect(aaplRow.getAttribute("role")).toBeNull();
     const aaplCells = within(aaplRow).getAllByRole("cell");
     expect(aaplCells.map((c) => c.textContent)).toEqual(["AAPL", "22.1%", "224.18", "+0.84"]);
     expect(aaplCells[3]?.classList.contains("nightwire-book-up")).toBe(true);
 
     // MSFT: negative red change
-    const msftRow = screen.getByRole("button", { name: "Brief the desk on MSFT" });
+    const msftRow = screen.getByRole("button", { name: "Brief the desk on MSFT" }).closest("tr")!;
     const msftCells = within(msftRow).getAllByRole("cell");
     expect(msftCells.map((c) => c.textContent)).toEqual(["MSFT", "14.9%", "412.55", "−0.42"]);
     expect(msftCells[3]?.classList.contains("nightwire-book-down")).toBe(true);
 
     // CASH: null last_price & change_pct -> em-dash with neutral tone
-    const cashRow = screen.getByRole("button", { name: "Brief the desk on CASH" });
+    const cashRow = screen.getByRole("button", { name: "Brief the desk on CASH" }).closest("tr")!;
     const cashCells = within(cashRow).getAllByRole("cell");
     expect(cashCells.map((c) => c.textContent)).toEqual(["CASH", "1.6%", "—", "—"]);
     expect(cashCells[3]?.classList.contains("nightwire-book-up")).toBe(false);
@@ -439,11 +593,11 @@ describe("BookPanel (R015 / AC 2)", () => {
 
     rerender(<BookPanel book={insideBook} onSelectSymbol={vi.fn()} />);
 
-    const acmeRow = screen.getByRole("button", { name: "Brief the desk on ACME" });
+    const acmeRow = screen.getByRole("button", { name: "Brief the desk on ACME" }).closest("tr")!;
     const acmeCells = within(acmeRow).getAllByRole("cell");
     expect(acmeCells.map((c) => c.textContent)).toEqual(["ACME", "22.1%", "—", "—"]);
 
-    const flatRow = screen.getByRole("button", { name: "Brief the desk on FLAT" });
+    const flatRow = screen.getByRole("button", { name: "Brief the desk on FLAT" }).closest("tr")!;
     const flatCells = within(flatRow).getAllByRole("cell");
     expect(flatCells[3]?.textContent).toBe("0.00%");
     expect(flatCells[3]?.classList.contains("nightwire-book-up")).toBe(false);
@@ -455,7 +609,7 @@ describe("BookPanel (R015 / AC 2)", () => {
     expect(screen.getByText("ACME quote unavailable at close.")).toBeTruthy();
   });
 
-  it("populates AskZone input with 'Brief the desk on {SYMBOL}.' and focuses it on click, Enter, and Space without auto-submitting", () => {
+  it("populates AskZone input with 'Brief the desk on {SYMBOL}.' and focuses it on symbol button activation and row click delegation without double-firing or auto-submitting", () => {
     const onSubmit = vi.fn();
     const onSelectSpy = vi.fn();
 
@@ -485,35 +639,28 @@ describe("BookPanel (R015 / AC 2)", () => {
     render(<BookAskHarness />);
 
     const askInput = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
-    const aaplRow = screen.getByRole("button", { name: "Brief the desk on AAPL" });
-    const nvdaRow = screen.getByRole("button", { name: "Brief the desk on NVDA" });
-    const msftRow = screen.getByRole("button", { name: "Brief the desk on MSFT" });
+    const aaplBtn = screen.getByRole("button", { name: "Brief the desk on AAPL" });
+    const nvdaRow = screen.getByRole("button", { name: "Brief the desk on NVDA" }).closest("tr")!;
 
-    // Click activation
-    fireEvent.click(aaplRow);
+    // Direct button click: fires exactly once (row delegation does not double-fire)
+    fireEvent.click(aaplBtn);
     expect(askInput.value).toBe("Brief the desk on AAPL.");
     expect(document.activeElement).toBe(askInput);
     expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSelectSpy).toHaveBeenCalledTimes(1);
 
-    // Enter activation
-    nvdaRow.focus();
-    fireEvent.keyDown(nvdaRow, { key: "Enter" });
+    // Row click delegation on non-button cell (e.g. weight cell)
+    const nvdaWeightCell = within(nvdaRow).getByText("8.0%");
+    fireEvent.click(nvdaWeightCell);
     expect(askInput.value).toBe("Brief the desk on NVDA.");
     expect(document.activeElement).toBe(askInput);
     expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSelectSpy).toHaveBeenCalledTimes(2);
 
-    // Space activation
-    msftRow.focus();
-    fireEvent.keyDown(msftRow, { key: " " });
-    expect(askInput.value).toBe("Brief the desk on MSFT.");
-    expect(document.activeElement).toBe(askInput);
-    expect(onSubmit).not.toHaveBeenCalled();
-
-    expect(onSelectSpy).toHaveBeenCalledTimes(3);
     expect(buildBookPrefillPrompt("VTI")).toBe("Brief the desk on VTI.");
   });
 
-  it("validates UTC as_of dates strictly and renders loading, error, and empty states cleanly", () => {
+  it("validates UTC as_of dates strictly and renders loading, RFC 9457 error.title, and empty states cleanly", () => {
     expect(formatBookAsOfUtc("2026-12-22T21:59:00Z")).toBe("22 Dec");
     expect(formatBookAsOfUtc("2026-12-22T23:30:00-02:00")).toBe("23 Dec");
     expect(formatBookAsOfUtc("2026-02-30T12:00:00Z")).toBeNull();
@@ -524,7 +671,8 @@ describe("BookPanel (R015 / AC 2)", () => {
     expect(document.querySelector(".nightwire-side-skeleton")).not.toBeNull();
 
     rerender(<BookPanel book={null} error={CONFLICT_PROBLEM} onRetry={onRetry} />);
-    expect(screen.getByText("Book unavailable")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain(CONFLICT_PROBLEM.title);
+    expect(screen.getByRole("status").textContent).toContain(CONFLICT_PROBLEM.detail);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
 

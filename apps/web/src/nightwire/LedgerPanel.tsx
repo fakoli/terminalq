@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 
 import type { components } from "../api/schema";
+import type { WireProblem } from "./mentions";
+
+export type LedgerProblemView = WireProblem;
 
 export interface ProvenanceLedgerEntryView {
   readonly entry_id: string;
@@ -35,21 +38,12 @@ export interface LedgerArtifactView {
   readonly note?: string;
 }
 
-export interface LedgerProblemView {
-  readonly type: string;
-  readonly title: string;
-  readonly status: number;
-  readonly detail: string;
-  readonly code: string;
-  readonly instance: string;
-}
-
 // Compile-time schema alignment checks against generated OpenAPI types.
 type AssertAssignable<Source, Target> = Source extends Target ? true : never;
 export type LedgerSchemaContractChecks = readonly [
   AssertAssignable<components["schemas"]["LedgerArtifact"], LedgerArtifactView>,
   AssertAssignable<components["schemas"]["ProvenanceLedgerEntry"], ProvenanceLedgerEntryView>,
-  AssertAssignable<components["schemas"]["Problem"], LedgerProblemView>,
+  AssertAssignable<components["schemas"]["Problem"], WireProblem>,
 ];
 
 export interface LedgerPanelProps {
@@ -60,7 +54,7 @@ export interface LedgerPanelProps {
   /** True during first-paint skeleton loading when `ledger === null`. */
   readonly isLoading?: boolean;
   /** Optional RFC 9457 Problem rendered when the ledger failed to load. */
-  readonly error?: LedgerProblemView | null;
+  readonly error?: WireProblem | null;
   /** Optional retry callback shown when `ledger === null` and `error` is present. */
   readonly onRetry?: () => void;
   /** Optional prefix scoping list and heading IDs. */
@@ -71,7 +65,7 @@ export interface LedgerPanelViewProps {
   readonly ledger: LedgerArtifactView | null;
   readonly isPending: boolean;
   readonly isLoading: boolean;
-  readonly error: LedgerProblemView | null;
+  readonly error: WireProblem | null;
   readonly expanded: boolean;
   readonly headingId: string;
   readonly listId: string;

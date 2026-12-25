@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { components } from "../api/schema";
+import type { WireProblem, WireProblemFieldError } from "./mentions";
 
 export type MandateField = "risk_band" | "horizon" | "coverage";
+export type MandateProblemView = WireProblem;
+export type MandateProblemFieldError = WireProblemFieldError;
 
 export interface MandateRiskBandOptionView {
   readonly value: string;
@@ -65,22 +68,6 @@ export interface MandateUpdateResultView {
   readonly briefing_artifact_id?: string | null;
 }
 
-export interface MandateProblemFieldError {
-  readonly field: string;
-  readonly code: string;
-  readonly message: string;
-}
-
-export interface MandateProblemView {
-  readonly type: string;
-  readonly title: string;
-  readonly status: number;
-  readonly detail: string;
-  readonly code: string;
-  readonly instance: string;
-  readonly errors?: readonly MandateProblemFieldError[];
-}
-
 export interface MandateUpdatePatch {
   readonly risk_band?: string;
   readonly horizon?: string;
@@ -89,7 +76,7 @@ export interface MandateUpdatePatch {
 
 export interface MandateUpdateFailure {
   readonly ok: false;
-  readonly problem: MandateProblemView;
+  readonly problem: WireProblem;
 }
 
 export type MandateUpdateOutcome =
@@ -114,7 +101,7 @@ export type MandateSchemaContractChecks = readonly [
   AssertAssignable<components["schemas"]["MandateArtifact"], MandateArtifactView>,
   AssertAssignable<components["schemas"]["MandateOptions"], MandateOptionsView>,
   AssertAssignable<components["schemas"]["MandateUpdateResult"], MandateUpdateResultView>,
-  AssertAssignable<components["schemas"]["Problem"], MandateProblemView>,
+  AssertAssignable<components["schemas"]["Problem"], WireProblem>,
   AssertAssignable<MandateUpdatePatch, components["schemas"]["MandateUpdateRequest"]>,
 ];
 
@@ -134,7 +121,7 @@ export interface MandatePanelProps {
   /** True when controls should remain disabled (e.g. read-only state). */
   readonly disabled?: boolean;
   /** External RFC 9457 Problem controlled by the parent hook. */
-  readonly error?: MandateProblemView | null;
+  readonly error?: WireProblem | null;
   /** Optional retry callback shown when initial load failed (`mandate === null`). */
   readonly onRetry?: () => void;
   /** True during first-paint skeleton loading when `mandate === null`. */
@@ -152,8 +139,8 @@ export interface MandatePanelViewProps {
   readonly disabled: boolean;
   readonly hasUpdateHandler: boolean;
   readonly isLoading: boolean;
-  readonly error: MandateProblemView | null;
-  readonly localError: MandateProblemView | null;
+  readonly error: WireProblem | null;
+  readonly localError: WireProblem | null;
   readonly errorField: MandateField | null;
   readonly flashState: MandateFlashState;
   readonly headingId: string;
@@ -161,9 +148,7 @@ export interface MandatePanelViewProps {
   readonly horizonId: string;
   readonly coverageId: string;
   readonly errorId: string;
-  readonly onRiskElement: (element: HTMLElement | null) => void;
-  readonly onHorizonElement: (element: HTMLElement | null) => void;
-  readonly onCoverageElement: (element: HTMLElement | null) => void;
+  readonly onSelectElement: (field: MandateField, element: HTMLElement | null) => void;
   readonly onFieldChange: (field: MandateField, nextValue: string) => void;
   readonly onFlashAnimationEnd: () => void;
   readonly onRetry?: () => void;
@@ -175,19 +160,54 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function isProblemLike(value: unknown): value is MandateProblemView {
-  if (!isRecord(value)) {
-    return false;
-  }
+function isPromiseLike<T>(value: unknown): value is PromiseLike<T> {
   return (
-    typeof value.title === "string" &&
-    typeof value.detail === "string" &&
-    typeof value.code === "string" &&
-    typeof value.status === "number"
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
   );
 }
 
-function extractProblemFromError(err: unknown): MandateProblemView {
+function isProblemFieldErrorLike(value: unknown): value is WireProblemFieldError {
+  return (
+    isRecord(value) &&
+    typeof value.field === "string" &&
+    typeof value.code === "string" &&
+    typeof value.message === "string"
+  );
+}
+
+function isProblemLike(value: unknown): value is WireProblem {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (
+    typeof value.title !== "string" ||
+    typeof value.detail !== "string" ||
+    typeof value.code !== "string" ||
+    typeof value.status !== "number" ||
+    !Number.isFinite(value.status)
+  ) {
+    return false;
+  }
+  if (value.errors !== undefined) {
+    if (!Array.isArray(value.errors) || !value.errors.every(isProblemFieldErrorLike)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeProblemErrors(
+  errors: readonly WireProblemFieldError[] | undefined,
+): readonly WireProblemFieldError[] {
+  if (!Array.isArray(errors)) {
+    return [];
+  }
+  return errors.filter(isProblemFieldErrorLike);
+}
+
+function extractProblemFromError(err: unknown): WireProblem {
   if (isRecord(err) && isProblemLike(err.problem)) {
     return err.problem;
   }
@@ -208,7 +228,7 @@ function extractProblemFromError(err: unknown): MandateProblemView {
   };
 }
 
-function extractProblemFromOutcome(outcome: unknown): MandateProblemView | null {
+function extractProblemFromOutcome(outcome: unknown): WireProblem | null {
   if (isRecord(outcome) && outcome.ok === false && isProblemLike(outcome.problem)) {
     return outcome.problem;
   }
@@ -233,18 +253,19 @@ function resolveHeaderSignature(mandate: MandateArtifactView): string {
 }
 
 function renderInlineProblem(
-  problem: MandateProblemView,
+  problem: WireProblem,
   id: string,
   role: "alert" | "status",
   onRetry?: () => void,
 ) {
+  const fieldErrors = normalizeProblemErrors(problem.errors);
   return (
     <div id={id} className="nightwire-side-problem" role={role}>
       <span className="nightwire-side-problem-title">{problem.title}</span>
       <span className="nightwire-side-problem-detail">{problem.detail}</span>
-      {problem.errors && problem.errors.length > 0 ? (
+      {fieldErrors.length > 0 ? (
         <ul className="nightwire-side-problem-fields">
-          {problem.errors.map((fieldError, index) => (
+          {fieldErrors.map((fieldError, index) => (
             <li key={`${fieldError.field}-${fieldError.code}-${index}`}>
               {fieldError.field}: {fieldError.message}
             </li>
@@ -260,6 +281,14 @@ function renderInlineProblem(
       ) : null}
     </div>
   );
+}
+
+interface SelectFieldConfig {
+  readonly field: MandateField;
+  readonly id: string;
+  readonly label: string;
+  readonly value: string;
+  readonly options: readonly MandateSelectOptionView[];
 }
 
 export function MandatePanelView({
@@ -280,9 +309,7 @@ export function MandatePanelView({
   horizonId,
   coverageId,
   errorId,
-  onRiskElement,
-  onHorizonElement,
-  onCoverageElement,
+  onSelectElement,
   onFieldChange,
   onFlashAnimationEnd,
   onRetry,
@@ -317,17 +344,39 @@ export function MandatePanelView({
     );
   }
 
-  const riskOptions = mandate.options?.risk_bands ?? [];
-  const horizonOptions = mandate.options?.horizons ?? [];
-  const coverageOptions = mandate.options?.coverages ?? [];
   const hasProblem = activeError !== null;
+  const activeFieldErrors = activeError ? normalizeProblemErrors(activeError.errors) : [];
 
-  const riskValue =
-    pendingSelection?.field === "risk_band" ? pendingSelection.value : mandate.risk_band;
-  const horizonValue =
-    pendingSelection?.field === "horizon" ? pendingSelection.value : (mandate.horizon ?? "");
-  const coverageValue =
-    pendingSelection?.field === "coverage" ? pendingSelection.value : (mandate.coverage ?? "");
+  const fieldConfigs: readonly SelectFieldConfig[] = [
+    {
+      field: "risk_band",
+      id: riskId,
+      label: "Risk band",
+      value:
+        pendingSelection?.field === "risk_band" ? pendingSelection.value : mandate.risk_band,
+      options: mandate.options?.risk_bands ?? [],
+    },
+    {
+      field: "horizon",
+      id: horizonId,
+      label: "Horizon",
+      value:
+        pendingSelection?.field === "horizon"
+          ? pendingSelection.value
+          : (mandate.horizon ?? ""),
+      options: mandate.options?.horizons ?? [],
+    },
+    {
+      field: "coverage",
+      id: coverageId,
+      label: "Coverage",
+      value:
+        pendingSelection?.field === "coverage"
+          ? pendingSelection.value
+          : (mandate.coverage ?? ""),
+      options: mandate.options?.coverages ?? [],
+    },
+  ];
 
   const isFieldInvalid = (field: MandateField): boolean | undefined => {
     if (!activeError) {
@@ -336,7 +385,7 @@ export function MandatePanelView({
     if (errorField === field) {
       return true;
     }
-    if (activeError.errors?.some((item) => item.field === field)) {
+    if (activeFieldErrors.some((item) => item.field === field)) {
       return true;
     }
     return undefined;
@@ -360,92 +409,46 @@ export function MandatePanelView({
 
       <p className="nightwire-panel-note">Changing it re-briefs the whole desk.</p>
 
-      <label className="nightwire-field" htmlFor={riskId}>
-        <span className="nightwire-micro nightwire-field-label">Risk band</span>
-        <span
-          className={
-            controlsDisabled || riskOptions.length === 0
-              ? "nightwire-select-wrap is-disabled"
-              : "nightwire-select-wrap"
-          }
-        >
-          <select
-            id={riskId}
-            ref={onRiskElement}
-            className="nightwire-field-select"
-            value={riskValue}
-            disabled={controlsDisabled || riskOptions.length === 0}
-            aria-busy={isBusy || undefined}
-            aria-invalid={isFieldInvalid("risk_band")}
-            aria-describedby={hasProblem ? errorId : undefined}
-            onChange={(event) => onFieldChange("risk_band", event.target.value)}
-          >
-            {riskOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </span>
-      </label>
+      {fieldConfigs.map((config) => {
+        const isDisabled = controlsDisabled || config.options.length === 0;
+        const hasMatchingOption = config.options.some((option) => option.value === config.value);
+        const selectValue = hasMatchingOption ? config.value : "";
+        const needsPlaceholder = config.options.length > 0 && !hasMatchingOption;
 
-      <label className="nightwire-field" htmlFor={horizonId}>
-        <span className="nightwire-micro nightwire-field-label">Horizon</span>
-        <span
-          className={
-            controlsDisabled || horizonOptions.length === 0
-              ? "nightwire-select-wrap is-disabled"
-              : "nightwire-select-wrap"
-          }
-        >
-          <select
-            id={horizonId}
-            ref={onHorizonElement}
-            className="nightwire-field-select"
-            value={horizonValue}
-            disabled={controlsDisabled || horizonOptions.length === 0}
-            aria-busy={isBusy || undefined}
-            aria-invalid={isFieldInvalid("horizon")}
-            aria-describedby={hasProblem ? errorId : undefined}
-            onChange={(event) => onFieldChange("horizon", event.target.value)}
-          >
-            {horizonOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </span>
-      </label>
-
-      <label className="nightwire-field" htmlFor={coverageId}>
-        <span className="nightwire-micro nightwire-field-label">Coverage</span>
-        <span
-          className={
-            controlsDisabled || coverageOptions.length === 0
-              ? "nightwire-select-wrap is-disabled"
-              : "nightwire-select-wrap"
-          }
-        >
-          <select
-            id={coverageId}
-            ref={onCoverageElement}
-            className="nightwire-field-select"
-            value={coverageValue}
-            disabled={controlsDisabled || coverageOptions.length === 0}
-            aria-busy={isBusy || undefined}
-            aria-invalid={isFieldInvalid("coverage")}
-            aria-describedby={hasProblem ? errorId : undefined}
-            onChange={(event) => onFieldChange("coverage", event.target.value)}
-          >
-            {coverageOptions.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </span>
-      </label>
+        return (
+          <label key={config.field} className="nightwire-field" htmlFor={config.id}>
+            <span className="nightwire-micro nightwire-field-label">{config.label}</span>
+            <span
+              className={
+                isDisabled ? "nightwire-select-wrap is-disabled" : "nightwire-select-wrap"
+              }
+            >
+              <select
+                id={config.id}
+                ref={(element) => onSelectElement(config.field, element)}
+                className="nightwire-field-select"
+                value={selectValue}
+                disabled={isDisabled}
+                aria-busy={isBusy || undefined}
+                aria-invalid={isFieldInvalid(config.field)}
+                aria-describedby={hasProblem ? errorId : undefined}
+                onChange={(event) => onFieldChange(config.field, event.target.value)}
+              >
+                {needsPlaceholder ? (
+                  <option value="" disabled>
+                    Select…
+                  </option>
+                ) : null}
+                {config.options.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </span>
+          </label>
+        );
+      })}
 
       <div className="nightwire-mandate-status-wrap" aria-live="polite">
         {isBusy ? <span className="nightwire-sr-only">Updating mandate…</span> : null}
@@ -481,18 +484,22 @@ export function MandatePanel({
   const coverageId = `${idPrefix}-mandate-coverage`;
   const errorId = `${idPrefix}-mandate-error`;
 
-  const riskSelectRef = useRef<HTMLElement | null>(null);
-  const horizonSelectRef = useRef<HTMLElement | null>(null);
-  const coverageSelectRef = useRef<HTMLElement | null>(null);
+  const selectRefs = useRef<Record<MandateField, HTMLElement | null>>({
+    risk_band: null,
+    horizon: null,
+    coverage: null,
+  });
   const mountedRef = useRef(true);
   const isUpdatingRef = useRef(isUpdating);
   const inFlightRef = useRef(false);
+  const requestIdRef = useRef(0);
   const focusRestoreFieldRef = useRef<MandateField | null>(null);
+  const previousRoomIdRef = useRef<string | null>(null);
   const previousMandateKeyRef = useRef<string | null>(null);
 
   const [inFlight, setInFlight] = useState(false);
   const [pendingSelection, setPendingSelection] = useState<MandatePendingSelection | null>(null);
-  const [localError, setLocalError] = useState<MandateProblemView | null>(null);
+  const [localError, setLocalError] = useState<WireProblem | null>(null);
   const [errorField, setErrorField] = useState<MandateField | null>(null);
   const [flashState, setFlashState] = useState<MandateFlashState>({ active: false, token: 0 });
 
@@ -510,20 +517,51 @@ export function MandatePanel({
     }
   }, [isUpdating]);
 
+  // Clear stale local errors whenever the parent updates or clears its controlled error prop.
+  useEffect(() => {
+    setLocalError(null);
+    if (error === null) {
+      setErrorField(null);
+    }
+  }, [error]);
+
   const summaryText = mandate
     ? mandate.summary && mandate.summary.trim().length > 0
       ? mandate.summary
       : mandate.mandate_text
     : "";
+  const currentRoomId = mandate?.room_id ?? null;
   const mandateChangeKey = mandate
-    ? `${mandate.artifact_id}|${mandate.revision}|${summaryText}`
+    ? `${mandate.room_id}|${mandate.artifact_id}|${mandate.revision}|${summaryText}`
     : null;
 
+  // Invalidate in-flight requests and reset transient UI state on room navigation or unload.
+  useEffect(() => {
+    const previousRoomId = previousRoomIdRef.current;
+    previousRoomIdRef.current = currentRoomId;
+
+    if (previousRoomId === null || previousRoomId === currentRoomId) {
+      return;
+    }
+
+    requestIdRef.current += 1;
+    inFlightRef.current = false;
+    focusRestoreFieldRef.current = null;
+    previousMandateKeyRef.current = mandateChangeKey;
+    setInFlight(false);
+    setPendingSelection(null);
+    setLocalError(null);
+    setErrorField(null);
+    setFlashState((current) => ({ active: false, token: current.token }));
+  }, [currentRoomId, mandateChangeKey]);
+
+  // Flash live summary amber only on same-room mandate updates (never on mount or room switch).
   useEffect(() => {
     if (mandateChangeKey === null) {
       previousMandateKeyRef.current = null;
       setLocalError(null);
       setErrorField(null);
+      setPendingSelection(null);
       return;
     }
 
@@ -536,6 +574,7 @@ export function MandatePanel({
 
     setLocalError(null);
     setErrorField(null);
+    setPendingSelection(null);
 
     if (prefersReducedMotion()) {
       setFlashState((current) => ({ active: false, token: current.token }));
@@ -554,26 +593,25 @@ export function MandatePanel({
     };
   }, [mandateChangeKey]);
 
-  // Restore keyboard focus to the changed select once disabling clears after commit.
+  // Restore keyboard focus to the changed select once disabling clears after commit,
+  // and clear transient pendingSelection for sync no-op callbacks.
   useEffect(() => {
     if (isUpdatingRef.current || inFlightRef.current) {
       return;
     }
+
+    setPendingSelection((current) => (current === null ? current : null));
+
     const fieldToFocus = focusRestoreFieldRef.current;
     if (fieldToFocus === null) {
       return;
     }
     focusRestoreFieldRef.current = null;
-    const target =
-      fieldToFocus === "risk_band"
-        ? riskSelectRef.current
-        : fieldToFocus === "horizon"
-          ? horizonSelectRef.current
-          : coverageSelectRef.current;
+    const target = selectRefs.current[fieldToFocus];
 
     if (
       target &&
-      !(target instanceof HTMLSelectElement && target.disabled) &&
+      !target.hasAttribute("disabled") &&
       (document.activeElement === null ||
         document.activeElement === document.body ||
         document.activeElement === target)
@@ -594,7 +632,7 @@ export function MandatePanel({
           ? (mandate.horizon ?? "")
           : (mandate.coverage ?? "");
 
-    if (nextValue === committedValue) {
+    if (nextValue === committedValue || nextValue === "") {
       return;
     }
 
@@ -605,12 +643,12 @@ export function MandatePanel({
           ? { horizon: nextValue }
           : { coverage: nextValue };
 
+    const myRequestId = requestIdRef.current + 1;
+    requestIdRef.current = myRequestId;
     focusRestoreFieldRef.current = field;
-    inFlightRef.current = true;
     setLocalError(null);
     setErrorField(null);
     setPendingSelection({ field, value: nextValue });
-    setInFlight(true);
 
     let outcome: MandateUpdateOutcome | Promise<MandateUpdateOutcome>;
     try {
@@ -624,9 +662,24 @@ export function MandatePanel({
       return;
     }
 
+    if (!isPromiseLike<MandateUpdateOutcome>(outcome)) {
+      const problemFromOutcome = extractProblemFromOutcome(outcome);
+      if (problemFromOutcome) {
+        setPendingSelection(null);
+        setLocalError(problemFromOutcome);
+        setErrorField(field);
+      } else if (outcome === false) {
+        setPendingSelection(null);
+      }
+      return;
+    }
+
+    inFlightRef.current = true;
+    setInFlight(true);
+
     void Promise.resolve(outcome)
       .then((resolved) => {
-        if (!mountedRef.current) {
+        if (!mountedRef.current || requestIdRef.current !== myRequestId) {
           return;
         }
         inFlightRef.current = false;
@@ -637,14 +690,13 @@ export function MandatePanel({
           setErrorField(field);
         } else if (resolved === false) {
           setPendingSelection(null);
-          setErrorField(field);
         } else if (!isUpdatingRef.current) {
           setPendingSelection(null);
         }
         setInFlight(false);
       })
       .catch((err: unknown) => {
-        if (!mountedRef.current) {
+        if (!mountedRef.current || requestIdRef.current !== myRequestId) {
           return;
         }
         inFlightRef.current = false;
@@ -655,16 +707,8 @@ export function MandatePanel({
       });
   };
 
-  const handleRiskElement = (element: HTMLElement | null) => {
-    riskSelectRef.current = element;
-  };
-
-  const handleHorizonElement = (element: HTMLElement | null) => {
-    horizonSelectRef.current = element;
-  };
-
-  const handleCoverageElement = (element: HTMLElement | null) => {
-    coverageSelectRef.current = element;
+  const handleSelectElement = (field: MandateField, element: HTMLElement | null) => {
+    selectRefs.current[field] = element;
   };
 
   const handleFlashAnimationEnd = () => {
@@ -692,9 +736,7 @@ export function MandatePanel({
       horizonId={horizonId}
       coverageId={coverageId}
       errorId={errorId}
-      onRiskElement={handleRiskElement}
-      onHorizonElement={handleHorizonElement}
-      onCoverageElement={handleCoverageElement}
+      onSelectElement={handleSelectElement}
       onFieldChange={handleFieldChange}
       onFlashAnimationEnd={handleFlashAnimationEnd}
       onRetry={onRetry}
