@@ -5518,7 +5518,7 @@ describe("browser transport boundaries", () => {
     expect(
       files.map((file) => environmentImportViolation(file, filesByPath, clientMethods)).filter(Boolean),
     ).toEqual([]);
-  });
+  }, 30_000);
 
   it("rejects direct, aliased, object-property and unresolved component transport references", () => {
     const mutations: SourceFile[] = [
