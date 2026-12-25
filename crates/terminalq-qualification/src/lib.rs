@@ -5,5 +5,6 @@
 pub mod canonical;
 pub mod fixtures;
 pub mod harness;
+pub mod isolation;
 pub mod live;
 pub mod scenario;
