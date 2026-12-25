@@ -251,6 +251,47 @@ describe("typed component contracts", () => {
     expect(cancel).toHaveBeenCalled();
   });
 
+  it("measures the buffered fallback response cap in UTF-8 bytes rather than UTF-16 code units", async () => {
+    const payload = JSON.stringify({
+      rooms: [{ ...roomFixture, title: "é".repeat(500_000) }],
+    });
+    expect(payload.length).toBeLessThanOrEqual(1_000_000);
+    expect(new TextEncoder().encode(payload).byteLength).toBeGreaterThan(1_000_000);
+
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () => payload,
+        }) as unknown as Response,
+    });
+
+    await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
+  it("accepts a multibyte buffered response at exactly the UTF-8 byte limit", async () => {
+    const encoder = new TextEncoder();
+    const basePayload = JSON.stringify({ rooms: [{ ...roomFixture, title: "" }] });
+    const remainingBytes = 1_000_000 - encoder.encode(basePayload).byteLength;
+    const title = `${"é".repeat(Math.floor(remainingBytes / 2))}${remainingBytes % 2 === 1 ? "a" : ""}`;
+    const payload = JSON.stringify({ rooms: [{ ...roomFixture, title }] });
+    expect(payload.length).toBeLessThan(1_000_000);
+    expect(encoder.encode(payload).byteLength).toBe(1_000_000);
+
+    const client = createApiClient({
+      fetchImplementation: async () =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () => payload,
+        }) as unknown as Response,
+    });
+
+    const response = await client.listRooms();
+    expect(response.rooms[0]?.title).toBe(title);
+  });
+
   it("preserves a contract-valid exact integer above the safe range", async () => {
     server.use(
       http.get(
