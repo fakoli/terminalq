@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { StrictMode, createElement, type ReactNode } from "react";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +13,8 @@ import {
   ApiProblemError,
   PROBLEM_MEDIA_TYPE,
   createApiClient,
+  isValidRoomSnapshot,
+  parseRoomSnapshotText,
   type FetchImplementation,
   type RoomEvent,
   type RoomList,
@@ -21,11 +24,13 @@ import {
 import {
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_POLLING_INTERVAL_MS,
+  MAX_SSE_FRAME_BYTES,
   SSE_MEDIA_TYPE,
   convergeRoomSnapshot,
   createFetchRoomStreamTransport,
   createSseFrameParser,
   deduplicateRoomSnapshot,
+  mergeRoomEvent,
 } from "../src/api/sse";
 import { useRoomStream } from "../src/hooks/useRoomStream";
 
@@ -216,6 +221,34 @@ function makeContributionEvent(seq: number, contributionId = `ctb_${String(seq).
   };
 }
 
+function makeFilingEvent(
+  seq: number,
+  status: "pending" | "active" | "complete" | "skipped",
+  stepId = "step_route_001",
+  entityRevision = 1,
+): RoomEvent {
+  return {
+    event_id: `evt_night_wire_${String(seq).padStart(4, "0")}`,
+    room_id: "room_night_wire",
+    room_seq: seq,
+    event_type: "submission.filing",
+    entity_id: "sub_demo_001",
+    entity_revision: entityRevision,
+    cause: {
+      kind: "submission",
+      actor_principal_id: "prn_owner_human",
+      request_id: "req_demo_001",
+    },
+    occurred_at: "2026-01-15T14:31:00Z",
+    payload: {
+      submission_id: "sub_demo_001",
+      step_id: stepId,
+      label: "Routing to attributed contributors",
+      status,
+    },
+  };
+}
+
 function encodeDurableFrame(event: RoomEvent): string {
   return `id: ${event.room_seq}\nevent: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
@@ -241,6 +274,10 @@ function headerValue(init: RequestInit | undefined, name: string): string | null
   }
   const headers = new Headers(init.headers);
   return headers.get(name);
+}
+
+function strictModeWrapper({ children }: { children: ReactNode }) {
+  return createElement(StrictMode, null, children);
 }
 
 afterEach(() => {
@@ -289,17 +326,15 @@ describe("terminalq-sse-v1 frame parser and fetch transport", () => {
     ]);
   });
 
-  it("handles CRLF split across chunk boundaries without falsely terminating a frame", () => {
+  it("handles CRLF split across chunk boundaries including intervening empty chunks", () => {
     const parser = createSseFrameParser("room_night_wire");
     const event = makeContributionEvent(43);
     const frame = `id: 43\r\nevent: contribution.created\r\ndata: ${JSON.stringify(event)}\r\n\r\n`;
     const splitAt = frame.indexOf("\r\n") + 1; // right between \r and \n
 
-    const first = parser.push(frame.slice(0, splitAt));
-    const second = parser.push(frame.slice(splitAt));
-
-    expect(first).toEqual([]);
-    expect(second).toEqual([{ kind: "event", event }]);
+    expect(parser.push(frame.slice(0, splitAt))).toEqual([]);
+    expect(parser.push("")).toEqual([]);
+    expect(parser.push(frame.slice(splitAt))).toEqual([{ kind: "event", event }]);
   });
 
   it.each([
@@ -336,9 +371,25 @@ describe("terminalq-sse-v1 frame parser and fetch transport", () => {
     expect(() => parser.push(rawFrame)).toThrow(ApiPayloadError);
   });
 
-  it("enforces bounded frame size limits", () => {
-    const parser = createSseFrameParser("room_night_wire", 128);
-    expect(() => parser.push(`data: ${"x".repeat(200)}\n\n`)).toThrow(ApiPayloadError);
+  it("enforces bounded frame size limits in linear time near MAX_SSE_FRAME_BYTES", () => {
+    const smallParser = createSseFrameParser("room_night_wire", 128);
+    expect(() => smallParser.push(`data: ${"x".repeat(200)}\n\n`)).toThrow(ApiPayloadError);
+
+    // Large valid frame close to MAX_SSE_FRAME_BYTES parses cleanly without O(n^2) slowdown.
+    const largeEvent = makeContributionEvent(43);
+    const largeSummary = "a".repeat(MAX_SSE_FRAME_BYTES - 1024);
+    const largePayloadEvent: RoomEvent = {
+      ...largeEvent,
+      payload: {
+        ...largeEvent.payload,
+        summary: largeSummary,
+      },
+    } as RoomEvent;
+    const encoded = encodeDurableFrame(largePayloadEvent);
+    expect(TEXT_ENCODER.encode(encoded).byteLength).toBeLessThan(MAX_SSE_FRAME_BYTES);
+    const largeParser = createSseFrameParser("room_night_wire");
+    const parsed = largeParser.push(encoded);
+    expect(parsed).toEqual([{ kind: "event", event: largePayloadEvent }]);
   });
 
   it("uses fetch with cookie credentials and Last-Event-ID instead of EventSource", async () => {
@@ -421,7 +472,47 @@ describe("terminalq-sse-v1 frame parser and fetch transport", () => {
   });
 });
 
-describe("snapshot convergence and duplicate suppression", () => {
+describe("snapshot parsing, convergence, and duplicate suppression", () => {
+  it("parses the golden room-snapshot.json and rejects contract-violating snapshot payloads", () => {
+    const goldenText = JSON.stringify(GOLDEN_SNAPSHOT);
+    expect(parseRoomSnapshotText(goldenText, "room_night_wire").watermark.event_seq).toBe(42);
+    expect(isValidRoomSnapshot(GOLDEN_SNAPSHOT, "room_night_wire")).toBe(true);
+    expect(isValidRoomSnapshot(GOLDEN_SNAPSHOT, "room_other")).toBe(false);
+
+    // Duplicate JSON keys rejected:
+    const duplicateKeyJson = goldenText.replace('"revision":7', '"revision":7,"revision":8');
+    expect(() => parseRoomSnapshotText(duplicateKeyJson, "room_night_wire")).toThrow(
+      ApiPayloadError,
+    );
+
+    // Mismatched synthetic flag vs mode rejected:
+    const badSynthetic = structuredClone(GOLDEN_SNAPSHOT);
+    badSynthetic.synthetic = false;
+    expect(() => parseRoomSnapshotText(JSON.stringify(badSynthetic), "room_night_wire")).toThrow(
+      ApiPayloadError,
+    );
+
+    // Negative watermark rejected:
+    const negativeWatermark = structuredClone(GOLDEN_SNAPSHOT);
+    negativeWatermark.watermark.event_seq = -1;
+    expect(() =>
+      parseRoomSnapshotText(JSON.stringify(negativeWatermark), "room_night_wire"),
+    ).toThrow(ApiPayloadError);
+
+    // Calendar-invalid timestamp rejected:
+    const badTimestamp = structuredClone(GOLDEN_SNAPSHOT);
+    badTimestamp.generated_at = "2026-02-30T14:30:00Z";
+    expect(() => parseRoomSnapshotText(JSON.stringify(badTimestamp), "room_night_wire")).toThrow(
+      ApiPayloadError,
+    );
+
+    // Undeclared extra field rejected:
+    const undeclaredField = { ...structuredClone(GOLDEN_SNAPSHOT), private_leak: "nope" };
+    expect(() =>
+      parseRoomSnapshotText(JSON.stringify(undeclaredField), "room_night_wire"),
+    ).toThrow(ApiPayloadError);
+  });
+
   it("deduplicates contributions, artifacts, evidence, and verdict dissent by contract IDs", () => {
     const duplicated = structuredClone(GOLDEN_SNAPSHOT);
     duplicated.contributions.push({
@@ -469,10 +560,28 @@ describe("snapshot convergence and duplicate suppression", () => {
     expect(accepted.applied).toBe(true);
     expect(accepted.snapshot.watermark.event_seq).toBe(46);
   });
+
+  it("preserves same-revision submission.filing step status transitions in mergeRoomEvent without duplication", () => {
+    const pending = makeFilingEvent(43, "pending", "step_route_001", 1);
+    const active = makeFilingEvent(44, "active", "step_route_001", 1);
+    const complete = makeFilingEvent(45, "complete", "step_route_001", 1);
+
+    let events: readonly RoomEvent[] = [];
+    events = mergeRoomEvent(events, pending, 42);
+    events = mergeRoomEvent(events, active, 42);
+    events = mergeRoomEvent(events, complete, 42);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]?.event_type).toBe("submission.filing");
+    expect(events[0]?.event_type === "submission.filing" ? events[0].payload.status : null).toBe(
+      "complete",
+    );
+    expect(events[0]?.room_seq).toBe(45);
+  });
 });
 
 describe("useRoomStream browser SSE hook, reset recovery, and polling fallback", () => {
-  it("runs initial handshake [snapshot -> subscribe(Last-Event-ID)], handles heartbeats without cursor advance, ignores duplicates, and refreshes snapshots monotonically", async () => {
+  it("runs initial handshake, ignores stale duplicates (verified via sentinel heartbeats), prunes converged events, and ignores regressive snapshots", async () => {
     const sseStream = createControlledSseStream();
     const requestLog: Array<{ url: string; lastEventId: string | null }> = [];
     const extraContribution: RoomSnapshot["contributions"][number] = {
@@ -529,29 +638,32 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     await waitFor(() => expect(result.current.lastHeartbeatAt).toBe("2026-01-15T14:30:15Z"));
     expect(result.current.watermark).toBe(42);
 
-    // Duplicate/stale event (seq 42 <= applied watermark 42) is ignored without snapshot fetch.
+    // Duplicate/stale event (seq 42 <= applied watermark 42) followed by sentinel heartbeat.
     const requestsBeforeDuplicate = requestLog.length;
     act(() => {
-      sseStream.push(encodeDurableFrame(makeContributionEvent(42, "ctb_0003")));
+      sseStream.push(
+        encodeDurableFrame(makeContributionEvent(42, "ctb_0003")) +
+          encodeHeartbeatFrame("room_night_wire", "2026-01-15T14:30:20Z"),
+      );
     });
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitFor(() => expect(result.current.lastHeartbeatAt).toBe("2026-01-15T14:30:20Z"));
     expect(requestLog.length).toBe(requestsBeforeDuplicate);
     expect(result.current.events).toHaveLength(0);
 
-    // Event 43 triggers snapshot fetch (which returns stale 41 -> ignored, watermark stays 42).
+    // Event 43 triggers snapshot fetch (which returns stale 41 -> ignored, watermark stays 42, event 43 stays pending).
     act(() => {
       sseStream.push(encodeDurableFrame(makeContributionEvent(43, "ctb_0043")));
     });
     await waitFor(() => expect(requestLog.length).toBe(3));
     expect(result.current.watermark).toBe(42);
+    expect(result.current.events.map((e) => e.room_seq)).toEqual([43]);
 
-    // Event 44 triggers next snapshot fetch -> converges monotonically to watermark 44.
+    // Event 44 triggers next snapshot fetch -> converges monotonically to watermark 44 and prunes converged events <= 44.
     act(() => {
       sseStream.push(encodeDurableFrame(makeContributionEvent(44, "ctb_0044")));
     });
     await waitFor(() => expect(result.current.watermark).toBe(44));
+    expect(result.current.events).toEqual([]);
     expect(result.current.snapshot?.contributions.map((c) => c.contribution_id)).toEqual([
       "ctb_0001",
       "ctb_0002",
@@ -559,18 +671,138 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
       "ctb_0043",
     ]);
 
-    // Re-delivering event 44 after watermark 44 is applied must not duplicate or refetch.
+    // Re-delivering event 44 after watermark 44 is applied (verified via sentinel heartbeat) must not duplicate or refetch.
     const requestsAfter44 = requestLog.length;
     act(() => {
-      sseStream.push(encodeDurableFrame(makeContributionEvent(44, "ctb_0044")));
+      sseStream.push(
+        encodeDurableFrame(makeContributionEvent(44, "ctb_0044")) +
+          encodeHeartbeatFrame("room_night_wire", "2026-01-15T14:30:25Z"),
+      );
     });
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitFor(() => expect(result.current.lastHeartbeatAt).toBe("2026-01-15T14:30:25Z"));
     expect(requestLog.length).toBe(requestsAfter44);
+    expect(result.current.events).toEqual([]);
 
     unmount();
     await waitFor(() => expect(sseStream.cancelled()).toBe(true));
+  });
+
+  it("falls back to polling and converges when an event-triggered snapshot refresh fails transiently with 503", async () => {
+    vi.useFakeTimers();
+
+    const firstStream = createControlledSseStream();
+    const resumedStream = createControlledSseStream();
+    const streamCursors: Array<string | null> = [];
+    let snapshotCalls = 0;
+
+    const fetchImpl: FetchImplementation = async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          return jsonResponse(snapshotAt(42, 7));
+        }
+        if (snapshotCalls === 2) {
+          return problemResponse(503);
+        }
+        return jsonResponse(snapshotAt(43, 8));
+      }
+      if (url === "/api/v1/rooms/room_night_wire/events") {
+        streamCursors.push(headerValue(init, "Last-Event-ID"));
+        return streamCursors.length === 1 ? firstStream.response : resumedStream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+
+    const { result, unmount } = renderHook(() =>
+      useRoomStream({ roomId: "room_night_wire", apiClient, transport }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.status).toBe("open");
+    expect(result.current.watermark).toBe(42);
+
+    // Event 43 arrives -> snapshot refresh hits 503 -> surfaces error and enters polling fallback.
+    await act(async () => {
+      firstStream.push(encodeDurableFrame(makeContributionEvent(43, "ctb_0043")));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.status).toBe("polling");
+    expect(result.current.transportMode).toBe("polling");
+    expect(result.current.error).toBe("The store is temporarily unavailable.");
+
+    // After 5s poll succeeds with watermark 43, state converges and SSE resumes with Last-Event-ID: 43.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_POLLING_INTERVAL_MS);
+    });
+    expect(result.current.watermark).toBe(43);
+    expect(result.current.status).toBe("open");
+    expect(result.current.events).toEqual([]);
+    expect(streamCursors).toEqual(["42", "43"]);
+
+    unmount();
+  });
+
+  it("resets lastObservedSeq on reset recovery returning an equal watermark so replayed events are not dropped", async () => {
+    const firstStream = createControlledSseStream();
+    const secondStream = createControlledSseStream();
+    const streamCursors: Array<string | null> = [];
+    let snapshotCalls = 0;
+
+    const fetchImpl: FetchImplementation = async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        snapshotCalls += 1;
+        // Initial snapshot is 42; event 43 refresh lags at 42; reset recovery returns 42; replay refresh converges to 43.
+        if (snapshotCalls <= 3) {
+          return jsonResponse(snapshotAt(42, 7));
+        }
+        return jsonResponse(snapshotAt(43, 8));
+      }
+      if (url === "/api/v1/rooms/room_night_wire/events") {
+        streamCursors.push(headerValue(init, "Last-Event-ID"));
+        return streamCursors.length === 1 ? firstStream.response : secondStream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+
+    const { result, unmount } = renderHook(() =>
+      useRoomStream({ roomId: "room_night_wire", apiClient, transport }),
+    );
+
+    await waitFor(() => expect(result.current.status).toBe("open"));
+
+    // Event 43 advances lastObservedSeq to 43 while lagging snapshot keeps appliedWatermark at 42.
+    act(() => {
+      firstStream.push(encodeDurableFrame(makeContributionEvent(43, "ctb_0043")));
+    });
+    await waitFor(() => expect(snapshotCalls).toBe(2));
+    expect(result.current.watermark).toBe(42);
+
+    // Server emits reset(replay_expired); reset snapshot returns equal watermark 42 and reopens SSE with Last-Event-ID: 42.
+    act(() => {
+      firstStream.push(encodeResetFrame("replay_expired"));
+    });
+    await waitFor(() => expect(streamCursors).toEqual(["42", "42"]));
+    expect(result.current.events).toEqual([]);
+
+    // Replayed event 43 on the new stream MUST be processed (not dropped by stale lastObservedSeq).
+    act(() => {
+      secondStream.push(encodeDurableFrame(makeContributionEvent(43, "ctb_0043")));
+    });
+    await waitFor(() => expect(result.current.watermark).toBe(43));
+    expect(snapshotCalls).toBe(4);
+    expect(result.current.events).toEqual([]);
+
+    unmount();
   });
 
   it.each(["replay_expired", "sequence_gap", "queue_overflow"] as const)(
@@ -579,7 +811,6 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
       const firstStream = createControlledSseStream();
       const secondStream = createControlledSseStream();
       const streamCursors: Array<string | null> = [];
-      let streamIndex = 0;
       let snapshotCalls = 0;
 
       const fetchImpl: FetchImplementation = async (input, init) => {
@@ -590,8 +821,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
         }
         if (url === "/api/v1/rooms/room_night_wire/events") {
           streamCursors.push(headerValue(init, "Last-Event-ID"));
-          streamIndex += 1;
-          return streamIndex === 1 ? firstStream.response : secondStream.response;
+          return streamCursors.length === 1 ? firstStream.response : secondStream.response;
         }
         throw new Error(`Unexpected request: ${url}`);
       };
@@ -785,7 +1015,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     },
   );
 
-  it("terminates protected delivery and clears stale private content synchronously when authenticated identity changes", async () => {
+  it("terminates protected delivery and clears stale private content synchronously when authenticated identity changes to null", async () => {
     const ownerStream = createControlledSseStream();
     let streamCalls = 0;
     let snapshotCalls = 0;
@@ -834,6 +1064,138 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     expect(onAuthorizationLost).toHaveBeenCalledWith("identity_changed");
     expect(snapshotCalls).toBe(1);
     expect(streamCalls).toBe(1);
+  });
+
+  it("clears stale initialSnapshot/initialEvents and fetches a fresh snapshot on direct non-null principalId switch under React StrictMode", async () => {
+    const staleOwnerSnapshot = snapshotAt(42, 7);
+    const staleOwnerEvent = makeContributionEvent(43, "ctb_owner_private");
+    const otherPrincipalSnapshot = snapshotAt(60, 12);
+    const streams: ControlledSseStream[] = [];
+    const streamCursors: Array<string | null> = [];
+    let snapshotCalls = 0;
+
+    const fetchImpl: FetchImplementation = async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        snapshotCalls += 1;
+        return jsonResponse(otherPrincipalSnapshot);
+      }
+      if (url === "/api/v1/rooms/room_night_wire/events") {
+        streamCursors.push(headerValue(init, "Last-Event-ID"));
+        const stream = createControlledSseStream();
+        streams.push(stream);
+        return stream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+    const onAuthorizationLost = vi.fn();
+
+    const { result, rerender, unmount } = renderHook(
+      ({ principalId }: { principalId: string }) =>
+        useRoomStream({
+          roomId: "room_night_wire",
+          principalId,
+          apiClient,
+          transport,
+          initialSnapshot: staleOwnerSnapshot,
+          initialEvents: [staleOwnerEvent],
+          onAuthorizationLost,
+        }),
+      {
+        initialProps: { principalId: "prn_owner_human" },
+        wrapper: strictModeWrapper,
+      },
+    );
+
+    await waitFor(() => expect(result.current.status).toBe("open"));
+    expect(result.current.watermark).toBe(42);
+    expect(snapshotCalls).toBe(0);
+
+    // Switch directly to a different non-null principal while stale props are still present.
+    rerender({ principalId: "prn_other_human" });
+
+    // Stale owner snapshot and events must never be exposed after principal switch.
+    expect(result.current.snapshot).toBeNull();
+    expect(result.current.events).toEqual([]);
+    expect(result.current.watermark).toBeNull();
+
+    // Must fetch a fresh authorized snapshot under StrictMode instead of re-seeding stale watermark 42.
+    await waitFor(() => expect(result.current.watermark).toBe(60));
+    await waitFor(() => expect(result.current.status).toBe("open"));
+    expect(snapshotCalls).toBeGreaterThanOrEqual(1);
+    expect(streamCursors.at(-1)).toBe("60");
+    expect(result.current.events).toEqual([]);
+    expect(onAuthorizationLost).toHaveBeenCalledWith("identity_changed");
+
+    unmount();
+  });
+
+  it("exhausts reconnect budget and enters 5s polling fallback on repeated HTTP 200 post-header EOF without frames", async () => {
+    vi.useFakeTimers();
+
+    const healthyStream = createControlledSseStream();
+    let snapshotCalls = 0;
+    let streamCalls = 0;
+
+    const fetchImpl: FetchImplementation = async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        snapshotCalls += 1;
+        return jsonResponse(snapshotCalls === 1 ? snapshotAt(42, 7) : snapshotAt(44, 8));
+      }
+      if (url === "/api/v1/rooms/room_night_wire/events") {
+        streamCalls += 1;
+        if (streamCalls <= 2) {
+          // HTTP 200 text/event-stream that immediately closes with zero frames.
+          const emptyEofStream = createControlledSseStream();
+          emptyEofStream.close();
+          return emptyEofStream.response;
+        }
+        return healthyStream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+
+    const { result, unmount } = renderHook(() =>
+      useRoomStream({
+        roomId: "room_night_wire",
+        apiClient,
+        transport,
+        reconnectDelaysMs: [100],
+      }),
+    );
+
+    // Initial snapshot + first HTTP 200 immediate-EOF stream -> schedules single 100ms reconnect.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(streamCalls).toBe(1);
+    expect(result.current.status).toBe("connecting");
+
+    // Second HTTP 200 immediate-EOF stream -> budget exhausted -> enters 5s polling fallback.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(streamCalls).toBe(2);
+    expect(result.current.status).toBe("polling");
+    expect(result.current.transportMode).toBe("polling");
+
+    // At 5s poll succeeds and opens healthy stream.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(DEFAULT_POLLING_INTERVAL_MS);
+    });
+    expect(snapshotCalls).toBe(2);
+    expect(streamCalls).toBe(3);
+    expect(result.current.watermark).toBe(44);
+    expect(result.current.status).toBe("open");
+
+    unmount();
   });
 
   it("falls back to 5-second snapshot polling when SSE is unavailable and resumes SSE with the polled watermark", async () => {
@@ -989,6 +1351,7 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
     await waitFor(() => expect(result.current.watermark).toBe(45));
     expect(maxConcurrentSnapshots).toBe(1);
     expect(snapshotCallCount).toBe(3);
+    expect(result.current.events).toEqual([]);
 
     unmount();
   });

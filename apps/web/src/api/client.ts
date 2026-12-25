@@ -467,7 +467,7 @@ const PROBLEM_CONTRACT_MATCHES_SCHEMA: ProblemContractMatchesSchema = [
 void PROBLEM_CONTRACT_MATCHES_SCHEMA;
 
 const emptyProblemFieldErrors: readonly Readonly<ProblemFieldError>[] = Object.freeze([]);
-const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
+export const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const PROBLEM_FIELD_PATTERN = /^[$A-Za-z_][A-Za-z0-9_.\[\]-]*$/;
 const PROBLEM_CODE_PATTERN = /^[a-z][a-z0-9_.]*$/;
 const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
@@ -489,13 +489,13 @@ const MAX_JSON_SCAN_DEPTH = 64;
 const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
 const MAX_CONTRACT_INTEGER_DIGITS = 1024;
 const MAX_INTEGER_TOKEN_LENGTH = 4096;
-const UTF8_ENCODER = new TextEncoder();
+export const UTF8_ENCODER = new TextEncoder();
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+export function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
   const keys = Object.keys(value);
   return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 }
@@ -506,7 +506,7 @@ function isNonNegativeInteger(value: unknown): value is ContractInteger {
     : typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isUtcTimestamp(value: string): boolean {
+export function isUtcTimestamp(value: string): boolean {
   const match = UTC_TIMESTAMP_PATTERN.exec(value);
   if (!match) {
     return false;
@@ -987,13 +987,17 @@ function classifyProblemVariant(problem: KnownProblem): ProblemVariantName {
   }
 }
 
-function isProblemMediaType(contentType: string | null): boolean {
+export function hasMediaType(contentType: string | null, expectedMediaType: string): boolean {
   if (!contentType) {
     return false;
   }
   const semicolon = contentType.indexOf(";");
   const mediaType = (semicolon === -1 ? contentType : contentType.slice(0, semicolon)).trim();
-  return mediaType.toLowerCase() === PROBLEM_MEDIA_TYPE;
+  return mediaType.toLowerCase() === expectedMediaType;
+}
+
+function isProblemMediaType(contentType: string | null): boolean {
+  return hasMediaType(contentType, PROBLEM_MEDIA_TYPE);
 }
 
 function unicodeScalarLength(value: string): number {
@@ -1324,7 +1328,7 @@ const SUBMISSION_RESULT_KEYS = [
   "generated_at",
 ] as const satisfies readonly (keyof SubmissionResult)[];
 
-function isIdentifier(value: unknown): value is Identifier {
+export function isIdentifier(value: unknown): value is Identifier {
   return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
 }
 
@@ -1332,7 +1336,7 @@ function isNullableTimestamp(value: unknown): value is string | null {
   return value === null || (typeof value === "string" && isUtcTimestamp(value));
 }
 
-function isPrincipalSummary(value: unknown): value is PrincipalSummary {
+export function isPrincipalSummary(value: unknown): value is PrincipalSummary {
   if (!isRecord(value)) {
     return false;
   }
@@ -1460,7 +1464,7 @@ function parseSubmissionResultText(rawPayload: string): SubmissionResult {
   return { ...(parsed as unknown as SubmissionResult), revision: exactRevision };
 }
 
-function hasAllowedKeys(
+export function hasAllowedKeys(
   value: Record<string, unknown>,
   required: readonly string[],
   optional: readonly string[] = [],
@@ -1472,7 +1476,7 @@ function hasAllowedKeys(
   );
 }
 
-function isSafeIntegerAtLeast(value: unknown, minimum: number): value is number {
+export function isSafeIntegerAtLeast(value: unknown, minimum: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
 }
 

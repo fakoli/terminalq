@@ -1,6 +1,16 @@
 import {
   ApiPayloadError,
+  IDENTIFIER_PATTERN,
+  UTF8_ENCODER,
+  hasAllowedKeys,
+  hasExactKeys,
   hasJsonObjectWithoutDuplicateKeys,
+  hasMediaType,
+  isIdentifier,
+  isPrincipalSummary,
+  isRecord,
+  isSafeIntegerAtLeast,
+  isUtcTimestamp,
   parseProblemResponse,
   type Artifact,
   type ArtifactPublishedEvent,
@@ -31,13 +41,10 @@ export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 export const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [250, 1_000, 2_500];
 export const MAX_SSE_FRAME_BYTES = 256 * 1024;
 
-const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 const EVENT_ID_PATTERN = /^evt_[a-z0-9][a-z0-9_.-]*$/;
 const REQUEST_ID_PATTERN = /^req_[a-z0-9][a-z0-9_.-]*$/;
 const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
 const SNAPSHOT_URL_PATTERN = /^\/api\/v1\/rooms\/([a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*)\/snapshot$/;
-const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
-const UTF8_ENCODER = new TextEncoder();
 
 const HEARTBEAT_KEYS = ["at", "room_id"] as const;
 const RESET_KEYS = ["required", "reason", "snapshot_url"] as const;
@@ -92,72 +99,6 @@ export interface SnapshotConvergenceResult {
   readonly applied: boolean;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasExactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
-  const keys = Object.keys(value);
-  return keys.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
-}
-
-function hasAllowedKeys(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  optional: readonly string[] = [],
-): boolean {
-  const allowed = new Set([...required, ...optional]);
-  return (
-    required.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every((key) => allowed.has(key))
-  );
-}
-
-function isIdentifier(value: unknown): value is Identifier {
-  return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
-}
-
-function isPositiveSafeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
-}
-
-function isUtcTimestamp(value: unknown): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-  const match = UTC_TIMESTAMP_PATTERN.exec(value);
-  if (!match) {
-    return false;
-  }
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return (
-    month >= 1 &&
-    month <= 12 &&
-    day >= 1 &&
-    day <= (daysInMonth[month - 1] ?? 0) &&
-    hour <= 23 &&
-    minute <= 59 &&
-    second <= 59
-  );
-}
-
-function isEventStreamMediaType(contentType: string | null): boolean {
-  if (!contentType) {
-    return false;
-  }
-  const semicolon = contentType.indexOf(";");
-  const mediaType = (semicolon === -1 ? contentType : contentType.slice(0, semicolon)).trim();
-  return mediaType.toLowerCase() === SSE_MEDIA_TYPE;
-}
-
 function isResetReason(value: unknown): value is RoomStreamResetReason {
   return (
     value === "replay_expired" ||
@@ -191,21 +132,6 @@ function isEventCause(value: unknown): value is RoomEventCause {
   return true;
 }
 
-function isAuthorSummary(value: unknown): boolean {
-  if (
-    !isRecord(value) ||
-    !hasAllowedKeys(value, ["principal_id", "kind", "display_name"], ["handle"])
-  ) {
-    return false;
-  }
-  return (
-    isIdentifier(value.principal_id) &&
-    (value.kind === "human" || value.kind === "bot") &&
-    typeof value.display_name === "string" &&
-    (value.handle === undefined || typeof value.handle === "string")
-  );
-}
-
 function parseJsonObjectStrict(rawData: string): Record<string, unknown> {
   if (!hasJsonObjectWithoutDuplicateKeys(rawData)) {
     throw new ApiPayloadError();
@@ -233,8 +159,8 @@ function parseHeartbeatFrame(
   const parsed = parseJsonObjectStrict(rawData);
   if (
     !hasExactKeys(parsed, HEARTBEAT_KEYS) ||
+    typeof parsed.at !== "string" ||
     !isUtcTimestamp(parsed.at) ||
-    !isIdentifier(parsed.room_id) ||
     parsed.room_id !== expectedRoomId
   ) {
     throw new ApiPayloadError();
@@ -298,26 +224,33 @@ function parseDurableEventFrame(
     !hasExactKeys(parsed, ENVELOPE_KEYS) ||
     typeof parsed.event_id !== "string" ||
     !EVENT_ID_PATTERN.test(parsed.event_id) ||
-    !isIdentifier(parsed.room_id) ||
     parsed.room_id !== expectedRoomId ||
-    !isPositiveSafeInteger(parsed.room_seq) ||
     parsed.room_seq !== frameSeq ||
     parsed.event_type !== eventName ||
     !isIdentifier(parsed.entity_id) ||
-    !isPositiveSafeInteger(parsed.entity_revision) ||
+    !isSafeIntegerAtLeast(parsed.entity_revision, 1) ||
     !isEventCause(parsed.cause) ||
+    typeof parsed.occurred_at !== "string" ||
     !isUtcTimestamp(parsed.occurred_at) ||
     !isRecord(parsed.payload)
   ) {
     throw new ApiPayloadError();
   }
 
+  const envelopeBase = {
+    event_id: parsed.event_id,
+    room_id: parsed.room_id,
+    room_seq: parsed.room_seq,
+    entity_id: parsed.entity_id,
+    entity_revision: parsed.entity_revision,
+    cause: parsed.cause,
+    occurred_at: parsed.occurred_at,
+  };
   const payload = parsed.payload;
 
   if (eventName === "submission.filing") {
     if (
       !hasExactKeys(payload, SUBMISSION_FILING_PAYLOAD_KEYS) ||
-      !isIdentifier(payload.submission_id) ||
       payload.submission_id !== parsed.entity_id ||
       !isIdentifier(payload.step_id) ||
       typeof payload.label !== "string" ||
@@ -329,14 +262,8 @@ function parseDurableEventFrame(
       throw new ApiPayloadError();
     }
     const event: SubmissionFilingEvent = {
-      event_id: parsed.event_id,
-      room_id: parsed.room_id,
-      room_seq: parsed.room_seq,
+      ...envelopeBase,
       event_type: "submission.filing",
-      entity_id: parsed.entity_id,
-      entity_revision: parsed.entity_revision,
-      cause: parsed.cause,
-      occurred_at: parsed.occurred_at,
       payload: {
         submission_id: payload.submission_id,
         step_id: payload.step_id,
@@ -354,10 +281,9 @@ function parseDurableEventFrame(
         CONTRIBUTION_CREATED_REQUIRED_KEYS,
         CONTRIBUTION_CREATED_OPTIONAL_KEYS,
       ) ||
-      !isIdentifier(payload.contribution_id) ||
       payload.contribution_id !== parsed.entity_id ||
-      !isPositiveSafeInteger(payload.order) ||
-      !isAuthorSummary(payload.author) ||
+      !isSafeIntegerAtLeast(payload.order, 1) ||
+      !isPrincipalSummary(payload.author) ||
       (payload.contribution_kind !== "message" &&
         payload.contribution_kind !== "dispatch" &&
         payload.contribution_kind !== "synthesis") ||
@@ -375,18 +301,12 @@ function parseDurableEventFrame(
       throw new ApiPayloadError();
     }
     const event: ContributionCreatedEvent = {
-      event_id: parsed.event_id,
-      room_id: parsed.room_id,
-      room_seq: parsed.room_seq,
+      ...envelopeBase,
       event_type: "contribution.created",
-      entity_id: parsed.entity_id,
-      entity_revision: parsed.entity_revision,
-      cause: parsed.cause,
-      occurred_at: parsed.occurred_at,
       payload: {
         contribution_id: payload.contribution_id,
         order: payload.order,
-        author: payload.author as ContributionCreatedEvent["payload"]["author"],
+        author: payload.author,
         contribution_kind: payload.contribution_kind,
         title: payload.title,
         summary: payload.summary,
@@ -404,7 +324,6 @@ function parseDurableEventFrame(
         ARTIFACT_PUBLISHED_REQUIRED_KEYS,
         ARTIFACT_PUBLISHED_OPTIONAL_KEYS,
       ) ||
-      !isIdentifier(payload.artifact_id) ||
       payload.artifact_id !== parsed.entity_id ||
       (payload.artifact_kind !== "briefing" &&
         payload.artifact_kind !== "mandate" &&
@@ -412,24 +331,17 @@ function parseDurableEventFrame(
         payload.artifact_kind !== "ledger" &&
         payload.artifact_kind !== "verdict" &&
         payload.artifact_kind !== "watchlist") ||
-      !isPositiveSafeInteger(payload.revision) ||
       payload.revision !== parsed.entity_revision ||
       (payload.version !== undefined &&
         payload.version !== null &&
-        !isPositiveSafeInteger(payload.version)) ||
+        !isSafeIntegerAtLeast(payload.version, 1)) ||
       (payload.status !== "current" && payload.status !== "superseded")
     ) {
       throw new ApiPayloadError();
     }
     const event: ArtifactPublishedEvent = {
-      event_id: parsed.event_id,
-      room_id: parsed.room_id,
-      room_seq: parsed.room_seq,
+      ...envelopeBase,
       event_type: "artifact.published",
-      entity_id: parsed.entity_id,
-      entity_revision: parsed.entity_revision,
-      cause: parsed.cause,
-      occurred_at: parsed.occurred_at,
       payload: {
         artifact_id: payload.artifact_id,
         artifact_kind: payload.artifact_kind,
@@ -446,7 +358,7 @@ function parseDurableEventFrame(
 
 /**
  * Incremental blank-line-terminated SSE frame parser for `terminalq-sse-v1`.
- * Ignores `:` comment lines, enforces UTF-8 frame byte bounds, and validates
+ * Ignores `:` comment lines, enforces linear-time UTF-8 frame byte bounds, and validates
  * every durable event, `heartbeat`, and `reset` frame against `contracts/events.yaml`.
  */
 export function createSseFrameParser(
@@ -458,23 +370,22 @@ export function createSseFrameParser(
   }
 
   let lineBuffer = "";
+  let lineBytes = 0;
   let pendingCarriageReturn = false;
   let frameBytes = 0;
   let frameId: string | null = null;
   let frameEvent: string | null = null;
   let frameData: string | null = null;
-  let hasFrameField = false;
 
   function resetFrameState(): void {
     frameBytes = 0;
     frameId = null;
     frameEvent = null;
     frameData = null;
-    hasFrameField = false;
   }
 
   function dispatchFrame(): ParsedSseFrame | null {
-    if (!hasFrameField) {
+    if (frameId === null && frameEvent === null && frameData === null) {
       resetFrameState();
       return null;
     }
@@ -495,7 +406,7 @@ export function createSseFrameParser(
     return parseDurableEventFrame(expectedRoomId, eventField, idField, dataField);
   }
 
-  function processLine(line: string, frames: ParsedSseFrame[]): void {
+  function processLine(line: string, completedLineBytes: number, frames: ParsedSseFrame[]): void {
     if (line.length === 0) {
       const frame = dispatchFrame();
       if (frame !== null) {
@@ -508,7 +419,7 @@ export function createSseFrameParser(
       return;
     }
 
-    frameBytes += UTF8_ENCODER.encode(line).byteLength + 1;
+    frameBytes += completedLineBytes + 1;
     if (frameBytes > maxFrameBytes) {
       resetFrameState();
       throw new ApiPayloadError();
@@ -524,7 +435,6 @@ export function createSseFrameParser(
       fieldValue = fieldValue.slice(1);
     }
 
-    hasFrameField = true;
     if (fieldName === "id") {
       if (frameId !== null) {
         throw new ApiPayloadError();
@@ -550,42 +460,74 @@ export function createSseFrameParser(
     throw new ApiPayloadError();
   }
 
+  function appendSegment(segment: string): void {
+    if (segment.length === 0) {
+      return;
+    }
+    const segmentBytes = UTF8_ENCODER.encode(segment).byteLength;
+    lineBytes += segmentBytes;
+    const isCommentLine =
+      lineBuffer.length > 0 ? lineBuffer.startsWith(":") : segment.startsWith(":");
+    const projectedBytes = isCommentLine ? lineBytes + 1 : frameBytes + lineBytes + 1;
+    if (projectedBytes > maxFrameBytes) {
+      lineBuffer = "";
+      lineBytes = 0;
+      resetFrameState();
+      throw new ApiPayloadError();
+    }
+    lineBuffer += segment;
+  }
+
   return {
     push(chunk: string): readonly ParsedSseFrame[] {
+      if (chunk.length === 0) {
+        return [];
+      }
+
       const frames: ParsedSseFrame[] = [];
       let index = 0;
 
       if (pendingCarriageReturn) {
         pendingCarriageReturn = false;
-        if (chunk.length > 0 && chunk[0] === "\n") {
+        if (chunk[0] === "\n") {
           index = 1;
         }
       }
 
+      const lineBreakPattern = /\r|\n/g;
+      lineBreakPattern.lastIndex = index;
+
       while (index < chunk.length) {
-        const char = chunk[index];
-        if (char === "\r" || char === "\n") {
-          if (char === "\r") {
-            if (index + 1 < chunk.length) {
-              if (chunk[index + 1] === "\n") {
-                index += 1;
-              }
-            } else {
-              pendingCarriageReturn = true;
-            }
-          }
-          const completedLine = lineBuffer;
-          lineBuffer = "";
-          processLine(completedLine, frames);
-        } else {
-          lineBuffer += char;
-          if (frameBytes + UTF8_ENCODER.encode(lineBuffer).byteLength > maxFrameBytes) {
-            lineBuffer = "";
-            resetFrameState();
-            throw new ApiPayloadError();
-          }
+        const match = lineBreakPattern.exec(chunk);
+        if (!match) {
+          appendSegment(chunk.slice(index));
+          break;
         }
-        index += 1;
+        const breakIndex = match.index;
+        appendSegment(chunk.slice(index, breakIndex));
+
+        const completedLine = lineBuffer;
+        const completedLineBytes = lineBytes;
+        lineBuffer = "";
+        lineBytes = 0;
+
+        if (chunk[breakIndex] === "\r") {
+          if (breakIndex + 1 < chunk.length) {
+            if (chunk[breakIndex + 1] === "\n") {
+              index = breakIndex + 2;
+            } else {
+              index = breakIndex + 1;
+            }
+          } else {
+            pendingCarriageReturn = true;
+            index = breakIndex + 1;
+          }
+        } else {
+          index = breakIndex + 1;
+        }
+
+        lineBreakPattern.lastIndex = index;
+        processLine(completedLine, completedLineBytes, frames);
       }
 
       return frames;
@@ -594,6 +536,7 @@ export function createSseFrameParser(
     finish(): readonly ParsedSseFrame[] {
       // Blank-line-terminated frames only: discard any incomplete trailing frame at EOF.
       lineBuffer = "";
+      lineBytes = 0;
       pendingCarriageReturn = false;
       resetFrameState();
       return [];
@@ -707,6 +650,7 @@ function eventEntityKey(event: RoomEvent): string {
 /**
  * Appends a durable room event while suppressing stale events (`room_seq <= minWatermark`),
  * duplicate `event_id` / `room_seq`, and duplicate entity notifications at equal or lower revision.
+ * Same-revision `submission.filing` step status transitions at higher `room_seq` replace the prior entry.
  */
 export function mergeRoomEvent(
   currentEvents: readonly RoomEvent[],
@@ -730,8 +674,14 @@ export function mergeRoomEvent(
   );
   if (existingEntityIndex >= 0) {
     const existing = currentEvents[existingEntityIndex];
-    if (existing !== undefined && incoming.entity_revision <= existing.entity_revision) {
-      return currentEvents;
+    if (existing !== undefined) {
+      const sameRevisionFilingTransition =
+        incoming.event_type === "submission.filing" &&
+        incoming.entity_revision === existing.entity_revision &&
+        incoming.room_seq > existing.room_seq;
+      if (incoming.entity_revision <= existing.entity_revision && !sameRevisionFilingTransition) {
+        return currentEvents;
+      }
     }
     const next = [...currentEvents];
     next[existingEntityIndex] = incoming;
@@ -831,7 +781,7 @@ export function createFetchRoomStreamTransport(
             response.headers && typeof response.headers.get === "function"
               ? response.headers.get("content-type")
               : null;
-          if (!isEventStreamMediaType(contentType)) {
+          if (!hasMediaType(contentType, SSE_MEDIA_TYPE)) {
             if (response.body && typeof response.body.getReader === "function") {
               activeReader = response.body.getReader();
               cancelReader();

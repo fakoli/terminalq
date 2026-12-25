@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   ApiResponseError,
   createApiClient,
-  isAuthorizationFailureError,
   type ApiClient,
   type Identifier,
   type RoomEvent,
@@ -80,6 +79,11 @@ interface InitialEventSnapshot {
   readonly events: readonly RoomEvent[];
 }
 
+interface PrincipalSession {
+  readonly principalId: Identifier | null | undefined;
+  readonly transitionCount: number;
+}
+
 function roomEvents(
   roomId: string | null,
   principalId: Identifier | null | undefined,
@@ -88,14 +92,10 @@ function roomEvents(
   if (roomId === null || principalId === null) {
     return NO_EVENTS;
   }
-  const filtered: RoomEvent[] = [];
+  let filtered: readonly RoomEvent[] = NO_EVENTS;
   for (const event of events) {
     if (event.room_id === roomId) {
-      const merged = mergeRoomEvent(filtered, event, 0);
-      if (merged !== filtered) {
-        filtered.length = 0;
-        filtered.push(...merged);
-      }
+      filtered = mergeRoomEvent(filtered, event, 0);
     }
   }
   return filtered;
@@ -202,21 +202,19 @@ function initialState(
 }
 
 function authLossReasonFromError(error: unknown): AuthorizationLossReason | null {
-  if (!isAuthorizationFailureError(error)) {
+  if (!(error instanceof ApiResponseError)) {
     return null;
   }
-  if (error instanceof ApiResponseError) {
-    if (error.status === 401) {
+  switch (error.status) {
+    case 401:
       return "unauthorized";
-    }
-    if (error.status === 403) {
+    case 403:
       return "forbidden";
-    }
-    if (error.status === 404) {
+    case 404:
       return "not_found";
-    }
+    default:
+      return null;
   }
-  return null;
 }
 
 export function useRoomStream({
@@ -231,15 +229,33 @@ export function useRoomStream({
   onRoomsRefreshed,
   onAuthorizationLost,
 }: UseRoomStreamOptions): RoomStreamState {
+  // StrictMode-safe principal transition tracking via React state.
+  const [principalSession, setPrincipalSession] = useState<PrincipalSession>(() => ({
+    principalId,
+    transitionCount: 0,
+  }));
+  let currentPrincipalSession = principalSession;
+  if (principalSession.principalId !== principalId) {
+    currentPrincipalSession = {
+      principalId,
+      transitionCount: principalSession.transitionCount + 1,
+    };
+    setPrincipalSession(currentPrincipalSession);
+  }
+  const principalTransitionCount = currentPrincipalSession.transitionCount;
+  const principalHasTransitioned = principalTransitionCount > 0;
+
   const initialSnapshotRef = useRef<InitialEventSnapshot | null>(null);
   initialSnapshotRef.current = stableInitialEventSnapshot(
     initialSnapshotRef.current,
     roomId,
     principalId,
-    initialEvents,
+    principalHasTransitioned ? NO_EVENTS : initialEvents,
   );
   const scopedInitialEvents = initialSnapshotRef.current.events;
-  const scopedInitialRoomSnapshot = scopedSnapshot(roomId, principalId, initialSnapshot);
+  const scopedInitialRoomSnapshot = principalHasTransitioned
+    ? null
+    : scopedSnapshot(roomId, principalId, initialSnapshot);
   const scopedInitialRoomSnapshotRef = useRef<RoomSnapshot | null>(scopedInitialRoomSnapshot);
   scopedInitialRoomSnapshotRef.current = scopedInitialRoomSnapshot;
 
@@ -248,8 +264,7 @@ export function useRoomStream({
   const onAuthorizationLostRef = useRef(onAuthorizationLost);
   onAuthorizationLostRef.current = onAuthorizationLost;
 
-  const previousPrincipalRef = useRef<Identifier | null | undefined>(principalId);
-
+  const notifiedTransitionCountRef = useRef(0);
   const defaultApiClientRef = useRef<ApiClient | null>(null);
   const defaultTransportRef = useRef<RoomStreamTransport | null>(null);
 
@@ -264,14 +279,16 @@ export function useRoomStream({
   );
 
   useEffect(() => {
-    const previousPrincipal = previousPrincipalRef.current;
-    previousPrincipalRef.current = principalId;
+    if (
+      principalTransitionCount > 0 &&
+      notifiedTransitionCountRef.current < principalTransitionCount
+    ) {
+      notifiedTransitionCountRef.current = principalTransitionCount;
+      onAuthorizationLostRef.current?.("identity_changed");
+    }
 
     if (principalId === null) {
       setState(initialState(roomId, principalId, NO_EVENTS, null));
-      if (previousPrincipal !== undefined && previousPrincipal !== null) {
-        onAuthorizationLostRef.current?.("identity_changed");
-      }
       return;
     }
 
@@ -281,19 +298,15 @@ export function useRoomStream({
     }
 
     const activeRoomId = roomId;
-
-    const identityChanged =
-      previousPrincipal !== undefined && previousPrincipal !== principalId;
-    const seedSnapshot = identityChanged ? null : scopedInitialRoomSnapshotRef.current;
-    const seedEvents = identityChanged ? NO_EVENTS : scopedInitialEvents;
+    const seedSnapshot = principalHasTransitioned ? null : scopedInitialRoomSnapshotRef.current;
+    const seedEvents = principalHasTransitioned ? NO_EVENTS : scopedInitialEvents;
 
     // Stream-only compatibility mode when caller passes a custom transport without an apiClient.
     const streamOnlyMode = transport !== undefined && apiClient === undefined;
 
     const resolvedApiClient: ApiClient | null = streamOnlyMode
       ? null
-      : (apiClient ??
-        (defaultApiClientRef.current ??= createApiClient()));
+      : (apiClient ?? (defaultApiClientRef.current ??= createApiClient()));
     const resolvedTransport: RoomStreamTransport =
       transport ?? (defaultTransportRef.current ??= createFetchRoomStreamTransport());
 
@@ -312,6 +325,7 @@ export function useRoomStream({
     let activeRoomsController: AbortController | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
     let currentSnapshot: RoomSnapshot | null = seedSnapshot;
     let appliedWatermark = seedSnapshot ? seedSnapshot.watermark.event_seq : 0;
@@ -320,7 +334,7 @@ export function useRoomStream({
     let snapshotRefreshQueued = false;
     let snapshotFetchEpoch = 0;
 
-    setState(initialState(roomId, principalId, seedEvents, seedSnapshot));
+    setState(initialState(activeRoomId, principalId, seedEvents, seedSnapshot));
 
     function clearTimers(): void {
       if (reconnectTimer !== null) {
@@ -330,6 +344,17 @@ export function useRoomStream({
       if (pollTimer !== null) {
         clearTimeout(pollTimer);
         pollTimer = null;
+      }
+      if (refreshRetryTimer !== null) {
+        clearTimeout(refreshRetryTimer);
+        refreshRetryTimer = null;
+      }
+    }
+
+    function clearRefreshRetryTimer(): void {
+      if (refreshRetryTimer !== null) {
+        clearTimeout(refreshRetryTimer);
+        refreshRetryTimer = null;
       }
     }
 
@@ -345,6 +370,7 @@ export function useRoomStream({
       snapshotFetchEpoch += 1;
       snapshotFetchInFlight = false;
       snapshotRefreshQueued = false;
+      clearRefreshRetryTimer();
       const controller = activeSnapshotController;
       activeSnapshotController = null;
       if (controller) {
@@ -409,20 +435,31 @@ export function useRoomStream({
     function applyAuthoritativeSnapshot(incoming: RoomSnapshot, clearEvents: boolean): boolean {
       const result = convergeRoomSnapshot(currentSnapshot, incoming);
       if (!result.applied) {
+        if (clearEvents) {
+          lastObservedSeq = appliedWatermark;
+          setState((current) => ({
+            ...current,
+            roomId: activeRoomId,
+            principalId,
+            events: NO_EVENTS,
+          }));
+        }
         return false;
       }
       currentSnapshot = result.snapshot;
       appliedWatermark = result.snapshot.watermark.event_seq;
-      if (lastObservedSeq < appliedWatermark) {
+      if (clearEvents || lastObservedSeq < appliedWatermark) {
         lastObservedSeq = appliedWatermark;
+      }
+      if (appliedWatermark >= lastObservedSeq) {
+        clearRefreshRetryTimer();
       }
       setState((current) => {
         const sameScope = current.roomId === activeRoomId && current.principalId === principalId;
+        const baseEvents = sameScope ? current.events : seedEvents;
         const nextEvents = clearEvents
           ? NO_EVENTS
-          : sameScope
-            ? current.events
-            : seedEvents;
+          : baseEvents.filter((event) => event.room_seq > appliedWatermark);
         return {
           ...current,
           roomId: activeRoomId,
@@ -435,10 +472,86 @@ export function useRoomStream({
       return true;
     }
 
+    function schedulePollingFallback(errorMessage: string | null): void {
+      if (!active || stoppedByAuth || !resolvedApiClient) {
+        return;
+      }
+      clearTimers();
+      closeSubscription();
+      setState((current) => ({
+        ...current,
+        roomId: activeRoomId,
+        principalId,
+        status: "polling",
+        transportMode: "polling",
+        error: errorMessage,
+      }));
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        void fetchAuthoritativeSnapshotAndOpenStream({
+          resetReason: null,
+          fromPollingResume: true,
+          resetReconnectAttempt: false,
+          fallbackMessage: "Room snapshot polling failed",
+        });
+      }, effectivePollingIntervalMs);
+    }
+
+    async function fetchAuthoritativeSnapshotAndOpenStream(options: {
+      readonly resetReason: Exclude<RoomStreamResetReason, "authorization_changed"> | null;
+      readonly fromPollingResume: boolean;
+      readonly resetReconnectAttempt: boolean;
+      readonly fallbackMessage: string;
+    }): Promise<void> {
+      if (!active || stoppedByAuth || !resolvedApiClient) {
+        return;
+      }
+      abortSnapshotFetch();
+      const myEpoch = snapshotFetchEpoch;
+      const controller = new AbortController();
+      activeSnapshotController = controller;
+
+      try {
+        const freshSnapshot = await resolvedApiClient.getRoomSnapshot(
+          activeRoomId,
+          controller.signal,
+        );
+        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
+          return;
+        }
+        applyAuthoritativeSnapshot(freshSnapshot, true);
+        if (options.resetReconnectAttempt) {
+          reconnectAttempt = 0;
+        }
+        openStream(appliedWatermark, options.fromPollingResume);
+      } catch (error) {
+        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
+          return;
+        }
+        const authReason = authLossReasonFromError(error);
+        if (authReason !== null) {
+          handleAuthorizationLoss(
+            authReason,
+            options.resetReason,
+            error instanceof Error ? error.message : "Room authorization lost",
+          );
+          return;
+        }
+        schedulePollingFallback(
+          error instanceof Error ? error.message : options.fallbackMessage,
+        );
+      } finally {
+        if (activeSnapshotController === controller) {
+          activeSnapshotController = null;
+        }
+      }
+    }
+
     function refreshSnapshotFromEvent(): void {
       if (!active || stoppedByAuth || !resolvedApiClient) {
         return;
       }
+      clearRefreshRetryTimer();
       if (snapshotFetchInFlight) {
         snapshotRefreshQueued = true;
         return;
@@ -449,6 +562,8 @@ export function useRoomStream({
       activeSnapshotController = controller;
 
       void (async () => {
+        let shouldFallbackToPolling = false;
+        let fallbackErrorMessage: string | null = null;
         try {
           const fetched = await resolvedApiClient.getRoomSnapshot(activeRoomId, controller.signal);
           if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
@@ -468,78 +583,34 @@ export function useRoomStream({
             );
             return;
           }
+          shouldFallbackToPolling = true;
+          fallbackErrorMessage =
+            error instanceof Error ? error.message : "Room snapshot refresh failed";
         } finally {
           if (activeSnapshotController === controller) {
             activeSnapshotController = null;
           }
           if (myEpoch === snapshotFetchEpoch) {
             snapshotFetchInFlight = false;
-            if (active && !stoppedByAuth && snapshotRefreshQueued) {
-              snapshotRefreshQueued = false;
-              refreshSnapshotFromEvent();
+            if (active && !stoppedByAuth) {
+              if (shouldFallbackToPolling) {
+                snapshotRefreshQueued = false;
+                schedulePollingFallback(fallbackErrorMessage);
+              } else if (snapshotRefreshQueued) {
+                snapshotRefreshQueued = false;
+                refreshSnapshotFromEvent();
+              } else if (appliedWatermark < lastObservedSeq) {
+                refreshRetryTimer = setTimeout(() => {
+                  refreshRetryTimer = null;
+                  if (active && !stoppedByAuth && appliedWatermark < lastObservedSeq) {
+                    refreshSnapshotFromEvent();
+                  }
+                }, effectivePollingIntervalMs);
+              }
             }
           }
         }
       })();
-    }
-
-    function schedulePollingFallback(errorMessage: string | null): void {
-      if (!active || stoppedByAuth || !resolvedApiClient) {
-        return;
-      }
-      clearTimers();
-      closeSubscription();
-      setState((current) => ({
-        ...current,
-        roomId,
-        principalId,
-        status: "polling",
-        transportMode: "polling",
-        error: errorMessage,
-      }));
-      pollTimer = setTimeout(() => {
-        pollTimer = null;
-        void executePollTick();
-      }, effectivePollingIntervalMs);
-    }
-
-    async function executePollTick(): Promise<void> {
-      if (!active || stoppedByAuth || !resolvedApiClient) {
-        return;
-      }
-      abortSnapshotFetch();
-      const myEpoch = snapshotFetchEpoch;
-      const controller = new AbortController();
-      activeSnapshotController = controller;
-
-      try {
-        const polled = await resolvedApiClient.getRoomSnapshot(activeRoomId, controller.signal);
-        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-          return;
-        }
-        applyAuthoritativeSnapshot(polled, true);
-        openStream(appliedWatermark, true);
-      } catch (error) {
-        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-          return;
-        }
-        const authReason = authLossReasonFromError(error);
-        if (authReason !== null) {
-          handleAuthorizationLoss(
-            authReason,
-            null,
-            error instanceof Error ? error.message : "Room authorization lost",
-          );
-          return;
-        }
-        schedulePollingFallback(
-          error instanceof Error ? error.message : "Room snapshot polling failed",
-        );
-      } finally {
-        if (activeSnapshotController === controller) {
-          activeSnapshotController = null;
-        }
-      }
     }
 
     async function handleResetRecovery(
@@ -555,7 +626,7 @@ export function useRoomStream({
       if (!resolvedApiClient) {
         setState((current) => ({
           ...current,
-          roomId,
+          roomId: activeRoomId,
           principalId,
           status: "error",
           transportMode: "stopped",
@@ -566,13 +637,9 @@ export function useRoomStream({
         return;
       }
 
-      const myEpoch = snapshotFetchEpoch;
-      const controller = new AbortController();
-      activeSnapshotController = controller;
-
       setState((current) => ({
         ...current,
-        roomId,
+        roomId: activeRoomId,
         principalId,
         status: "connecting",
         transportMode: "sse",
@@ -581,40 +648,12 @@ export function useRoomStream({
         error: null,
       }));
 
-      try {
-        const freshSnapshot = await resolvedApiClient.getRoomSnapshot(
-          activeRoomId,
-          controller.signal,
-        );
-        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-          return;
-        }
-        applyAuthoritativeSnapshot(freshSnapshot, true);
-        reconnectAttempt = 0;
-        openStream(appliedWatermark, false);
-      } catch (error) {
-        if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-          return;
-        }
-        const authReason = authLossReasonFromError(error);
-        if (authReason !== null) {
-          handleAuthorizationLoss(
-            authReason,
-            reason,
-            error instanceof Error ? error.message : "Room authorization lost",
-          );
-          return;
-        }
-        schedulePollingFallback(
-          error instanceof Error
-            ? error.message
-            : "Room stream reset snapshot fetch failed; polling fallback active",
-        );
-      } finally {
-        if (activeSnapshotController === controller) {
-          activeSnapshotController = null;
-        }
-      }
+      await fetchAuthoritativeSnapshotAndOpenStream({
+        resetReason: reason,
+        fromPollingResume: false,
+        resetReconnectAttempt: true,
+        fallbackMessage: "Room stream reset snapshot fetch failed; polling fallback active",
+      });
     }
 
     function handleStreamDisconnect(error: Error | null, fromPollingResume: boolean): void {
@@ -634,12 +673,12 @@ export function useRoomStream({
       if (!resolvedApiClient) {
         setState((current) => ({
           ...current,
-          roomId,
+          roomId: activeRoomId,
           principalId,
           status: "error",
           transportMode: "stopped",
           events:
-            current.roomId === roomId && current.principalId === principalId
+            current.roomId === activeRoomId && current.principalId === principalId
               ? current.events
               : seedEvents,
           error: error?.message ?? "Room event stream disconnected",
@@ -656,7 +695,7 @@ export function useRoomStream({
       reconnectAttempt += 1;
       setState((current) => ({
         ...current,
-        roomId,
+        roomId: activeRoomId,
         principalId,
         status: "connecting",
         transportMode: "sse",
@@ -677,7 +716,7 @@ export function useRoomStream({
         return;
       }
       closeSubscription();
-      let opened = false;
+      let receivedHealthyFrame = false;
       const subscriptionOptions = cursor !== null ? { lastEventId: cursor } : undefined;
 
       try {
@@ -688,8 +727,6 @@ export function useRoomStream({
               if (!active || stoppedByAuth) {
                 return;
               }
-              opened = true;
-              reconnectAttempt = 0;
               setState((current) => ({
                 ...current,
                 roomId: activeRoomId,
@@ -707,6 +744,8 @@ export function useRoomStream({
               if (!active || stoppedByAuth || heartbeat.room_id !== activeRoomId) {
                 return;
               }
+              receivedHealthyFrame = true;
+              reconnectAttempt = 0;
               setState((current) => ({
                 ...current,
                 roomId: activeRoomId,
@@ -718,6 +757,8 @@ export function useRoomStream({
               if (!active || stoppedByAuth || event.room_id !== activeRoomId) {
                 return;
               }
+              receivedHealthyFrame = true;
+              reconnectAttempt = 0;
 
               if (resolvedApiClient) {
                 if (event.room_seq <= appliedWatermark || event.room_seq <= lastObservedSeq) {
@@ -776,13 +817,13 @@ export function useRoomStream({
               if (!resolvedApiClient) {
                 return;
               }
-              handleStreamDisconnect(null, fromPollingResume && !opened);
+              handleStreamDisconnect(null, fromPollingResume && !receivedHealthyFrame);
             },
             onError(error) {
               if (!active || stoppedByAuth) {
                 return;
               }
-              handleStreamDisconnect(error, fromPollingResume && !opened);
+              handleStreamDisconnect(error, fromPollingResume && !receivedHealthyFrame);
             },
           },
           subscriptionOptions,
@@ -799,43 +840,12 @@ export function useRoomStream({
     } else if (seedSnapshot !== null) {
       openStream(appliedWatermark, false);
     } else {
-      const controller = new AbortController();
-      const myEpoch = snapshotFetchEpoch;
-      activeSnapshotController = controller;
-
-      void (async () => {
-        try {
-          const initial = await resolvedApiClient!.getRoomSnapshot(
-            activeRoomId,
-            controller.signal,
-          );
-          if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-            return;
-          }
-          applyAuthoritativeSnapshot(initial, true);
-          openStream(appliedWatermark, false);
-        } catch (error) {
-          if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
-            return;
-          }
-          const authReason = authLossReasonFromError(error);
-          if (authReason !== null) {
-            handleAuthorizationLoss(
-              authReason,
-              null,
-              error instanceof Error ? error.message : "Room authorization lost",
-            );
-            return;
-          }
-          schedulePollingFallback(
-            error instanceof Error ? error.message : "Initial room snapshot fetch failed",
-          );
-        } finally {
-          if (activeSnapshotController === controller) {
-            activeSnapshotController = null;
-          }
-        }
-      })();
+      void fetchAuthoritativeSnapshotAndOpenStream({
+        resetReason: null,
+        fromPollingResume: false,
+        resetReconnectAttempt: false,
+        fallbackMessage: "Initial room snapshot fetch failed",
+      });
     }
 
     return () => {
@@ -851,7 +861,9 @@ export function useRoomStream({
   }, [
     apiClient,
     effectivePollingIntervalMs,
+    principalHasTransitioned,
     principalId,
+    principalTransitionCount,
     reconnectDelaysKey,
     roomId,
     scopedInitialEvents,
@@ -859,7 +871,7 @@ export function useRoomStream({
   ]);
 
   if (state.roomId !== roomId || state.principalId !== principalId) {
-    const principalChanged = state.principalId !== principalId;
+    const principalChanged = state.principalId !== principalId || principalHasTransitioned;
     return initialState(
       roomId,
       principalId,
