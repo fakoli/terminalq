@@ -153,6 +153,31 @@ entity_bindings:
     revision_field: revision
     rule: entity_id equals payload.approval_id and entity_revision equals
       payload.revision.
+  service.revoked:
+    entity_id_field: binding_id
+    revision_field: revision
+    rule: entity_id equals payload.binding_id and entity_revision equals
+      payload.revision.
+  disclosure.requested:
+    entity_id_field: disclosure_id
+    revision_field: revision
+    rule: entity_id equals payload.disclosure_id and entity_revision equals
+      payload.revision.
+  disclosure.resolved:
+    entity_id_field: disclosure_id
+    revision_field: revision
+    rule: entity_id equals payload.disclosure_id and entity_revision equals
+      payload.revision.
+  memory.updated:
+    entity_id_field: memory_id
+    revision_field: revision
+    rule: entity_id equals payload.memory_id and entity_revision equals
+      payload.revision.
+  deletion.progressed:
+    entity_id_field: deletion_id
+    revision_field: revision
+    rule: entity_id equals payload.deletion_id and entity_revision equals
+      payload.revision.
 polling_fallback:
   trigger: [stream_unavailable, reconnect_budget_exhausted, 
       reset_required_without_stream]
@@ -1002,6 +1027,219 @@ events:
         enum: [approve, deny, null]
       resolved_at:
         type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    additionalProperties: false
+- name: service.revoked
+  durable: true
+  description: A personal service binding was revoked and disconnected, advancing the revocation epoch and invalidating dependent grants and caches (ID and status metadata only).
+  payload_schema:
+    type: object
+    required: [binding_id, owner_principal_id, provider, vault_status, status,
+      revocation_epoch, policy_version, revision, revoked_at]
+    properties:
+      binding_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      provider:
+        type: string
+        enum: [portfolio, watchlist, market_data]
+      vault_status:
+        type: string
+        enum: [available, unavailable, revoked]
+      status:
+        type: string
+        enum: [revoked, unavailable]
+      revocation_epoch:
+        type: integer
+        minimum: 1
+      policy_version:
+        type: integer
+        minimum: 1
+      revision:
+        type: integer
+        minimum: 1
+      invalidated_disclosure_count:
+        type: integer
+        minimum: 0
+      revoked_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    additionalProperties: false
+- name: disclosure.requested
+  durable: true
+  description: A specialist bot requested explicit owner authorization to disclose derived private analysis to a room (ID, digest and status metadata only; never private summary text or holdings).
+  payload_schema:
+    type: object
+    required: [disclosure_id, owner_principal_id, requester_bot_id, source_run_id,
+      destination_room_id, audience_scope, content_sha256, policy_version, status,
+      revision, expires_at]
+    properties:
+      disclosure_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      requester_bot_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      source_run_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      destination_room_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      audience_scope:
+        type: string
+        enum: [owner_only, room_members, room_all_participants]
+      content_sha256:
+        type: string
+        minLength: 64
+        maxLength: 64
+        pattern: '^[0-9a-f]{64}$'
+      policy_version:
+        type: integer
+        minimum: 1
+      status:
+        type: string
+        enum: [pending]
+      revision:
+        type: integer
+        minimum: 1
+      expires_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    additionalProperties: false
+- name: disclosure.resolved
+  durable: true
+  description: A pending disclosure proposal was approved once, denied, expired or invalidated (ID and status metadata only).
+  payload_schema:
+    type: object
+    required: [disclosure_id, owner_principal_id, destination_room_id, status,
+      policy_version, revision, resolved_at]
+    properties:
+      disclosure_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      destination_room_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      status:
+        type: string
+        enum: [approved, denied, expired, invalidated]
+      decision:
+        type: [string, 'null']
+        enum: [approve_once, deny, null]
+      published_contribution_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      invalidation_reason:
+        type: [string, 'null']
+        maxLength: 200
+      policy_version:
+        type: integer
+        minimum: 1
+      revision:
+        type: integer
+        minimum: 1
+      resolved_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    additionalProperties: false
+- name: memory.updated
+  durable: true
+  description: A four-scope saved memory item was created, excluded, corrected, superseded or forgotten (ID, scope and status metadata only; never private memory content).
+  payload_schema:
+    type: object
+    required: [memory_id, owner_principal_id, scope, visibility,
+      confirmation_status, status, version, revision, policy_version]
+    properties:
+      memory_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      scope:
+        type: string
+        enum: [user_private, user_bot, room_shared, room_bot]
+      visibility:
+        type: string
+        enum: [owner_private, room_shared, restricted, deleted]
+      confirmation_status:
+        type: string
+        enum: [confirmed, inferred]
+      status:
+        type: string
+        enum: [active, superseded, excluded, forgetting, forgotten]
+      version:
+        type: integer
+        minimum: 1
+      revision:
+        type: integer
+        minimum: 1
+      policy_version:
+        type: integer
+        minimum: 1
+      excluded_from_recall:
+        type: boolean
+      supersedes_memory_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      superseded_by_memory_id:
+        type: [string, 'null']
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    additionalProperties: false
+- name: deletion.progressed
+  durable: true
+  description: A content-free tracked deletion job progressed or completed across storage and derivative surfaces (ID, digest and counter metadata only).
+  payload_schema:
+    type: object
+    required: [deletion_id, owner_principal_id, target_kind, target_id_digest,
+      status, completed_surface_count, total_surface_count, revision, updated_at]
+    properties:
+      deletion_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      owner_principal_id:
+        type: string
+        pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      target_kind:
+        type: string
+        enum: [saved_memory, temporary_room, service_binding, derived_artifact]
+      target_id_digest:
+        type: string
+        minLength: 64
+        maxLength: 64
+        pattern: '^[0-9a-f]{64}$'
+      status:
+        type: string
+        enum: [queued, in_progress, completed, failed]
+      completed_surface_count:
+        type: integer
+        minimum: 0
+      total_surface_count:
+        type: integer
+        minimum: 1
+      revision:
+        type: integer
+        minimum: 1
+      updated_at:
+        type: string
+        format: date-time
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      completed_at:
+        type: [string, 'null']
         format: date-time
         pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
     additionalProperties: false

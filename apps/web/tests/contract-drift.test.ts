@@ -54,6 +54,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "events.stream.txt",
   "health.json",
   "mandate-update.json",
+  "memories.json",
   "night-wire-snapshot.json",
   "preferences.json",
   "problem.json",
@@ -63,6 +64,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "rooms.json",
   "runtime-approvals.json",
   "runtime-bots.json",
+  "services.json",
   "session.json",
   "submission.json",
 ] as const;
@@ -159,7 +161,26 @@ type ExpectedOperationIds =
   | "roomToolCallGet"
   | "meApprovalsList"
   | "meApprovalDecide"
-  | "auditEventsList";
+  | "auditEventsList"
+  | "servicesList"
+  | "serviceConnect"
+  | "serviceGet"
+  | "serviceUpdate"
+  | "serviceRevoke"
+  | "disclosuresList"
+  | "disclosureDecide"
+  | "memoriesList"
+  | "memoryCreate"
+  | "memoryGet"
+  | "memoryUpdate"
+  | "memoryCorrect"
+  | "memoryForget"
+  | "memorySuggestionsList"
+  | "memorySuggestionDecide"
+  | "privacyExportCreate"
+  | "deletionsList"
+  | "roomPrivacyPolicyGet"
+  | "roomPrivacyPolicyUpdate";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -206,7 +227,20 @@ type ExpectedApiPaths =
   | "/api/v1/rooms/{room_id}/tool-calls/{tool_call_id}"
   | "/api/v1/me/approvals"
   | "/api/v1/me/approvals/{approval_id}/decision"
-  | "/api/v1/audit/events";
+  | "/api/v1/audit/events"
+  | "/api/v1/me/services"
+  | "/api/v1/me/services/{binding_id}"
+  | "/api/v1/me/services/{binding_id}/revoke"
+  | "/api/v1/me/disclosures"
+  | "/api/v1/me/disclosures/{disclosure_id}/decide"
+  | "/api/v1/memories"
+  | "/api/v1/memories/suggestions"
+  | "/api/v1/memories/suggestions/{suggestion_id}/decide"
+  | "/api/v1/memories/{memory_id}"
+  | "/api/v1/memories/{memory_id}/correct"
+  | "/api/v1/me/exports"
+  | "/api/v1/me/deletions"
+  | "/api/v1/rooms/{room_id}/privacy-policy";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactKeys<keyof operations, ExpectedOperationIds>>,
@@ -225,6 +259,34 @@ type _ContractTypeAssertions = [
   AssertTrue<ExactType<RoomRole, components["schemas"]["RoomSummary"]["role"]>>,
   AssertTrue<ExactKeys<keyof RoomSummary, keyof components["schemas"]["RoomSummary"]>>,
   AssertTrue<ExactKeys<keyof RoomList, keyof components["schemas"]["RoomList"]>>,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["ServiceUpdateRequest"],
+      | "expected_revision"
+      | "account_label"
+      | "granted_scopes"
+      | "permitted_bot_ids"
+      | "permitted_room_ids"
+      | "processing_policy"
+      | "expires_at"
+      | "renew_binding"
+      | "idempotency_key"
+    >
+  >,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["MemoryUpdateRequest"],
+      | "expected_revision"
+      | "excluded_from_recall"
+      | "expires_at"
+      | "scope"
+      | "room_id"
+      | "bot_id"
+      | "visibility"
+      | "confirmation_status"
+      | "idempotency_key"
+    >
+  >,
 ];
 
 const CONTRACT_TYPE_ASSERTIONS_OK: _ContractTypeAssertions[number] = true;
@@ -841,6 +903,12 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const runtimeApprovals = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "runtime-approvals.json"), "utf8"),
     ) as components["schemas"]["ApprovalList"];
+    const services = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "services.json"), "utf8"),
+    ) as components["schemas"]["ServiceBindingList"];
+    const memories = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "memories.json"), "utf8"),
+    ) as components["schemas"]["MemoryList"];
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -945,6 +1013,45 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(runtimeApprovals.items[1]?.status).toBe("pending");
     expect(runtimeApprovals.items[1]?.uses_consumed).toBe(0);
     expect(runtimeApprovals.items[1]?.decision).toBeUndefined();
+
+    expect(services.principal_id).toBe(session.principal.principal_id);
+    expect(services.total).toBe(services.items.length);
+    expect(services.items.length).toBe(3);
+    expect(services.items.every((item) => item.read_only === true)).toBe(true);
+    expect(services.items.every((item) => item.vault_ref.startsWith("vlt_"))).toBe(true);
+    expect(
+      services.items.every(
+        (item) => item.processing_policy.paid_api_disabled_in_v1 === true,
+      ),
+    ).toBe(true);
+    const portfolioBinding = services.items.find(
+      (item) => item.binding_id === "bnd_portfolio_001",
+    );
+    expect(portfolioBinding?.permitted_bot_ids).toEqual(["bot_risk_desk"]);
+    expect(portfolioBinding?.permitted_room_ids).toEqual([snapshot.room.room_id]);
+    const watchlistBinding = services.items.find(
+      (item) => item.binding_id === "bnd_watchlist_001",
+    );
+    expect(watchlistBinding?.permitted_bot_ids).toEqual([]);
+    expect(watchlistBinding?.permitted_room_ids).toEqual([]);
+    const marketBinding = services.items.find((item) => item.binding_id === "bnd_market_001");
+    expect(marketBinding?.status).toBe("unavailable");
+    expect(marketBinding?.vault_status).toBe("unavailable");
+
+    expect(memories.principal_id).toBe(session.principal.principal_id);
+    expect(memories.total).toBe(memories.items.length);
+    expect(memories.items.length).toBe(4);
+    expect(new Set(memories.items.map((item) => item.scope))).toEqual(
+      new Set(["user_private", "user_bot", "room_shared", "room_bot"]),
+    );
+    const correctedPref = memories.items.find((item) => item.memory_id === "mem_pref_0002");
+    expect(correctedPref?.version).toBe(2);
+    expect(correctedPref?.supersedes_memory_id).toBe("mem_pref_0001");
+    expect(correctedPref?.confirmation_status).toBe("confirmed");
+    const inferredBotMem = memories.items.find((item) => item.memory_id === "mem_rbot_0001");
+    expect(inferredBotMem?.confirmation_status).toBe("inferred");
+    expect(inferredBotMem?.room_id).toBe(snapshot.room.room_id);
+    expect(inferredBotMem?.bot_id).toBe("bot_risk_desk");
 
     const sseFrames = parseSseTranscript(
       readFileSync(resolve(EXAMPLES_DIR, "events.stream.txt"), "utf8"),

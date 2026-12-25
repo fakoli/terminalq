@@ -1121,6 +1121,347 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/services": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List personal read-only service bindings owned by the authenticated principal.
+         * @description Returns owner-scoped read-only personal service bindings (`portfolio`,
+         *     `watchlist`, `market_data`) with opaque `vault_ref` handles,
+         *     `vault_status`, permitted bots and rooms, local-only processing
+         *     destination policy and recent sanitized activity. Raw credentials are
+         *     never stored in SQLite or returned on the wire.
+         */
+        get: operations["servicesList"];
+        put?: never;
+        /**
+         * Connect a read-only personal service binding with zero automatic bot or room grants.
+         * @description Registers a read-only `portfolio`, `watchlist` or `market_data` service
+         *     binding referenced by an opaque broker `vault_ref` (`vlt_*`). Connecting
+         *     a service grants no bot or room access automatically; trading and write
+         *     scopes fail closed with HTTP `400`.
+         */
+        post: operations["serviceConnect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/services/{binding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a single personal read-only service binding and recent sanitized activity.
+         * @description Returns one owner-scoped `ServiceBinding` with safe account metadata,
+         *     granted read-only scopes, `vault_status`, permitted bots and rooms,
+         *     local processing policy and recent sanitized activity. Cross-principal
+         *     reads fail closed without revealing identifying previews.
+         */
+        get: operations["serviceGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Restrict, grant or renew an owned personal service binding.
+         * @description Updates read-only scopes, explicitly permitted bots or rooms, expiry or
+         *     safe display label for an owned service binding. Stale
+         *     `expected_revision` or concurrent policy changes fail closed with HTTP
+         *     `409` (`PrivacyConflictProblem`).
+         */
+        patch: operations["serviceUpdate"];
+        trace?: never;
+    };
+    "/api/v1/me/services/{binding_id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Immediately revoke and disconnect a personal service binding.
+         * @description Revokes the service binding, advances the revocation epoch within `<=1s`,
+         *     invalidates dependent bot grants, pending disclosures and partitioned
+         *     cache entries, and emits `service.revoked` to authorized streams.
+         */
+        post: operations["serviceRevoke"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/disclosures": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List personal disclosure authorization proposals owned by the authenticated principal.
+         * @description Returns explicit read-versus-disclosure proposals requesting owner
+         *     permission to publish derived private analysis into a room (distinct
+         *     from runtime tool-execution approvals under `/api/v1/me/approvals`).
+         */
+        get: operations["disclosuresList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/disclosures/{disclosure_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Explicitly approve once or deny a pending private disclosure proposal.
+         * @description Records the human owner's explicit `approve_once` or `deny` decision
+         *     bound to exact `content_sha256`, destination room, audience scope,
+         *     revision and policy version. Bot self-approval fails closed with HTTP
+         *     `403`; changed content, changed audience, expiry or policy changes fail
+         *     closed with HTTP `409` (`PrivacyConflictProblem`).
+         */
+        post: operations["disclosureDecide"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List or FTS5-search authorized four-scope memories for the authenticated principal.
+         * @description Returns authorized saved memories across `user_private`, `user_bot`,
+         *     `room_shared` and `room_bot` scopes. Candidate rows are authorized by
+         *     `PolicyService` strictly before SQLite FTS5 BM25 ranking so unauthorized,
+         *     excluded, superseded or forgotten memories neither surface nor influence
+         *     ranking.
+         */
+        get: operations["memoriesList"];
+        put?: never;
+        /**
+         * Explicitly save a persistent four-scope memory item.
+         * @description Creates a version-1 persistent memory distinct from conversation history
+         *     and transient `run_local` execution context. Creating a `confirmed`
+         *     memory requires explicit owner action; bots cannot upgrade `inferred`
+         *     items to `confirmed` or promote private scopes into shared rooms.
+         */
+        post: operations["memoryCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memories/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List pending and resolved bot memory suggestions ("Remember this?").
+         * @description Returns owner-scoped memory suggestions proposed by specialist bots for
+         *     explicit user acceptance or dismissal.
+         */
+        get: operations["memorySuggestionsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memories/suggestions/{suggestion_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept or dismiss a bot memory suggestion.
+         * @description Records explicit owner acceptance (creating a `confirmed` persistent
+         *     memory) or dismissal of a bot suggestion. Stale revisions or duplicate
+         *     decisions fail closed with HTTP `409` (`PrivacyConflictProblem`).
+         */
+        post: operations["memorySuggestionDecide"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memories/{memory_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect one authorized saved memory item, its provenance and supersession links.
+         * @description Returns one authorized memory item including origin evidence, version
+         *     and supersession references. Unauthorized or forgotten items fail closed
+         *     with HTTP `403` or `404` without identifying previews.
+         */
+        get: operations["memoryGet"];
+        put?: never;
+        post?: never;
+        /**
+         * Immediately remove a memory from retrieval and initiate tracked cross-surface deletion.
+         * @description Makes the memory immediately unavailable for retrieval, records a
+         *     content-free tombstone in `privacy-journal.sqlite3`, and queues tracked
+         *     purge work across primary storage, FTS5 index, optional embeddings,
+         *     summaries, caches, derived artifacts and replay payloads (`<=1h` purge
+         *     target). Saved-memory deletion is distinct from independently retained
+         *     conversation history.
+         */
+        delete: operations["memoryForget"];
+        options?: never;
+        head?: never;
+        /**
+         * Exclude from recall, adjust expiry or perform owner-confirmed memory metadata updates.
+         * @description Updates recall exclusion, expiry or owner-approved confirmation and
+         *     scope settings without silently rewriting historical content (use
+         *     `memoryCorrect` to supersede content). Bots attempting inference upgrade
+         *     or scope promotion fail closed with HTTP `403`; stale revisions fail
+         *     closed with HTTP `409` (`PrivacyConflictProblem`).
+         */
+        patch: operations["memoryUpdate"];
+        trace?: never;
+    };
+    "/api/v1/memories/{memory_id}/correct": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a superseding corrected version of an existing memory item.
+         * @description Creates `version + 1` linked via `supersedes_memory_id` so future
+         *     authorized retrieval cites the correction while preserving historical
+         *     conclusions and supersession lineage. Conflicting concurrent corrections
+         *     fail closed with HTTP `409` (`PrivacyConflictProblem`).
+         */
+        post: operations["memoryCorrect"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate a portable versioned JSON (and optional Markdown) export of owned memories.
+         * @description Exports the authenticated owner's authorized, non-forgotten memories and
+         *     supersession lineage in canonical versioned JSON with an optional
+         *     human-readable Markdown companion. Credentials and other principals'
+         *     records are strictly excluded.
+         */
+        post: operations["privacyExportCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/deletions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List tracked deletion and cross-surface purge status for the authenticated principal.
+         * @description Reports outstanding and completed content-free deletion records across
+         *     storage surfaces, clearly distinguishing saved-memory deletion from
+         *     independently retained conversation history and surfacing the 14-day
+         *     encrypted-backup retention exception.
+         */
+        get: operations["deletionsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/privacy-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect the active memory capture, recall, service and temporary-room privacy policy.
+         * @description Returns the room's active privacy policy so participants can see memory
+         *     capture/recall rules, allowed read-only service categories, local-only
+         *     processing posture and temporary-room expiry/survival rules before
+         *     contributing.
+         */
+        get: operations["roomPrivacyPolicyGet"];
+        /**
+         * Update owner-governed room privacy, memory capture/recall and service boundaries.
+         * @description Replaces the room's privacy policy under optimistic concurrency
+         *     (`expected_policy_version`). Updating policy advances `policy_version`,
+         *     invalidating dependent caches and pending disclosures; stale versions
+         *     fail closed with HTTP `409` (`PrivacyConflictProblem`).
+         */
+        put: operations["roomPrivacyPolicyUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1332,6 +1673,19 @@ export interface components {
             title?: "Conflict";
             /** @constant */
             type?: "https://terminalq.local/problems/runtime-conflict";
+        };
+        /** @description RFC 9457 optimistic-concurrency, invalidated disclosure approval, idempotency or policy conflict (HTTP 409). */
+        PrivacyConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "stale_revision" | "approval_invalidated" | "conflicting_idempotency_key" | "policy_changed";
+            /** @constant */
+            detail?: "The privacy operation could not be completed because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/privacy-conflict";
         };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
@@ -1582,6 +1936,12 @@ export interface components {
             envelope_metadata?: components["schemas"]["EvidenceEnvelopeMetadata"];
             /** @description Optional additive derived server calculation lineage referencing inputs and calculation version. */
             calculation_lineage?: components["schemas"]["CalculationLineage"];
+            /** @description Optional additive visibility classification for private, shared, restricted or deleted evidence. */
+            visibility?: components["schemas"]["ResourceVisibility"];
+            /** @description Optional additive visibility-safe memory recall citation backing this evidence item. */
+            memory_citation?: components["schemas"]["MemoryCitation"];
+            /** @description Optional safe redaction reason when private or removed evidence details are withheld from restricted readers. */
+            redacted_reason?: string | null;
         };
         FilingStep: {
             step_id: components["schemas"]["Identifier"];
@@ -1675,6 +2035,8 @@ export interface components {
             pinned_by_me?: boolean;
             /** @description True when curated as a shared room pin by the room owner. */
             pinned_in_room?: boolean;
+            /** @description Optional additive visibility-safe memory recall citations referenced by this contribution. */
+            memory_citations?: components["schemas"]["MemoryCitation"][];
         };
         BriefingArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -2234,6 +2596,14 @@ export interface components {
             enable_durable_memory?: boolean;
             expected_revision: number;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
+            /** @description Optional explicit identifiers of temporary-room contributions or artifacts confirmed for retention upon promotion. */
+            retained_content_ids?: components["schemas"]["Identifier"][];
+            /** @description Optional memory scope confirmed for durable memories retained during temporary-room promotion. */
+            retained_memory_scope?: components["schemas"]["MemoryScope"];
+            /** @description Optional confirmed audience boundary for promoted temporary-room content. */
+            audience_scope?: components["schemas"]["DisclosureAudienceScope"];
+            /** @description Optional confirmed retention policy applied to promoted temporary-room content. */
+            retention_policy?: components["schemas"]["PromotionRetentionPolicy"];
         };
         /**
          * @description Core room identity, ownership, revision, creation timestamp, role and
@@ -3288,6 +3658,535 @@ export interface components {
             next_cursor?: string | null;
             total: number;
         };
+        /**
+         * @description Opaque credential-broker vault handle referencing an OS keystore or synthetic vault item; never a raw key or secret.
+         * @example vlt_demo_portfolio_001
+         */
+        VaultRef: string;
+        /**
+         * @description Availability status of the backing OS credential store or synthetic vault entry.
+         * @enum {string}
+         */
+        VaultStatus: "available" | "unavailable" | "revoked";
+        /**
+         * @description Supported read-only personal service categories in v1 (no trading or order execution).
+         * @enum {string}
+         */
+        ServiceProviderKind: "portfolio" | "watchlist" | "market_data";
+        /**
+         * @description Explicitly read-only personal service scopes; trading and write scopes are prohibited in v1.
+         * @enum {string}
+         */
+        ServiceScope: "portfolio:read" | "portfolio:positions:read" | "portfolio:balances:read" | "watchlist:read" | "market_data:read";
+        /**
+         * @description Lifecycle status of a personal read-only service binding.
+         * @enum {string}
+         */
+        ServiceConnectionStatus: "connected" | "expired" | "revoked" | "unavailable";
+        /**
+         * @description Sanitized policy outcome for a recorded personal service activity entry.
+         * @enum {string}
+         */
+        ServiceActivityOutcome: "allowed" | "denied" | "revoked" | "unavailable";
+        /** @description Recent sanitized service binding invocation or policy event free of holdings and raw payloads. */
+        ServiceActivityEntry: {
+            activity_id: components["schemas"]["Identifier"];
+            binding_id: components["schemas"]["Identifier"];
+            actor_principal_id?: string | null;
+            bot_id?: string | null;
+            room_id?: string | null;
+            run_id?: string | null;
+            outcome: components["schemas"]["ServiceActivityOutcome"];
+            summary: string;
+            policy_version: number;
+            occurred_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Owner-scoped read-only personal service binding referencing an opaque broker vault_ref with zero automatic grants. */
+        ServiceBinding: {
+            binding_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            provider: components["schemas"]["ServiceProviderKind"];
+            /** @description Safe opaque account reference (never a raw account number or secret). */
+            account_ref: string;
+            /** @description Human-readable safe display label for the connected account. */
+            account_label: string;
+            granted_scopes: components["schemas"]["ServiceScope"][];
+            /** @constant */
+            read_only: true;
+            status: components["schemas"]["ServiceConnectionStatus"];
+            vault_ref: components["schemas"]["VaultRef"];
+            vault_status: components["schemas"]["VaultStatus"];
+            /** @description Explicitly permitted bot identifiers; empty by default on connection. */
+            permitted_bot_ids: components["schemas"]["Identifier"][];
+            /** @description Explicitly permitted room identifiers; empty by default on connection. */
+            permitted_room_ids: components["schemas"]["Identifier"][];
+            processing_policy: components["schemas"]["ProcessingPolicy"];
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: date-time */
+            revoked_at?: string | null;
+            policy_version: number;
+            revision: number;
+            recent_activity?: components["schemas"]["ServiceActivityEntry"][];
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        } & (unknown & unknown & unknown & unknown & unknown);
+        /** @description Paginated list of personal read-only service bindings owned by the authenticated principal. */
+        ServiceBindingList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["ServiceBinding"][];
+            next_cursor: string | null;
+            total: number;
+        };
+        /** @description Connect a read-only personal service binding; starts with zero bot or room grants. */
+        ServiceConnectRequest: {
+            provider: components["schemas"]["ServiceProviderKind"];
+            account_ref: string;
+            account_label: string;
+            granted_scopes: components["schemas"]["ServiceScope"][];
+            vault_ref: components["schemas"]["VaultRef"];
+            /** Format: date-time */
+            expires_at?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown & unknown & unknown);
+        /** @description Owner-only update to scopes, permitted bots/rooms, expiry or safe label of a service binding. */
+        ServiceUpdateRequest: {
+            expected_revision: number;
+            account_label?: string;
+            granted_scopes?: components["schemas"]["ServiceScope"][];
+            permitted_bot_ids?: components["schemas"]["Identifier"][];
+            permitted_room_ids?: components["schemas"]["Identifier"][];
+            processing_policy?: components["schemas"]["ProcessingPolicy"];
+            /** Format: date-time */
+            expires_at?: string | null;
+            renew_binding?: boolean;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown | unknown | unknown | unknown | unknown | unknown | unknown);
+        /** @description Owner-only immediate revocation and disconnection of a personal service binding. */
+        ServiceRevokeRequest: {
+            expected_revision: number;
+            reason?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Immediate revocation receipt including updated revocation epoch and invalidated dependents. */
+        ServiceRevokeResult: {
+            binding: components["schemas"]["ServiceBinding"];
+            revocation_epoch: number;
+            policy_version: number;
+            invalidated_disclosure_count: number;
+            invalidated_cache_entries: number;
+            revoked_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Lifecycle state of an explicit private-to-room disclosure proposal.
+         * @enum {string}
+         */
+        DisclosureStatus: "pending" | "approved" | "denied" | "expired" | "invalidated";
+        /**
+         * @description Confirmed audience scope for a disclosure proposal or temporary-room promotion.
+         * @enum {string}
+         */
+        DisclosureAudienceScope: "owner_only" | "room_members" | "room_all_participants";
+        /**
+         * @description Explicit owner decision on a pending disclosure proposal.
+         * @enum {string}
+         */
+        DisclosureDecisionKind: "approve_once" | "deny";
+        /** @description Recorded human owner decision for a disclosure proposal. */
+        DisclosureDecisionRecord: {
+            decider_principal_id: components["schemas"]["Identifier"];
+            decision: components["schemas"]["DisclosureDecisionKind"];
+            policy_version: number;
+            non_recallable_acknowledged: boolean;
+            note?: string | null;
+            decided_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Content- and audience-bound proposal requesting owner permission to publish derived private analysis. */
+        DisclosureProposal: {
+            disclosure_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            requester_bot_id: components["schemas"]["Identifier"];
+            requester_display_name: string;
+            initiating_principal_id: components["schemas"]["Identifier"];
+            source_binding_id?: string | null;
+            source_run_id: components["schemas"]["Identifier"];
+            destination_room_id: components["schemas"]["Identifier"];
+            audience_scope: components["schemas"]["DisclosureAudienceScope"];
+            proposed_summary: string;
+            content_sha256: components["schemas"]["Sha256Hex"];
+            non_recallable_notice: string;
+            processing_destination: components["schemas"]["ProcessingDestination"];
+            policy_version: number;
+            status: components["schemas"]["DisclosureStatus"];
+            revision: number;
+            expires_at: components["schemas"]["Timestamp"];
+            decision?: components["schemas"]["DisclosureDecisionRecord"];
+            published_contribution_id?: string | null;
+            invalidation_reason?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Paginated list of owner-scoped disclosure proposals. */
+        DisclosureList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["DisclosureProposal"][];
+            pending_count: number;
+            next_cursor: string | null;
+            total: number;
+        };
+        /** @description Owner decision bound to exact proposed summary digest, destination room, audience scope and policy version. */
+        DisclosureDecisionRequest: {
+            decision: components["schemas"]["DisclosureDecisionKind"];
+            expected_revision: number;
+            expected_content_sha256: components["schemas"]["Sha256Hex"];
+            expected_destination_room_id: components["schemas"]["Identifier"];
+            expected_audience_scope: components["schemas"]["DisclosureAudienceScope"];
+            expected_policy_version: number;
+            acknowledge_non_recallable?: boolean;
+            note?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & unknown;
+        /** @description Result of deciding a disclosure proposal. */
+        DisclosureDecisionResult: {
+            disclosure: components["schemas"]["DisclosureProposal"];
+            published_contribution_id: string | null;
+            decided_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Four-scope persistent memory boundary distinct from conversation history and transient run_local context.
+         * @enum {string}
+         */
+        MemoryScope: "user_private" | "user_bot" | "room_shared" | "room_bot";
+        /**
+         * @description Visibility classification for memory items, citations and evidence projections.
+         * @enum {string}
+         */
+        ResourceVisibility: "owner_private" | "room_shared" | "restricted" | "deleted";
+        /**
+         * @description Provenance capture mechanism distinguishing explicit user saves and corrections from bot inferences.
+         * @enum {string}
+         */
+        MemoryCaptureMethod: "explicit_user_save" | "accepted_bot_suggestion" | "user_correction" | "bot_inferred";
+        /**
+         * @description Distinguishes owner-confirmed facts from bot-inferred items; bots cannot upgrade inferred to confirmed.
+         * @enum {string}
+         */
+        MemoryConfirmationStatus: "confirmed" | "inferred";
+        /**
+         * @description Authoritative lifecycle state of a saved memory item.
+         * @enum {string}
+         */
+        MemoryLifecycleStatus: "active" | "superseded" | "excluded" | "forgetting" | "forgotten";
+        /** @description Visibility-safe memory recall citation attached to contributions or evidence items. */
+        MemoryCitation: {
+            citation_id: components["schemas"]["Identifier"];
+            memory_id: components["schemas"]["Identifier"];
+            visibility: components["schemas"]["ResourceVisibility"];
+            version: number;
+            scope?: components["schemas"]["MemoryScope"];
+            owner_principal_id?: string | null;
+            subject?: string | null;
+            excerpt?: string | null;
+            origin_evidence_ref?: string | null;
+            confirmation_status?: components["schemas"]["MemoryConfirmationStatus"];
+            display_label: string;
+            redacted_reason?: string | null;
+            /** Format: date-time */
+            recorded_at?: string | null;
+            recalled_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Saved persistent four-scope memory item with provenance, confirmation status and supersession lineage. */
+        MemoryItem: {
+            memory_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            subject: string;
+            content: string;
+            scope: components["schemas"]["MemoryScope"];
+            visibility: components["schemas"]["ResourceVisibility"];
+            author_principal_id: components["schemas"]["Identifier"];
+            origin_evidence_ref: string | null;
+            capture_method: components["schemas"]["MemoryCaptureMethod"];
+            confidence: number;
+            confirmation_status: components["schemas"]["MemoryConfirmationStatus"];
+            status: components["schemas"]["MemoryLifecycleStatus"];
+            excluded_from_recall: boolean;
+            version: number;
+            revision: number;
+            policy_version: number;
+            supersedes_memory_id: string | null;
+            superseded_by_memory_id: string | null;
+            room_id: string | null;
+            bot_id: string | null;
+            recall_count?: number;
+            /** Format: date-time */
+            expires_at: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        } & (unknown & unknown & unknown & unknown);
+        /** @description Paginated list of authorized four-scope memories for the authenticated principal. */
+        MemoryList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["MemoryItem"][];
+            policy_version: number;
+            next_cursor: string | null;
+            total: number;
+        };
+        /** @description Explicitly save a persistent four-scope memory item. */
+        MemoryCreateRequest: {
+            subject: string;
+            content: string;
+            scope: components["schemas"]["MemoryScope"];
+            room_id?: string | null;
+            bot_id?: string | null;
+            visibility?: components["schemas"]["ResourceVisibility"];
+            origin_evidence_ref?: string | null;
+            capture_method?: components["schemas"]["MemoryCaptureMethod"];
+            confidence?: number;
+            /** Format: date-time */
+            expires_at?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown & unknown & unknown & unknown);
+        /** @description Update recall exclusion, expiry or owner-approved confirmation and scope settings on a saved memory. */
+        MemoryUpdateRequest: {
+            expected_revision: number;
+            excluded_from_recall?: boolean;
+            /** Format: date-time */
+            expires_at?: string | null;
+            scope?: components["schemas"]["MemoryScope"];
+            room_id?: string | null;
+            bot_id?: string | null;
+            visibility?: components["schemas"]["ResourceVisibility"];
+            confirmation_status?: components["schemas"]["MemoryConfirmationStatus"];
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        } & (unknown | unknown | unknown | unknown | unknown | unknown | unknown);
+        /** @description Create a new superseding corrected memory version while preserving historical lineage. */
+        MemoryCorrectRequest: {
+            expected_revision: number;
+            corrected_subject?: string;
+            corrected_content: string;
+            reason?: string | null;
+            /** Format: date-time */
+            expires_at?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Non-destructive correction result pairing the superseded memory with the newly active version. */
+        MemoryCorrectionResult: {
+            superseded_memory: components["schemas"]["MemoryItem"];
+            current_memory: components["schemas"]["MemoryItem"];
+            corrected_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Lifecycle status of a bot memory suggestion.
+         * @enum {string}
+         */
+        MemorySuggestionStatus: "pending" | "accepted" | "dismissed" | "expired";
+        /**
+         * @description Explicit owner decision on a bot memory suggestion.
+         * @enum {string}
+         */
+        MemorySuggestionDecisionKind: "accept" | "dismiss";
+        /** @description Bot-proposed "Remember this?" memory suggestion awaiting explicit owner acceptance or dismissal. */
+        MemorySuggestion: {
+            suggestion_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            proposing_bot_id: components["schemas"]["Identifier"];
+            proposing_bot_display_name: string;
+            room_id: string | null;
+            source_run_id: components["schemas"]["Identifier"];
+            origin_evidence_ref: string | null;
+            proposed_subject: string;
+            proposed_content: string;
+            proposed_scope: components["schemas"]["MemoryScope"];
+            confidence: number;
+            status: components["schemas"]["MemorySuggestionStatus"];
+            revision: number;
+            created_memory_id?: string | null;
+            /** Format: date-time */
+            expires_at?: string | null;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Paginated list of owner-scoped bot memory suggestions. */
+        MemorySuggestionList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["MemorySuggestion"][];
+            pending_count: number;
+            next_cursor: string | null;
+            total: number;
+        };
+        /** @description Owner decision to accept (with optional overrides) or dismiss a bot memory suggestion. */
+        MemorySuggestionDecisionRequest: {
+            decision: components["schemas"]["MemorySuggestionDecisionKind"];
+            expected_revision: number;
+            override_scope?: components["schemas"]["MemoryScope"];
+            override_subject?: string;
+            override_content?: string;
+            /** Format: date-time */
+            expires_at?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Result of accepting or dismissing a bot memory suggestion. */
+        MemorySuggestionDecisionResult: {
+            suggestion: components["schemas"]["MemorySuggestion"];
+            created_memory?: components["schemas"]["MemoryItem"];
+            decided_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Category of deleted or expired resource tracked in the content-free deletion journal.
+         * @enum {string}
+         */
+        DeletionTargetKind: "saved_memory" | "temporary_room" | "service_binding" | "derived_artifact";
+        /**
+         * @description Overall status of a tracked cross-surface deletion job.
+         * @enum {string}
+         */
+        DeletionJobStatus: "queued" | "in_progress" | "completed" | "failed";
+        /**
+         * @description Storage or derivative surface covered by tracked deletion purge.
+         * @enum {string}
+         */
+        DeletionSurfaceKind: "primary_store" | "fts5_index" | "embeddings" | "summaries" | "caches" | "derived_artifacts" | "replay_payloads";
+        /**
+         * @description Per-surface purge completion state.
+         * @enum {string}
+         */
+        DeletionSurfaceStatus: "pending" | "purged" | "not_applicable" | "failed";
+        /** @description Tracked purge state for one storage or derivative surface. */
+        DeletionSurfaceProgress: {
+            surface: components["schemas"]["DeletionSurfaceKind"];
+            status: components["schemas"]["DeletionSurfaceStatus"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Immediate forgetting receipt paired with tracked cross-surface deletion progress. */
+        MemoryForgetResult: {
+            memory_id: components["schemas"]["Identifier"];
+            deletion_id: components["schemas"]["Identifier"];
+            status: components["schemas"]["DeletionJobStatus"];
+            /** @constant */
+            immediately_unavailable: true;
+            /** @constant */
+            conversation_history_unaffected: true;
+            backup_retention_days: number;
+            backup_retention_notice: string;
+            surfaces: components["schemas"]["DeletionSurfaceProgress"][];
+            requested_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Content-free tracked deletion record keyed by hashed target digest with per-surface progress. */
+        DeletionStatusRecord: {
+            deletion_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            target_kind: components["schemas"]["DeletionTargetKind"];
+            target_id_digest: components["schemas"]["Sha256Hex"];
+            status: components["schemas"]["DeletionJobStatus"];
+            /** @constant */
+            immediately_unavailable: true;
+            conversation_history_unaffected: boolean;
+            surfaces: components["schemas"]["DeletionSurfaceProgress"][];
+            purge_target_seconds: number;
+            backup_retention_days: number;
+            backup_retention_notice: string;
+            revision: number;
+            requested_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            completed_at: string | null;
+        };
+        /** @description Paginated list of tracked cross-surface deletion status records for the authenticated principal. */
+        DeletionStatusList: {
+            principal_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["DeletionStatusRecord"][];
+            outstanding_count: number;
+            completed_count: number;
+            backup_retention_days: number;
+            backup_retention_notice: string;
+            next_cursor: string | null;
+            total: number;
+        };
+        /**
+         * @description Canonical versioned JSON export format with optional Markdown companion.
+         * @enum {string}
+         */
+        PrivacyExportFormat: "json" | "json_with_markdown";
+        /** @description Owner request to export authorized, non-forgotten memories and lineage. */
+        PrivacyExportRequest: {
+            format: components["schemas"]["PrivacyExportFormat"];
+            scopes?: components["schemas"]["MemoryScope"][];
+            include_superseded?: boolean;
+            include_excluded?: boolean;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Non-destructive supersession and provenance lineage edge included in portable memory exports. */
+        MemoryLineageEdge: {
+            memory_id: components["schemas"]["Identifier"];
+            version: number;
+            supersedes_memory_id: string | null;
+            origin_evidence_ref: string | null;
+            recorded_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Canonical versioned JSON memory export with optional Markdown companion; strictly excludes vault values and forgotten items. */
+        PrivacyExport: {
+            export_id: components["schemas"]["Identifier"];
+            /** @constant */
+            schema_version: "1.0";
+            owner_principal_id: components["schemas"]["Identifier"];
+            format: components["schemas"]["PrivacyExportFormat"];
+            exported_at: components["schemas"]["Timestamp"];
+            memory_count: number;
+            items: components["schemas"]["MemoryItem"][];
+            lineage: components["schemas"]["MemoryLineageEdge"][];
+            markdown_companion: string | null;
+            excluded_forgotten_count: number;
+            /** @constant */
+            vault_values_excluded: true;
+        } & (unknown & unknown);
+        /**
+         * @description Active room policy governing durable memory capture (temporary rooms default to disabled).
+         * @enum {string}
+         */
+        MemoryCaptureMode: "disabled" | "explicit_only" | "suggest_only";
+        /**
+         * @description Retention policy explicitly confirmed during temporary-room promotion.
+         * @enum {string}
+         */
+        PromotionRetentionPolicy: "room_lifetime" | "memory_until_forgotten" | "days_90" | "custom_expiry";
+        /** @description Expiry, backup-exclusion and purge rules surfaced before creating or contributing to a temporary room. */
+        TemporaryRoomPrivacyRules: {
+            default_ttl_hours: number;
+            renewable: boolean;
+            /** @constant */
+            excluded_from_backups: true;
+            purge_target_minutes: number;
+            /** @constant */
+            tombstone_retained: true;
+            survival_notice: string;
+        };
+        /** @description Active room privacy policy covering memory capture, recall, read-only services, local processing and temporary-room rules. */
+        RoomPrivacyPolicy: {
+            room_id: components["schemas"]["Identifier"];
+            room_kind: components["schemas"]["RoomKind"];
+            policy_version: number;
+            memory_capture_mode: components["schemas"]["MemoryCaptureMode"];
+            memory_recall_enabled: boolean;
+            allow_service_invocations: boolean;
+            allowed_service_providers: components["schemas"]["ServiceProviderKind"][];
+            /** @constant */
+            default_disclosure_requires_approval: true;
+            local_only_processing: boolean;
+            /** @constant */
+            paid_ai_disabled_in_v1: true;
+            temporary_room_rules?: components["schemas"]["TemporaryRoomPrivacyRules"];
+            updated_by_principal_id: components["schemas"]["Identifier"];
+            updated_at: components["schemas"]["Timestamp"];
+        } & unknown;
+        /** @description Owner-only optimistic-concurrency update to a room's privacy policy. */
+        RoomPrivacyPolicyUpdateRequest: {
+            expected_policy_version: number;
+            memory_capture_mode: components["schemas"]["MemoryCaptureMode"];
+            memory_recall_enabled: boolean;
+            allow_service_invocations: boolean;
+            allowed_service_providers: components["schemas"]["ServiceProviderKind"][];
+            local_only_processing?: boolean;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -3348,6 +4247,16 @@ export interface components {
             };
             content: {
                 "application/problem+json": components["schemas"]["RuntimeConflictProblem"];
+            };
+        };
+        /** @description Privacy, disclosure, service or memory optimistic-concurrency or policy conflict (HTTP 409). */
+        PrivacyConflict: {
+            headers: {
+                "Cache-Control": components["headers"]["CacheControlNoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["PrivacyConflictProblem"];
             };
         };
         /** @description Safe internal failure with stable machine-readable code. */
@@ -5430,6 +6339,658 @@ export interface operations {
             400: components["responses"]["ValidationProblem"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    servicesList: {
+        parameters: {
+            query?: {
+                /** @description Optional read-only service provider category filter. */
+                provider?: components["schemas"]["ServiceProviderKind"];
+                /** @description Optional service binding lifecycle status filter. */
+                status?: components["schemas"]["ServiceConnectionStatus"];
+                /** @description Optional backing vault availability status filter. */
+                vault_status?: components["schemas"]["VaultStatus"];
+                /** @description Maximum number of service bindings to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `servicesList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal service bindings owned by the authenticated principal. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceBindingList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    serviceConnect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceConnectRequest"];
+            };
+        };
+        responses: {
+            /** @description Created personal read-only service binding. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceBinding"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    serviceGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable personal service binding identifier. */
+                binding_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Personal service binding detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceBinding"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    serviceUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable personal service binding identifier. */
+                binding_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated personal service binding. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceBinding"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    serviceRevoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable personal service binding identifier. */
+                binding_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Revocation result and updated service binding state. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceRevokeResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    disclosuresList: {
+        parameters: {
+            query?: {
+                /** @description Optional disclosure proposal status filter. */
+                status?: components["schemas"]["DisclosureStatus"];
+                /** @description Optional destination room identifier filter. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Maximum number of disclosure proposals to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `disclosuresList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped disclosure authorization proposals. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisclosureList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    disclosureDecide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable disclosure proposal identifier. */
+                disclosure_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisclosureDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded disclosure decision and publication reference if approved. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisclosureDecisionResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoriesList: {
+        parameters: {
+            query?: {
+                /** @description Optional four-scope memory filter. */
+                scope?: components["schemas"]["MemoryScope"];
+                /** @description Optional authorized room identifier filter. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Optional bot identifier filter for `user_bot` or `room_bot` memories. */
+                bot_id?: components["schemas"]["Identifier"];
+                /** @description Optional confirmation status filter (`confirmed` or `inferred`). */
+                confirmation_status?: components["schemas"]["MemoryConfirmationStatus"];
+                /** @description When true, include owner-excluded memories for inspection (never used in recall). */
+                include_excluded?: boolean;
+                /** @description When true, include historical superseded memory versions for lineage inspection. */
+                include_superseded?: boolean;
+                /** @description Optional FTS5 search query applied strictly after authorization filtering. */
+                q?: string;
+                /** @description Maximum number of memories to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `memoriesList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized saved memories for the authenticated principal. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoryCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created persistent memory item. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItem"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memorySuggestionsList: {
+        parameters: {
+            query?: {
+                /** @description Optional memory suggestion lifecycle status filter. */
+                status?: components["schemas"]["MemorySuggestionStatus"];
+                /** @description Optional originating room identifier filter. */
+                room_id?: components["schemas"]["Identifier"];
+                /** @description Optional proposing bot identifier filter. */
+                bot_id?: components["schemas"]["Identifier"];
+                /** @description Maximum number of suggestions to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `memorySuggestionsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped bot memory suggestions. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySuggestionList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memorySuggestionDecide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable memory suggestion identifier. */
+                suggestion_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemorySuggestionDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Recorded suggestion decision and optional created memory item. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemorySuggestionDecisionResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoryGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable memory item identifier. */
+                memory_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized memory item detail. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItem"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoryForget: {
+        parameters: {
+            query?: {
+                /** @description Optional optimistic-concurrency revision guard for forgetting. */
+                expected_revision?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Stable memory item identifier. */
+                memory_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immediate forgetting receipt and tracked deletion progress. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryForgetResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoryUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable memory item identifier. */
+                memory_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated memory item. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryItem"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    memoryCorrect: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable identifier of the memory item being corrected. */
+                memory_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoryCorrectRequest"];
+            };
+        };
+        responses: {
+            /** @description Superseded memory version and active corrected memory version. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryCorrectionResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    privacyExportCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrivacyExportRequest"];
+            };
+        };
+        responses: {
+            /** @description Portable owner memory export bundle. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PrivacyExport"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["PrivacyConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    deletionsList: {
+        parameters: {
+            query?: {
+                /** @description Optional deletion job status filter. */
+                status?: components["schemas"]["DeletionJobStatus"];
+                /** @description Optional deleted resource category filter. */
+                target_kind?: components["schemas"]["DeletionTargetKind"];
+                /** @description Maximum number of deletion status records to return (1..100). */
+                limit?: number;
+                /** @description Opaque pagination cursor from a previous `deletionsList` response. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Tracked cross-surface deletion status list. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletionStatusList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPrivacyPolicyGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active room privacy policy. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPrivacyPolicy"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomPrivacyPolicyUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomPrivacyPolicyUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated room privacy policy. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomPrivacyPolicy"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["PrivacyConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

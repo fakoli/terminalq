@@ -176,6 +176,17 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
         False,
         None,
     ),
+    "PrivacyConflictProblem": (
+        409,
+        {
+            "stale_revision",
+            "approval_invalidated",
+            "conflicting_idempotency_key",
+            "policy_changed",
+        },
+        False,
+        None,
+    ),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -190,6 +201,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "MandateConflictProblem": "The mandate update could not be accepted because of a conflict.",
     "RoomConflictProblem": "The room operation could not be completed because of a conflict.",
     "RuntimeConflictProblem": "The runtime operation could not be completed because of a conflict.",
+    "PrivacyConflictProblem": "The privacy operation could not be completed because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -204,6 +216,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "MandateConflictProblem": "https://terminalq.local/problems/mandate-conflict",
     "RoomConflictProblem": "https://terminalq.local/problems/room-conflict",
     "RuntimeConflictProblem": "https://terminalq.local/problems/runtime-conflict",
+    "PrivacyConflictProblem": "https://terminalq.local/problems/privacy-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -218,6 +231,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "MandateConflictProblem": "Conflict",
     "RoomConflictProblem": "Conflict",
     "RuntimeConflictProblem": "Conflict",
+    "PrivacyConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -253,6 +267,17 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "toolsCreate": {"RuntimeConflictProblem"},
     "toolVersionUpdate": {"RuntimeConflictProblem"},
     "meApprovalDecide": {"RuntimeConflictProblem"},
+    "serviceConnect": {"PrivacyConflictProblem"},
+    "serviceUpdate": {"PrivacyConflictProblem"},
+    "serviceRevoke": {"PrivacyConflictProblem"},
+    "disclosureDecide": {"PrivacyConflictProblem"},
+    "memoryCreate": {"PrivacyConflictProblem"},
+    "memoryUpdate": {"PrivacyConflictProblem"},
+    "memoryCorrect": {"PrivacyConflictProblem"},
+    "memoryForget": {"PrivacyConflictProblem"},
+    "memorySuggestionDecide": {"PrivacyConflictProblem"},
+    "privacyExportCreate": {"PrivacyConflictProblem"},
+    "roomPrivacyPolicyUpdate": {"PrivacyConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -357,6 +382,8 @@ EXAMPLE_SCHEMA_MAP = {
     "room-turn": "RoomTurn",
     "runtime-bots": "BotList",
     "runtime-approvals": "ApprovalList",
+    "services": "ServiceBindingList",
+    "memories": "MemoryList",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [
