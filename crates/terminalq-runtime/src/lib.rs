@@ -11,6 +11,7 @@ pub mod clock;
 pub mod fixture;
 pub mod ids;
 pub mod night_wire;
+pub mod night_wire_mandate;
 pub mod submission;
 pub mod synthetic;
 
