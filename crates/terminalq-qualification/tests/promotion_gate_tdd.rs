@@ -1049,3 +1049,151 @@ fn ci_workflow_wires_fail_closed_promotion_gate_without_bypass_or_suppression() 
         "promotion-gate job must run the fail-closed promotion gate test suite with --locked"
     );
 }
+
+#[test]
+fn maximum_length_reasons_and_many_omitted_requirements_emit_valid_blocked_decision() {
+    // Valid 1024-byte UTF-8 reason containing multi-byte characters near the truncation boundary.
+    let mut long_reason = "failure-".to_owned();
+    while long_reason.len() + 3 <= 1024 {
+        long_reason.push('§');
+        long_reason.push('x');
+    }
+    assert!(long_reason.len() <= 1024);
+    assert!(long_reason.len() >= 1020);
+
+    // 25 long requirement IDs whose joined string exceeds 1024 bytes when omitted.
+    let many_reqs: Vec<String> = (0..25)
+        .map(|i| format!("R-LONG-ACCEPTANCE-REQUIREMENT-IDENTIFIER-{i:03}-VERIFY"))
+        .collect();
+    assert!(many_reqs.join(", ").len() > 1024);
+
+    let policy = PromotionPolicy::new([
+        RequiredCheckSpec::new(
+            "long-reason-failed-check",
+            ["R001"],
+            "Check with max-length failure reason",
+        ),
+        RequiredCheckSpec::new(
+            "many-omitted-reqs-check",
+            many_reqs.iter().cloned(),
+            "Check whose omitted requirements exceed 1024 bytes when joined",
+        ),
+    ])
+    .expect("build policy");
+
+    let manifest =
+        EvidenceManifestBuilder::new(sample_build("rc-long-details"), sample_configuration())
+            .contract_revisions(sample_contract_pins())
+            .fixture_revisions(sample_fixture_pins())
+            .add_environment(synthetic_linux_env())
+            .add_check(
+                CheckEvidence::failed(
+                    "long-reason-failed-check",
+                    ["R001"],
+                    true,
+                    "linux-ci-synthetic",
+                    "cargo test long-reason",
+                    long_reason,
+                )
+                .with_limitation_note("known limitation")
+                .with_retry(1, None),
+            )
+            // Only bind the first requirement so the other 24 long requirements are omitted.
+            .add_check(passing_check(
+                "many-omitted-reqs-check",
+                &[many_reqs[0].as_str()],
+                "cargo test many-omitted",
+            ))
+            .build()
+            .expect("manifest with max-length reason is valid");
+
+    let gate = PromotionGate::new(policy).expect("construct gate");
+    let decision = gate.evaluate(&manifest).expect(
+        "max-length reason and omitted req list must produce Blocked, never InvalidDecision",
+    );
+
+    assert!(decision.is_blocked());
+    assert!(
+        decision
+            .blocking_requirements()
+            .contains(&"R001".to_owned())
+    );
+    for req in &many_reqs {
+        assert!(
+            decision.blocking_requirements().contains(req),
+            "omitted requirement {req} must be named in blocking_requirements"
+        );
+    }
+    let failed_blocker = decision
+        .blockers()
+        .iter()
+        .find(|b| b.cause == BlockingCause::CheckFailed)
+        .expect("CheckFailed blocker");
+    assert!(failed_blocker.detail.len() <= 1024);
+    assert!(failed_blocker.detail.contains("limitation note rejected"));
+    assert!(failed_blocker.detail.contains("undiagnosed retry recorded"));
+
+    let missing_binding_blocker = decision
+        .blockers()
+        .iter()
+        .find(|b| b.cause == BlockingCause::MissingRequirementBinding)
+        .expect("MissingRequirementBinding blocker");
+    assert!(missing_binding_blocker.detail.len() <= 1024);
+    assert!(missing_binding_blocker.detail.contains("more)"));
+
+    let roundtrip =
+        PromotionDecision::from_json_str(&decision.to_pretty_json().expect("serialize decision"))
+            .expect("decision with bounded details must round-trip cleanly");
+    assert_eq!(roundtrip, decision);
+}
+
+#[test]
+fn valid_policy_and_manifest_producing_over_512_blocking_checks_and_requirements_emit_valid_decision()
+ {
+    // 300 policy-required checks absent from manifest + 300 extra failed checks in manifest
+    // => 600 blocking checks and 600 blocking requirements (> 512), both from individually valid inputs.
+    let policy_specs: Vec<RequiredCheckSpec> = (0..300)
+        .map(|i| {
+            RequiredCheckSpec::new(
+                format!("policy-check-{i:03}"),
+                [format!("RPOL-{i:03}")],
+                format!("Policy check {i}"),
+            )
+        })
+        .collect();
+    let policy = PromotionPolicy::new(policy_specs).expect("build 300-check policy");
+
+    let mut builder =
+        EvidenceManifestBuilder::new(sample_build("rc-large-valid"), sample_configuration())
+            .contract_revisions(sample_contract_pins())
+            .fixture_revisions(sample_fixture_pins())
+            .add_environment(synthetic_linux_env());
+    for i in 0..300 {
+        builder = builder.add_check(CheckEvidence::failed(
+            format!("manifest-extra-{i:03}"),
+            [format!("RMAN-{i:03}")],
+            true,
+            "linux-ci-synthetic",
+            "cargo test extra",
+            "failed extra check",
+        ));
+    }
+    let manifest = builder.build().expect("build 300-check manifest");
+
+    let gate = PromotionGate::new(policy).expect("construct gate");
+    let decision = gate
+        .evaluate(&manifest)
+        .expect("valid policy + manifest with >512 combined blockers must return Blocked");
+
+    assert!(decision.is_blocked());
+    assert_eq!(decision.required_checks_evaluated(), 600);
+    assert_eq!(decision.blocking_checks().len(), 600);
+    assert_eq!(decision.blocking_requirements().len(), 600);
+    assert_eq!(decision.blockers().len(), 600);
+
+    let roundtrip = PromotionDecision::from_json_str(
+        &decision.to_pretty_json().expect("serialize large decision"),
+    )
+    .expect("600-blocker decision must round-trip cleanly");
+    assert_eq!(roundtrip, decision);
+}

@@ -12,22 +12,21 @@
 //! identified.
 
 use crate::evidence::{
-    CheckEvidence, CheckStatus, EvidenceError, EvidenceManifest, RequiredCheckSpec,
+    CheckEvidence, CheckStatus, EvidenceError, EvidenceManifest, MAX_COLLECTION_ITEMS,
+    RequiredCheckSpec, StrictValue, is_safe_capability_id, is_safe_release_identifier,
+    is_safe_slug, is_sha256_hex, is_valid_git_commit, is_valid_requirement_id,
+    parse_strict_json_value, validate_safe_json_value as validate_evidence_json_value,
+    validate_safe_text_content as validate_evidence_text_content, write_immutable_json_file,
 };
-use crate::fixtures::{
-    canonical_json_bytes, canonical_sha256, canonicalize_json, validate_offline_value,
-};
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use crate::fixtures::{canonical_json_bytes, canonical_sha256, canonicalize_json};
+use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static DECISION_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Current schema version for serialized release promotion policies.
 pub const PROMOTION_POLICY_SCHEMA_VERSION: u32 = 1;
@@ -37,27 +36,11 @@ pub const PROMOTION_DECISION_SCHEMA_VERSION: u32 = 1;
 
 const MAX_POLICY_BYTES: u64 = 256 * 1024;
 const MAX_DECISION_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_COLLECTION_ITEMS: usize = 512;
-
-const FORBIDDEN_SECRET_SUBSTRINGS: &[&str] = &[
-    "-----begin ",
-    "authorization:",
-    "bearer ",
-    "ghp_",
-    "gho_",
-    "github_pat_",
-    "sk-proj-",
-    "sk-ant-",
-    "sk-live-",
-    "xoxb-",
-    "xoxp-",
-    "password=",
-    "api_key=",
-    "apikey=",
-    "access_token=",
-    "client_secret=",
-    "token=",
-];
+const MAX_BLOCKER_DETAIL_BYTES: usize = 1024;
+/// Maximum evaluated required checks producible from combining a valid
+/// [`PromotionPolicy`] (up to `MAX_COLLECTION_ITEMS`) and a valid
+/// [`EvidenceManifest`] (up to `MAX_COLLECTION_ITEMS`).
+const MAX_DECISION_CHECKS: usize = MAX_COLLECTION_ITEMS * 2;
 
 /// Fail-closed error returned while loading policies, evaluating manifests,
 /// verifying decisions or enforcing release promotion eligibility.
@@ -813,17 +796,13 @@ impl PromotionDecision {
             )));
         }
 
-        if wire.passed_required_checks.len() > MAX_COLLECTION_ITEMS
-            || wire.satisfied_requirements.len() > MAX_COLLECTION_ITEMS
-            || wire.blocking_checks.len() > MAX_COLLECTION_ITEMS
-            || wire.blocking_requirements.len() > MAX_COLLECTION_ITEMS
+        if wire.required_checks_evaluated > MAX_DECISION_CHECKS
+            || wire.passed_required_checks.len() > MAX_DECISION_CHECKS
+            || wire.blocking_checks.len() > MAX_DECISION_CHECKS
             || wire.ignored_unrelated_passing_checks.len() > MAX_COLLECTION_ITEMS
-            || wire.verified_capabilities.len() > MAX_COLLECTION_ITEMS
-            || wire.unverified_capabilities.len() > MAX_COLLECTION_ITEMS
-            || wire.blockers.len() > MAX_COLLECTION_ITEMS
         {
             return Err(PromotionError::InvalidDecision(format!(
-                "decision collection exceeds maximum bound of {MAX_COLLECTION_ITEMS} entries"
+                "decision check collection exceeds maximum bound ({MAX_DECISION_CHECKS} required / {MAX_COLLECTION_ITEMS} optional)"
             )));
         }
 
@@ -1157,53 +1136,18 @@ impl PromotionDecision {
     /// Persists the decision once as an immutable read-only JSON file.
     pub fn write_immutable(&self, path: &Path) -> Result<(), PromotionError> {
         let pretty = self.to_pretty_json()?;
-        let parent = path.parent().ok_or_else(|| {
-            PromotionError::UnsafePath(
-                "decision destination must include a parent directory".to_owned(),
-            )
-        })?;
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(PromotionError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("parent directory {} does not exist", parent.display()),
-            )));
-        }
-
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        let (tmp_path, mut tmp_file) = create_staging_file(dir, &self.inner.decision_sha256)?;
-        let write_result = (|| -> Result<(), PromotionError> {
-            tmp_file.write_all(pretty.as_bytes())?;
-            tmp_file.sync_all()?;
-            drop(tmp_file);
-            #[cfg(unix)]
-            make_readonly(&tmp_path)?;
-            match fs::hard_link(&tmp_path, path) {
-                Ok(()) => {
-                    #[cfg(not(unix))]
-                    {
-                        fs::remove_file(&tmp_path)?;
-                        make_readonly(path)?;
-                    }
-                    Ok(())
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(PromotionError::AlreadyExists(path.to_path_buf()))
-                }
-                Err(error) => Err(PromotionError::Io(error)),
-            }
-        })();
-        #[cfg(unix)]
-        let _ = fs::remove_file(&tmp_path);
-        #[cfg(not(unix))]
-        if tmp_path.exists() {
-            let _ = clear_readonly(&tmp_path);
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result
+        write_immutable_json_file(
+            path,
+            "promotion",
+            &self.inner.decision_sha256,
+            pretty.as_bytes(),
+        )
+        .map_err(|error| match error {
+            EvidenceError::AlreadyExists(existing) => PromotionError::AlreadyExists(existing),
+            EvidenceError::UnsafePath(detail) => PromotionError::UnsafePath(detail),
+            EvidenceError::Io(io_err) => PromotionError::Io(io_err),
+            other => PromotionError::Evidence(other),
+        })
     }
 
     /// Writes the decision into `directory` under its deterministic
@@ -1657,6 +1601,12 @@ fn evaluate_required_check(
             .collect();
         if !missing_reqs.is_empty() {
             check_blocked = true;
+            let prefix = format!(
+                "required acceptance check {:?} omitted required requirement binding(s): ",
+                check.check_id
+            );
+            let detail =
+                format_bounded_list_detail(&prefix, &missing_reqs, MAX_BLOCKER_DETAIL_BYTES);
             push_blocker(
                 blockers,
                 blocking_checks,
@@ -1664,15 +1614,11 @@ fn evaluate_required_check(
                 PromotionBlocker {
                     cause: BlockingCause::MissingRequirementBinding,
                     check_id: Some(check.check_id.clone()),
-                    requirement_ids: missing_reqs.clone(),
+                    requirement_ids: missing_reqs,
                     capability: None,
                     limitation_note_rejected: limitation_note_present,
                     undiagnosed_retry,
-                    detail: format!(
-                        "required acceptance check {:?} omitted required requirement binding(s): {}",
-                        check.check_id,
-                        missing_reqs.join(", ")
-                    ),
+                    detail,
                 },
             );
         }
@@ -1681,22 +1627,25 @@ fn evaluate_required_check(
     match check.status {
         CheckStatus::Failed => {
             check_blocked = true;
-            let mut detail = format!(
-                "required acceptance check {:?} failed: {}",
-                check.check_id,
-                check
-                    .reason
-                    .as_deref()
-                    .unwrap_or("failure reason unavailable")
-            );
+            let prefix = format!("required acceptance check {:?} failed: ", check.check_id);
+            let mut suffix = String::new();
             if limitation_note_present {
-                detail.push_str(
+                suffix.push_str(
                     "; limitation note rejected (cannot substitute for passing evidence)",
                 );
             }
             if undiagnosed_retry {
-                detail.push_str("; undiagnosed retry recorded");
+                suffix.push_str("; undiagnosed retry recorded");
             }
+            let detail = format_bounded_reason_detail(
+                &prefix,
+                check
+                    .reason
+                    .as_deref()
+                    .unwrap_or("failure reason unavailable"),
+                &suffix,
+                MAX_BLOCKER_DETAIL_BYTES,
+            );
             push_blocker(
                 blockers,
                 blocking_checks,
@@ -1714,19 +1663,24 @@ fn evaluate_required_check(
         }
         CheckStatus::Missing => {
             check_blocked = true;
-            let mut detail = format!(
-                "required acceptance check {:?} is missing: {}",
-                check.check_id,
+            let prefix = format!(
+                "required acceptance check {:?} is missing: ",
+                check.check_id
+            );
+            let suffix = if limitation_note_present {
+                "; limitation note rejected (cannot substitute for missing evidence)"
+            } else {
+                ""
+            };
+            let detail = format_bounded_reason_detail(
+                &prefix,
                 check
                     .reason
                     .as_deref()
-                    .unwrap_or("required check was not executed")
+                    .unwrap_or("required check was not executed"),
+                suffix,
+                MAX_BLOCKER_DETAIL_BYTES,
             );
-            if limitation_note_present {
-                detail.push_str(
-                    "; limitation note rejected (cannot substitute for missing evidence)",
-                );
-            }
             push_blocker(
                 blockers,
                 blocking_checks,
@@ -1744,16 +1698,21 @@ fn evaluate_required_check(
         }
         CheckStatus::Skipped => {
             check_blocked = true;
-            let mut detail = format!(
-                "required acceptance check {:?} was skipped: {}",
-                check.check_id,
-                check.reason.as_deref().unwrap_or("skip reason unavailable")
+            let prefix = format!(
+                "required acceptance check {:?} was skipped: ",
+                check.check_id
             );
-            if limitation_note_present {
-                detail.push_str(
-                    "; limitation note rejected (cannot substitute for skipped evidence)",
-                );
-            }
+            let suffix = if limitation_note_present {
+                "; limitation note rejected (cannot substitute for skipped evidence)"
+            } else {
+                ""
+            };
+            let detail = format_bounded_reason_detail(
+                &prefix,
+                check.reason.as_deref().unwrap_or("skip reason unavailable"),
+                suffix,
+                MAX_BLOCKER_DETAIL_BYTES,
+            );
             push_blocker(
                 blockers,
                 blocking_checks,
@@ -1827,7 +1786,8 @@ fn push_blocker(
     blocking_requirements: &mut BTreeSet<String>,
     blocker: PromotionBlocker,
 ) {
-    let blocker = blocker.canonicalized();
+    let mut blocker = blocker.canonicalized();
+    blocker.detail = truncate_utf8_bytes(&blocker.detail, MAX_BLOCKER_DETAIL_BYTES);
     if let Some(check_id) = &blocker.check_id {
         blocking_checks.insert(check_id.clone());
     }
@@ -1835,6 +1795,73 @@ fn push_blocker(
         blocking_requirements.insert(req.clone());
     }
     blockers.push(blocker);
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes <= 3 {
+        return ".".repeat(max_bytes);
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut bounded = String::with_capacity(end + 3);
+    bounded.push_str(&text[..end]);
+    bounded.push_str("...");
+    bounded
+}
+
+fn format_bounded_reason_detail(
+    prefix: &str,
+    reason: &str,
+    suffix: &str,
+    max_bytes: usize,
+) -> String {
+    let overhead = prefix.len().saturating_add(suffix.len());
+    if overhead >= max_bytes {
+        return truncate_utf8_bytes(&format!("{prefix}{reason}{suffix}"), max_bytes);
+    }
+    let bounded_reason = truncate_utf8_bytes(reason, max_bytes - overhead);
+    format!("{prefix}{bounded_reason}{suffix}")
+}
+
+fn format_bounded_list_detail(prefix: &str, items: &[String], max_bytes: usize) -> String {
+    let full = format!("{prefix}{}", items.join(", "));
+    if full.len() <= max_bytes {
+        return full;
+    }
+    // Reserve room for ", ... (+N more)" suffix while keeping as many leading items as fit.
+    let mut out = String::from(prefix);
+    let mut included = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        let remaining_after = items.len().saturating_sub(index + 1);
+        let tail_reserve = if remaining_after > 0 {
+            format!(", ... (+{remaining_after} more)").len()
+        } else {
+            0
+        };
+        let sep = if included > 0 { ", " } else { "" };
+        if out.len() + sep.len() + item.len() + tail_reserve <= max_bytes {
+            out.push_str(sep);
+            out.push_str(item);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+    let omitted = items.len().saturating_sub(included);
+    if omitted > 0 {
+        let tail = if included > 0 {
+            format!(", ... (+{omitted} more)")
+        } else {
+            format!("... (+{omitted} more)")
+        };
+        out.push_str(&tail);
+    }
+    truncate_utf8_bytes(&out, max_bytes)
 }
 
 fn merge_requirement_ids(left: &[String], right: &[String]) -> Vec<String> {
@@ -1908,15 +1935,6 @@ fn validate_decision_sorted_unique(field: &str, values: &[String]) -> Result<(),
     Ok(())
 }
 
-fn is_valid_requirement_id(requirement_id: &str) -> bool {
-    !requirement_id.is_empty()
-        && requirement_id.len() <= 128
-        && requirement_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
-        && !requirement_id.contains("..")
-}
-
 fn validate_policy_requirement_id(requirement_id: &str) -> Result<(), PromotionError> {
     if !is_valid_requirement_id(requirement_id) {
         return Err(PromotionError::InvalidPolicy(format!(
@@ -1978,238 +1996,16 @@ fn validate_decision_non_empty_text(
 }
 
 fn validate_safe_text_content(text: &str) -> Result<(), PromotionError> {
-    let mut normalized = String::with_capacity(text.len());
-    let mut prev_ws = false;
-    for ch in text.chars() {
-        if ch.is_ascii_whitespace() {
-            if !prev_ws {
-                normalized.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            normalized.push(ch.to_ascii_lowercase());
-            prev_ws = false;
-        }
-    }
-    for pattern in FORBIDDEN_SECRET_SUBSTRINGS {
-        if normalized.contains(pattern) {
-            return Err(PromotionError::ForbiddenContent(format!(
-                "promotion document matched forbidden secret pattern {pattern:?}"
-            )));
-        }
-    }
-    Ok(())
+    validate_evidence_text_content(text).map_err(map_forbidden_error)
 }
 
 fn validate_safe_json_value(value: &Value) -> Result<(), PromotionError> {
-    validate_offline_value(value)
-        .map_err(|error| PromotionError::ForbiddenContent(error.to_string()))?;
-    scan_json_strings_for_secrets(value)
+    validate_evidence_json_value(value).map_err(map_forbidden_error)
 }
 
-fn scan_json_strings_for_secrets(value: &Value) -> Result<(), PromotionError> {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map {
-                validate_safe_text_content(key)?;
-                scan_json_strings_for_secrets(child)?;
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                scan_json_strings_for_secrets(item)?;
-            }
-        }
-        Value::String(text) => validate_safe_text_content(text)?,
-        _ => {}
+fn map_forbidden_error(error: EvidenceError) -> PromotionError {
+    match error {
+        EvidenceError::ForbiddenContent(detail) => PromotionError::ForbiddenContent(detail),
+        other => PromotionError::Evidence(other),
     }
-    Ok(())
-}
-
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
-fn is_valid_git_commit(value: &str) -> bool {
-    matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
-fn is_safe_release_identifier(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'-' | b'.')
-        })
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && !bytes.windows(2).any(|pair| pair == b"..")
-}
-
-fn is_safe_capability_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && !value.starts_with('-')
-        && !value.ends_with('-')
-}
-
-fn is_safe_slug(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 96
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(*byte, b'-' | b'_' | b'.')
-        })
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && !bytes.windows(2).any(|pair| pair == b"..")
-}
-
-fn create_staging_file(dir: &Path, digest: &str) -> Result<(PathBuf, File), PromotionError> {
-    let prefix = &digest[..16];
-    let pid = std::process::id();
-    for _ in 0..64u32 {
-        let seq = DECISION_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".promotion-staging-{prefix}-{pid}-{seq}.tmp"));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => return Ok((candidate, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(PromotionError::Io(error)),
-        }
-    }
-    Err(PromotionError::Io(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate unique staging file for promotion decision",
-    )))
-}
-
-#[cfg(unix)]
-fn make_readonly(path: &Path) -> Result<(), PromotionError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn make_readonly(path: &Path) -> Result<(), PromotionError> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn clear_readonly(path: &Path) -> Result<(), PromotionError> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_readonly(false);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-struct StrictValue(Value);
-
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictVisitor;
-
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = Value;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any valid JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(Value::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                serde_json::Number::from_f64(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Value::String(value))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut items = Vec::new();
-                while let Some(StrictValue(element)) = seq.next_element()? {
-                    items.push(element);
-                }
-                Ok(Value::Array(items))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut object = Map::new();
-                while let Some((key, StrictValue(val))) = map.next_entry::<String, StrictValue>()? {
-                    if object.contains_key(&key) {
-                        return Err(de::Error::custom(format!(
-                            "duplicate JSON object key {key:?}"
-                        )));
-                    }
-                    object.insert(key, val);
-                }
-                Ok(Value::Object(object))
-            }
-        }
-
-        deserializer.deserialize_any(StrictVisitor).map(StrictValue)
-    }
-}
-
-fn parse_strict_json_value(raw: &str) -> Result<Value, String> {
-    let parsed: StrictValue = serde_json::from_str(raw).map_err(|error| error.to_string())?;
-    Ok(parsed.0)
 }
