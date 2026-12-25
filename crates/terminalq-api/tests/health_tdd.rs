@@ -385,3 +385,89 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     server_task.abort();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+async fn get_raw(addr: std::net::SocketAddr, path: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+    response
+}
+
+#[tokio::test]
+async fn local_server_serves_night_wire_css_and_allowlisted_fonts_only() {
+    let home = scratch_home("web-assets");
+    let config = AppConfig::new(&home, Mode::Synthetic);
+    seed_managed_layout(&config);
+    let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
+    let app = router(config, LiveDependencies::default());
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve router");
+    });
+
+    let index = get(addr, "/").await;
+    assert!(index.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(index.contains("meta name=\"theme-color\" content=\"#0E0C09\""));
+    assert!(index.contains("href=\"/assets/index.css\""));
+    assert!(index.contains("src=\"/assets/app.js\""));
+
+    let css = get(addr, "/assets/index.css").await;
+    assert!(css.starts_with("HTTP/1.1 200 OK\r\n"));
+    let css_lower = css.to_ascii_lowercase();
+    assert!(css_lower.contains("content-type: text/css; charset=utf-8"));
+    assert!(css_lower.contains("x-content-type-options: nosniff"));
+    assert!(css.contains("--nw-carbon"));
+    assert!(css.contains("/fonts/spectral-400-latin.woff2"));
+
+    for font_name in [
+        "archivo-latin.woff2",
+        "azeret-mono-latin.woff2",
+        "spectral-400-latin.woff2",
+        "spectral-500-latin.woff2",
+        "spectral-600-latin.woff2",
+        "spectral-400-italic-latin.woff2",
+        "spectral-500-italic-latin.woff2",
+    ] {
+        let raw = get_raw(addr, &format!("/fonts/{font_name}")).await;
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let headers = std::str::from_utf8(&raw[..split]).expect("UTF-8 headers");
+        let body = &raw[split + 4..];
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 for {font_name}, got: {headers}"
+        );
+        let headers_lower = headers.to_ascii_lowercase();
+        assert!(headers_lower.contains("content-type: font/woff2"));
+        assert!(headers_lower.contains("x-content-type-options: nosniff"));
+        assert!(
+            body.starts_with(b"wOF2"),
+            "expected wOF2 body for {font_name}"
+        );
+    }
+
+    for rejected_path in [
+        "/fonts/nonexistent.woff2",
+        "/fonts/LICENSES.md",
+        "/fonts/..%2Findex.html",
+    ] {
+        let raw = get_raw(addr, rejected_path).await;
+        let header_line = std::str::from_utf8(&raw[..raw.len().min(64)]).expect("UTF-8 status");
+        assert!(
+            header_line.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for {rejected_path}, got: {header_line}"
+        );
+    }
+
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&home);
+}
