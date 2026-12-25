@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
 export interface DispatchEvidence {
   readonly evidence_id: string;
@@ -73,6 +74,10 @@ export interface DispatchCardViewProps {
   readonly evidenceItems?: readonly DispatchEvidence[];
   readonly expandedEvidenceId: string | null;
   readonly suppressDuplicateSummary?: string | null;
+  readonly onCardElement?: (element: HTMLElement | null) => void;
+  readonly onCardKeyDown?: KeyboardEventHandler<HTMLElement>;
+  readonly onCardFocus?: FocusEventHandler<HTMLElement>;
+  readonly onCardBlur?: FocusEventHandler<HTMLElement>;
   readonly onToggleEvidence: (evidenceId: string) => void;
 }
 
@@ -81,10 +86,15 @@ export function DispatchCardView({
   evidenceItems = [],
   expandedEvidenceId,
   suppressDuplicateSummary = null,
+  onCardElement,
+  onCardKeyDown,
+  onCardFocus,
+  onCardBlur,
   onToggleEvidence,
 }: DispatchCardViewProps) {
   const isDissent = contribution.stance === "challenges";
   const headingId = `dispatch-head-${contribution.contribution_id}`;
+  const provenanceId = `dispatch-provenance-${contribution.contribution_id}`;
   const showSummary =
     contribution.summary.length > 0 &&
     contribution.summary !== contribution.body &&
@@ -106,12 +116,17 @@ export function DispatchCardView({
 
   return (
     <article
+      ref={onCardElement}
+      tabIndex={-1}
       className={`nw-dispatch-card${isDissent ? " nw-dispatch-card-dissent" : ""}`}
       aria-labelledby={headingId}
       data-contribution-id={contribution.contribution_id}
       data-contribution-kind={contribution.kind}
       data-contribution-status={contribution.status}
       data-contribution-stance={contribution.stance ?? "none"}
+      onKeyDown={onCardKeyDown}
+      onFocus={onCardFocus}
+      onBlur={onCardBlur}
     >
       <span
         className={`nw-detent${
@@ -169,6 +184,7 @@ export function DispatchCardView({
                 type="button"
                 className="nw-source-chip"
                 aria-expanded={isExpanded}
+                aria-controls={isExpanded ? provenanceId : undefined}
                 data-evidence-ref={evidenceId}
                 onClick={() => onToggleEvidence(evidenceId)}
               >
@@ -183,6 +199,7 @@ export function DispatchCardView({
 
       {expandedEvidence ? (
         <div
+          id={provenanceId}
           className="nw-provenance-box"
           role="region"
           aria-label={`Provenance for ${expandedEvidence.title}`}
@@ -201,6 +218,7 @@ export function DispatchCardView({
         </div>
       ) : expandedMissingId ? (
         <div
+          id={provenanceId}
           className="nw-provenance-box nw-provenance-missing"
           role="status"
           data-provenance-missing={expandedMissingId}
@@ -229,6 +247,45 @@ export function DispatchCard({
 }: DispatchCardProps) {
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
   const expandedRef = useRef<string | null>(null);
+  const cardRef = useRef<HTMLElement | null>(null);
+  const focusedChipRef = useRef<{ evidenceId: string; index: number } | null>(null);
+  const prevEvidenceIdsRef = useRef<readonly string[]>(Array.from(new Set(contribution.evidence_ids)));
+
+  const handleCardElement = useCallback((element: HTMLElement | null) => {
+    cardRef.current = element;
+  }, []);
+
+  const handleCardFocus = useCallback(
+    (event: FocusEvent<HTMLElement>) => {
+      const chip =
+        event.target instanceof HTMLElement
+          ? event.target.closest<HTMLButtonElement>("button.nw-source-chip")
+          : null;
+      const evidenceId = chip?.getAttribute("data-evidence-ref");
+      if (!evidenceId) {
+        return;
+      }
+      const uniqueIds = Array.from(new Set(contribution.evidence_ids));
+      focusedChipRef.current = {
+        evidenceId,
+        index: uniqueIds.indexOf(evidenceId),
+      };
+    },
+    [contribution.evidence_ids],
+  );
+
+  const handleCardBlur = useCallback((event: FocusEvent<HTMLElement>) => {
+    const card = cardRef.current;
+    const next = event.relatedTarget;
+    const blurredToWhitespace =
+      next === null &&
+      event.target instanceof Node &&
+      event.target.isConnected &&
+      document.hasFocus();
+    if (blurredToWhitespace || (next instanceof Node && card && !card.contains(next))) {
+      focusedChipRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const current = expandedRef.current;
@@ -243,6 +300,47 @@ export function DispatchCard({
     }
   }, [contribution.evidence_ids, onClearEvidence, onInspectEvidence]);
 
+  useLayoutEffect(() => {
+    const uniqueIds = Array.from(new Set(contribution.evidence_ids));
+    const prevIds = prevEvidenceIdsRef.current;
+    prevEvidenceIdsRef.current = uniqueIds;
+
+    const tracked = focusedChipRef.current;
+    if (!tracked) {
+      return;
+    }
+    const wasPresent = prevIds.includes(tracked.evidenceId);
+    const isStillPresent = uniqueIds.includes(tracked.evidenceId);
+    if (!wasPresent || isStillPresent) {
+      return;
+    }
+
+    const card = cardRef.current;
+    if (!card) {
+      return;
+    }
+    const active = document.activeElement;
+    const focusDropped = !active || active === document.body || !card.contains(active);
+    if (!focusDropped) {
+      return;
+    }
+
+    const chips = Array.from(card.querySelectorAll<HTMLButtonElement>("button.nw-source-chip"));
+    if (chips.length > 0) {
+      const fallbackIndex = Math.min(Math.max(tracked.index, 0), chips.length - 1);
+      const fallbackChip = chips[fallbackIndex] ?? chips[0];
+      if (fallbackChip) {
+        const nextId = fallbackChip.getAttribute("data-evidence-ref") ?? "";
+        focusedChipRef.current = nextId ? { evidenceId: nextId, index: fallbackIndex } : null;
+        fallbackChip.focus();
+        return;
+      }
+    }
+
+    focusedChipRef.current = null;
+    card.focus();
+  }, [contribution.evidence_ids]);
+
   const handleToggleEvidence = (evidenceId: string) => {
     const nextId = expandedRef.current === evidenceId ? null : evidenceId;
     expandedRef.current = nextId;
@@ -256,12 +354,35 @@ export function DispatchCard({
     }
   };
 
+  const handleCardKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape") {
+      return;
+    }
+    const currentExpanded = expandedRef.current;
+    if (currentExpanded === null) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    handleToggleEvidence(currentExpanded);
+    const card = cardRef.current;
+    if (card) {
+      const chips = Array.from(card.querySelectorAll<HTMLButtonElement>("button.nw-source-chip"));
+      const trigger = chips.find((chip) => chip.getAttribute("data-evidence-ref") === currentExpanded);
+      trigger?.focus();
+    }
+  };
+
   return (
     <DispatchCardView
       contribution={contribution}
       evidenceItems={evidenceItems}
       expandedEvidenceId={expandedEvidenceId}
       suppressDuplicateSummary={suppressDuplicateSummary}
+      onCardElement={handleCardElement}
+      onCardKeyDown={handleCardKeyDown}
+      onCardFocus={handleCardFocus}
+      onCardBlur={handleCardBlur}
       onToggleEvidence={handleToggleEvidence}
     />
   );
