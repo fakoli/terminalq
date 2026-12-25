@@ -9,6 +9,7 @@
 pub mod adapters;
 pub mod clock;
 pub mod fixture;
+pub mod harness;
 pub mod ids;
 pub mod night_wire;
 pub mod night_wire_desk;
