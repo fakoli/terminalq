@@ -18,6 +18,11 @@ impl RequestFingerprint {
         Self(Sha256::digest(request.as_ref()).into())
     }
 
+    /// Reconstructs a stored fingerprint digest without rehashing the payload.
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -35,13 +40,15 @@ pub(crate) struct StoredIdempotencyRecord {
     pub created_at: String,
 }
 
+type StoredIdempotencyRow = (Vec<u8>, String, String, i64, i64, i64, i64, String);
+
 pub(crate) async fn load_record(
     connection: &mut SqliteConnection,
     principal_id: &PrincipalId,
     operation: &str,
     key: &IdempotencyKey,
 ) -> Result<Option<StoredIdempotencyRecord>, sqlx::Error> {
-    let row: Option<(Vec<u8>, String, String, i64, i64, i64, i64, String)> = sqlx::query_as(
+    let row: Option<StoredIdempotencyRow> = sqlx::query_as(
         "SELECT request_fingerprint, room_id, resource_id, room_revision, entity_revision, first_event_sequence, last_event_sequence, created_at \
          FROM idempotency_records \
          WHERE principal_id = ? AND operation = ? AND idempotency_key = ?",

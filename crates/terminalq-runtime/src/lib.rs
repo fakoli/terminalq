@@ -10,6 +10,8 @@ pub mod adapters;
 pub mod clock;
 pub mod fixture;
 pub mod ids;
+pub mod night_wire;
+pub mod submission;
 pub mod synthetic;
 
 /// Short identifier of the runtime crate used in diagnostics.

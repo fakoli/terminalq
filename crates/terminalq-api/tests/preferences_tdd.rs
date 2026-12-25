@@ -354,7 +354,7 @@ async fn clean_production_start_provisions_owner_before_default_preferences_are_
             .fetch_one(verification.pool())
             .await
             .expect("durably provisioned owner");
-    assert_eq!(owner, ("human".to_owned(), "Local Owner".to_owned()));
+    assert_eq!(owner, ("human".to_owned(), "Demo Owner".to_owned()));
     verification.close().await;
     drop(server);
     let _ = std::fs::remove_dir_all(root);
@@ -404,7 +404,7 @@ async fn production_start_reconciles_existing_human_owner_without_replacing_iden
             .await
             .expect("reconciled owner");
     assert_eq!(owner.0, OWNER_ID);
-    assert_eq!(owner.1, "Local Owner");
+    assert_eq!(owner.1, "Demo Owner");
     assert_eq!(owner.2, "2025-01-01T00:00:00Z");
     verification.close().await;
     drop(server);

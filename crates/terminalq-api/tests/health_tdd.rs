@@ -147,8 +147,7 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     });
 
     let mut stream = TcpStream::connect(addr).await.expect("connect server");
-    let request =
-        format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let request = "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     stream
         .write_all(request.as_bytes())
         .await

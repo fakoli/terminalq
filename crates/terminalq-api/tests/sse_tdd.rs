@@ -13,18 +13,20 @@ use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{
-    ServerError, bind, initialize_services, router_with_auth_and_sse,
-    serve_on_with_auth_and_services,
+    ServerError, bind, initialize_services, router_with_auth_and_services,
+    router_with_auth_and_sse, serve_on_with_auth_and_services,
 };
 use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeError, UtcClock};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_runtime::submission::{NIGHT_WIRE_STARTER_PROMPT, ProgressSchedule};
 use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
 use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
     AtomicMutationStore, CommittedEventPublisher, CreateResourceMutation, NewEvent,
+    UpdateResourceMutation,
 };
 use tower::ServiceExt;
 
@@ -171,6 +173,22 @@ fn public_sse_request(cookie: &str) -> Request<Body> {
         .expect("public SSE request")
 }
 
+async fn next_public_event_frame(response: &mut axum::response::Response) -> String {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_millis(500), response.body_mut().frame())
+            .await
+            .expect("public SSE event arrives promptly")
+            .expect("public SSE body remains open")
+            .expect("public SSE body frame")
+            .into_data()
+            .expect("public SSE data frame");
+        let frame = String::from_utf8(frame.to_vec()).expect("UTF-8 public SSE frame");
+        if !frame.contains("event: heartbeat") {
+            return frame;
+        }
+    }
+}
+
 fn production_config(label: &str) -> AppConfig {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -242,6 +260,8 @@ async fn commit_events_with(
             room_id,
             resource_id: ResourceId::parse(resource_id).expect("valid resource id"),
             expected_room_revision: Some(expected_revision),
+            unmatchable_expected_room_revision: None,
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"filed"}"#.to_owned(),
             occurred_at: "2026-01-01T00:00:00Z".to_owned(),
             events,
@@ -1304,6 +1324,148 @@ async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history()
 }
 
 #[tokio::test]
+async fn public_sse_observes_staged_submission_progress_and_interim_snapshot() {
+    let config = production_config("submission-public-progress");
+    std::fs::create_dir_all(&config.live_root).expect("create isolated live state root");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let services = initialize_services(&config)
+        .await
+        .expect("initialize production services")
+        .start_dispatcher()
+        .with_progress_schedule(ProgressSchedule::Gate(Arc::clone(&gate)));
+    let secret = "d".repeat(64);
+    let app = router_with_auth_and_services(
+        config.clone(),
+        LiveDependencies::default(),
+        AuthState::from_bootstrap_secret(&secret, Mode::Synthetic),
+        services,
+    );
+    let bootstrap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"secret":"{secret}"}}"#)))
+                .expect("bootstrap request"),
+        )
+        .await
+        .expect("bootstrap response");
+    assert_eq!(bootstrap.status(), StatusCode::OK);
+    let cookie = bootstrap
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("ASCII cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    let mut events = app
+        .clone()
+        .oneshot(public_sse_request(&cookie))
+        .await
+        .expect("public SSE response");
+    assert_eq!(events.status(), StatusCode::OK);
+    assert_eq!(
+        events.headers().get(CONTENT_TYPE),
+        Some(&axum::http::HeaderValue::from_static("text/event-stream"))
+    );
+
+    let submission_app = app.clone();
+    let submission_cookie = cookie.clone();
+    let submission = tokio::spawn(async move {
+        submission_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/rooms/room_night_wire/submissions")
+                    .header(HOST, "127.0.0.1:7313")
+                    .header(ORIGIN, "http://127.0.0.1:7313")
+                    .header(COOKIE, submission_cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+                            "idempotency_key": "public-sse:staged-progress",
+                            "expected_revision": 0,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("submission request"),
+            )
+            .await
+            .expect("submission response")
+    });
+
+    let pending = next_public_event_frame(&mut events).await;
+    assert!(
+        pending.starts_with("id: 1\nevent: submission.filing\ndata: "),
+        "{pending}"
+    );
+    assert!(pending.contains("\"status\":\"pending\""), "{pending}");
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/snapshot")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("interim snapshot request"),
+        )
+        .await
+        .expect("interim snapshot response");
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &snapshot
+            .into_body()
+            .collect()
+            .await
+            .expect("interim snapshot body")
+            .to_bytes(),
+    )
+    .expect("interim snapshot JSON");
+    assert_eq!(snapshot["revision"], 1);
+    assert_eq!(snapshot["filing"]["steps"][0]["status"], "active");
+    assert_eq!(snapshot["filing"]["steps"][1]["status"], "pending");
+    assert_eq!(snapshot["artifacts"].as_array().map(Vec::len), Some(0));
+
+    let active = next_public_event_frame(&mut events).await;
+    assert!(
+        active.starts_with("id: 2\nevent: submission.filing\ndata: "),
+        "{active}"
+    );
+    assert!(active.contains("\"status\":\"active\""), "{active}");
+    assert!(
+        !submission.is_finished(),
+        "deterministic progress gate must hold finalization until the interim observation completes"
+    );
+
+    gate.notify_one();
+    let submission = submission.await.expect("submission task");
+    assert_eq!(submission.status(), StatusCode::OK);
+
+    let completed = next_public_event_frame(&mut events).await;
+    assert!(
+        completed.starts_with("id: 3\nevent: submission.filing\ndata: "),
+        "{completed}"
+    );
+    assert!(completed.contains("\"status\":\"complete\""), "{completed}");
+
+    drop(events);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&config.home);
+}
+
+#[tokio::test]
 async fn second_service_for_same_store_cannot_steal_first_server_dispatch() {
     let config = production_config("exclusive-owner");
     let prepared = initialize_services(&config)
@@ -1495,6 +1657,8 @@ fn unguarded_create(resource_id: &str, event_number: usize) -> CreateResourceMut
         room_id: room("room_night_wire"),
         resource_id: ResourceId::parse(resource_id).expect("valid resource id"),
         expected_room_revision: None,
+        unmatchable_expected_room_revision: None,
+        final_room_revision_json_pointer: None,
         state_json: r#"{"status":"filed"}"#.to_owned(),
         occurred_at: "2026-01-01T00:00:00Z".to_owned(),
         events: vec![
@@ -1558,6 +1722,104 @@ async fn atomic_create_batch_wakes_live_dispatch_immediately_after_commit() {
         }
     }
     assert_eq!((delivered[0].id(), delivered[1].id()), (Some(1), Some(2)));
+}
+
+#[tokio::test]
+async fn finalize_staged_atomic_batch_wakes_live_dispatch_immediately_after_commit() {
+    let context = context().await;
+    let staged_mutations = AtomicMutationStore::new(context.pool.clone());
+    staged_mutations
+        .create_resource(unguarded_create("submission_staged_wake", 1))
+        .await
+        .expect("staged resource commit");
+    let dispatcher = EventDispatcher::start(
+        context.pool.clone(),
+        Arc::new(context.service.clone()),
+        Duration::from_secs(5),
+    );
+
+    // Wait until the dispatcher has drained the staged event and parked on its
+    // long retry timer, so only an explicit finalize wake can deliver promptly.
+    let parked_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        let cursor: Option<i64> = sqlx::query_scalar(
+            "SELECT last_dispatched_sequence FROM event_dispatch_cursors \
+             WHERE room_id = 'room_night_wire'",
+        )
+        .fetch_optional(&context.pool)
+        .await
+        .expect("read dispatch cursor");
+        if cursor.is_some_and(|value| value >= 1) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < parked_deadline,
+            "dispatcher did not drain staged event before deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
+    let mut stream = context
+        .service
+        .subscribe(
+            &principal("prn_owner_human"),
+            &room("room_night_wire"),
+            Some("1"),
+        )
+        .await
+        .expect("live subscription after staged event");
+
+    let update = UpdateResourceMutation {
+        actor_principal_id: principal("prn_owner_human"),
+        room_id: room("room_night_wire"),
+        resource_id: ResourceId::parse("submission_staged_wake").expect("staged resource id"),
+        expected_room_revision: None,
+        final_room_revision_json_pointer: Some("/revision".to_owned()),
+        state_json: r#"{"revision":0}"#.to_owned(),
+        occurred_at: "2026-01-01T00:00:00Z".to_owned(),
+        events: vec![
+            NewEvent::new(
+                EventId::parse("evt_submission_staged_wake.0002").expect("update event id"),
+                "submission.filing",
+                serde_json::json!({
+                    "submission_id": "submission_staged_wake",
+                    "step_id": "step_finalize",
+                    "label": "Finalize staged filing",
+                    "status": "complete",
+                })
+                .to_string(),
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("update event"),
+        ],
+    };
+    let revision = mutations
+        .finalize_staged_resource_atomically(
+            update,
+            vec![unguarded_create("submission_finalize_linked", 2)],
+        )
+        .await
+        .expect("staged finalization commit");
+    assert_eq!(revision.get(), 3);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, stream.next_frame())
+            .await
+            .expect("staged finalization wake must beat the long retry interval")
+            .expect("event frame");
+        if frame.event() != "heartbeat" {
+            delivered.push(frame);
+        }
+    }
+    assert_eq!(
+        (delivered[0].id(), delivered[1].id()),
+        (Some(2), Some(3)),
+        "finalize must wake dispatch for both update and linked create events"
+    );
 }
 
 #[tokio::test]

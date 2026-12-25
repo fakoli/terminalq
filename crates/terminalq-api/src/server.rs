@@ -9,14 +9,17 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
-use chrono::{DateTime, SecondsFormat, Utc};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
+use terminalq_runtime::submission::{
+    NightWireSubmissionService, ProgressSchedule, SyntheticSubmissionStore,
+};
 use terminalq_store::STORE_SCHEMA_VERSION;
-use terminalq_store::dispatch::{DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatcher};
+use terminalq_store::dispatch::{
+    DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
+};
 use terminalq_store::events::EventStore;
 use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
@@ -110,6 +113,7 @@ impl PreparedServerServices {
             preferences: self.preferences,
             dispatcher,
             ownership: self.ownership,
+            progress_schedule: None,
         }
     }
 }
@@ -122,6 +126,7 @@ pub struct ServerServices {
     preferences: terminalq_store::preferences::PreferenceStore,
     dispatcher: Arc<EventDispatcher>,
     ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+    progress_schedule: Option<ProgressSchedule>,
 }
 
 impl ServerServices {
@@ -131,6 +136,13 @@ impl ServerServices {
 
     pub const fn mutations(&self) -> &AtomicMutationStore {
         &self.mutations
+    }
+
+    /// Overrides the staged submission observation schedule for deterministic
+    /// integration tests. Production keeps the default observation window.
+    pub fn with_progress_schedule(mut self, schedule: ProgressSchedule) -> Self {
+        self.progress_schedule = Some(schedule);
+        self
     }
 }
 
@@ -170,14 +182,30 @@ pub async fn initialize_services(
         PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|error| ServerError::Store {
             message: error.to_string(),
         })?;
-    let now: DateTime<Utc> = SystemTime::now().into();
-    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     preferences
-        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
+        .provision_owner_principal(
+            &owner,
+            LOCAL_OWNER_DISPLAY_NAME,
+            terminalq_store::startup::SEED_CREATED_AT,
+        )
         .await
         .map_err(|error| ServerError::Store {
             message: error.to_string(),
         })?;
+    if matches!(config.mode, crate::config::Mode::Synthetic) {
+        let live_store = config.live_root.join("store.sqlite3");
+        if let Ok(store) =
+            SyntheticSubmissionStore::from_isolated_paths(&config.store_path(), &live_store)
+        {
+            let submission = NightWireSubmissionService::new(store);
+            submission
+                .reconcile_orphaned_progress()
+                .await
+                .map_err(|error| ServerError::Store {
+                    message: format!("cannot reconcile staged synthetic submissions: {error}"),
+                })?;
+        }
+    }
     let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
     Ok(PreparedServerServices {
         sse,
@@ -264,7 +292,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_services(config, live, auth, None, None)
+    router_with_optional_services(config, live, auth, None, None, None, None)
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -274,7 +302,7 @@ pub fn router_with_auth_and_preferences(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Router {
-    router_with_optional_services(config, live, auth, Some(preferences), None)
+    router_with_optional_services(config, live, auth, Some(preferences), None, None, None)
 }
 
 /// Builds the local router with authenticated room-scoped SSE delivery.
@@ -284,7 +312,7 @@ pub fn router_with_auth_and_sse(
     auth: AuthState,
     sse: crate::sse::SseService,
 ) -> Router {
-    router_with_optional_services(config, live, auth, None, Some(sse))
+    router_with_optional_services(config, live, auth, None, Some(sse), None, None)
 }
 
 /// Builds the production router and retains the publishing mutation store used
@@ -301,11 +329,21 @@ pub fn router_with_auth_and_services(
         preferences,
         dispatcher,
         ownership,
+        progress_schedule,
     } = services;
-    router_with_optional_services(config, live, auth, Some(preferences), Some(sse))
-        .layer(Extension(mutations))
-        .layer(Extension(dispatcher))
-        .layer(Extension(ownership))
+    let submission_dispatcher = dispatcher.handle();
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        Some(sse),
+        Some(submission_dispatcher),
+        progress_schedule,
+    )
+    .layer(Extension(mutations))
+    .layer(Extension(dispatcher))
+    .layer(Extension(ownership))
 }
 
 fn router_with_optional_services(
@@ -313,6 +351,41 @@ fn router_with_optional_services(
     live: LiveDependencies,
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    sse: Option<crate::sse::SseService>,
+    submission_dispatcher: Option<EventDispatchHandle>,
+    progress_schedule: Option<ProgressSchedule>,
+) -> Router {
+    let submission = match config.mode {
+        crate::config::Mode::Synthetic => {
+            let store = match submission_dispatcher {
+                Some(dispatcher) => SyntheticSubmissionStore::from_isolated_paths_with_dispatcher(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                    dispatcher,
+                ),
+                None => SyntheticSubmissionStore::from_isolated_paths(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                ),
+            };
+            store.ok().map(|store| match progress_schedule {
+                Some(schedule) => {
+                    NightWireSubmissionService::with_progress_schedule(store, schedule)
+                }
+                None => NightWireSubmissionService::new(store),
+            })
+        }
+        crate::config::Mode::Live => None,
+    };
+    router_with_components(config, live, auth, preferences, submission, sse)
+}
+
+fn router_with_components(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    submission: Option<NightWireSubmissionService>,
     sse: Option<crate::sse::SseService>,
 ) -> Router {
     let index_config = config.clone();
@@ -375,9 +448,15 @@ fn router_with_optional_services(
         }
     };
 
-    let protected_routes = match preferences {
-        Some(preferences) => crate::routes::router_with_preferences(auth.clone(), preferences),
-        None => crate::routes::router(auth.clone()),
+    let submission_snapshot = submission.is_some();
+    let submission_preferences = preferences.clone();
+    let protected_routes = if submission_snapshot {
+        crate::routes::router_without_snapshot(auth.clone(), preferences)
+    } else {
+        match preferences {
+            Some(preferences) => crate::routes::router_with_preferences(auth.clone(), preferences),
+            None => crate::routes::router(auth.clone()),
+        }
     };
 
     let mut app = Router::new()
@@ -386,7 +465,12 @@ fn router_with_optional_services(
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
-        .merge(protected_routes);
+        .merge(protected_routes)
+        .merge(crate::submission::router(
+            auth.clone(),
+            submission,
+            submission_preferences,
+        ));
     if let Some(sse) = sse {
         app = app.merge(crate::sse::router(auth, sse));
     }

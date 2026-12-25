@@ -122,6 +122,8 @@ async fn seed_colliding_contribution(store: &AtomicMutationStore) {
             room_id: RoomId::parse("room_night_wire").unwrap(),
             resource_id: ResourceId::parse("contribution_synthetic_001").unwrap(),
             expected_room_revision: Some(Revision::zero()),
+            unmatchable_expected_room_revision: None,
+            final_room_revision_json_pointer: None,
             state_json: json!({"seed": true}).to_string(),
             occurred_at: "2026-01-14T12:00:00Z".to_string(),
             events: vec![
@@ -631,7 +633,8 @@ async fn retry_reconstructs_original_result_after_resource_is_legally_updated() 
             actor_principal_id: PrincipalId::parse("prn_owner_human").unwrap(),
             room_id: room_id.clone(),
             resource_id: submission_id.clone(),
-            expected_room_revision: Revision::new(3).unwrap(),
+            expected_room_revision: Some(Revision::new(3).unwrap()),
+            final_room_revision_json_pointer: None,
             state_json: json!({"status": "legally-updated-after-original-result"}).to_string(),
             occurred_at: "2026-01-15T14:31:00Z".to_string(),
             events: vec![

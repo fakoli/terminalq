@@ -16,7 +16,8 @@ const SESSION_ID_BYTES: usize = 16;
 /// Stable local owner identity shared by authentication and durable provisioning.
 pub const LOCAL_OWNER_PRINCIPAL_ID: &str = "prn_owner_human";
 /// Display name reconciled for the authenticated local owner at startup.
-pub const LOCAL_OWNER_DISPLAY_NAME: &str = "Local Owner";
+/// Matches the deterministic synthetic owner seed and contract examples.
+pub const LOCAL_OWNER_DISPLAY_NAME: &str = terminalq_store::startup::SEED_OWNER_DISPLAY_NAME;
 
 /// Safe authentication failure. No variant carries submitted credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,7 @@ impl AuthInner {
 pub struct AuthState {
     inner: Arc<Mutex<AuthInner>>,
     mode: Mode,
+    principal: SessionPrincipal,
 }
 
 /// Non-debuggable one-time value handed directly from `tq start` to its browser launcher.
@@ -119,7 +121,12 @@ impl AuthState {
     /// Creates state and returns its one-time value to the process launcher only.
     pub fn generate_for_launcher(mode: Mode) -> Result<(Self, BootstrapSecret), AuthError> {
         let secret = BootstrapSecret(random_token(TOKEN_BYTES)?.into_bytes());
-        let state = Self::from_bootstrap_digest(digest(&secret.0), mode, BOOTSTRAP_LIFETIME);
+        let state = Self::from_bootstrap_digest(
+            digest(&secret.0),
+            mode,
+            BOOTSTRAP_LIFETIME,
+            default_principal(),
+        );
         Ok((state, secret))
     }
 
@@ -131,18 +138,38 @@ impl AuthState {
         Self::from_bootstrap_secret_with_lifetime(secret, mode, BOOTSTRAP_LIFETIME)
     }
 
+    /// Creates deterministic bootstrap state for a specific test principal.
+    pub fn from_bootstrap_secret_for_principal(
+        secret: &str,
+        mode: Mode,
+        principal: SessionPrincipal,
+    ) -> Self {
+        Self::from_bootstrap_digest(
+            digest(secret.as_bytes()),
+            mode,
+            BOOTSTRAP_LIFETIME,
+            principal,
+        )
+    }
+
     fn from_bootstrap_secret_with_lifetime(
         secret: &str,
         mode: Mode,
         lifetime: std::time::Duration,
     ) -> Self {
-        Self::from_bootstrap_digest(digest(secret.as_bytes()), mode, lifetime)
+        Self::from_bootstrap_digest(
+            digest(secret.as_bytes()),
+            mode,
+            lifetime,
+            default_principal(),
+        )
     }
 
     fn from_bootstrap_digest(
         digest: [u8; TOKEN_BYTES],
         mode: Mode,
         lifetime: std::time::Duration,
+        principal: SessionPrincipal,
     ) -> Self {
         let now = Instant::now();
         let expires_at = now.checked_add(lifetime).unwrap_or(now);
@@ -152,6 +179,7 @@ impl AuthState {
                 sessions: HashMap::new(),
             })),
             mode,
+            principal,
         }
     }
 
@@ -163,6 +191,7 @@ impl AuthState {
                 sessions: HashMap::new(),
             })),
             mode,
+            principal: default_principal(),
         }
     }
 
@@ -200,13 +229,7 @@ impl AuthState {
         let expires_at = issued_at + ChronoDuration::hours(SESSION_LIFETIME_HOURS);
         let session = Session {
             session_id,
-            principal: SessionPrincipal {
-                principal_id: LOCAL_OWNER_PRINCIPAL_ID,
-                kind: "human",
-                display_name: LOCAL_OWNER_DISPLAY_NAME,
-                role: "owner",
-                owner_principal_id: None,
-            },
+            principal: self.principal.clone(),
             mode: self.mode,
             issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -242,6 +265,16 @@ impl AuthState {
             .sessions
             .get(&key)
             .map(|record| record.session.clone())
+    }
+}
+
+fn default_principal() -> SessionPrincipal {
+    SessionPrincipal {
+        principal_id: LOCAL_OWNER_PRINCIPAL_ID,
+        kind: "human",
+        display_name: LOCAL_OWNER_DISPLAY_NAME,
+        role: "owner",
+        owner_principal_id: None,
     }
 }
 

@@ -106,30 +106,47 @@ impl From<Preference> for PreferencesResponse {
 
 /// Builds the one-time bootstrap and protected current-session routes.
 pub fn router(auth: AuthState) -> Router {
-    build_router(RouteState {
-        auth,
-        preferences: None,
-    })
+    build_router(
+        RouteState {
+            auth,
+            preferences: None,
+        },
+        true,
+    )
 }
 
 /// Builds session, preference and authorized room-reopen routes.
 pub fn router_with_preferences(auth: AuthState, preferences: PreferenceStore) -> Router {
-    build_router(RouteState {
-        auth,
-        preferences: Some(preferences),
-    })
+    build_router(
+        RouteState {
+            auth,
+            preferences: Some(preferences),
+        },
+        true,
+    )
 }
 
-fn build_router(state: RouteState) -> Router {
-    Router::new()
+pub(crate) fn router_without_snapshot(
+    auth: AuthState,
+    preferences: Option<PreferenceStore>,
+) -> Router {
+    build_router(RouteState { auth, preferences }, false)
+}
+
+fn build_router(state: RouteState, include_snapshot: bool) -> Router {
+    let router = Router::new()
         .route(BOOTSTRAP_PATH, post(bootstrap))
         .route(SESSION_PATH, get(current_session))
         .route(
             PREFERENCES_PATH,
             get(get_preferences).put(update_preferences),
-        )
-        .route(ROOM_SNAPSHOT_PATH, get(room_snapshot))
-        .with_state(state)
+        );
+    let router = if include_snapshot {
+        router.route(ROOM_SNAPSHOT_PATH, get(room_snapshot))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 /// Rejects DNS-rebinding and cross-origin requests before any route reads a body.
@@ -291,7 +308,7 @@ async fn update_preferences(
         }
     };
     let room_id = match payload.last_selected_room_id {
-        serde_json::Value::String(room_id) => match parse_contract_room_id(room_id) {
+        serde_json::Value::String(room_id) => match parse_contract_room_id(&room_id) {
             Ok(room_id) => Some(room_id),
             Err(_) => {
                 return validation(
@@ -345,7 +362,7 @@ async fn room_snapshot(
             );
         }
     };
-    let room_id = match parse_contract_room_id(room_id) {
+    let room_id = match parse_contract_room_id(&room_id) {
         Ok(room_id) => room_id,
         Err(_) => {
             return validation(
@@ -366,7 +383,7 @@ async fn room_snapshot(
     }
 }
 
-fn parse_contract_room_id(value: String) -> Result<RoomId, ()> {
+pub(crate) fn parse_contract_room_id(value: &str) -> Result<RoomId, ()> {
     let Some((prefix, suffix)) = value.split_once('_') else {
         return Err(());
     };
@@ -392,7 +409,7 @@ fn parse_contract_room_id(value: String) -> Result<RoomId, ()> {
     RoomId::parse(value).map_err(|_| ())
 }
 
-fn authenticated_session(auth: &AuthState, headers: &HeaderMap) -> Option<Session> {
+pub(crate) fn authenticated_session(auth: &AuthState, headers: &HeaderMap) -> Option<Session> {
     session_cookie(headers).and_then(|credential| auth.authenticate(credential))
 }
 
@@ -432,7 +449,7 @@ fn bootstrap_success(session: Session, credential: &str) -> Response {
     response
 }
 
-fn json_response(status: StatusCode, value: impl Serialize) -> Response {
+pub(crate) fn json_response(status: StatusCode, value: impl Serialize) -> Response {
     let mut response = (status, Json(value)).into_response();
     response
         .headers_mut()
@@ -560,7 +577,7 @@ fn problem_response(status: StatusCode, body: Problem<'_>) -> Response {
     response
 }
 
-fn is_application_json(headers: &HeaderMap) -> bool {
+pub(crate) fn is_application_json(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(CONTENT_TYPE).iter();
     let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
         return false;

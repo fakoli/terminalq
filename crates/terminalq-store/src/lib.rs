@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod events;
 pub mod idempotency;
 pub mod preferences;
+pub mod provision;
 pub mod startup;
 pub mod tx;
 

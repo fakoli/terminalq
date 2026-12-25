@@ -1,0 +1,235 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionStatus {
+    Filed,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilingStep {
+    pub step_id: String,
+    pub label: String,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilingProgress {
+    pub submission_id: String,
+    pub room_id: String,
+    pub status: SubmissionStatus,
+    pub steps: Vec<FilingStep>,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+    pub scope_explanation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalAttribution {
+    pub principal_id: String,
+    pub kind: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchSummary {
+    pub contribution_id: String,
+    pub author: PrincipalAttribution,
+    pub title: String,
+    pub summary: String,
+    pub stance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotContribution {
+    pub contribution_id: String,
+    pub room_id: String,
+    pub order: u64,
+    pub author: PrincipalAttribution,
+    pub kind: String,
+    pub title: String,
+    pub summary: String,
+    pub body: String,
+    pub status: String,
+    pub stance: Option<String>,
+    pub revision: u64,
+    pub created_at: String,
+    pub evidence_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_contribution_ids: Vec<String>,
+}
+
+/// Exact response model for `components.schemas.SubmissionResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmissionResult {
+    pub submission_id: String,
+    pub room_id: String,
+    pub status: SubmissionStatus,
+    pub scope_explanation: Option<String>,
+    pub revision: u64,
+    pub filing: FilingProgress,
+    pub dispatches: Vec<DispatchSummary>,
+    pub artifact_ids: Vec<String>,
+    pub lede: Option<String>,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceArtifact {
+    pub evidence_id: String,
+    pub room_id: String,
+    pub source_name: String,
+    pub source_kind: String,
+    pub title: String,
+    pub locator: String,
+    pub excerpt: String,
+    pub observation_time: String,
+    pub retrieved_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableDissentItem {
+    pub dissent_id: String,
+    pub contributor: PrincipalAttribution,
+    pub label: String,
+    pub position: String,
+    pub rationale: String,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BriefingArtifact {
+    pub artifact_id: String,
+    pub room_id: String,
+    pub kind: String,
+    pub revision: u64,
+    pub created_at: String,
+    pub title: String,
+    pub lede: String,
+    pub version: u64,
+    pub status: String,
+    pub supersedes: Option<String>,
+    pub contribution_ids: Vec<String>,
+    pub evidence_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictArtifact {
+    pub artifact_id: String,
+    pub room_id: String,
+    pub kind: String,
+    pub revision: u64,
+    pub created_at: String,
+    pub verdict: String,
+    pub verdict_code: String,
+    pub confidence_label: String,
+    pub dissent: Vec<DurableDissentItem>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomDescriptor {
+    pub room_id: String,
+    pub title: String,
+    pub profile: String,
+    pub owner_principal_id: String,
+    pub revision: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotWatermark {
+    pub event_seq: i64,
+    pub captured_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCounts {
+    pub participants: usize,
+    pub human_participants: usize,
+    pub bot_participants: usize,
+    pub contributions: usize,
+    pub messages: usize,
+    pub dispatches: usize,
+    pub syntheses: usize,
+    pub evidence_items: usize,
+    pub dissent_items: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum SnapshotArtifact {
+    Briefing(BriefingArtifact),
+    Verdict(VerdictArtifact),
+}
+
+/// Contract-shaped authoritative room snapshot exposed by roomSnapshotGet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomSnapshot {
+    pub room: RoomDescriptor,
+    pub mode: String,
+    pub synthetic: bool,
+    pub revision: u64,
+    pub watermark: SnapshotWatermark,
+    pub participants: Vec<Value>,
+    pub contributions: Vec<Value>,
+    pub artifacts: Vec<SnapshotArtifact>,
+    pub evidence: Vec<EvidenceArtifact>,
+    pub counts: SnapshotCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filing: Option<FilingProgress>,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NightWireSnapshot {
+    pub result: SubmissionResult,
+    pub contributions: Vec<SnapshotContribution>,
+    pub briefing: BriefingArtifact,
+    pub verdict: VerdictArtifact,
+    pub evidence: Vec<EvidenceArtifact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum DurableNightWireState {
+    SubmissionProgress {
+        room_revision: u64,
+        filing: FilingProgress,
+    },
+    Submission {
+        result: SubmissionResult,
+    },
+    Dispatch {
+        dispatch: DispatchSummary,
+        contribution: Box<SnapshotContribution>,
+        evidence_ids: Vec<String>,
+    },
+    Briefing {
+        briefing: BriefingArtifact,
+        evidence: Vec<EvidenceArtifact>,
+    },
+    Verdict {
+        verdict: VerdictArtifact,
+    },
+}
