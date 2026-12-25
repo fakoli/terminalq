@@ -591,3 +591,81 @@ async fn synthetic_adapter_rejects_unsafe_private_script_text_and_preserves_disa
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn synthetic_adapter_rejects_blank_endpoints_reserved_payload_keys_and_unexecuted_handle_versions()
+ {
+    // F003: Blank or malformed allowed_local_endpoints fail closed at construction time.
+    for bad_endpoints in [vec![""], vec!["   "], vec!["Invalid Endpoint"]] {
+        let cfg = SyntheticHarnessConfig::new(
+            SyntheticClock::fixed(1_700_000_000_000).unwrap(),
+            SyntheticIdGenerator::default(),
+        )
+        .with_allowed_local_endpoints(bad_endpoints);
+        assert!(
+            matches!(
+                SyntheticHarnessAdapter::new(cfg),
+                Err(SyntheticHarnessError::InvalidIdentifier { .. })
+            ),
+            "blank or invalid local endpoint must fail closed at construction"
+        );
+    }
+
+    // F008: Scripted payload must not pre-populate runtime-controlled receipt_id or duplicate citations.
+    let dup_receipt_cfg = SyntheticHarnessConfig::new(
+        SyntheticClock::fixed(1_700_000_000_000).unwrap(),
+        SyntheticIdGenerator::default(),
+    )
+    .with_default_response(
+        SyntheticScriptedResponse::completed(json!({
+            "summary": "ok",
+            "receipt_id": "forged_receipt"
+        }))
+        .unwrap(),
+    );
+    assert!(matches!(
+        SyntheticHarnessAdapter::new(dup_receipt_cfg),
+        Err(SyntheticHarnessError::InvalidScriptedPayload { .. })
+    ));
+
+    let dup_cit_cfg = SyntheticHarnessConfig::new(
+        SyntheticClock::fixed(1_700_000_000_000).unwrap(),
+        SyntheticIdGenerator::default(),
+    )
+    .with_default_response(
+        SyntheticScriptedResponse::completed(json!({
+            "summary": "ok",
+            "citations": ["forged"]
+        }))
+        .unwrap()
+        .with_citations(vec![SyntheticCitation {
+            citation_id: None,
+            evidence_id: "ev_1".to_owned(),
+            source_ref: "doc:1".to_owned(),
+            excerpt: "fact".to_owned(),
+        }]),
+    );
+    assert!(matches!(
+        SyntheticHarnessAdapter::new(dup_cit_cfg),
+        Err(SyntheticHarnessError::InvalidScriptedPayload { .. })
+    ));
+
+    // F007: Returned handle.versions does not claim actual_* execution before the run completes.
+    let adapter = build_deterministic_adapter();
+    let bot = synthetic_bot_definition(
+        default_synthetic_model(),
+        ProcessingPolicy::local_only(DEFAULT_SYNTHETIC_ENDPOINT_ID).unwrap(),
+    );
+    let handle = adapter
+        .start(synthetic_request("run_handle_versions", bot, true))
+        .await
+        .expect("start");
+    assert!(handle.versions.actual_harness_id.is_none());
+    assert!(handle.versions.actual_harness_version.is_none());
+    assert!(handle.versions.actual_model.is_none());
+    let outcome = handle.outcome.wait().await;
+    assert_eq!(
+        outcome.versions.actual_model.as_ref(),
+        Some(&default_synthetic_model())
+    );
+}

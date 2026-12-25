@@ -251,7 +251,6 @@ impl std::error::Error for DestinationGuardError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestinationGuard {
     allowed_local_endpoints: BTreeSet<String>,
-    enforce_v1_local_only: bool,
 }
 
 impl Default for DestinationGuard {
@@ -265,7 +264,6 @@ impl DestinationGuard {
     pub fn v1_local_default() -> Self {
         Self {
             allowed_local_endpoints: BTreeSet::from([DEFAULT_LOCAL_ENDPOINT_ID.to_owned()]),
-            enforce_v1_local_only: true,
         }
     }
 
@@ -281,7 +279,6 @@ impl DestinationGuard {
                 .map(Into::into)
                 .filter(|id| !id.trim().is_empty())
                 .collect(),
-            enforce_v1_local_only: true,
         }
     }
 
@@ -324,12 +321,9 @@ impl DestinationGuard {
                 Ok(resolved)
             }
             ProcessingDestination::External { destination_id } => {
-                if self.enforce_v1_local_only {
-                    return Err(DestinationGuardError::ExternalDestinationDisabledInV1 {
-                        destination_id: destination_id.clone(),
-                    });
-                }
-                Ok(resolved)
+                Err(DestinationGuardError::ExternalDestinationDisabledInV1 {
+                    destination_id: destination_id.clone(),
+                })
             }
             ProcessingDestination::PaidApi { provider_id, .. } => {
                 Err(DestinationGuardError::PaidApiDisabledInV1 {
@@ -513,10 +507,30 @@ fn normalize_and_validate_base_path(raw_path: &str) -> Result<String, Destinatio
 }
 
 fn sanitize_location_for_error(location: &str) -> String {
-    let cleaned: String = location
+    // Strip query parameters and fragments to prevent leaking tokens or secrets in diagnostics.
+    let without_query_or_frag = location.split(['?', '#']).next().unwrap_or("");
+    // Strip any userinfo@ from scheme://userinfo@host/path.
+    let redacted_authority = if let Some(scheme_end) = without_query_or_frag.find("://") {
+        let prefix = &without_query_or_frag[..scheme_end + 3];
+        let rest = &without_query_or_frag[scheme_end + 3..];
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            format!("{prefix}[REDACTED]@{host_part}{path}")
+        } else {
+            without_query_or_frag.to_owned()
+        }
+    } else if let Some((_, after_at)) = without_query_or_frag.rsplit_once('@') {
+        format!("[REDACTED]@{after_at}")
+    } else {
+        without_query_or_frag.to_owned()
+    };
+
+    redacted_authority
         .chars()
         .filter(|ch| !ch.is_control())
         .take(128)
-        .collect();
-    cleaned
+        .collect()
 }

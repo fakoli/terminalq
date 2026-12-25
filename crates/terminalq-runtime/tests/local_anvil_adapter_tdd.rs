@@ -226,7 +226,7 @@ async fn local_anvil_adapter_completes_structured_output_with_disabled_native_to
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "{\"summary\":\"Core CPI cooled to 2.7% YoY.\",\"observations\":[\"Shelter moderated\"],\"citations\":[\"ev_cpi_01\"]}"
+                            "content": "{\"summary\":\"Core CPI cooled to 2.7% YoY.\",\"observations\":[\"Shelter moderated\"],\"interpretations\":null,\"citations\":[\"ev_cpi_01\"]}"
                         },
                         "finish_reason": "stop"
                     }],
@@ -326,10 +326,10 @@ async fn local_anvil_adapter_completes_structured_output_with_disabled_native_to
         }
         other => panic!("expected Completed outcome, got {other:?}"),
     }
-    assert!(events.iter().any(|e| matches!(
-        &e.kind,
-        HarnessEventKind::Started { actual_model, .. } if actual_model.model_id() == "anvil-local-32b"
-    )));
+    assert!(matches!(
+        events.first().map(|e| &e.kind),
+        Some(HarnessEventKind::Started { actual_model, .. }) if actual_model.model_id() == "anvil-local-32b"
+    ));
 
     // Verify exact wire HTTP request disables native tools and sends strict json_schema.
     let posts = captured_posts.lock().await;
@@ -931,7 +931,7 @@ async fn destination_guard_blocks_non_loopback_urls_redirects_external_and_paid_
         "DestinationGuard must block unauthorized destinations before any TCP connect"
     );
 
-    // 4. Paid API env var guard check and redirect helper check
+    // 4. Paid API env var guard check, redirect sanitization (F005) and redirect helper check
     assert!(DestinationGuard::is_forbidden_paid_env_var(
         "OPENAI_API_KEY"
     ));
@@ -945,13 +945,268 @@ async fn destination_guard_blocks_non_loopback_urls_redirects_external_and_paid_
         "GEMINI_API_KEY"
     ));
     assert!(!DestinationGuard::is_forbidden_paid_env_var("PATH"));
+    let redirect_err = DestinationGuard::reject_redirect(
+        307,
+        Some("http://user:secret_pass@evil.example.test/cb?access_token=topsecret#frag"),
+    )
+    .expect_err("redirect must be rejected");
+    let rendered = redirect_err.to_string();
+    assert!(!rendered.contains("secret_pass"));
+    assert!(!rendered.contains("topsecret"));
+    assert!(!rendered.contains("access_token"));
+    assert!(!rendered.contains("frag"));
+    assert!(rendered.contains("evil.example.test/cb"));
     assert!(matches!(
-        DestinationGuard::reject_redirect(307, Some("http://example.test")),
-        Err(DestinationGuardError::RedirectForbidden {
+        redirect_err,
+        DestinationGuardError::RedirectForbidden {
             status_code: 307,
             ..
-        })
+        }
     ));
 
     guard_task.abort();
+}
+
+#[tokio::test]
+async fn local_anvil_hardening_rejects_foreign_alias_bad_headers_bad_auth_and_validates_all_output_schemas()
+ {
+    // F004: Reject non-CRLF control bytes in local_router_auth_header.
+    for bad_auth in ["Bearer abc\x01def", "Bearer abc\x7f", "Bearer a\rb", "   "] {
+        assert!(
+            matches!(
+                LocalAnvilAdapter::new(
+                    LocalAnvilConfig::loopback("http://127.0.0.1:30000")
+                        .with_local_router_auth_header(bad_auth)
+                ),
+                Err(LocalAnvilConfigError::InvalidAuthorizationHeader)
+            ),
+            "expected InvalidAuthorizationHeader for {bad_auth:?}"
+        );
+    }
+
+    // F001: Direct LocalAnvilAdapter::start rejects foreign provider alias even with allowed_models=None.
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_counter = Arc::clone(&connections);
+    let (guard_url, guard_task) = spawn_loopback_server(move |_stream, _idx| {
+        let counter = Arc::clone(&conn_counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+    .await;
+    let adapter_no_allowlist = LocalAnvilAdapter::new(LocalAnvilConfig::loopback(&guard_url))
+        .expect("valid loopback adapter");
+    let operator = human_operator("user_operator");
+    let foreign_bot = BotDefinition::new(
+        BotId::parse("bot_foreign_alias").unwrap(),
+        BotVersion::initial(),
+        &operator,
+        BotDefinitionSpec {
+            role: "Foreign Alias Bot".to_owned(),
+            instructions: "Test".to_owned(),
+            harness: HarnessId::parse("local_anvil").unwrap(),
+            model_selection: ModelSelection::new("openai", "anvil-local-32b").unwrap(),
+            declared_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            required_tools: BTreeSet::new(),
+            supported_output_types: BTreeSet::from([BotOutputType::Contribution]),
+            processing_policy: ProcessingPolicy::local_default(),
+        },
+    )
+    .unwrap();
+    let err = adapter_no_allowlist
+        .start(local_request(
+            "run_foreign_alias_01",
+            foreign_bot,
+            BotOutputType::Contribution,
+            5_000,
+        ))
+        .await
+        .expect_err("foreign provider_alias must fail closed before network I/O");
+    assert!(matches!(
+        err,
+        HarnessStartError::UnavailableSelection { .. }
+    ));
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    guard_task.abort();
+
+    // F006: Malformed HTTP framing (out-of-range status 999, whitespace before ':', bare LF) fails closed.
+    let (malformed_url, malformed_task) = spawn_loopback_server(|mut stream, idx| async move {
+        let _req = read_http_request(&mut stream).await;
+        let raw = match idx {
+            0 => "HTTP/1.1 999 Weird\r\nContent-Length: 2\r\n\r\n{}",
+            1 => "HTTP/1.1 200 OK\r\nContent-Length : 2\r\n\r\n{}",
+            _ => "HTTP/1.1 200 OK\r\nX-Test: a\nb\r\nContent-Length: 2\r\n\r\n{}",
+        };
+        let _ = stream.write_all(raw.as_bytes()).await;
+    })
+    .await;
+    let malformed_adapter =
+        LocalAnvilAdapter::new(LocalAnvilConfig::loopback(&malformed_url)).unwrap();
+    let bot = local_anvil_bot("anvil-local-32b", ProcessingPolicy::local_default());
+    for run_id in ["run_http_999", "run_http_obs_ws", "run_http_bare_lf"] {
+        let out = malformed_adapter
+            .start(local_request(
+                run_id,
+                bot.clone(),
+                BotOutputType::Contribution,
+                5_000,
+            ))
+            .await
+            .unwrap()
+            .outcome
+            .wait()
+            .await;
+        assert!(
+            matches!(
+                out.detail,
+                TerminalOutcomeDetail::ProviderFailure { ref code, .. } if code == "http_protocol_error"
+            ),
+            "expected http_protocol_error for {run_id}, got {:?}",
+            out.detail
+        );
+    }
+    malformed_task.abort();
+
+    // F002: All 5 BotOutputType schemas follow OpenAI strict: true rules (closed objects, all properties required)
+    // and validate end-to-end including CalculationReport nested item objects.
+    let all_cases: Vec<(BotOutputType, Value)> = vec![
+        (
+            BotOutputType::Contribution,
+            json!({
+                "summary": "Core inflation eased.",
+                "observations": ["Rent slowed"],
+                "interpretations": null,
+                "citations": ["ev_1"]
+            }),
+        ),
+        (
+            BotOutputType::EvidenceSummary,
+            json!({
+                "summary": "Evidence collected.",
+                "citations": ["ev_1"],
+                "gaps": null
+            }),
+        ),
+        (
+            BotOutputType::Dissent,
+            json!({
+                "summary": "Alternative view on wage growth.",
+                "counter_evidence": ["ev_2"],
+                "target_ref": "contrib_1"
+            }),
+        ),
+        (
+            BotOutputType::CalculationReport,
+            json!({
+                "summary": "Computed duration sensitivity.",
+                "calculations": [
+                    { "label": "DV01", "value": "1420.50", "unit": "USD" },
+                    { "label": "Ratio", "value": "1.25", "unit": null }
+                ],
+                "citations": ["ev_3"]
+            }),
+        ),
+        (
+            BotOutputType::HandoffRequest,
+            json!({
+                "summary": "Request credit desk review.",
+                "target_role": "credit_analyst",
+                "question": "Check IG spread move.",
+                "citations": null
+            }),
+        ),
+    ];
+
+    for (output_type, _) in &all_cases {
+        let schema = structured_output_schema(*output_type);
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().expect("properties object");
+        let reqs: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let prop_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+        assert_eq!(
+            reqs, prop_keys,
+            "OpenAI strict schema for {output_type} must require every declared property"
+        );
+    }
+
+    // Live round-trip across all 5 output types plus invalid CalculationReport item check.
+    let responses: Arc<Vec<Value>> = Arc::new(
+        all_cases
+            .iter()
+            .map(|(_, payload)| payload.clone())
+            .chain(std::iter::once(json!({
+                "summary": "Invalid calc item",
+                "calculations": [{ "label": "DV01", "value": "10", "unit": null, "extra": true }],
+                "citations": null
+            })))
+            .collect(),
+    );
+    let responses_for_server = Arc::clone(&responses);
+    let (schema_url, schema_task) = spawn_loopback_server(move |mut stream, idx| {
+        let responses = Arc::clone(&responses_for_server);
+        async move {
+            let _req = read_http_request(&mut stream).await;
+            let content = serde_json::to_string(&responses[idx]).unwrap();
+            let payload = json!({
+                "model": "anvil-local-32b",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": "stop"
+                }]
+            });
+            let _ = stream
+                .write_all(&http_json_response("200 OK", &payload))
+                .await;
+        }
+    })
+    .await;
+
+    let schema_adapter = LocalAnvilAdapter::new(LocalAnvilConfig::loopback(&schema_url)).unwrap();
+    for (idx, (output_type, expected_payload)) in all_cases.into_iter().enumerate() {
+        let out = schema_adapter
+            .start(local_request(
+                &format!("run_schema_{idx}"),
+                bot.clone(),
+                output_type,
+                5_000,
+            ))
+            .await
+            .unwrap()
+            .outcome
+            .wait()
+            .await;
+        match out.detail {
+            TerminalOutcomeDetail::Completed {
+                output_type: actual_ty,
+                payload,
+            } => {
+                assert_eq!(actual_ty, output_type);
+                assert_eq!(payload, expected_payload);
+            }
+            other => panic!("expected Completed for {output_type}, got {other:?}"),
+        }
+    }
+
+    // Extra field inside CalculationReport.calculations[0] must fail closed as InvalidOutput.
+    let bad_calc_out = schema_adapter
+        .start(local_request(
+            "run_schema_bad_calc",
+            bot,
+            BotOutputType::CalculationReport,
+            5_000,
+        ))
+        .await
+        .unwrap()
+        .outcome
+        .wait()
+        .await;
+    assert_eq!(bad_calc_out.kind(), TerminalOutcomeKind::InvalidOutput);
+
+    schema_task.abort();
 }

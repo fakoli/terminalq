@@ -694,3 +694,14 @@ pub fn verify_capabilities_against_restrictions(
         enforcement_proof,
     })
 }
+
+/// Complete set of [`BotOutputType`] variants shared by adapters that support all output kinds.
+pub(super) fn all_output_types() -> BTreeSet<BotOutputType> {
+    BTreeSet::from([
+        BotOutputType::Contribution,
+        BotOutputType::EvidenceSummary,
+        BotOutputType::Dissent,
+        BotOutputType::CalculationReport,
+        BotOutputType::HandoffRequest,
+    ])
+}

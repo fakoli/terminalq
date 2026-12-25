@@ -31,14 +31,14 @@ use crate::harness::destination_guard::{
 };
 use crate::harness::events::{
     AuthorizationDenialReason, HarnessEventKind, HarnessPhase, HarnessTerminalOutcome,
-    RunVersionRecord, TerminalOutcomeDetail, TerminalOutcomeKind, event_channel, outcome_channel,
+    RunVersionRecord, TerminalOutcomeDetail, event_channel, outcome_channel,
 };
 use crate::harness::{
     AutonomousCapabilityDisclosure, AutonomousControlMode, BoxFuture, ExecutionRestrictions,
     HarnessAdapter, HarnessCancelToken, HarnessCapabilities, HarnessExecutionHandle,
     HarnessExecutionRequest, HarnessHealth, HarnessHealthStatus, HarnessStartError, HarnessVersion,
-    ProcessingDestinationKind, RestrictionVerification, RestrictionViolation, cancel_pair,
-    verify_capabilities_against_restrictions,
+    ProcessingDestinationKind, RestrictionVerification, RestrictionViolation, all_output_types,
+    cancel_pair, verify_capabilities_against_restrictions,
 };
 
 /// Default harness identifier for [`LocalAnvilAdapter`].
@@ -305,14 +305,19 @@ impl LocalAnvilAdapter {
             });
         }
 
-        if let Some(auth) = &config.local_router_auth_header {
-            if auth.trim().is_empty()
-                || !auth.is_ascii()
-                || auth.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
-            {
-                return Err(LocalAnvilConfigError::InvalidAuthorizationHeader);
+        let local_router_auth_header = match config.local_router_auth_header {
+            Some(auth) => {
+                let trimmed = auth.trim();
+                if trimmed.is_empty()
+                    || !trimmed.is_ascii()
+                    || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err(LocalAnvilConfigError::InvalidAuthorizationHeader);
+                }
+                Some(trimmed.to_owned())
             }
-        }
+            None => None,
+        };
 
         let guard = DestinationGuard::v1_local_only([config.local_endpoint_id.clone()]);
 
@@ -331,7 +336,7 @@ impl LocalAnvilAdapter {
             max_response_body_bytes: config.max_response_body_bytes,
             max_prompt_bytes: config.max_prompt_bytes,
             max_context_tokens: config.max_context_tokens,
-            local_router_auth_header: config.local_router_auth_header,
+            local_router_auth_header,
         })
     }
 
@@ -343,58 +348,74 @@ impl LocalAnvilAdapter {
 
 /// Returns the strict closed JSON Schema sent in `response_format.json_schema.schema`
 /// and enforced on the parsed model output for each [`BotOutputType`].
+///
+/// Every object schema follows OpenAI `strict: true` JSON Schema rules:
+/// `additionalProperties: false`, every declared property listed in `required`,
+/// and optional properties explicitly typed as nullable (`["<type>", "null"]`).
 pub fn structured_output_schema(output_type: BotOutputType) -> Value {
     match output_type {
         BotOutputType::Contribution => json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["summary"],
+            "required": ["summary", "observations", "interpretations", "citations"],
             "properties": {
                 "summary": { "type": "string" },
-                "observations": { "type": "array", "items": { "type": "string" } },
-                "interpretations": { "type": "array", "items": { "type": "string" } },
-                "citations": { "type": "array", "items": { "type": "string" } }
+                "observations": { "type": ["array", "null"], "items": { "type": "string" } },
+                "interpretations": { "type": ["array", "null"], "items": { "type": "string" } },
+                "citations": { "type": ["array", "null"], "items": { "type": "string" } }
             }
         }),
         BotOutputType::EvidenceSummary => json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["summary", "citations"],
+            "required": ["summary", "citations", "gaps"],
             "properties": {
                 "summary": { "type": "string" },
                 "citations": { "type": "array", "items": { "type": "string" } },
-                "gaps": { "type": "array", "items": { "type": "string" } }
+                "gaps": { "type": ["array", "null"], "items": { "type": "string" } }
             }
         }),
         BotOutputType::Dissent => json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["summary", "counter_evidence"],
+            "required": ["summary", "counter_evidence", "target_ref"],
             "properties": {
                 "summary": { "type": "string" },
                 "counter_evidence": { "type": "array", "items": { "type": "string" } },
-                "target_ref": { "type": "string" }
+                "target_ref": { "type": ["string", "null"] }
             }
         }),
         BotOutputType::CalculationReport => json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["summary", "calculations"],
+            "required": ["summary", "calculations", "citations"],
             "properties": {
                 "summary": { "type": "string" },
-                "calculations": { "type": "array", "items": { "type": "object" } },
-                "citations": { "type": "array", "items": { "type": "string" } }
+                "calculations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["label", "value", "unit"],
+                        "properties": {
+                            "label": { "type": "string" },
+                            "value": { "type": "string" },
+                            "unit": { "type": ["string", "null"] }
+                        }
+                    }
+                },
+                "citations": { "type": ["array", "null"], "items": { "type": "string" } }
             }
         }),
         BotOutputType::HandoffRequest => json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["summary", "target_role", "question"],
+            "required": ["summary", "target_role", "question", "citations"],
             "properties": {
                 "summary": { "type": "string" },
                 "target_role": { "type": "string" },
                 "question": { "type": "string" },
-                "citations": { "type": "array", "items": { "type": "string" } }
+                "citations": { "type": ["array", "null"], "items": { "type": "string" } }
             }
         }),
     }
@@ -566,7 +587,23 @@ impl HarnessAdapter for LocalAnvilAdapter {
             });
         }
 
-        // 4. Enforce allowed model list if configured on this adapter.
+        // 4. Reject foreign provider aliases even when `allowed_models` is None.
+        if selected_model.provider_alias() != self.local_endpoint_id {
+            let expected_alias = self.local_endpoint_id.clone();
+            return Box::pin(async move {
+                Err(HarnessStartError::UnavailableSelection {
+                    requested_harness,
+                    requested_model: selected_model.clone(),
+                    reason: format!(
+                        "selected model provider alias {:?} does not match local Anvil endpoint {:?}",
+                        selected_model.provider_alias(),
+                        expected_alias
+                    ),
+                })
+            });
+        }
+
+        // 5. Enforce allowed model list if configured on this adapter.
         if let Some(allowed) = &self.allowed_models {
             if !allowed.contains(&selected_model) {
                 return Box::pin(async move {
@@ -678,37 +715,18 @@ impl HarnessAdapter for LocalAnvilAdapter {
             }
 
             if budget_ms == 0 {
-                let _ = event_tx
-                    .emit(
-                        current_epoch_ms(),
-                        HarnessEventKind::Terminal {
-                            outcome_kind: TerminalOutcomeKind::TimedOut,
-                        },
-                    )
-                    .await;
-                let _ = outcome_tx.send(HarnessTerminalOutcome {
+                finish_terminal(
+                    &mut event_tx,
+                    outcome_tx,
                     run_id,
                     execution_generation,
-                    versions: initial_versions,
-                    usage: BudgetUsage::default(),
-                    detail: TerminalOutcomeDetail::TimedOut { budget_ms: 0 },
-                });
-                return;
-            }
-
-            let _ = event_tx
-                .emit(
-                    current_epoch_ms(),
-                    HarnessEventKind::Progress {
-                        phase: HarnessPhase::Preparing,
-                        message: format!(
-                            "Dispatching structured {} request to local Anvil router.",
-                            expected_output_type
-                        ),
-                        elapsed_ms: elapsed_ms(&started_instant),
-                    },
+                    initial_versions,
+                    BudgetUsage::default(),
+                    TerminalOutcomeDetail::TimedOut { budget_ms: 0 },
                 )
                 .await;
+                return;
+            }
 
             let schema = structured_output_schema(expected_output_type);
             let request_json = build_chat_completions_body(
@@ -722,30 +740,24 @@ impl HarnessAdapter for LocalAnvilAdapter {
             let body_bytes = match serde_json::to_vec(&request_json) {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    let detail = TerminalOutcomeDetail::ProviderFailure {
-                        code: "request_serialization_failed".to_owned(),
-                        message: format!("failed to serialize chat completions request: {err}"),
-                        retryable: false,
-                    };
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: detail.kind(),
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
+                    finish_terminal(
+                        &mut event_tx,
+                        outcome_tx,
                         run_id,
                         execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
+                        initial_versions,
+                        BudgetUsage {
                             elapsed_ms: elapsed_ms(&started_instant),
                             tokens_used: 0,
                             tool_calls_used: 0,
                         },
-                        detail,
-                    });
+                        TerminalOutcomeDetail::ProviderFailure {
+                            code: "request_serialization_failed".to_owned(),
+                            message: format!("failed to serialize chat completions request: {err}"),
+                            retryable: false,
+                        },
+                    )
+                    .await;
                     return;
                 }
             };
@@ -785,104 +797,39 @@ impl HarnessAdapter for LocalAnvilAdapter {
                     .await;
                     return;
                 }
-                Err(HttpError::TimedOut) => {
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: TerminalOutcomeKind::TimedOut,
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
-                        run_id,
-                        execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
-                            elapsed_ms: elapsed_ms(&started_instant),
-                            tokens_used: 0,
-                            tool_calls_used: 0,
-                        },
-                        detail: TerminalOutcomeDetail::TimedOut { budget_ms },
-                    });
-                    return;
-                }
-                Err(HttpError::Guard(guard_err)) => {
-                    let detail =
-                        guard_err.to_terminal_detail(harness_id.clone(), selected_model.clone());
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: detail.kind(),
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
-                        run_id,
-                        execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
-                            elapsed_ms: elapsed_ms(&started_instant),
-                            tokens_used: 0,
-                            tool_calls_used: 0,
-                        },
-                        detail,
-                    });
-                    return;
-                }
-                Err(HttpError::ConnectionRefused(msg)) => {
-                    let detail = TerminalOutcomeDetail::UnavailableSelection {
-                        requested_harness: harness_id.clone(),
-                        requested_model: selected_model.clone(),
-                        reason: msg,
-                    };
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: detail.kind(),
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
-                        run_id,
-                        execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
-                            elapsed_ms: elapsed_ms(&started_instant),
-                            tokens_used: 0,
-                            tool_calls_used: 0,
-                        },
-                        detail,
-                    });
-                    return;
-                }
                 Err(err) => {
-                    let detail = TerminalOutcomeDetail::ProviderFailure {
-                        code: err.code().to_owned(),
-                        message: err.summary(),
-                        retryable: err.is_retryable(),
+                    let detail = match err {
+                        HttpError::TimedOut => TerminalOutcomeDetail::TimedOut { budget_ms },
+                        HttpError::Guard(guard_err) => {
+                            guard_err.to_terminal_detail(harness_id.clone(), selected_model.clone())
+                        }
+                        HttpError::ConnectionRefused(msg) => {
+                            TerminalOutcomeDetail::UnavailableSelection {
+                                requested_harness: harness_id.clone(),
+                                requested_model: selected_model.clone(),
+                                reason: msg,
+                            }
+                        }
+                        other => TerminalOutcomeDetail::ProviderFailure {
+                            code: other.code().to_owned(),
+                            message: other.summary(),
+                            retryable: other.is_retryable(),
+                        },
                     };
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: detail.kind(),
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
+                    finish_terminal(
+                        &mut event_tx,
+                        outcome_tx,
                         run_id,
                         execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
+                        initial_versions,
+                        BudgetUsage {
                             elapsed_ms: elapsed_ms(&started_instant),
                             tokens_used: 0,
                             tool_calls_used: 0,
                         },
                         detail,
-                    });
+                    )
+                    .await;
                     return;
                 }
             };
@@ -912,25 +859,20 @@ impl HarnessAdapter for LocalAnvilAdapter {
                     harness_id.clone(),
                     selected_model.clone(),
                 );
-                let _ = event_tx
-                    .emit(
-                        current_epoch_ms(),
-                        HarnessEventKind::Terminal {
-                            outcome_kind: detail.kind(),
-                        },
-                    )
-                    .await;
-                let _ = outcome_tx.send(HarnessTerminalOutcome {
+                finish_terminal(
+                    &mut event_tx,
+                    outcome_tx,
                     run_id,
                     execution_generation,
-                    versions: initial_versions,
-                    usage: BudgetUsage {
+                    initial_versions,
+                    BudgetUsage {
                         elapsed_ms: elapsed_ms(&started_instant),
                         tokens_used: 0,
                         tool_calls_used: 0,
                     },
                     detail,
-                });
+                )
+                .await;
                 return;
             }
 
@@ -946,6 +888,8 @@ impl HarnessAdapter for LocalAnvilAdapter {
                         destination: authorized_destination.clone(),
                     };
 
+                    // Emit Started once the upstream router confirms actual_model, followed by
+                    // Progress and OutputChunk so lifecycle ordering is always Started -> Progress -> OutputChunk -> Terminal.
                     let _ = event_tx
                         .emit(
                             current_epoch_ms(),
@@ -954,6 +898,19 @@ impl HarnessAdapter for LocalAnvilAdapter {
                                 actual_harness_version: harness_version.clone(),
                                 selected_model: selected_model.clone(),
                                 actual_model: parsed.actual_model,
+                            },
+                        )
+                        .await;
+                    let _ = event_tx
+                        .emit(
+                            current_epoch_ms(),
+                            HarnessEventKind::Progress {
+                                phase: HarnessPhase::FormattingOutput,
+                                message: format!(
+                                    "Validated structured {} payload from local Anvil router.",
+                                    expected_output_type
+                                ),
+                                elapsed_ms: elapsed_ms(&started_instant),
                             },
                         )
                         .await;
@@ -970,73 +927,48 @@ impl HarnessAdapter for LocalAnvilAdapter {
                             },
                         )
                         .await;
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: TerminalOutcomeKind::Completed,
-                            },
-                        )
-                        .await;
 
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
+                    finish_terminal(
+                        &mut event_tx,
+                        outcome_tx,
                         run_id,
                         execution_generation,
-                        versions: completed_versions,
-                        usage: BudgetUsage {
+                        completed_versions,
+                        BudgetUsage {
                             elapsed_ms: elapsed_ms(&started_instant),
                             tokens_used: parsed.tokens_used,
                             tool_calls_used: 0,
                         },
-                        detail: TerminalOutcomeDetail::Completed {
+                        TerminalOutcomeDetail::Completed {
                             output_type: expected_output_type,
                             payload: parsed.payload,
                         },
-                    });
+                    )
+                    .await;
                 }
-                Err(CompletionParseError::Guard(guard_err)) => {
-                    let detail =
-                        guard_err.to_terminal_detail(harness_id.clone(), selected_model.clone());
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: detail.kind(),
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
+                Err(err) => {
+                    let detail = match err {
+                        CompletionParseError::Guard(guard_err) => {
+                            guard_err.to_terminal_detail(harness_id.clone(), selected_model.clone())
+                        }
+                        CompletionParseError::InvalidOutput(reason) => {
+                            TerminalOutcomeDetail::InvalidOutput { reason }
+                        }
+                    };
+                    finish_terminal(
+                        &mut event_tx,
+                        outcome_tx,
                         run_id,
                         execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
+                        initial_versions,
+                        BudgetUsage {
                             elapsed_ms: elapsed_ms(&started_instant),
                             tokens_used: 0,
                             tool_calls_used: 0,
                         },
                         detail,
-                    });
-                }
-                Err(CompletionParseError::InvalidOutput(reason)) => {
-                    let _ = event_tx
-                        .emit(
-                            current_epoch_ms(),
-                            HarnessEventKind::Terminal {
-                                outcome_kind: TerminalOutcomeKind::InvalidOutput,
-                            },
-                        )
-                        .await;
-                    let _ = outcome_tx.send(HarnessTerminalOutcome {
-                        run_id,
-                        execution_generation,
-                        versions: initial_versions,
-                        usage: BudgetUsage {
-                            elapsed_ms: elapsed_ms(&started_instant),
-                            tokens_used: 0,
-                            tool_calls_used: 0,
-                        },
-                        detail: TerminalOutcomeDetail::InvalidOutput { reason },
-                    });
+                    )
+                    .await;
                 }
             }
         });
@@ -1051,6 +983,32 @@ impl HarnessAdapter for LocalAnvilAdapter {
         };
         Box::pin(async move { Ok(handle) })
     }
+}
+
+async fn finish_terminal(
+    event_tx: &mut crate::harness::events::HarnessEventSender,
+    outcome_tx: crate::harness::events::HarnessOutcomeSender,
+    run_id: terminalq_domain::bot_run::BotRunId,
+    execution_generation: terminalq_domain::bot_run::ExecutionGeneration,
+    versions: RunVersionRecord,
+    usage: BudgetUsage,
+    detail: TerminalOutcomeDetail,
+) {
+    let _ = event_tx
+        .emit(
+            current_epoch_ms(),
+            HarnessEventKind::Terminal {
+                outcome_kind: detail.kind(),
+            },
+        )
+        .await;
+    let _ = outcome_tx.send(HarnessTerminalOutcome {
+        run_id,
+        execution_generation,
+        versions,
+        usage,
+        detail,
+    });
 }
 
 async fn finish_cancelled(
@@ -1075,25 +1033,20 @@ async fn finish_cancelled(
             },
         )
         .await;
-    let _ = event_tx
-        .emit(
-            current_epoch_ms(),
-            HarnessEventKind::Terminal {
-                outcome_kind: TerminalOutcomeKind::Cancelled,
-            },
-        )
-        .await;
-    let _ = outcome_tx.send(HarnessTerminalOutcome {
+    finish_terminal(
+        event_tx,
+        outcome_tx,
         run_id,
         execution_generation,
         versions,
-        usage: BudgetUsage {
+        BudgetUsage {
             elapsed_ms: elapsed_ms(&started_instant),
             tokens_used: 0,
             tool_calls_used: 0,
         },
-        detail: TerminalOutcomeDetail::Cancelled { reason },
-    });
+        TerminalOutcomeDetail::Cancelled { reason },
+    )
+    .await;
 }
 
 fn build_chat_completions_body(
@@ -1365,11 +1318,14 @@ fn validate_against_schema(payload: &Value, schema: &Value) -> Result<(), String
                     "structured output missing required field {field:?}"
                 ));
             };
-            if let Some(s) = val.as_str() {
-                if s.trim().is_empty() {
-                    return Err(format!(
-                        "structured output required string field {field:?} must not be blank"
-                    ));
+            let is_nullable = properties.get(field).is_some_and(schema_allows_null);
+            if !is_nullable {
+                if let Some(s) = val.as_str() {
+                    if s.trim().is_empty() {
+                        return Err(format!(
+                            "structured output required string field {field:?} must not be blank"
+                        ));
+                    }
                 }
             }
         }
@@ -1393,11 +1349,34 @@ fn validate_against_schema(payload: &Value, schema: &Value) -> Result<(), String
     Ok(())
 }
 
+fn schema_allows_null(prop_schema: &Value) -> bool {
+    match prop_schema.get("type") {
+        Some(Value::String(s)) => s == "null",
+        Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some("null")),
+        _ => false,
+    }
+}
+
+fn schema_primary_type(prop_schema: &Value) -> &str {
+    match prop_schema.get("type") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null")
+            .unwrap_or("null"),
+        _ => "any",
+    }
+}
+
 fn validate_property_type(key: &str, value: &Value, prop_schema: &Value) -> Result<(), String> {
-    let expected_type = prop_schema
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("any");
+    if value.is_null() {
+        if schema_allows_null(prop_schema) {
+            return Ok(());
+        }
+        return Err(format!("structured output field {key:?} must not be null"));
+    }
+    let expected_type = schema_primary_type(prop_schema);
     match expected_type {
         "string" => {
             if !value.is_string() {
@@ -1408,27 +1387,18 @@ fn validate_property_type(key: &str, value: &Value, prop_schema: &Value) -> Resu
             if !value.is_object() {
                 return Err(format!("structured output field {key:?} must be an object"));
             }
+            if prop_schema.get("properties").is_some() {
+                validate_against_schema(value, prop_schema)?;
+            }
         }
         "array" => {
             let Some(items) = value.as_array() else {
                 return Err(format!("structured output field {key:?} must be an array"));
             };
-            if let Some(item_type) = prop_schema
-                .get("items")
-                .and_then(|i| i.get("type"))
-                .and_then(Value::as_str)
-            {
+            if let Some(item_schema) = prop_schema.get("items") {
                 for (idx, item) in items.iter().enumerate() {
-                    let ok = match item_type {
-                        "string" => item.is_string(),
-                        "object" => item.is_object(),
-                        _ => true,
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "structured output field {key:?}[{idx}] must have type {item_type}"
-                        ));
-                    }
+                    let item_key = format!("{key}[{idx}]");
+                    validate_property_type(&item_key, item, item_schema)?;
                 }
             }
         }
@@ -1672,11 +1642,6 @@ async fn read_headers_bounded(
     let mut raw = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     loop {
-        if let Some(pos) = find_header_end(&raw) {
-            let leftover = raw.split_off(pos + 4);
-            raw.truncate(pos);
-            return Ok((raw, leftover));
-        }
         if raw.len() >= max_header_bytes {
             return Err(HttpError::HeadersTooLarge {
                 max_bytes: max_header_bytes,
@@ -1719,6 +1684,11 @@ fn parse_response_headers(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>),
     let status_line = lines
         .next()
         .ok_or_else(|| HttpError::Protocol("empty HTTP response status line".to_owned()))?;
+    if status_line.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        return Err(HttpError::Protocol(
+            "bare CR/LF forbidden in HTTP status line".to_owned(),
+        ));
+    }
 
     let mut parts = status_line.splitn(3, ' ');
     let version = parts
@@ -1740,6 +1710,11 @@ fn parse_response_headers(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>),
     let status_code: u16 = code_str
         .parse()
         .map_err(|_| HttpError::Protocol("invalid HTTP status code".to_owned()))?;
+    if !(100..=599).contains(&status_code) {
+        return Err(HttpError::Protocol(format!(
+            "HTTP status code {status_code} out of valid 100..=599 range"
+        )));
+    }
 
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_content_length = false;
@@ -1747,14 +1722,19 @@ fn parse_response_headers(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>),
         if line.is_empty() {
             continue;
         }
+        if line.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+            return Err(HttpError::Protocol(
+                "bare CR/LF forbidden in HTTP response header".to_owned(),
+            ));
+        }
         let Some((name, value)) = line.split_once(':') else {
             return Err(HttpError::Protocol(
                 "malformed HTTP response header line".to_owned(),
             ));
         };
-        let key = name.trim().to_ascii_lowercase();
-        if key.is_empty()
-            || !key
+        // Reject obs-whitespace before ':' per RFC 9112 section 5.1.
+        if name.is_empty()
+            || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
@@ -1762,6 +1742,7 @@ fn parse_response_headers(raw: &[u8]) -> Result<(u16, BTreeMap<String, String>),
                 "malformed HTTP response header name".to_owned(),
             ));
         }
+        let key = name.to_ascii_lowercase();
         let val = value.trim().to_owned();
         if key == "content-length" {
             if seen_content_length {
@@ -1837,7 +1818,7 @@ async fn read_body_bounded(
                 "HTTP response body exceeded declared Content-Length".to_owned(),
             ));
         }
-        let mut body = Vec::with_capacity(content_length);
+        let mut body = Vec::with_capacity(content_length.min(64 * 1024));
         body.extend_from_slice(&leftover);
         let mut tmp = [0u8; 4096];
         while body.len() < content_length {
@@ -2024,14 +2005,4 @@ fn current_epoch_ms() -> u64 {
 
 fn elapsed_ms(started: &Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-}
-
-fn all_output_types() -> BTreeSet<BotOutputType> {
-    BTreeSet::from([
-        BotOutputType::Contribution,
-        BotOutputType::EvidenceSummary,
-        BotOutputType::Dissent,
-        BotOutputType::CalculationReport,
-        BotOutputType::HandoffRequest,
-    ])
 }

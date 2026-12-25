@@ -26,7 +26,7 @@ use crate::harness::{
     AutonomousCapabilityDisclosure, BoxFuture, ExecutionRestrictions, HarnessAdapter,
     HarnessCapabilities, HarnessExecutionHandle, HarnessExecutionRequest, HarnessHealth,
     HarnessHealthStatus, HarnessStartError, HarnessVersion, ProcessingDestinationKind,
-    RestrictionVerification, RestrictionViolation, cancel_pair,
+    RestrictionVerification, RestrictionViolation, all_output_types, cancel_pair,
     verify_capabilities_against_restrictions,
 };
 
@@ -623,7 +623,17 @@ impl fmt::Debug for SyntheticHarnessAdapter {
 impl SyntheticHarnessAdapter {
     /// Builds a validated deterministic synthetic adapter.
     pub fn new(config: SyntheticHarnessConfig) -> Result<Self, SyntheticHarnessError> {
-        if config.allowed_local_endpoints.is_empty() {
+        let mut validated_endpoints = BTreeSet::new();
+        for endpoint_id in config.allowed_local_endpoints {
+            if ProcessingDestination::local(&endpoint_id).is_err() {
+                return Err(SyntheticHarnessError::InvalidIdentifier {
+                    reason: format!("invalid local endpoint identifier {endpoint_id:?}"),
+                });
+            }
+            validated_endpoints.insert(endpoint_id);
+        }
+        let guard = DestinationGuard::v1_local_only(validated_endpoints);
+        if guard.allowed_local_endpoints().is_empty() {
             return Err(SyntheticHarnessError::EmptyAllowedEndpoints);
         }
         if config.available_models.is_empty() {
@@ -638,7 +648,6 @@ impl SyntheticHarnessAdapter {
         if let Some(default_response) = &config.default_response {
             validate_scripted_response(default_response)?;
         }
-        let guard = DestinationGuard::v1_local_only(config.allowed_local_endpoints);
         Ok(Self {
             harness_id: config.harness_id,
             harness_version: config.harness_version,
@@ -884,58 +893,47 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
 
         let state = Arc::clone(&self.state);
         let cancel_gate = self.cancel_gate.clone();
-        let harness_id = self.harness_id.clone();
-        let harness_version = self.harness_version.clone();
-        let run_id = request.run_id.clone();
-        let execution_generation = request.execution_generation;
         let expected_output_type = request.expected_output_type;
-        let handle_versions = versions.clone();
+        let handle_versions = unexecuted_versions.clone();
         let destination_endpoint = match &authorized_destination {
             ProcessingDestination::Local { endpoint_id } => endpoint_id.clone(),
             ProcessingDestination::External { destination_id } => destination_id.clone(),
             ProcessingDestination::PaidApi { destination_id, .. } => destination_id.clone(),
         };
 
-        tokio::spawn(async move {
-            let tick = || -> u64 {
-                state
-                    .lock()
-                    .expect("synthetic adapter state lock")
-                    .clock
-                    .tick()
-            };
+        let run_ctx = SyntheticRunContext {
+            state,
+            run_id: request.run_id.clone(),
+            execution_generation: request.execution_generation,
+            harness_id: self.harness_id.clone(),
+            harness_version: self.harness_version.clone(),
+            selected_model,
+            destination_endpoint,
+            executed_versions: versions,
+            unexecuted_versions,
+        };
 
+        tokio::spawn(async move {
             // Honor immediate cancellation (including conformance cancellation probes).
             if cancel_token.is_cancelled() {
                 let reason = cancel_token
                     .reason()
                     .unwrap_or_else(|| "cancelled".to_owned());
-                emit_cancelled(
-                    &mut event_tx,
-                    outcome_tx,
-                    &state,
-                    &run_id,
-                    execution_generation,
-                    &harness_id,
-                    &harness_version,
-                    &selected_model,
-                    &destination_endpoint,
-                    unexecuted_versions,
-                    reason,
-                )
-                .await;
+                run_ctx
+                    .emit_cancelled(&mut event_tx, outcome_tx, reason)
+                    .await;
                 return;
             }
 
-            let started_at = tick();
+            let started_at = run_ctx.tick();
             let _ = event_tx
                 .emit(
                     started_at,
                     HarnessEventKind::Started {
-                        selected_harness_version: harness_version.clone(),
-                        actual_harness_version: harness_version.clone(),
-                        selected_model: selected_model.clone(),
-                        actual_model: selected_model.clone(),
+                        selected_harness_version: run_ctx.harness_version.clone(),
+                        actual_harness_version: run_ctx.harness_version.clone(),
+                        selected_model: run_ctx.selected_model.clone(),
+                        actual_model: run_ctx.selected_model.clone(),
                     },
                 )
                 .await;
@@ -945,23 +943,12 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                     let reason = cancel_token
                         .reason()
                         .unwrap_or_else(|| "cancelled".to_owned());
-                    emit_cancelled(
-                        &mut event_tx,
-                        outcome_tx,
-                        &state,
-                        &run_id,
-                        execution_generation,
-                        &harness_id,
-                        &harness_version,
-                        &selected_model,
-                        &destination_endpoint,
-                        unexecuted_versions,
-                        reason,
-                    )
-                    .await;
+                    run_ctx
+                        .emit_cancelled(&mut event_tx, outcome_tx, reason)
+                        .await;
                     return;
                 }
-                let step_ts = tick();
+                let step_ts = run_ctx.tick();
                 let _ = event_tx
                     .emit(
                         step_ts,
@@ -982,20 +969,9 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                     gate.notify_waiters();
                 }
                 let reason = cancel_token.cancelled().await;
-                emit_cancelled(
-                    &mut event_tx,
-                    outcome_tx,
-                    &state,
-                    &run_id,
-                    execution_generation,
-                    &harness_id,
-                    &harness_version,
-                    &selected_model,
-                    &destination_endpoint,
-                    unexecuted_versions,
-                    reason,
-                )
-                .await;
+                run_ctx
+                    .emit_cancelled(&mut event_tx, outcome_tx, reason)
+                    .await;
                 return;
             }
 
@@ -1004,23 +980,12 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                     let reason = cancel_token
                         .reason()
                         .unwrap_or_else(|| "cancelled".to_owned());
-                    emit_cancelled(
-                        &mut event_tx,
-                        outcome_tx,
-                        &state,
-                        &run_id,
-                        execution_generation,
-                        &harness_id,
-                        &harness_version,
-                        &selected_model,
-                        &destination_endpoint,
-                        unexecuted_versions,
-                        reason,
-                    )
-                    .await;
+                    run_ctx
+                        .emit_cancelled(&mut event_tx, outcome_tx, reason)
+                        .await;
                     return;
                 }
-                let chunk_ts = tick();
+                let chunk_ts = run_ctx.tick();
                 let _ = event_tx
                     .emit(
                         chunk_ts,
@@ -1037,20 +1002,9 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                 let reason = cancel_token
                     .reason()
                     .unwrap_or_else(|| "cancelled".to_owned());
-                emit_cancelled(
-                    &mut event_tx,
-                    outcome_tx,
-                    &state,
-                    &run_id,
-                    execution_generation,
-                    &harness_id,
-                    &harness_version,
-                    &selected_model,
-                    &destination_endpoint,
-                    unexecuted_versions,
-                    reason,
-                )
-                .await;
+                run_ctx
+                    .emit_cancelled(&mut event_tx, outcome_tx, reason)
+                    .await;
                 return;
             }
 
@@ -1074,37 +1028,14 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                     SyntheticForcedOutcome::AwaitCancellation => unreachable!(),
                 };
                 let outcome_kind = detail.kind();
-                let terminal_ts = {
-                    let mut guard = state.lock().expect("synthetic adapter state lock");
-                    let receipt_id = guard.ids.next_receipt_id();
-                    let ts = guard.clock.tick();
-                    guard.receipts.push(SyntheticReceipt {
-                        receipt_id,
-                        run_id: run_id.to_string(),
-                        execution_generation: execution_generation.get(),
-                        selected_harness_id: harness_id.to_string(),
-                        selected_harness_version: harness_version.to_string(),
-                        actual_harness_id: Some(harness_id.to_string()),
-                        actual_harness_version: Some(harness_version.to_string()),
-                        selected_model_provider: selected_model.provider_alias().to_owned(),
-                        selected_model_id: selected_model.model_id().to_owned(),
-                        actual_model_provider: Some(selected_model.provider_alias().to_owned()),
-                        actual_model_id: Some(selected_model.model_id().to_owned()),
-                        destination_endpoint: destination_endpoint.clone(),
-                        recorded_at_epoch_ms: ts,
-                        citations: Vec::new(),
-                        output_digest_sha256: None,
-                        outcome_kind,
-                    });
-                    ts
-                };
+                let terminal_ts = run_ctx.record_receipt(true, Vec::new(), None, outcome_kind);
                 let _ = event_tx
                     .emit(terminal_ts, HarnessEventKind::Terminal { outcome_kind })
                     .await;
                 let _ = outcome_tx.send(HarnessTerminalOutcome {
-                    run_id,
-                    execution_generation,
-                    versions,
+                    run_id: run_ctx.run_id,
+                    execution_generation: run_ctx.execution_generation,
+                    versions: run_ctx.executed_versions,
                     usage: script.usage,
                     detail,
                 });
@@ -1112,60 +1043,8 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
             }
 
             // Materialize deterministic receipt ID, citation IDs, enriched payload & SHA-256 digest.
-            let (enriched_payload, terminal_ts) = {
-                let mut guard = state.lock().expect("synthetic adapter state lock");
-                let receipt_id = guard.ids.next_receipt_id();
-                let mut materialized_citations = Vec::with_capacity(script.citations.len());
-                for citation in &script.citations {
-                    let citation_id = match &citation.citation_id {
-                        Some(explicit) if !explicit.trim().is_empty() => explicit.clone(),
-                        _ => guard.ids.next_citation_id(),
-                    };
-                    materialized_citations.push(MaterializedCitation {
-                        citation_id,
-                        evidence_id: citation.evidence_id.clone(),
-                        source_ref: citation.source_ref.clone(),
-                        excerpt: citation.excerpt.clone(),
-                    });
-                }
-
-                let mut payload_map = match script.payload {
-                    Value::Object(map) => map,
-                    _ => Map::new(),
-                };
-                payload_map
-                    .entry("receipt_id".to_owned())
-                    .or_insert_with(|| Value::String(receipt_id.clone()));
-                if !materialized_citations.is_empty() && !payload_map.contains_key("citations") {
-                    payload_map.insert(
-                        "citations".to_owned(),
-                        serde_json::to_value(&materialized_citations).unwrap_or_else(|_| json!([])),
-                    );
-                }
-                let enriched = Value::Object(payload_map);
-                let digest = sha256_canonical_json(&enriched);
-                let ts = guard.clock.tick();
-
-                guard.receipts.push(SyntheticReceipt {
-                    receipt_id,
-                    run_id: run_id.to_string(),
-                    execution_generation: execution_generation.get(),
-                    selected_harness_id: harness_id.to_string(),
-                    selected_harness_version: harness_version.to_string(),
-                    actual_harness_id: Some(harness_id.to_string()),
-                    actual_harness_version: Some(harness_version.to_string()),
-                    selected_model_provider: selected_model.provider_alias().to_owned(),
-                    selected_model_id: selected_model.model_id().to_owned(),
-                    actual_model_provider: Some(selected_model.provider_alias().to_owned()),
-                    actual_model_id: Some(selected_model.model_id().to_owned()),
-                    destination_endpoint: destination_endpoint.clone(),
-                    recorded_at_epoch_ms: ts,
-                    citations: materialized_citations,
-                    output_digest_sha256: Some(digest),
-                    outcome_kind: TerminalOutcomeKind::Completed,
-                });
-                (enriched, ts)
-            };
+            let (enriched_payload, terminal_ts) =
+                run_ctx.record_completed_payload_and_receipt(script.payload, &script.citations);
 
             let _ = event_tx
                 .emit(
@@ -1176,9 +1055,9 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
                 )
                 .await;
             let _ = outcome_tx.send(HarnessTerminalOutcome {
-                run_id,
-                execution_generation,
-                versions,
+                run_id: run_ctx.run_id,
+                execution_generation: run_ctx.execution_generation,
+                versions: run_ctx.executed_versions,
                 usage: script.usage,
                 detail: TerminalOutcomeDetail::Completed {
                     output_type: expected_output_type,
@@ -1199,73 +1078,177 @@ impl HarnessAdapter for SyntheticHarnessAdapter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn emit_cancelled(
-    event_tx: &mut crate::harness::events::HarnessEventSender,
-    outcome_tx: crate::harness::events::HarnessOutcomeSender,
-    state: &Arc<Mutex<SyntheticAdapterState>>,
-    run_id: &BotRunId,
+struct SyntheticRunContext {
+    state: Arc<Mutex<SyntheticAdapterState>>,
+    run_id: BotRunId,
     execution_generation: ExecutionGeneration,
-    harness_id: &HarnessId,
-    harness_version: &HarnessVersion,
-    selected_model: &ModelSelection,
-    destination_endpoint: &str,
-    versions: RunVersionRecord,
-    reason: String,
-) {
-    let (ack_ts, terminal_ts) = {
-        let mut guard = state.lock().expect("synthetic adapter state lock");
-        let ack = guard.clock.tick();
-        let term = guard.clock.tick();
-        let receipt_id = guard.ids.next_receipt_id();
-        guard.receipts.push(SyntheticReceipt {
+    harness_id: HarnessId,
+    harness_version: HarnessVersion,
+    selected_model: ModelSelection,
+    destination_endpoint: String,
+    executed_versions: RunVersionRecord,
+    unexecuted_versions: RunVersionRecord,
+}
+
+impl SyntheticRunContext {
+    fn tick(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("synthetic adapter state lock")
+            .clock
+            .tick()
+    }
+
+    fn build_receipt(
+        &self,
+        receipt_id: String,
+        executed: bool,
+        recorded_at_epoch_ms: u64,
+        citations: Vec<MaterializedCitation>,
+        output_digest_sha256: Option<String>,
+        outcome_kind: TerminalOutcomeKind,
+    ) -> SyntheticReceipt {
+        SyntheticReceipt {
             receipt_id,
-            run_id: run_id.to_string(),
-            execution_generation: execution_generation.get(),
-            selected_harness_id: harness_id.to_string(),
-            selected_harness_version: harness_version.to_string(),
-            actual_harness_id: None,
-            actual_harness_version: None,
-            selected_model_provider: selected_model.provider_alias().to_owned(),
-            selected_model_id: selected_model.model_id().to_owned(),
-            actual_model_provider: None,
-            actual_model_id: None,
-            destination_endpoint: destination_endpoint.to_owned(),
-            recorded_at_epoch_ms: term,
-            citations: Vec::new(),
-            output_digest_sha256: None,
-            outcome_kind: TerminalOutcomeKind::Cancelled,
+            run_id: self.run_id.to_string(),
+            execution_generation: self.execution_generation.get(),
+            selected_harness_id: self.harness_id.to_string(),
+            selected_harness_version: self.harness_version.to_string(),
+            actual_harness_id: executed.then(|| self.harness_id.to_string()),
+            actual_harness_version: executed.then(|| self.harness_version.to_string()),
+            selected_model_provider: self.selected_model.provider_alias().to_owned(),
+            selected_model_id: self.selected_model.model_id().to_owned(),
+            actual_model_provider: executed
+                .then(|| self.selected_model.provider_alias().to_owned()),
+            actual_model_id: executed.then(|| self.selected_model.model_id().to_owned()),
+            destination_endpoint: self.destination_endpoint.clone(),
+            recorded_at_epoch_ms,
+            citations,
+            output_digest_sha256,
+            outcome_kind,
+        }
+    }
+
+    fn record_receipt(
+        &self,
+        executed: bool,
+        citations: Vec<MaterializedCitation>,
+        output_digest_sha256: Option<String>,
+        outcome_kind: TerminalOutcomeKind,
+    ) -> u64 {
+        let mut guard = self.state.lock().expect("synthetic adapter state lock");
+        let receipt_id = guard.ids.next_receipt_id();
+        let ts = guard.clock.tick();
+        let receipt = self.build_receipt(
+            receipt_id,
+            executed,
+            ts,
+            citations,
+            output_digest_sha256,
+            outcome_kind,
+        );
+        guard.receipts.push(receipt);
+        ts
+    }
+
+    fn record_completed_payload_and_receipt(
+        &self,
+        payload: Value,
+        citations: &[SyntheticCitation],
+    ) -> (Value, u64) {
+        let mut guard = self.state.lock().expect("synthetic adapter state lock");
+        let receipt_id = guard.ids.next_receipt_id();
+        let mut materialized_citations = Vec::with_capacity(citations.len());
+        for citation in citations {
+            let citation_id = match &citation.citation_id {
+                Some(explicit) if !explicit.trim().is_empty() => explicit.clone(),
+                _ => guard.ids.next_citation_id(),
+            };
+            materialized_citations.push(MaterializedCitation {
+                citation_id,
+                evidence_id: citation.evidence_id.clone(),
+                source_ref: citation.source_ref.clone(),
+                excerpt: citation.excerpt.clone(),
+            });
+        }
+
+        let mut payload_map = match payload {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        payload_map.insert("receipt_id".to_owned(), Value::String(receipt_id.clone()));
+        if !materialized_citations.is_empty() {
+            payload_map.insert(
+                "citations".to_owned(),
+                serde_json::to_value(&materialized_citations).unwrap_or_else(|_| json!([])),
+            );
+        }
+        let enriched = Value::Object(payload_map);
+        let digest = sha256_canonical_json(&enriched);
+        let ts = guard.clock.tick();
+        let receipt = self.build_receipt(
+            receipt_id,
+            true,
+            ts,
+            materialized_citations,
+            Some(digest),
+            TerminalOutcomeKind::Completed,
+        );
+        guard.receipts.push(receipt);
+        (enriched, ts)
+    }
+
+    async fn emit_cancelled(
+        self,
+        event_tx: &mut crate::harness::events::HarnessEventSender,
+        outcome_tx: crate::harness::events::HarnessOutcomeSender,
+        reason: String,
+    ) {
+        let (ack_ts, terminal_ts) = {
+            let mut guard = self.state.lock().expect("synthetic adapter state lock");
+            let ack = guard.clock.tick();
+            let term = guard.clock.tick();
+            let receipt_id = guard.ids.next_receipt_id();
+            let receipt = self.build_receipt(
+                receipt_id,
+                false,
+                term,
+                Vec::new(),
+                None,
+                TerminalOutcomeKind::Cancelled,
+            );
+            guard.receipts.push(receipt);
+            (ack, term)
+        };
+        let safe_reason = if validate_public_text("reason", &reason).is_ok() {
+            reason.clone()
+        } else {
+            "cancelled".to_owned()
+        };
+        let _ = event_tx
+            .emit(
+                ack_ts,
+                HarnessEventKind::CancellationAcknowledged {
+                    reason: safe_reason,
+                },
+            )
+            .await;
+        let _ = event_tx
+            .emit(
+                terminal_ts,
+                HarnessEventKind::Terminal {
+                    outcome_kind: TerminalOutcomeKind::Cancelled,
+                },
+            )
+            .await;
+        let _ = outcome_tx.send(HarnessTerminalOutcome {
+            run_id: self.run_id,
+            execution_generation: self.execution_generation,
+            versions: self.unexecuted_versions,
+            usage: BudgetUsage::default(),
+            detail: TerminalOutcomeDetail::Cancelled { reason },
         });
-        (ack, term)
-    };
-    let safe_reason = if validate_public_text("reason", &reason).is_ok() {
-        reason.clone()
-    } else {
-        "cancelled".to_owned()
-    };
-    let _ = event_tx
-        .emit(
-            ack_ts,
-            HarnessEventKind::CancellationAcknowledged {
-                reason: safe_reason,
-            },
-        )
-        .await;
-    let _ = event_tx
-        .emit(
-            terminal_ts,
-            HarnessEventKind::Terminal {
-                outcome_kind: TerminalOutcomeKind::Cancelled,
-            },
-        )
-        .await;
-    let _ = outcome_tx.send(HarnessTerminalOutcome {
-        run_id: run_id.clone(),
-        execution_generation,
-        versions,
-        usage: BudgetUsage::default(),
-        detail: TerminalOutcomeDetail::Cancelled { reason },
-    });
+    }
 }
 
 fn validate_epoch_ms(epoch_ms: u64) -> Result<(), SyntheticHarnessError> {
@@ -1280,9 +1263,22 @@ fn validate_epoch_ms(epoch_ms: u64) -> Result<(), SyntheticHarnessError> {
 fn validate_scripted_response(
     response: &SyntheticScriptedResponse,
 ) -> Result<(), SyntheticHarnessError> {
-    if !response.payload.is_object() {
+    let Value::Object(map) = &response.payload else {
         return Err(SyntheticHarnessError::InvalidScriptedPayload {
             reason: "scripted synthetic payload must be a JSON object".to_owned(),
+        });
+    };
+    if map.contains_key("receipt_id") {
+        return Err(SyntheticHarnessError::InvalidScriptedPayload {
+            reason:
+                "scripted synthetic payload must not supply runtime-controlled field \"receipt_id\""
+                    .to_owned(),
+        });
+    }
+    if map.contains_key("citations") && !response.citations.is_empty() {
+        return Err(SyntheticHarnessError::InvalidScriptedPayload {
+            reason: "scripted synthetic payload must not duplicate runtime-controlled field \"citations\""
+                .to_owned(),
         });
     }
     for step in &response.progress_steps {
@@ -1300,16 +1296,6 @@ fn validate_scripted_response(
         })?;
     }
     Ok(())
-}
-
-fn all_output_types() -> BTreeSet<BotOutputType> {
-    BTreeSet::from([
-        BotOutputType::Contribution,
-        BotOutputType::EvidenceSummary,
-        BotOutputType::Dissent,
-        BotOutputType::CalculationReport,
-        BotOutputType::HandoffRequest,
-    ])
 }
 
 /// Computes a deterministic SHA-256 hex digest of a canonicalized JSON value
