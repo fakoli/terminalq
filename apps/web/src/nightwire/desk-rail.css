@@ -1,0 +1,230 @@
+/* TerminalQ Night Wire — Left Desk Rail roster, legend, and session footer.
+ * Source of truth: docs/provenance/DESIGN.md and docs/provenance/frontend/mockups/night-wire.html
+ * Flat ink on warm carbon. Sharp 0px corners, flat hairlines, zero elevation layers.
+ * Responsive <= 880px and <= 350px overrides live in layout.css; base layout properties
+ * overridden by those media queries use :where() (zero specificity) so cascade order is invariant.
+ */
+
+.nightwire-rail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--nw-space-sm);
+  padding: 13px 14px 9px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+}
+
+.nightwire-rail-heading {
+  margin: 0;
+}
+
+:where(.nightwire-roster) {
+  display: flex;
+  flex-direction: column;
+}
+
+.nightwire-roster {
+  padding: 6px 8px 10px;
+  gap: 2px;
+}
+
+:where(.nightwire-agent) {
+  grid-template-columns: var(--nw-mark-size) minmax(0, 1fr);
+}
+
+.nightwire-agent {
+  display: grid;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 6px;
+  text-align: left;
+  font: inherit;
+  color: var(--nw-bone);
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-radius: 0;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nightwire-agent:hover {
+  background-color: var(--nw-agent-hover-bg);
+}
+
+.nightwire-agent:focus-visible {
+  outline: 2px solid var(--nw-amber);
+  outline-offset: 2px;
+}
+
+.nightwire-agent.is-selected {
+  background-color: var(--nw-agent-selected-bg);
+  border-color: var(--nw-hairline-amber);
+}
+
+:where(.nightwire-agent-mark) {
+  width: var(--nw-mark-size);
+  height: var(--nw-mark-size);
+  font-size: var(--nw-size-ui-base);
+}
+
+.nightwire-agent-mark {
+  display: grid;
+  place-items: center;
+  font-family: var(--nw-font-serif);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--nw-bone);
+  background-color: var(--nw-mark-bg);
+  border: 1px solid var(--nw-hairline);
+  border-radius: 0;
+}
+
+.nightwire-agent.is-selected .nightwire-agent-mark {
+  background-color: var(--nw-amber);
+  border-color: var(--nw-amber);
+  color: var(--nw-masthead-ink);
+}
+
+.nightwire-agent-all .nightwire-agent-mark {
+  font-family: var(--nw-font-mono);
+  font-weight: 400;
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.02em;
+}
+
+.nightwire-agent-who {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.nightwire-agent-name {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-data);
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--nw-bone);
+}
+
+.nightwire-agent-role {
+  font-family: var(--nw-font-serif);
+  font-style: italic;
+  font-size: var(--nw-size-note);
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--nw-dim);
+}
+
+.nightwire-agent-act {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  color: var(--nw-micro);
+  min-width: 0;
+}
+
+.nightwire-agent-act-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nightwire-dot {
+  display: inline-block;
+  width: var(--nw-dot-size);
+  height: var(--nw-dot-size);
+  flex: 0 0 auto;
+  background-color: var(--nw-micro);
+  border-radius: 0;
+}
+
+.nightwire-dot-ready {
+  background-color: var(--nw-positive-green);
+}
+
+.nightwire-dot-reading {
+  background-color: var(--nw-amber);
+  animation: nightwire-pulse 1s steps(2, end) infinite;
+}
+
+.nightwire-dot-dissent {
+  background-color: var(--nw-dissent-red);
+}
+
+.nightwire-dot-watching {
+  background-color: var(--nw-watching);
+}
+
+.nightwire-desk-empty {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  color: var(--nw-micro);
+}
+
+.nightwire-desk-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.nightwire-desk-skeleton-row {
+  height: 44px;
+  background-color: var(--nw-skeleton-fill);
+  border: 1px solid var(--nw-skeleton-stroke);
+}
+
+.nightwire-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 4px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  line-height: 1.4;
+  color: var(--nw-micro);
+}
+
+.nightwire-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.nightwire-session-heading {
+  margin-top: 9px;
+}
+
+.nightwire-session-meta {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  color: var(--nw-bone-2);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nightwire-agent {
+    transition-duration: 0.001ms;
+  }
+
+  .nightwire-dot-reading {
+    animation: none;
+  }
+}
