@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-import { TerminalQApp } from "./TerminalQApp";
+import { App } from "./App";
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -10,6 +10,6 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <TerminalQApp productName="TerminalQ" />
+    <App productName="TerminalQ" />
   </StrictMode>,
 );

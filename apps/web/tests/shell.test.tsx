@@ -1,0 +1,323 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import snapshot from "../../../contracts/examples/room-snapshot.json";
+import { App } from "../src/App";
+import { NightWireShell } from "../src/components/NightWireShell";
+import { useLastRoom } from "../src/hooks/useLastRoom";
+
+vi.mock("../src/hooks/useLastRoom", () => ({
+  useLastRoom: vi.fn(),
+}));
+
+const useLastRoomMock = vi.mocked(useLastRoom);
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "");
+  const r = Number.parseInt(clean.slice(0, 2), 16);
+  const g = Number.parseInt(clean.slice(2, 4), 16);
+  const b = Number.parseInt(clean.slice(4, 6), 16);
+  return [r, g, b];
+}
+
+function relativeLuminance(hex: string): number {
+  const channels = hexToRgb(hex).map((channel) => {
+    const normalized = channel / 255;
+    return normalized <= 0.03928
+      ? normalized / 12.92
+      : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const l1 = relativeLuminance(foreground);
+  const l2 = relativeLuminance(background);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+afterEach(() => {
+  cleanup();
+  useLastRoomMock.mockReset();
+  Reflect.deleteProperty(document, "fonts");
+});
+
+describe("Night Wire visual shell and first paint (T128)", () => {
+  it("defines exact Night Wire tokens, flat geometry, responsive grid rules, and valid self-hosted woff2 fonts", () => {
+    const tokensCss = readFileSync(resolve(WEB_ROOT, "src/styles/tokens.css"), "utf8");
+    const globalCss = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
+
+    for (const token of [
+      "--nw-carbon: #0E0C09;",
+      "--nw-rail-bg: #120F0B;",
+      "--nw-panel-bg: #161208;",
+      "--nw-card-bg: #19140C;",
+      "--nw-masthead: #E89842;",
+      "--nw-masthead-ink: #18110A;",
+      "--nw-amber: #F0A44C;",
+      "--nw-bone: #E9DECB;",
+      "--nw-bone-2: #D2C6B2;",
+      "--nw-dim: #B6A790;",
+      "--nw-micro: #B3A288;",
+      "--nw-positive-green: #59C07F;",
+      "--nw-dissent-red: #F07A64;",
+      "--nw-system-blue: #8FB2D6;",
+      "--nw-radius: 0px;",
+      "--nw-col-desk: 236px;",
+      "--nw-col-side: 290px;",
+    ]) {
+      expect(tokensCss).toContain(token);
+    }
+
+    expect(globalCss).toContain('grid-template-areas: "desk wire side";');
+    expect(globalCss).toContain("@media (max-width: 1120px)");
+    expect(globalCss).toContain("@media (max-width: 880px)");
+    expect(globalCss).toContain('"wire"\n      "desk"\n      "side"');
+    expect(globalCss).toContain("@media (max-width: 560px)");
+    expect(globalCss).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(globalCss).toContain("outline: 2px solid var(--nw-amber);");
+
+    const fontFiles = [
+      "spectral-400-latin.woff2",
+      "spectral-500-latin.woff2",
+      "spectral-600-latin.woff2",
+      "spectral-400-italic-latin.woff2",
+      "spectral-500-italic-latin.woff2",
+      "archivo-latin.woff2",
+      "azeret-mono-latin.woff2",
+    ];
+
+    for (const fontFile of fontFiles) {
+      expect(tokensCss).toContain(`/fonts/${fontFile}`);
+      const fullPath = resolve(WEB_ROOT, "public/fonts", fontFile);
+      expect(existsSync(fullPath)).toBe(true);
+      const header = readFileSync(fullPath).subarray(0, 4).toString("ascii");
+      expect(header).toBe("wOF2");
+    }
+
+    const tokenPairs: ReadonlyArray<readonly [string, string]> = [
+      ["#E9DECB", "#0E0C09"],
+      ["#D2C6B2", "#19140C"],
+      ["#B3A288", "#120F0B"],
+      ["#B6A790", "#161208"],
+      ["#8B7C64", "#0B0906"],
+      ["#F0A44C", "#19140C"],
+      ["#18110A", "#E89842"],
+      ["#402A10", "#E89842"],
+      ["#0C1F14", "#59C07F"],
+      ["#E8C9BF", "#19140C"],
+    ];
+
+    for (const [fg, bg] of tokenPairs) {
+      expect(contrastRatio(fg, bg)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("renders masthead, landmarks, and accessible loading placeholders independently of data readiness (AC 1)", () => {
+    render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{ status: "loading", roomId: null, snapshot: null, notice: null }}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "Skip to the wire" }).getAttribute("href")).toBe(
+      "#night-wire-main",
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "TerminalQ" })).toBeTruthy();
+    expect(screen.getByText("PRIVATE WIRE")).toBeTruthy();
+
+    const desk = screen.getByRole("complementary", { name: "The desk" });
+    const wire = screen.getByRole("main", { name: "The wire" });
+    const side = screen.getByRole("complementary", { name: "Mandate, book and ledger" });
+
+    expect(desk.getAttribute("aria-busy")).toBe("true");
+    expect(wire.getAttribute("aria-busy")).toBe("true");
+    expect(wire.getAttribute("data-room-state")).toBe("loading");
+    expect(side.getAttribute("aria-busy")).toBe("true");
+
+    expect(screen.getByText("Restoring your saved room…")).toBeTruthy();
+    expect(screen.getByText("THE DESK IS READING…")).toBeTruthy();
+    expect(screen.getByText("Loading desk roster…")).toBeTruthy();
+    expect(screen.getByLabelText("Ask the desk").hasAttribute("disabled")).toBe(true);
+  });
+
+  it("remains usable and reports failed fonts or shell assets without blocking reading content (AC 2)", () => {
+    render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot,
+          notice: null,
+        }}
+        assetState={{
+          status: "degraded",
+          failures: [
+            {
+              kind: "font",
+              name: "Spectral",
+              detail: "Self-hosted webfont failed to load; system fallback typography is active.",
+            },
+            {
+              kind: "asset",
+              name: "global.css",
+              detail: "Stylesheet failed to load.",
+            },
+          ],
+        }}
+      />,
+    );
+
+    const notice = screen.getByRole("status", { name: "Shell asset notice" });
+    expect(notice.getAttribute("data-asset-status")).toBe("degraded");
+    expect(notice.textContent).toContain("Spectral");
+    expect(notice.textContent).toContain("global.css");
+    expect(notice.textContent).toContain("reading surface remains usable");
+
+    expect(screen.getByRole("main", { name: "The wire" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
+    expect(screen.getByText("brief_0001")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("status", { name: "Shell asset notice" })).toBeNull();
+    expect(screen.getByText("brief_0001")).toBeTruthy();
+  });
+
+  it("detects runtime font and stylesheet load errors via useShellAssets without blocking App", async () => {
+    useLastRoomMock.mockReturnValue({
+      status: "ready",
+      roomId: "room_night_wire",
+      snapshot,
+      notice: null,
+    });
+
+    const listeners = new Map<string, Set<EventListener>>();
+    const erroredFace = { family: '"Azeret Mono"', status: "error" } as unknown as FontFace;
+    const fakeFontSet = {
+      forEach(callback: (face: FontFace) => void) {
+        callback(erroredFace);
+      },
+      ready: Promise.resolve(),
+      addEventListener(type: string, listener: EventListener) {
+        const set = listeners.get(type) ?? new Set<EventListener>();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        listeners.get(type)?.delete(listener);
+      },
+    };
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: fakeFontSet,
+    });
+
+    render(<App productName="TerminalQ" />);
+
+    await waitFor(() => {
+      const notice = screen.getByRole("status", { name: "Shell asset notice" });
+      expect(notice.textContent).toContain("Azeret Mono");
+    });
+
+    const failedLink = document.createElement("link");
+    failedLink.rel = "stylesheet";
+    failedLink.setAttribute("href", "/assets/night-wire.css?v=1");
+    document.head.appendChild(failedLink);
+    try {
+      act(() => {
+        failedLink.dispatchEvent(new Event("error"));
+      });
+      await waitFor(() => {
+        const notice = screen.getByRole("status", { name: "Shell asset notice" });
+        expect(notice.textContent).toContain("night-wire.css");
+      });
+    } finally {
+      failedLink.remove();
+    }
+
+    expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
+    expect(screen.getByText("brief_0001")).toBeTruthy();
+  });
+
+  it("filters contributions by participant as presentation only while keeping server counts and keyboard parity (R014/R015)", () => {
+    render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot,
+          notice: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
+    expect(screen.getByText("3 filed · 1 dissent")).toBeTruthy();
+    expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
+    expect(screen.getByText("Measured watch posture")).toBeTruthy();
+
+    const riskButton = screen.getByRole("button", { name: /Risk Desk/i });
+    fireEvent.click(riskButton);
+
+    expect(riskButton.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("Participant filter · Risk Desk")).toBeTruthy();
+    expect(screen.getByText("3 filed · 1 dissent")).toBeTruthy();
+    expect(screen.getByText("Measured watch posture")).toBeTruthy();
+    expect(screen.queryByText("Synthetic filing pulse")).toBeNull();
+
+    const shell = document.querySelector(".nw-shell");
+    expect(shell).not.toBeNull();
+    fireEvent.keyDown(shell!, { key: "Escape" });
+
+    expect(riskButton.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
+
+    fireEvent.keyDown(shell!, { key: "/" });
+    expect(document.activeElement).toBe(screen.getByLabelText("Ask the desk"));
+  });
+
+  it("distinguishes empty, unavailable, unauthorized, and error states with optional retry", () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{ status: "empty", roomId: null, snapshot: null, notice: null }}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText("THE DESK IS IDLE")).toBeTruthy();
+    expect(screen.getByText("No saved room is selected.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{
+          status: "error",
+          roomId: null,
+          snapshot: null,
+          notice: "The saved room could not be restored.",
+        }}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText("DESK INTERRUPTED")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("The saved room could not be restored.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
+    expect(onRetry).toHaveBeenCalledTimes(2);
+  });
+});
