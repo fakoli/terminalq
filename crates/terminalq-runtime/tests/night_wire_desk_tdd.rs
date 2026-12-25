@@ -1586,8 +1586,23 @@ async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_ro
     )));
     assert!(merged.starters.is_some());
 
-    // Now file a full 5-agent desk scenario: contribution orders stay strictly ascending
-    // and both legacy + desk briefings are preserved.
+    // Calling open_room on a room with an existing current legacy briefing does NOT seed a duplicate.
+    let opened_on_legacy = service
+        .open_night_wire_desk("room_night_wire", "prn_owner_human")
+        .await
+        .expect("open_room on legacy room returns enriched snapshot without duplicating briefing");
+    assert_eq!(opened_on_legacy.revision, unsupported.revision);
+    let legacy_briefing_id = opened_on_legacy
+        .artifacts
+        .iter()
+        .find_map(|a| match a {
+            SnapshotArtifact::Briefing(b) if b.status == "current" => Some(b.artifact_id.clone()),
+            _ => None,
+        })
+        .expect("single current legacy briefing");
+
+    // Now file a full 5-agent desk scenario: contribution orders stay strictly ascending,
+    // legacy briefing & verdict become superseded, and v2 briefing links via supersedes.
     let filed = service
         .submit_desk(desk_cmd(
             ScenarioId::AaplEarnings.prompt(),
@@ -1611,12 +1626,140 @@ async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_ro
             .windows(2)
             .all(|w| { w[0]["order"].as_u64().unwrap() < w[1]["order"].as_u64().unwrap() })
     );
-    let briefing_count = after_filed
+    let briefings: Vec<_> = after_filed
         .artifacts
         .iter()
-        .filter(|a| matches!(a, SnapshotArtifact::Briefing(_)))
-        .count();
-    assert_eq!(briefing_count, 2);
+        .filter_map(|a| match a {
+            SnapshotArtifact::Briefing(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(briefings.len(), 2);
+    assert_eq!(
+        briefings.iter().filter(|b| b.status == "current").count(),
+        1,
+        "must have exactly one current briefing after legacy -> desk transition"
+    );
+    let superseded_brief = briefings
+        .iter()
+        .find(|b| b.artifact_id == legacy_briefing_id)
+        .expect("legacy briefing preserved");
+    assert_eq!(superseded_brief.status, "superseded");
+    assert_eq!(superseded_brief.revision, 2);
+    let current_brief = briefings
+        .iter()
+        .find(|b| b.status == "current")
+        .expect("new desk briefing current");
+    assert_eq!(current_brief.version, 2);
+    assert_eq!(
+        current_brief.supersedes.as_deref(),
+        Some(legacy_briefing_id.as_str())
+    );
+
+    let verdicts: Vec<_> = after_filed
+        .artifacts
+        .iter()
+        .filter_map(|a| match a {
+            SnapshotArtifact::Verdict(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(
+        verdicts.iter().filter(|v| v.status == "current").count(),
+        1,
+        "must have exactly one current verdict after legacy -> desk transition"
+    );
+    assert_eq!(
+        verdicts.iter().filter(|v| v.status == "superseded").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn mandate_update_on_legacy_room_supersedes_legacy_briefing_and_verdict() {
+    // Regression for R2 F1: updating the mandate directly in a room that only had a
+    // legacy submission must supersede the legacy briefing & verdict and link supersedes.
+    let harness = setup_harness("f1-r2-legacy-mandate").await;
+    let service = harness.submission_service();
+
+    let legacy = service
+        .submit(SubmissionCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            prompt: NIGHT_WIRE_STARTER_PROMPT.to_string(),
+            idempotency_key: "f1-r2-legacy-0001".to_string(),
+            expected_revision: Some(0),
+        })
+        .await
+        .expect("legacy submission succeeds");
+    let legacy_snap = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("legacy snapshot");
+    let legacy_briefing_id = legacy_snap
+        .artifacts
+        .iter()
+        .find_map(|a| match a {
+            SnapshotArtifact::Briefing(b) => Some(b.artifact_id.clone()),
+            _ => None,
+        })
+        .expect("legacy briefing");
+
+    let updated = service
+        .update_mandate(MandateUpdateCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            risk_band: Some("conservative".to_string()),
+            horizon: None,
+            coverage: None,
+            expected_revision: Some(legacy.revision),
+            idempotency_key: Some("f1-r2-mandate-0001".to_string()),
+        })
+        .await
+        .expect("mandate update on legacy room succeeds");
+    assert!(updated.changed);
+
+    let snap = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("snapshot after mandate update");
+    let briefings: Vec<_> = snap
+        .artifacts
+        .iter()
+        .filter_map(|a| match a {
+            SnapshotArtifact::Briefing(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(briefings.len(), 2);
+    assert_eq!(
+        briefings.iter().filter(|b| b.status == "current").count(),
+        1
+    );
+    let current_brief = briefings
+        .iter()
+        .find(|b| b.status == "current")
+        .expect("current briefing");
+    assert_eq!(current_brief.version, 2);
+    assert_eq!(
+        current_brief.supersedes.as_deref(),
+        Some(legacy_briefing_id.as_str())
+    );
+    let verdicts: Vec<_> = snap
+        .artifacts
+        .iter()
+        .filter_map(|a| match a {
+            SnapshotArtifact::Verdict(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts.iter().filter(|v| v.status == "current").count(), 1);
+    assert_eq!(
+        verdicts.iter().filter(|v| v.status == "superseded").count(),
+        1
+    );
 }
 
 #[tokio::test]

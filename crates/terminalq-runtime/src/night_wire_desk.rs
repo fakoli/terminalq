@@ -1245,7 +1245,7 @@ pub(crate) fn build_enriched_desk_snapshot(
             participants.push(participant);
         }
     }
-    for verdict in &parsed.legacy_verdicts {
+    for (verdict, _) in &parsed.legacy_verdicts {
         for dissent in &verdict.dissent {
             let contributor = &dissent.contributor;
             if seen_principals.insert(contributor.principal_id.clone()) {
@@ -1269,7 +1269,7 @@ pub(crate) fn build_enriched_desk_snapshot(
     // Deduplicate evidence deterministically across legacy + desk briefings.
     let mut seen_evidence_ids = BTreeSet::new();
     let mut evidence = Vec::new();
-    for (_, items) in &parsed.legacy_briefings {
+    for (_, _, items) in &parsed.legacy_briefings {
         for item in items {
             if seen_evidence_ids.insert(item.evidence_id.clone()) {
                 evidence.push(item.clone());
@@ -1293,7 +1293,7 @@ pub(crate) fn build_enriched_desk_snapshot(
             + parsed.ledgers.len()
             + parsed.verdicts.len(),
     );
-    for (briefing, _) in parsed.legacy_briefings {
+    for (briefing, _, _) in parsed.legacy_briefings {
         artifacts.push(SnapshotArtifact::Briefing(briefing));
     }
     for (briefing, _, _) in parsed.briefings {
@@ -1309,7 +1309,7 @@ pub(crate) fn build_enriched_desk_snapshot(
         artifacts.push(SnapshotArtifact::Ledger(ledger));
     }
     let mut dissent_items = 0_usize;
-    for verdict in parsed.legacy_verdicts {
+    for (verdict, _) in parsed.legacy_verdicts {
         dissent_items += verdict.dissent.len();
         artifacts.push(SnapshotArtifact::Verdict(verdict));
     }
@@ -1420,7 +1420,7 @@ fn compute_latest_snapshot_timestamp(
     for (briefing, _, _) in &parsed.briefings {
         consider(&briefing.created_at);
     }
-    for (briefing, _) in &parsed.legacy_briefings {
+    for (briefing, _, _) in &parsed.legacy_briefings {
         consider(&briefing.created_at);
     }
     for (book, _, _, _) in &parsed.books {
@@ -1429,7 +1429,7 @@ fn compute_latest_snapshot_timestamp(
     for (verdict, _, _, _) in &parsed.verdicts {
         consider(&verdict.created_at);
     }
-    for verdict in &parsed.legacy_verdicts {
+    for (verdict, _) in &parsed.legacy_verdicts {
         consider(&verdict.created_at);
     }
     for (ledger, _, _, _) in &parsed.ledgers {
@@ -1555,8 +1555,8 @@ struct ParsedDeskResources {
     desk_submissions: Vec<StoredDeskSubmissionEntry>,
     legacy_filings: Vec<(u64, FilingProgress, String)>,
     legacy_contributions: Vec<SnapshotContribution>,
-    legacy_briefings: Vec<(BriefingArtifact, Vec<EvidenceArtifact>)>,
-    legacy_verdicts: Vec<VerdictArtifact>,
+    legacy_briefings: Vec<(BriefingArtifact, Revision, Vec<EvidenceArtifact>)>,
+    legacy_verdicts: Vec<(VerdictArtifact, Revision)>,
 }
 
 impl ParsedDeskResources {
@@ -1572,16 +1572,13 @@ impl ParsedDeskResources {
             .iter()
             .rev()
             .find(|(briefing, _, _)| briefing.status == "current")
+            .or_else(|| {
+                self.legacy_briefings
+                    .iter()
+                    .rev()
+                    .find(|(briefing, _, _)| briefing.status == "current")
+            })
             .map(|(briefing, _, _)| briefing)
-    }
-
-    fn current_briefing_with_rev(
-        &self,
-    ) -> Option<&(BriefingArtifact, Revision, Vec<EvidenceArtifact>)> {
-        self.briefings
-            .iter()
-            .rev()
-            .find(|(briefing, _, _)| briefing.status == "current")
     }
 
     fn current_book(&self) -> Option<&(BookArtifact, u64, Option<String>, Revision)> {
@@ -1591,11 +1588,19 @@ impl ParsedDeskResources {
             .find(|(book, _, _, _)| book.status == "current")
     }
 
-    fn current_verdict(&self) -> Option<&(RebriefVerdictArtifact, u64, Option<String>, Revision)> {
+    fn current_verdict_id(&self) -> Option<String> {
         self.verdicts
             .iter()
             .rev()
             .find(|(verdict, _, _, _)| verdict.status == "current")
+            .map(|(verdict, _, _, _)| verdict.artifact_id.clone())
+            .or_else(|| {
+                self.legacy_verdicts
+                    .iter()
+                    .rev()
+                    .find(|(verdict, _)| verdict.status == "current")
+                    .map(|(verdict, _)| verdict.artifact_id.clone())
+            })
     }
 
     fn current_ledger(&self) -> Option<&(LedgerArtifact, u64, Option<String>, Revision)> {
@@ -1655,7 +1660,7 @@ impl ParsedDeskResources {
         let legacy_max = self
             .legacy_briefings
             .iter()
-            .map(|(briefing, _)| briefing.version)
+            .map(|(briefing, _, _)| briefing.version)
             .max()
             .unwrap_or(0);
         desk_max
@@ -1740,10 +1745,12 @@ fn parse_desk_resources(
                     parsed.legacy_contributions.push(*contribution);
                 }
                 DurableNightWireState::Briefing { briefing, evidence } => {
-                    parsed.legacy_briefings.push((briefing, evidence));
+                    parsed
+                        .legacy_briefings
+                        .push((briefing, resource.revision(), evidence));
                 }
                 DurableNightWireState::Verdict { verdict } => {
-                    parsed.legacy_verdicts.push(verdict);
+                    parsed.legacy_verdicts.push((verdict, resource.revision()));
                 }
             }
             continue;
@@ -1860,7 +1867,7 @@ fn parse_desk_resources(
     });
     parsed
         .legacy_verdicts
-        .sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+        .sort_by(|a, b| a.0.artifact_id.cmp(&b.0.artifact_id));
     parsed.desk_submissions.sort_by(|a, b| {
         a.result
             .revision
@@ -2352,61 +2359,17 @@ fn build_filed_desk_batch(
         events: lead_events,
     };
 
-    // Supersede prior active briefing, verdict, and ledger without deleting history.
+    // Supersede all prior active briefings & verdicts (both desk and legacy) and prior ledger
+    // without deleting history.
     let mut updates = Vec::new();
-    if let Some((prior_briefing, prior_entity_rev, prior_evidence)) =
-        parsed.current_briefing_with_rev()
-    {
-        let next_rev = prior_entity_rev
-            .checked_next()
-            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
-            .get();
-        let mut superseded = prior_briefing.clone();
-        superseded.status = "superseded".to_string();
-        superseded.revision = next_rev;
-        let state = DurableDeskResource::Briefing {
-            briefing: Box::new(superseded),
-            evidence: prior_evidence.clone(),
-        };
-        updates.push(build_superseded_update(
-            &validated.room_id,
-            &validated.actor_principal_id,
-            &prior_briefing.artifact_id,
-            "briefing",
-            next_rev,
-            prior_briefing.version,
-            &state,
-            occurred_at,
-            next_event_id()?,
-        )?);
-    }
-    if let Some((prior_verdict, prior_version, prior_supersedes, prior_entity_rev)) =
-        parsed.current_verdict()
-    {
-        let next_rev = prior_entity_rev
-            .checked_next()
-            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
-            .get();
-        let mut superseded = prior_verdict.clone();
-        superseded.status = "superseded".to_string();
-        superseded.revision = next_rev;
-        let state = DurableDeskResource::Verdict {
-            version: *prior_version,
-            supersedes: prior_supersedes.clone(),
-            verdict: Box::new(superseded),
-        };
-        updates.push(build_superseded_update(
-            &validated.room_id,
-            &validated.actor_principal_id,
-            &prior_verdict.artifact_id,
-            "verdict",
-            next_rev,
-            *prior_version,
-            &state,
-            occurred_at,
-            next_event_id()?,
-        )?);
-    }
+    append_briefing_and_verdict_supersessions(
+        &validated.room_id,
+        &validated.actor_principal_id,
+        parsed,
+        occurred_at,
+        &mut next_event_id,
+        &mut updates,
+    )?;
     if let Some((prior_ledger, prior_version, prior_supersedes, prior_entity_rev)) =
         parsed.current_ledger()
     {
@@ -2568,9 +2531,7 @@ fn build_filed_desk_batch(
 
     let verdict_state = DurableDeskResource::Verdict {
         version: briefing_version,
-        supersedes: parsed
-            .current_verdict()
-            .map(|(v, _, _, _)| v.artifact_id.clone()),
+        supersedes: parsed.current_verdict_id(),
         verdict: Box::new(verdict),
     };
     trailing_creates.push(build_artifact_trailing_create(
@@ -2734,35 +2695,6 @@ fn build_mandate_atomic_batch(
             .map_err(|error| MandateError::CorruptState(error.to_string()))?,
         );
     }
-    if let Some((prior_briefing, prior_entity_rev, prior_evidence)) =
-        parsed.current_briefing_with_rev()
-    {
-        let next_rev = prior_entity_rev
-            .checked_next()
-            .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
-            .get();
-        let mut superseded = prior_briefing.clone();
-        superseded.status = "superseded".to_string();
-        superseded.revision = next_rev;
-        let state = DurableDeskResource::Briefing {
-            briefing: Box::new(superseded),
-            evidence: prior_evidence.clone(),
-        };
-        updates.push(
-            build_superseded_update(
-                room_id,
-                actor_principal_id,
-                &prior_briefing.artifact_id,
-                "briefing",
-                next_rev,
-                prior_briefing.version,
-                &state,
-                &ctx.occurred_at,
-                next_event_id()?,
-            )
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        );
-    }
     if let Some((prior_book, prior_version, prior_supersedes, prior_entity_rev)) =
         parsed.current_book()
     {
@@ -2793,36 +2725,18 @@ fn build_mandate_atomic_batch(
             .map_err(|error| MandateError::CorruptState(error.to_string()))?,
         );
     }
-    if let Some((prior_verdict, prior_version, prior_supersedes, prior_entity_rev)) =
-        parsed.current_verdict()
-    {
-        let next_rev = prior_entity_rev
-            .checked_next()
-            .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
-            .get();
-        let mut superseded = prior_verdict.clone();
-        superseded.status = "superseded".to_string();
-        superseded.revision = next_rev;
-        let state = DurableDeskResource::Verdict {
-            version: *prior_version,
-            supersedes: prior_supersedes.clone(),
-            verdict: Box::new(superseded),
-        };
-        updates.push(
-            build_superseded_update(
-                room_id,
-                actor_principal_id,
-                &prior_verdict.artifact_id,
-                "verdict",
-                next_rev,
-                *prior_version,
-                &state,
-                &ctx.occurred_at,
-                next_event_id()?,
-            )
-            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
-        );
-    }
+    let mut sub_event_id = || -> Result<EventId, SubmissionError> {
+        next_event_id().map_err(|error| SubmissionError::Script(error.to_string()))
+    };
+    append_briefing_and_verdict_supersessions(
+        room_id,
+        actor_principal_id,
+        parsed,
+        &ctx.occurred_at,
+        &mut sub_event_id,
+        &mut updates,
+    )
+    .map_err(|error| MandateError::CorruptState(error.to_string()))?;
     if let Some((prior_ledger, prior_version, prior_supersedes, prior_entity_rev)) =
         parsed.current_ledger()
     {
@@ -2920,9 +2834,7 @@ fn build_mandate_atomic_batch(
 
     let verdict_state = DurableDeskResource::Verdict {
         version: ctx.briefing_version,
-        supersedes: parsed
-            .current_verdict()
-            .map(|(v, _, _, _)| v.artifact_id.clone()),
+        supersedes: parsed.current_verdict_id(),
         verdict: Box::new(bundle.verdict.clone()),
     };
     trailing_creates.push(
@@ -3318,6 +3230,133 @@ fn build_synthesis_contribution(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn append_briefing_and_verdict_supersessions<F>(
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    parsed: &ParsedDeskResources,
+    occurred_at: &str,
+    next_event_id: &mut F,
+    updates: &mut Vec<UpdateResourceMutation>,
+) -> Result<(), SubmissionError>
+where
+    F: FnMut() -> Result<EventId, SubmissionError>,
+{
+    for (prior_briefing, prior_entity_rev, prior_evidence) in &parsed.briefings {
+        if prior_briefing.status != "current" {
+            continue;
+        }
+        let next_rev = prior_entity_rev
+            .checked_next()
+            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
+            .get();
+        let mut superseded = prior_briefing.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
+        let state = DurableDeskResource::Briefing {
+            briefing: Box::new(superseded),
+            evidence: prior_evidence.clone(),
+        };
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_briefing.artifact_id,
+            "briefing",
+            next_rev,
+            prior_briefing.version,
+            &state,
+            occurred_at,
+            next_event_id()?,
+        )?);
+    }
+    for (prior_briefing, prior_entity_rev, prior_evidence) in &parsed.legacy_briefings {
+        if prior_briefing.status != "current" {
+            continue;
+        }
+        let next_rev = prior_entity_rev
+            .checked_next()
+            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
+            .get();
+        let mut superseded = prior_briefing.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
+        let state_json = json!({
+            "kind": "briefing",
+            "briefing": superseded,
+            "evidence": prior_evidence,
+        })
+        .to_string();
+        updates.push(build_raw_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_briefing.artifact_id,
+            "briefing",
+            next_rev,
+            Some(prior_briefing.version),
+            state_json,
+            occurred_at,
+            next_event_id()?,
+        )?);
+    }
+    for (prior_verdict, prior_version, prior_supersedes, prior_entity_rev) in &parsed.verdicts {
+        if prior_verdict.status != "current" {
+            continue;
+        }
+        let next_rev = prior_entity_rev
+            .checked_next()
+            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
+            .get();
+        let mut superseded = prior_verdict.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
+        let state = DurableDeskResource::Verdict {
+            version: *prior_version,
+            supersedes: prior_supersedes.clone(),
+            verdict: Box::new(superseded),
+        };
+        updates.push(build_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_verdict.artifact_id,
+            "verdict",
+            next_rev,
+            *prior_version,
+            &state,
+            occurred_at,
+            next_event_id()?,
+        )?);
+    }
+    for (prior_verdict, prior_entity_rev) in &parsed.legacy_verdicts {
+        if prior_verdict.status != "current" {
+            continue;
+        }
+        let next_rev = prior_entity_rev
+            .checked_next()
+            .map_err(|_| SubmissionError::Persistence(MutationError::RevisionExhausted))?
+            .get();
+        let mut superseded = prior_verdict.clone();
+        superseded.status = "superseded".to_string();
+        superseded.revision = next_rev;
+        let state_json = json!({
+            "kind": "verdict",
+            "verdict": superseded,
+        })
+        .to_string();
+        updates.push(build_raw_superseded_update(
+            room_id,
+            actor_principal_id,
+            &prior_verdict.artifact_id,
+            "verdict",
+            next_rev,
+            None,
+            state_json,
+            occurred_at,
+            next_event_id()?,
+        )?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_superseded_update(
     room_id: &RoomId,
     actor_principal_id: &PrincipalId,
@@ -3326,6 +3365,33 @@ fn build_superseded_update(
     next_entity_revision: u64,
     version: u64,
     state: &DurableDeskResource,
+    occurred_at: &str,
+    event_id: EventId,
+) -> Result<UpdateResourceMutation, SubmissionError> {
+    let state_json =
+        serde_json::to_string(state).map_err(|error| SubmissionError::Script(error.to_string()))?;
+    build_raw_superseded_update(
+        room_id,
+        actor_principal_id,
+        artifact_id,
+        artifact_kind,
+        next_entity_revision,
+        Some(version),
+        state_json,
+        occurred_at,
+        event_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_raw_superseded_update(
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    artifact_id: &str,
+    artifact_kind: &str,
+    next_entity_revision: u64,
+    version: Option<u64>,
+    state_json: String,
     occurred_at: &str,
     event_id: EventId,
 ) -> Result<UpdateResourceMutation, SubmissionError> {
@@ -3349,8 +3415,7 @@ fn build_superseded_update(
         resource_id: ResourceId::parse(artifact_id).map_err(|_| SubmissionError::InvalidRequest)?,
         expected_room_revision: None,
         final_room_revision_json_pointer: None,
-        state_json: serde_json::to_string(state)
-            .map_err(|error| SubmissionError::Script(error.to_string()))?,
+        state_json,
         occurred_at: occurred_at.to_string(),
         events: vec![event],
     })
