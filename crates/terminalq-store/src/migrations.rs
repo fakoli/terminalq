@@ -3,23 +3,25 @@
 use crate::STORE_SCHEMA_VERSION;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Executor, Row, SqliteConnection, SqlitePool};
 use std::fmt;
 use std::str::FromStr;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PREFERENCES_MIGRATION: &str = include_str!("../migrations/0002_preferences.sql");
-const VERSIONED_MIGRATION: &str = include_str!("../schema/0002_versioned_migrations.sql");
-static SQLX_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
+pub(crate) const VERSIONED_MIGRATION: &str =
+    include_str!("../schema/0002_versioned_migrations.sql");
+const DISPATCH_MIGRATION: &str =
+    include_str!("../migrations/0003_event_dispatch_cursors.sql");
 
 #[derive(Clone, Copy)]
-struct Migration {
-    version: u32,
-    name: &'static str,
-    sql: &'static str,
+pub(crate) struct Migration {
+    pub(crate) version: u32,
+    pub(crate) name: &'static str,
+    pub(crate) sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         name: "initial",
@@ -29,6 +31,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "versioned_migrations",
         sql: VERSIONED_MIGRATION,
+    },
+    Migration {
+        version: 3,
+        name: "event_dispatch_cursors",
+        sql: DISPATCH_MIGRATION,
     },
 ];
 
@@ -116,7 +123,9 @@ struct SchemaObject {
 struct ExpectedSchemas {
     version_one: Vec<SchemaObject>,
     version_one_with_preferences: Vec<SchemaObject>,
+    version_one_with_dispatch: Vec<SchemaObject>,
     version_two: Vec<SchemaObject>,
+    version_three: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -179,57 +188,65 @@ where
 ///
 /// A failed step rolls the entire upgrade back, including the schema version and
 /// migration ledger. Existing data is never dropped or recreated.
-pub async fn migrate(pool: &SqlitePool) -> Result<MigrationReport, MigrationError> {
-    let expected = expected_schemas().await?;
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let from_version = detect_version(&mut transaction, &expected).await?;
-    validate_integrity(&mut transaction, from_version).await?;
+pub fn migrate(
+    pool: &SqlitePool,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<MigrationReport, MigrationError>> + Send + '_>> {
+    Box::pin(async move {
+        let expected = expected_schemas().await?;
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let from_version = detect_version(&mut transaction, &expected).await?;
+        validate_integrity(&mut transaction, from_version).await?;
 
-    let mut applied_versions = Vec::new();
-    for migration in MIGRATIONS
-        .iter()
-        .copied()
-        .filter(|migration| migration.version > from_version)
-    {
-        if migration.version == 2 && !table_exists(&mut transaction, "user_preferences").await? {
-            sqlx::raw_sql(PREFERENCES_MIGRATION)
+        let mut applied_versions = Vec::new();
+        for migration in MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version > from_version)
+        {
+            if migration.version == 2 && !table_exists(&mut transaction, "user_preferences").await? {
+                (&mut *transaction)
+                    .execute(PREFERENCES_MIGRATION)
+                    .await
+                    .map_err(|source| MigrationError::MigrationFailed {
+                        version: migration.version,
+                        source,
+                    })?;
+            }
+            let skip_sql = migration.version == 3
+                && table_exists(&mut transaction, "event_dispatch_cursors").await?;
+            if !skip_sql {
+                (&mut *transaction)
+                    .execute(migration.sql)
+                    .await
+                    .map_err(|source| MigrationError::MigrationFailed {
+                        version: migration.version,
+                        source,
+                    })?;
+            }
+            applied_versions.push(migration.version);
+        }
+
+        if from_version < STORE_SCHEMA_VERSION {
+            record_pending_migration_history(&mut transaction).await?;
+            let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
+            sqlx::query(&user_version)
                 .execute(&mut *transaction)
                 .await
                 .map_err(|source| MigrationError::MigrationFailed {
-                    version: migration.version,
+                    version: STORE_SCHEMA_VERSION,
                     source,
                 })?;
         }
-        sqlx::raw_sql(migration.sql)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|source| MigrationError::MigrationFailed {
-                version: migration.version,
-                source,
-            })?;
-        applied_versions.push(migration.version);
-    }
 
-    if from_version < STORE_SCHEMA_VERSION {
-        record_pending_migration_history(&mut transaction).await?;
-        let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
-        sqlx::query(&user_version)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|source| MigrationError::MigrationFailed {
-                version: STORE_SCHEMA_VERSION,
-                source,
-            })?;
-    }
+        let final_version = detect_version(&mut transaction, &expected).await?;
+        validate_integrity(&mut transaction, final_version).await?;
+        transaction.commit().await?;
 
-    let final_version = detect_version(&mut transaction, &expected).await?;
-    validate_integrity(&mut transaction, final_version).await?;
-    transaction.commit().await?;
-
-    Ok(MigrationReport {
-        from_version,
-        to_version: final_version,
-        applied_versions,
+        Ok(MigrationReport {
+            from_version,
+            to_version: final_version,
+            applied_versions,
+        })
     })
 }
 
@@ -306,7 +323,10 @@ async fn detect_version(
         };
     }
 
-    if actual == expected.version_one || actual == expected.version_one_with_preferences {
+    if actual == expected.version_one
+        || actual == expected.version_one_with_preferences
+        || actual == expected.version_one_with_dispatch
+    {
         return if declared == 0 || declared == 1 {
             Ok(1)
         } else {
@@ -318,13 +338,24 @@ async fn detect_version(
     }
 
     if actual == expected.version_two {
-        if declared != i64::from(STORE_SCHEMA_VERSION) {
+        if declared != 2 {
             return Err(incompatible(
                 declared,
                 "version 2 schema must declare user_version 2",
             ));
         }
-        validate_migration_history(connection).await?;
+        validate_migration_history_up_to(connection, 2).await?;
+        return Ok(2);
+    }
+
+    if actual == expected.version_three {
+        if declared != i64::from(STORE_SCHEMA_VERSION) {
+            return Err(incompatible(
+                declared,
+                format!("version {STORE_SCHEMA_VERSION} schema must declare user_version {STORE_SCHEMA_VERSION}"),
+            ));
+        }
+        validate_migration_history_up_to(connection, STORE_SCHEMA_VERSION).await?;
         return Ok(STORE_SCHEMA_VERSION);
     }
 
@@ -360,53 +391,99 @@ async fn validate_integrity(
             "SQLite foreign_key_check found invalid references",
         ));
     }
-    if version == STORE_SCHEMA_VERSION {
-        let floor_violations: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)
-             FROM room_mutation_heads AS heads
-             LEFT JOIN durable_event_retention_floors AS floors
-               ON floors.room_id = heads.room_id
-             LEFT JOIN (
-                 SELECT room_id, MIN(room_sequence) AS min_sequence
-                 FROM durable_events
-                 GROUP BY room_id
-             ) AS events ON events.room_id = heads.room_id
-             WHERE floors.room_id IS NULL
-                OR floors.first_retained_sequence > heads.last_event_sequence + 1
-                OR floors.first_retained_sequence
-                   <> COALESCE(events.min_sequence, heads.last_event_sequence + 1)",
-        )
-        .fetch_one(&mut *connection)
-        .await?;
-        if floor_violations != 0 {
-            return Err(incompatible(
-                i64::from(version),
-                format!(
-                    "durable-event retention floor registry is inconsistent ({floor_violations} violations)"
-                ),
-            ));
-        }
+    if version >= 2 {
+        validate_retention_floors(connection, version).await?;
     }
     Ok(())
 }
 
-async fn validate_migration_history(
-    connection: &mut SqliteConnection,
+pub(crate) async fn validate_retention_floors_on_pool(
+    pool: &SqlitePool,
+    version: u32,
 ) -> Result<(), MigrationError> {
+    let floor_violations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM room_mutation_heads AS heads
+         LEFT JOIN durable_event_retention_floors AS floors
+           ON floors.room_id = heads.room_id
+         LEFT JOIN (
+             SELECT room_id, MIN(room_sequence) AS min_sequence
+             FROM durable_events
+             GROUP BY room_id
+         ) AS events ON events.room_id = heads.room_id
+         WHERE floors.room_id IS NULL
+            OR floors.first_retained_sequence > heads.last_event_sequence + 1
+            OR floors.first_retained_sequence
+               <> COALESCE(events.min_sequence, heads.last_event_sequence + 1)",
+    )
+    .fetch_one(pool)
+    .await?;
+    if floor_violations != 0 {
+        return Err(incompatible(
+            i64::from(version),
+            format!(
+                "durable-event retention floor registry is inconsistent ({floor_violations} violations)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_retention_floors(
+    connection: &mut SqliteConnection,
+    version: u32,
+) -> Result<(), MigrationError> {
+    let floor_violations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM room_mutation_heads AS heads
+         LEFT JOIN durable_event_retention_floors AS floors
+           ON floors.room_id = heads.room_id
+         LEFT JOIN (
+             SELECT room_id, MIN(room_sequence) AS min_sequence
+             FROM durable_events
+             GROUP BY room_id
+         ) AS events ON events.room_id = heads.room_id
+         WHERE floors.room_id IS NULL
+            OR floors.first_retained_sequence > heads.last_event_sequence + 1
+            OR floors.first_retained_sequence
+               <> COALESCE(events.min_sequence, heads.last_event_sequence + 1)",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if floor_violations != 0 {
+        return Err(incompatible(
+            i64::from(version),
+            format!(
+                "durable-event retention floor registry is inconsistent ({floor_violations} violations)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_migration_history_on_pool(
+    pool: &SqlitePool,
+    target_version: u32,
+) -> Result<(), MigrationError> {
+    let expected: Vec<Migration> = MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version <= target_version)
+        .collect();
     let rows = sqlx::query(
         "SELECT version, name, checksum
          FROM terminalq_schema_migrations
          ORDER BY version",
     )
-    .fetch_all(&mut *connection)
+    .fetch_all(pool)
     .await?;
-    if rows.len() != MIGRATIONS.len() {
+    if rows.len() != expected.len() {
         return Err(incompatible(
-            i64::from(STORE_SCHEMA_VERSION),
+            i64::from(target_version),
             "migration ledger is incomplete",
         ));
     }
-    for (row, migration) in rows.iter().zip(MIGRATIONS) {
+    for (row, migration) in rows.iter().zip(expected) {
         let version: i64 = row.try_get("version")?;
         let name: String = row.try_get("name")?;
         let checksum: Vec<u8> = row.try_get("checksum")?;
@@ -416,7 +493,50 @@ async fn validate_migration_history(
             || checksum.as_slice() != expected_checksum.as_slice()
         {
             return Err(incompatible(
-                i64::from(STORE_SCHEMA_VERSION),
+                i64::from(target_version),
+                format!(
+                    "migration ledger entry {} does not match this build",
+                    migration.version
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_migration_history_up_to(
+    connection: &mut SqliteConnection,
+    target_version: u32,
+) -> Result<(), MigrationError> {
+    let expected: Vec<Migration> = MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version <= target_version)
+        .collect();
+    let rows = sqlx::query(
+        "SELECT version, name, checksum
+         FROM terminalq_schema_migrations
+         ORDER BY version",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    if rows.len() != expected.len() {
+        return Err(incompatible(
+            i64::from(target_version),
+            "migration ledger is incomplete",
+        ));
+    }
+    for (row, migration) in rows.iter().zip(expected) {
+        let version: i64 = row.try_get("version")?;
+        let name: String = row.try_get("name")?;
+        let checksum: Vec<u8> = row.try_get("checksum")?;
+        let expected_checksum = Sha256::digest(migration.sql.as_bytes());
+        if version != i64::from(migration.version)
+            || name != migration.name
+            || checksum.as_slice() != expected_checksum.as_slice()
+        {
+            return Err(incompatible(
+                i64::from(target_version),
                 format!(
                     "migration ledger entry {} does not match this build",
                     migration.version
@@ -431,33 +551,43 @@ async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
     let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
+        .connect_with(options.clone())
+        .await?;
+    sqlx::raw_sql(INITIAL_MIGRATION).execute(&pool).await?;
+    let version_one = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(PREFERENCES_MIGRATION).execute(&pool).await?;
+    let version_one_with_preferences = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(VERSIONED_MIGRATION).execute(&pool).await?;
+    let version_two = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(DISPATCH_MIGRATION).execute(&pool).await?;
+    let version_three = schema_objects_from_pool(&pool).await?;
+    pool.close().await;
+
+    let dispatch_pool = SqlitePoolOptions::new()
+        .max_connections(1)
         .connect_with(options)
         .await?;
-    SQLX_MIGRATOR
-        .run(&pool)
-        .await
-        .map_err(|error| MigrationError::Storage(sqlx::Error::Protocol(error.to_string())))?;
-    let mut connection = pool.acquire().await?;
-    let version_one_with_preferences = schema_objects(&mut connection).await?;
-    let version_one = version_one_with_preferences
-        .iter()
-        .filter(|object| {
-            !matches!(
-                object.table_name.as_str(),
-                "user_preferences" | "room_snapshots"
-            )
-        })
-        .cloned()
-        .collect();
-    sqlx::query(VERSIONED_MIGRATION)
-        .execute(&mut *connection)
+    sqlx::raw_sql(INITIAL_MIGRATION)
+        .execute(&dispatch_pool)
         .await?;
-    let version_two = schema_objects(&mut connection).await?;
+    sqlx::raw_sql(DISPATCH_MIGRATION)
+        .execute(&dispatch_pool)
+        .await?;
+    let version_one_with_dispatch = schema_objects_from_pool(&dispatch_pool).await?;
+    dispatch_pool.close().await;
+
     Ok(ExpectedSchemas {
         version_one,
         version_one_with_preferences,
+        version_one_with_dispatch,
         version_two,
+        version_three,
     })
+}
+
+async fn schema_objects_from_pool(pool: &SqlitePool) -> Result<Vec<SchemaObject>, sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    schema_objects(&mut connection).await
 }
 
 async fn schema_objects(

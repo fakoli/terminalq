@@ -3,18 +3,29 @@
 use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use axum::Extension;
 use axum::Router;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::middleware;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
-use chrono::{DateTime, SecondsFormat, Utc};
 use std::net::SocketAddr;
-use std::time::SystemTime;
+use std::sync::Arc;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
+use terminalq_runtime::submission::{
+    NightWireSubmissionService, ProgressSchedule, SyntheticSubmissionStore,
+};
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::dispatch::{
+    DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
+};
+use terminalq_store::events::EventStore;
+use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
+
+const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
+const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
 
 const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 (() => {
@@ -44,7 +55,7 @@ const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 #[derive(Debug)]
 pub enum ServerError {
     Bind { port: u16, message: String },
-    StoreUnavailable,
+    Store { message: String },
     Serve { message: String },
 }
 
@@ -54,13 +65,192 @@ impl std::fmt::Display for ServerError {
             ServerError::Bind { port, message } => {
                 write!(f, "cannot bind 127.0.0.1:{port}: {message}")
             }
-            ServerError::StoreUnavailable => f.write_str("durable store initialization failed"),
+            ServerError::Store { message } => {
+                write!(f, "cannot initialize local store: {message}")
+            }
             ServerError::Serve { message } => write!(f, "local server failed: {message}"),
         }
     }
 }
 
 impl std::error::Error for ServerError {}
+
+/// Store-validated services that retain exclusive ownership without starting
+/// background dispatch. Production startup must bind its listener before
+/// consuming this value.
+#[derive(Debug)]
+pub struct PreparedServerServices {
+    sse: crate::sse::SseService,
+    pool: sqlx::SqlitePool,
+    mutations: AtomicMutationStore,
+    preferences: terminalq_store::preferences::PreferenceStore,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+}
+
+impl PreparedServerServices {
+    /// Read handle used by startup integration tests and pre-bind wiring.
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    /// Non-publishing mutation handle. Commits remain in the durable outbox
+    /// until dispatch is started after a successful listener bind.
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+
+    /// Starts the sole durable dispatcher after the listener is bound.
+    pub fn start_dispatcher(self) -> ServerServices {
+        let dispatcher = Arc::new(EventDispatcher::start(
+            self.pool.clone(),
+            Arc::new(self.sse.clone()),
+            DEFAULT_DISPATCH_RETRY_INTERVAL,
+        ));
+        let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
+        ServerServices {
+            sse: self.sse,
+            mutations,
+            preferences: self.preferences,
+            dispatcher,
+            ownership: self.ownership,
+            progress_schedule: None,
+        }
+    }
+}
+
+/// Fully initialized production services retained for the server lifetime.
+#[derive(Debug, Clone)]
+pub struct ServerServices {
+    sse: crate::sse::SseService,
+    mutations: AtomicMutationStore,
+    preferences: terminalq_store::preferences::PreferenceStore,
+    dispatcher: Arc<EventDispatcher>,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+    progress_schedule: Option<ProgressSchedule>,
+}
+
+impl ServerServices {
+    pub const fn sse(&self) -> &crate::sse::SseService {
+        &self.sse
+    }
+
+    pub const fn mutations(&self) -> &AtomicMutationStore {
+        &self.mutations
+    }
+
+    /// Overrides the staged submission observation schedule for deterministic
+    /// integration tests. Production keeps the default observation window.
+    pub fn with_progress_schedule(mut self, schedule: ProgressSchedule) -> Self {
+        self.progress_schedule = Some(schedule);
+        self
+    }
+}
+
+/// Acquires exclusive store ownership, then opens and validates services
+/// without starting the dispatcher. The caller binds first and only then calls
+/// `PreparedServerServices::start_dispatcher`.
+pub async fn initialize_services(
+    config: &AppConfig,
+) -> Result<PreparedServerServices, ServerError> {
+    let ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    let pool = terminalq_store::startup::open_local(
+        &config.store_path(),
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
+    let preferences = terminalq_store::preferences::PreferenceStore::new(pool);
+    initialize_services_with_ownership_and_preferences(config, Arc::new(ownership), preferences)
+        .await
+}
+
+/// Acquires exclusive store ownership and validates services over an already
+/// coordinated store handle without opening a second SQLite pool.
+pub async fn initialize_services_with_preferences(
+    config: &AppConfig,
+    preferences: terminalq_store::preferences::PreferenceStore,
+) -> Result<PreparedServerServices, ServerError> {
+    let ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    initialize_services_with_ownership_and_preferences(config, Arc::new(ownership), preferences)
+        .await
+}
+
+/// Validates services over an already acquired exclusive ownership guard and
+/// coordinated store handle without opening a second SQLite pool.
+pub async fn initialize_services_with_ownership_and_preferences(
+    config: &AppConfig,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+    preferences: terminalq_store::preferences::PreferenceStore,
+) -> Result<PreparedServerServices, ServerError> {
+    let pool = preferences.pool().clone();
+    let mutations = AtomicMutationStore::new(pool.clone());
+    mutations
+        .initialize()
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    preferences
+        .initialize()
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    terminalq_store::startup::ensure_managed_store_ready(
+        &pool,
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
+    let owner =
+        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    preferences
+        .provision_owner_principal(
+            &owner,
+            LOCAL_OWNER_DISPLAY_NAME,
+            terminalq_store::startup::SEED_CREATED_AT,
+        )
+        .await
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    if matches!(config.mode, crate::config::Mode::Synthetic) {
+        let live_store = config.live_root.join("store.sqlite3");
+        if let Ok(store) = SyntheticSubmissionStore::from_isolated_paths_with_store(
+            &config.store_path(),
+            &live_store,
+            mutations.clone(),
+        ) {
+            let submission = NightWireSubmissionService::new(store);
+            submission
+                .reconcile_orphaned_progress()
+                .await
+                .map_err(|error| ServerError::Store {
+                    message: format!("cannot reconcile staged synthetic submissions: {error}"),
+                })?;
+        }
+    }
+    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
+    Ok(PreparedServerServices {
+        sse,
+        pool,
+        mutations,
+        preferences,
+        ownership,
+    })
+}
 
 async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthReport {
     let mode = config.mode;
@@ -83,6 +273,53 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     }
 }
 
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn web_index(config: AppConfig, live: LiveDependencies) -> impl IntoResponse {
+    let report = compute_report(config, live).await;
+    let mode = report.mode.as_str();
+    let status = report.status.as_str();
+    let remediation = report
+        .remediation
+        .as_deref()
+        .map(|message| format!("<p>Unconfigured: {}</p>", escape_html(message)))
+        .unwrap_or_default();
+    let runtime_status = format!(
+        "<aside id=\"terminalq-runtime-status\" data-mode=\"{mode}\" data-status=\"{status}\" aria-live=\"polite\"><p>Mode: {mode}</p><p>Status: {status}</p>{remediation}</aside>"
+    );
+    let body = WEB_INDEX_HTML
+        .replacen(
+            "<div id=\"root\"></div>",
+            &format!("{runtime_status}<div id=\"root\"></div>"),
+            1,
+        )
+        .replacen("</body>", &format!("{BOOTSTRAP_RELAY_SCRIPT}</body>"), 1);
+    (
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        Html(body),
+    )
+}
+
+async fn web_app_javascript() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        WEB_APP_JAVASCRIPT,
+    )
+}
+
 /// Builds the local router with a fresh fail-closed authentication state.
 pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
     let auth = AuthState::disabled(config.mode);
@@ -91,7 +328,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_preferences(config, live, auth, None)
+    router_with_optional_services(config, live, auth, None, None, None, None, None)
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -101,34 +338,117 @@ pub fn router_with_auth_and_preferences(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Router {
-    router_with_optional_preferences(config, live, auth, Some(preferences))
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
-fn router_with_optional_preferences(
+/// Builds the local router with authenticated room-scoped SSE delivery.
+pub fn router_with_auth_and_sse(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Router {
+    router_with_optional_services(config, live, auth, None, Some(sse), None, None, None)
+}
+
+/// Builds the production router and retains the publishing mutation store used
+/// by future mutation handlers alongside the shared SSE hub.
+pub fn router_with_auth_and_services(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+) -> Router {
+    let ServerServices {
+        sse,
+        mutations,
+        preferences,
+        dispatcher,
+        ownership,
+        progress_schedule,
+    } = services;
+    let submission_dispatcher = dispatcher.handle();
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        Some(sse),
+        Some(mutations.clone()),
+        Some(submission_dispatcher),
+        progress_schedule,
+    )
+    .layer(Extension(mutations))
+    .layer(Extension(dispatcher))
+    .layer(Extension(ownership))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn router_with_optional_services(
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    sse: Option<crate::sse::SseService>,
+    submission_store: Option<AtomicMutationStore>,
+    submission_dispatcher: Option<EventDispatchHandle>,
+    progress_schedule: Option<ProgressSchedule>,
+) -> Router {
+    let submission = match config.mode {
+        crate::config::Mode::Synthetic => {
+            let store = match (submission_store, submission_dispatcher) {
+                (Some(store), _) => SyntheticSubmissionStore::from_isolated_paths_with_store(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                    store,
+                ),
+                (None, Some(dispatcher)) => {
+                    SyntheticSubmissionStore::from_isolated_paths_with_dispatcher(
+                        config.store_path(),
+                        config.live_root.join("store.sqlite3"),
+                        dispatcher,
+                    )
+                }
+                (None, None) => SyntheticSubmissionStore::from_isolated_paths(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                ),
+            };
+            store.ok().map(|store| match progress_schedule {
+                Some(schedule) => {
+                    NightWireSubmissionService::with_progress_schedule(store, schedule)
+                }
+                None => NightWireSubmissionService::new(store),
+            })
+        }
+        crate::config::Mode::Live => None,
+    };
+    router_with_components(config, live, auth, preferences, submission, sse)
+}
+
+fn router_with_components(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: Option<terminalq_store::preferences::PreferenceStore>,
+    submission: Option<NightWireSubmissionService>,
+    sse: Option<crate::sse::SseService>,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
         let config = index_config.clone();
         let live = index_live.clone();
-        async move {
-            let report = compute_report(config, live).await;
-            (
-                [(CONTENT_TYPE, "text/html"), (CACHE_CONTROL, "no-store")],
-                Html(format!(
-                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>TerminalQ</title></head><body><main><h1>TerminalQ</h1><p data-mode=\"{mode}\" data-status=\"{status}\">Mode: {mode}</p><p>Status: {status}</p><p>Remediation: {remediation}</p><p>Local browser application scaffold.</p></main>{bootstrap_relay}</body></html>",
-                    mode = report.chrome_mode_label(),
-                    status = report.status.as_str(),
-                    remediation = report.remediation.as_deref().unwrap_or("none"),
-                    bootstrap_relay = BOOTSTRAP_RELAY_SCRIPT,
-                )),
-            )
-                .into_response()
-        }
+        async move { web_index(config, live).await }
     };
 
     let health_config = config.clone();
@@ -183,18 +503,33 @@ fn router_with_optional_preferences(
         }
     };
 
-    let protected_routes = match preferences {
-        Some(preferences) => crate::routes::router_with_preferences(auth, preferences),
-        None => crate::routes::router(auth),
+    let submission_snapshot = submission.is_some();
+    let submission_preferences = preferences.clone();
+    let protected_routes = if submission_snapshot {
+        crate::routes::router_without_snapshot(auth.clone(), preferences)
+    } else {
+        match preferences {
+            Some(preferences) => crate::routes::router_with_preferences(auth.clone(), preferences),
+            None => crate::routes::router(auth.clone()),
+        }
     };
 
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
+        .route("/assets/app.js", get(web_app_javascript))
         .route("/api/v1/health", get(health))
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
         .merge(protected_routes)
-        .layer(middleware::from_fn(crate::routes::enforce_local_request))
+        .merge(crate::submission::router(
+            auth.clone(),
+            submission,
+            submission_preferences,
+        ));
+    if let Some(sse) = sse {
+        app = app.merge(crate::sse::router(auth, sse));
+    }
+    app.layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
@@ -233,20 +568,40 @@ pub async fn serve_on_with_auth(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
-    let owner =
-        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|_| ServerError::StoreUnavailable)?;
-    let now: DateTime<Utc> = SystemTime::now().into();
-    let created_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    preferences
-        .provision_owner_principal(&owner, LOCAL_OWNER_DISPLAY_NAME, &created_at)
-        .await
-        .map_err(|_| ServerError::StoreUnavailable)?;
+    let prepared = Box::pin(initialize_services_with_preferences(&config, preferences)).await?;
+    let services = prepared.start_dispatcher();
+    serve_on_with_auth_and_services(listener, config, live, auth, services).await
+}
+
+/// Serves with services that were fully initialized before startup readiness.
+pub async fn serve_on_with_auth_and_services(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+) -> Result<(), ServerError> {
     axum::serve(
         listener,
-        router_with_auth_and_preferences(config, live, auth, preferences),
+        router_with_auth_and_services(config, live, auth, services),
     )
     .await
     .map_err(|error| ServerError::Serve {
         message: error.to_string(),
     })
+}
+
+/// Serves authenticated REST routes and room-scoped SSE delivery.
+pub async fn serve_on_with_auth_and_sse(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    sse: crate::sse::SseService,
+) -> Result<(), ServerError> {
+    axum::serve(listener, router_with_auth_and_sse(config, live, auth, sse))
+        .await
+        .map_err(|error| ServerError::Serve {
+            message: error.to_string(),
+        })
 }

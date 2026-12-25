@@ -1,5 +1,8 @@
 //! Short, serialized SQLite transactions for durable state and events.
 
+use crate::dispatch::EventDispatchHandle;
+pub use crate::events::DurableEvent;
+use crate::events::{EventStore, EventStoreError, ReplayReset};
 use crate::idempotency::{
     NewIdempotencyRecord, RequestFingerprint, StoredIdempotencyRecord, insert_record, load_record,
 };
@@ -7,9 +10,11 @@ use crate::migrations::MigrationError;
 use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::Value;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
@@ -167,30 +172,53 @@ impl NewEvent {
         })
     }
 
+    pub fn payload_json(&self) -> &str {
+        &self.payload_json
+    }
+
     fn validate_binding(
         &self,
         resource_id: &ResourceId,
         entity_revision: Option<Revision>,
     ) -> Result<(), MutationError> {
-        let (payload_id, payload_revision) = match &self.binding {
-            EventBinding::Entity(payload_id) => (payload_id, None),
-            EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
-        };
-        if payload_id != resource_id {
+        validate_event_binding(&self.binding, resource_id, entity_revision)
+    }
+}
+
+fn validate_event_binding(
+    binding: &EventBinding,
+    resource_id: &ResourceId,
+    entity_revision: Option<Revision>,
+) -> Result<(), MutationError> {
+    let (payload_id, payload_revision) = match binding {
+        EventBinding::Entity(payload_id) => (payload_id, None),
+        EventBinding::EntityRevision(payload_id, revision) => (payload_id, Some(*revision)),
+    };
+    if payload_id != resource_id {
+        return Err(MutationError::InvalidMutation(
+            "event payload entity id must match the mutated resource",
+        ));
+    }
+    if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision) {
+        if payload_revision != entity_revision {
             return Err(MutationError::InvalidMutation(
-                "event payload entity id must match the mutated resource",
+                "event payload revision must match the committed entity revision",
             ));
         }
-        if let (Some(payload_revision), Some(entity_revision)) = (payload_revision, entity_revision)
-        {
-            if payload_revision != entity_revision {
-                return Err(MutationError::InvalidMutation(
-                    "event payload revision must match the committed entity revision",
-                ));
-            }
-        }
-        Ok(())
     }
+    Ok(())
+}
+
+pub(crate) fn validate_persisted_event_payload(
+    event_type: &str,
+    payload_json: &str,
+    entity_id: &ResourceId,
+    entity_revision: Revision,
+) -> Result<(), &'static str> {
+    let binding = parse_event_payload(event_type, payload_json)
+        .map_err(|_| "durable event payload does not match its declared contract")?;
+    validate_event_binding(&binding, entity_id, Some(entity_revision))
+        .map_err(|_| "durable event payload does not match its persisted entity binding")
 }
 
 fn parse_event_payload(
@@ -355,6 +383,14 @@ pub struct CreateResourceMutation {
     pub resource_id: ResourceId,
     /// Optional compare-and-swap guard against the current room revision.
     pub expected_room_revision: Option<Revision>,
+    /// Compare-and-swap guard from a contract revision above SQLite's signed
+    /// integer range. It is checked with the same precedence as
+    /// [`Self::expected_room_revision`]: after idempotent replay and
+    /// idempotency-key conflict resolution, and before any write.
+    pub unmatchable_expected_room_revision: Option<u64>,
+    /// Optional JSON pointer whose integer value is replaced, inside the
+    /// serialized transaction, with this atomic batch's final room revision.
+    pub final_room_revision_json_pointer: Option<String>,
     pub state_json: String,
     pub occurred_at: String,
     pub events: Vec<NewEvent>,
@@ -366,7 +402,11 @@ pub struct UpdateResourceMutation {
     pub actor_principal_id: PrincipalId,
     pub room_id: RoomId,
     pub resource_id: ResourceId,
-    pub expected_room_revision: Revision,
+    /// Optional compare-and-swap guard against the current room revision.
+    pub expected_room_revision: Option<Revision>,
+    /// Optional JSON pointer whose integer value is replaced, inside the
+    /// serialized transaction, with the final revision of the whole batch.
+    pub final_room_revision_json_pointer: Option<String>,
     pub state_json: String,
     pub occurred_at: String,
     pub events: Vec<NewEvent>,
@@ -443,40 +483,116 @@ impl ResourceState {
     }
 }
 
-/// A committed event available to replay consumers.
+/// One authorized room resource and its persisted state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DurableEvent {
-    event_id: EventId,
-    room_sequence: i64,
-    entity_revision: Revision,
-    event_type: String,
-    occurred_at: String,
-    payload_json: String,
+pub struct RoomResourceState {
+    resource_id: ResourceId,
+    state_json: String,
+    revision: Revision,
 }
 
-impl DurableEvent {
-    pub fn event_id(&self) -> &str {
-        self.event_id.as_str()
+impl RoomResourceState {
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
     }
 
-    pub const fn room_sequence(&self) -> i64 {
-        self.room_sequence
+    pub fn state_json(&self) -> &str {
+        &self.state_json
     }
 
-    pub const fn entity_revision(&self) -> Revision {
-        self.entity_revision
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+}
+
+/// Authoritative room metadata read after an authorization check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomMetadata {
+    room_id: RoomId,
+    title: String,
+    owner_principal_id: PrincipalId,
+    created_at: String,
+    revision: Revision,
+    last_event_sequence: i64,
+}
+
+impl AuthorizedRoomMetadata {
+    pub fn room_id(&self) -> &RoomId {
+        &self.room_id
     }
 
-    pub fn event_type(&self) -> &str {
-        &self.event_type
+    pub fn title(&self) -> &str {
+        &self.title
     }
 
-    pub fn occurred_at(&self) -> &str {
-        &self.occurred_at
+    pub fn owner_principal_id(&self) -> &PrincipalId {
+        &self.owner_principal_id
     }
 
-    pub fn payload_json(&self) -> &str {
-        &self.payload_json
+    pub fn created_at(&self) -> &str {
+        &self.created_at
+    }
+
+    pub const fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    pub const fn last_event_sequence(&self) -> i64 {
+        self.last_event_sequence
+    }
+}
+
+/// One authorized room participant captured with the room snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomParticipant {
+    principal_id: PrincipalId,
+    kind: String,
+    display_name: String,
+    role: String,
+    joined_at: String,
+}
+
+impl AuthorizedRoomParticipant {
+    pub fn principal_id(&self) -> &PrincipalId {
+        &self.principal_id
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    pub fn joined_at(&self) -> &str {
+        &self.joined_at
+    }
+}
+
+/// Metadata, participants, and resources from one authorized SQLite snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRoomSnapshot {
+    metadata: AuthorizedRoomMetadata,
+    participants: Vec<AuthorizedRoomParticipant>,
+    resources: Vec<RoomResourceState>,
+}
+
+impl AuthorizedRoomSnapshot {
+    pub fn metadata(&self) -> &AuthorizedRoomMetadata {
+        &self.metadata
+    }
+
+    pub fn participants(&self) -> &[AuthorizedRoomParticipant] {
+        &self.participants
+    }
+
+    pub fn resources(&self) -> &[RoomResourceState] {
+        &self.resources
     }
 }
 
@@ -489,6 +605,10 @@ pub enum MutationError {
     IdempotencyConflict,
     StaleRevision {
         expected: Revision,
+        actual: Revision,
+    },
+    StaleRevisionAboveRange {
+        expected: u64,
         actual: Revision,
     },
     ActorNotRoomMember,
@@ -509,6 +629,10 @@ impl fmt::Display for MutationError {
                 formatter.write_str("idempotency key was already used for a different request")
             }
             Self::StaleRevision { expected, actual } => write!(
+                formatter,
+                "stale room revision: expected {expected}, current revision is {actual}"
+            ),
+            Self::StaleRevisionAboveRange { expected, actual } => write!(
                 formatter,
                 "stale room revision: expected {expected}, current revision is {actual}"
             ),
@@ -548,16 +672,80 @@ impl From<MigrationError> for MutationError {
     }
 }
 
+/// Whether the live publication sink accepted an outbox event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchPublishResult {
+    Accepted,
+    Retry,
+}
+
+/// Non-blocking sink called by the single durable event dispatcher.
+pub trait CommittedEventPublisher: fmt::Debug + Send + Sync {
+    fn publish_committed(&self, event: DurableEvent) -> DispatchPublishResult;
+
+    /// Terminates active room streams when retained outbox history no longer
+    /// contains the next sequence required by the durable dispatch cursor.
+    fn reset_room(&self, room_id: &RoomId, reason: ReplayReset) -> DispatchPublishResult;
+}
+
 /// Cloneable store handle. `BEGIN IMMEDIATE` acquires SQLite's single-writer
 /// lock before any read used for conflict decisions, including across handles.
 #[derive(Debug, Clone)]
 pub struct AtomicMutationStore {
     pool: SqlitePool,
+    dispatcher: Option<EventDispatchHandle>,
+}
+
+/// Stored idempotency identity for a resource that still carries staged
+/// progress state. Startup can reconstruct deterministic finalization from
+/// these durable fields without trusting in-memory request state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedProgressRecord {
+    pub resource_id: String,
+    pub principal_id: String,
+    pub room_id: String,
+    pub idempotency_key: String,
+    pub request_fingerprint: Vec<u8>,
 }
 
 impl AtomicMutationStore {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            dispatcher: None,
+        }
+    }
+
+    pub fn with_dispatcher(pool: SqlitePool, dispatcher: EventDispatchHandle) -> Self {
+        Self {
+            pool,
+            dispatcher: Some(dispatcher),
+        }
+    }
+
+    /// Creates a lazy SQLite handle for a configured durable store path.
+    /// Opening and schema validation remain fail-closed on first use.
+    pub fn connect_lazy(path: impl AsRef<Path>) -> Self {
+        Self::new(Self::lazy_pool(path))
+    }
+
+    /// Creates a lazy SQLite handle that wakes the shared durable dispatcher
+    /// after each successful commit.
+    pub fn connect_lazy_with_dispatcher(
+        path: impl AsRef<Path>,
+        dispatcher: EventDispatchHandle,
+    ) -> Self {
+        Self::with_dispatcher(Self::lazy_pool(path), dispatcher)
+    }
+
+    fn lazy_pool(path: impl AsRef<Path>) -> SqlitePool {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(false)
+            .foreign_keys(true);
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options)
     }
 
     /// Initializes a fresh store or confirms the current durable schema.
@@ -580,6 +768,7 @@ impl AtomicMutationStore {
              WHERE type = 'table' \
                AND name IN ( \
                    'room_mutation_heads', \
+                   'event_dispatch_cursors', \
                    'resource_states', \
                    'durable_events', \
                    'idempotency_records', \
@@ -588,7 +777,7 @@ impl AtomicMutationStore {
         )
         .fetch_one(&self.pool)
         .await?;
-        if table_count == 5 {
+        if table_count == 6 {
             Ok(())
         } else {
             Err(MutationError::CorruptData(
@@ -632,7 +821,13 @@ impl AtomicMutationStore {
         validate_create(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let outcome = finish_transaction(transaction, result).await?;
+        if !outcome.replayed() {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok(outcome)
     }
 
     /// Reconciles an ordered create batch under one SQLite writer transaction.
@@ -652,7 +847,50 @@ impl AtomicMutationStore {
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = create_resources_in_transaction(&mut transaction, &mutations).await;
-        finish_transaction(transaction, result).await
+        let outcomes = finish_transaction(transaction, result).await?;
+        if outcomes.iter().any(|outcome| !outcome.replayed()) {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// Finalizes a staged resource by updating it and creating all linked
+    /// resources in one writer transaction. If every linked create already has
+    /// a matching idempotency receipt, the committed finalization is replayed
+    /// without applying the update again.
+    pub async fn finalize_staged_resource_atomically(
+        &self,
+        update: UpdateResourceMutation,
+        creates: Vec<CreateResourceMutation>,
+    ) -> Result<Revision, MutationError> {
+        if creates.is_empty() {
+            return Err(MutationError::InvalidMutation(
+                "staged finalization create batch must not be empty",
+            ));
+        }
+        validate_update(&update)?;
+        for create in &creates {
+            validate_create(create)?;
+            if create.room_id != update.room_id
+                || create.actor_principal_id != update.actor_principal_id
+                || create.occurred_at != update.occurred_at
+            {
+                return Err(MutationError::InvalidMutation(
+                    "staged finalization must share one room, actor, and capture timestamp",
+                ));
+            }
+        }
+        validate_atomic_create_batch(&creates)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result =
+            finalize_staged_resource_in_transaction(&mut transaction, update, &creates).await;
+        let revision = finish_transaction(transaction, result).await?;
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wake();
+        }
+        Ok(revision)
     }
 
     pub async fn update_resource(
@@ -662,7 +900,11 @@ impl AtomicMutationStore {
         validate_update(&mutation)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = update_resource_in_transaction(&mut transaction, &mutation).await;
-        finish_transaction(transaction, result).await
+        let receipt = finish_transaction(transaction, result).await?;
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wake();
+        }
+        Ok(receipt)
     }
 
     pub async fn resource_state(
@@ -684,6 +926,228 @@ impl AtomicMutationStore {
         .transpose()
     }
 
+    /// Lists durable staged-progress resources together with the idempotency
+    /// identity that created them. Used for startup reconciliation of work
+    /// whose request future was cancelled after committing staged progress.
+    pub async fn staged_progress_records(
+        &self,
+        operation: &str,
+        state_kind: &str,
+    ) -> Result<Vec<StagedProgressRecord>, MutationError> {
+        let rows: Vec<(String, String, String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT r.id, i.principal_id, i.room_id, i.idempotency_key, i.request_fingerprint \
+             FROM resources r \
+             JOIN resource_states s ON s.resource_id = r.id \
+             JOIN idempotency_records i ON i.resource_id = r.id AND i.operation = ? \
+             WHERE r.room_id = i.room_id \
+               AND json_valid(s.state_json) \
+               AND json_extract(s.state_json, '$.kind') = ? \
+             ORDER BY r.id, i.principal_id, i.idempotency_key",
+        )
+        .bind(operation)
+        .bind(state_kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(resource_id, principal_id, room_id, idempotency_key, request_fingerprint)| {
+                    StagedProgressRecord {
+                        resource_id,
+                        principal_id,
+                        room_id,
+                        idempotency_key,
+                        request_fingerprint,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    /// Returns the current room revision only after checking room visibility.
+    pub async fn authorized_room_revision(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<Revision, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let revision: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = ?")
+                .bind(room_id.as_str())
+                .fetch_optional(&mut *connection)
+                .await?;
+        revision.map_or(Ok(Revision::zero()), persisted_revision)
+    }
+
+    /// Reads room metadata, membership, and resources from one authorized
+    /// SQLite read transaction so the revision/watermark and payloads share a
+    /// single recovery cursor.
+    pub async fn authorized_room_snapshot(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<AuthorizedRoomSnapshot, MutationError> {
+        let mut transaction = self.pool.begin().await?;
+        ensure_room_exists(&mut transaction, room_id).await?;
+        authorize_actor(&mut transaction, room_id, actor_principal_id).await?;
+
+        let (title, owner, created_at, revision, last_event_sequence): (
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT rooms.title, rooms.owner_principal_id, rooms.created_at, \
+                    room_mutation_heads.revision, room_mutation_heads.last_event_sequence \
+             FROM rooms \
+             LEFT JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id \
+             WHERE rooms.id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        let metadata = AuthorizedRoomMetadata {
+            room_id: room_id.clone(),
+            title,
+            owner_principal_id: PrincipalId::parse(owner)
+                .map_err(|_| MutationError::CorruptData("invalid room owner principal id"))?,
+            created_at,
+            revision: revision.map_or(Ok(Revision::zero()), persisted_revision)?,
+            last_event_sequence: last_event_sequence.unwrap_or(0),
+        };
+
+        let participant_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT principals.id, principals.kind, principals.display_name, \
+                    room_members.role, principals.created_at \
+             FROM room_members \
+             JOIN principals ON principals.id = room_members.principal_id \
+             WHERE room_members.room_id = ? \
+             ORDER BY CASE room_members.role WHEN 'owner' THEN 0 ELSE 1 END, principals.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?;
+        let participants = participant_rows
+            .into_iter()
+            .map(|(principal_id, kind, display_name, role, joined_at)| {
+                if !matches!(kind.as_str(), "human" | "bot") {
+                    return Err(MutationError::CorruptData("invalid participant kind"));
+                }
+                if !matches!(role.as_str(), "owner" | "member") {
+                    return Err(MutationError::CorruptData("invalid participant role"));
+                }
+                Ok(AuthorizedRoomParticipant {
+                    principal_id: PrincipalId::parse(principal_id)
+                        .map_err(|_| MutationError::CorruptData("invalid participant id"))?,
+                    kind,
+                    display_name,
+                    role,
+                    joined_at,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let resource_rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT resources.id, resource_states.state_json, resource_states.revision \
+             FROM resources \
+             JOIN resource_states ON resource_states.resource_id = resources.id \
+             WHERE resources.room_id = ? \
+             ORDER BY resources.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *transaction)
+        .await?;
+        let resources = resource_rows
+            .into_iter()
+            .map(|(resource_id, state_json, revision)| {
+                Ok::<RoomResourceState, MutationError>(RoomResourceState {
+                    resource_id: ResourceId::parse(resource_id).map_err(|_| {
+                        MutationError::CorruptData("invalid authorized resource id")
+                    })?,
+                    state_json,
+                    revision: persisted_revision(revision)?,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction.commit().await?;
+        Ok(AuthorizedRoomSnapshot {
+            metadata,
+            participants,
+            resources,
+        })
+    }
+
+    /// Reads authoritative room metadata after checking room visibility.
+    pub async fn authorized_room_metadata(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<AuthorizedRoomMetadata, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let (title, owner, created_at, revision, last_event_sequence): (
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT rooms.title, rooms.owner_principal_id, rooms.created_at, \
+                    room_mutation_heads.revision, room_mutation_heads.last_event_sequence \
+             FROM rooms \
+             LEFT JOIN room_mutation_heads ON room_mutation_heads.room_id = rooms.id \
+             WHERE rooms.id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+        Ok(AuthorizedRoomMetadata {
+            room_id: room_id.clone(),
+            title,
+            owner_principal_id: PrincipalId::parse(owner)
+                .map_err(|_| MutationError::CorruptData("invalid room owner principal id"))?,
+            created_at,
+            revision: revision.map_or(Ok(Revision::zero()), persisted_revision)?,
+            last_event_sequence: last_event_sequence.unwrap_or(0),
+        })
+    }
+
+    /// Reads every persisted resource in an authorized room in stable id order.
+    pub async fn authorized_room_resources(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<Vec<RoomResourceState>, MutationError> {
+        let mut connection = self.pool.acquire().await?;
+        ensure_room_exists(&mut connection, room_id).await?;
+        authorize_actor(&mut connection, room_id, actor_principal_id).await?;
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT resources.id, resource_states.state_json, resource_states.revision \
+             FROM resources \
+             JOIN resource_states ON resource_states.resource_id = resources.id \
+             WHERE resources.room_id = ? \
+             ORDER BY resources.id ASC",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.into_iter()
+            .map(|(resource_id, state_json, revision)| {
+                Ok::<RoomResourceState, MutationError>(RoomResourceState {
+                    resource_id: ResourceId::parse(resource_id).map_err(|_| {
+                        MutationError::CorruptData("invalid authorized resource id")
+                    })?,
+                    state_json,
+                    revision: persisted_revision(revision)?,
+                })
+            })
+            .collect()
+    }
+
     pub async fn room_revision(&self, room_id: &RoomId) -> Result<Revision, MutationError> {
         let revision: Option<i64> =
             sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = ?")
@@ -693,48 +1157,31 @@ impl AtomicMutationStore {
         revision.map_or(Ok(Revision::zero()), persisted_revision)
     }
 
+    /// Returns a read handle over the same committed event log.
+    pub fn event_store(&self) -> EventStore {
+        EventStore::new(self.pool.clone())
+    }
+
     pub async fn committed_events(
         &self,
         room_id: &RoomId,
         after_sequence: i64,
     ) -> Result<Vec<DurableEvent>, MutationError> {
-        if after_sequence < 0 {
-            return Err(MutationError::InvalidMutation(
-                "event replay sequence must not be negative",
-            ));
-        }
-        let rows: Vec<(String, i64, i64, String, String, String)> = sqlx::query_as(
-            "SELECT event_id, room_sequence, entity_revision, event_type, occurred_at, payload_json \
-             FROM durable_events \
-             WHERE room_id = ? AND room_sequence > ? \
-             ORDER BY room_sequence ASC",
-        )
-        .bind(room_id.as_str())
-        .bind(after_sequence)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(
-                |(
-                    event_id,
-                    room_sequence,
-                    entity_revision,
-                    event_type,
-                    occurred_at,
-                    payload_json,
-                )| {
-                    Ok(DurableEvent {
-                        event_id: EventId::parse(event_id)
-                            .map_err(|_| MutationError::CorruptData("invalid event id"))?,
-                        room_sequence,
-                        entity_revision: persisted_revision(entity_revision)?,
-                        event_type,
-                        occurred_at,
-                        payload_json,
-                    })
-                },
-            )
-            .collect()
+        self.event_store()
+            .committed_after(room_id, after_sequence)
+            .await
+            .map_err(|error| match error {
+                EventStoreError::Storage(error) => MutationError::Storage(error),
+                EventStoreError::InvalidCursor | EventStoreError::ReplayEventTooLarge => {
+                    MutationError::InvalidMutation("event replay sequence must not be negative")
+                }
+                EventStoreError::CorruptData(message) => MutationError::CorruptData(message),
+                EventStoreError::RoomNotFound | EventStoreError::Unauthorized => {
+                    MutationError::CorruptData(
+                        "unexpected authorization result in internal event read",
+                    )
+                }
+            })
     }
 }
 
@@ -745,10 +1192,29 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
             "idempotency operation must not be blank",
         ));
     }
+    if mutation.expected_room_revision.is_some()
+        && mutation.unmatchable_expected_room_revision.is_some()
+    {
+        return Err(MutationError::InvalidMutation(
+            "create resource cannot carry two expected room revisions",
+        ));
+    }
+    if mutation
+        .unmatchable_expected_room_revision
+        .is_some_and(|expected| expected <= i64::MAX as u64)
+    {
+        return Err(MutationError::InvalidMutation(
+            "unmatchable expected room revision must exceed SQLite's integer range",
+        ));
+    }
     validate_mutation_body(
         &mutation.state_json,
         &mutation.occurred_at,
         &mutation.events,
+    )?;
+    validate_final_room_revision_binding(
+        &mutation.state_json,
+        mutation.final_room_revision_json_pointer.as_deref(),
     )?;
     let first_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
     validate_event_bindings(
@@ -764,6 +1230,10 @@ fn validate_update(mutation: &UpdateResourceMutation) -> Result<(), MutationErro
         &mutation.state_json,
         &mutation.occurred_at,
         &mutation.events,
+    )?;
+    validate_final_room_revision_binding(
+        &mutation.state_json,
+        mutation.final_room_revision_json_pointer.as_deref(),
     )?;
     validate_event_bindings(&mutation.events, &mutation.resource_id, None)
 }
@@ -800,6 +1270,51 @@ fn validate_mutation_body(
     Ok(())
 }
 
+fn validate_final_room_revision_binding(
+    state_json: &str,
+    pointer: Option<&str>,
+) -> Result<(), MutationError> {
+    let Some(pointer) = pointer else {
+        return Ok(());
+    };
+    if !pointer.starts_with('/') {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must be absolute",
+        ));
+    }
+    let state: Value = serde_json::from_str(state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    if state.pointer(pointer).and_then(Value::as_u64).is_none() {
+        return Err(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ));
+    }
+    Ok(())
+}
+
+fn materialize_final_room_revision(
+    state_json: &mut String,
+    pointer: &mut Option<String>,
+    revision: Revision,
+) -> Result<(), MutationError> {
+    let Some(pointer) = pointer.take() else {
+        return Ok(());
+    };
+    let mut state: Value = serde_json::from_str(state_json).map_err(|_| {
+        MutationError::InvalidMutation("resource state must be a valid JSON object")
+    })?;
+    let target = state
+        .pointer_mut(&pointer)
+        .ok_or(MutationError::InvalidMutation(
+            "final room revision JSON pointer must select an unsigned integer",
+        ))?;
+    *target = Value::from(revision.get());
+    *state_json = serde_json::to_string(&state)
+        .map_err(|_| MutationError::CorruptData("cannot serialize bound resource state"))?;
+    Ok(())
+}
+
 fn validate_event_bindings(
     events: &[NewEvent],
     resource_id: &ResourceId,
@@ -831,7 +1346,7 @@ fn validate_utc_timestamp(value: &str, message: &'static str) -> Result<(), Muta
     }
 }
 
-fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
+pub(crate) fn has_canonical_utc_timestamp_shape(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'
@@ -1024,8 +1539,39 @@ async fn create_resources_in_transaction(
         replayed
     };
 
-    let mut outcomes = Vec::with_capacity(mutations.len());
-    for (mutation, replayed) in mutations.iter().zip(replayed) {
+    let mut materialized = mutations.to_vec();
+    {
+        let connection = &mut **transaction;
+        let mut missing_by_room = BTreeMap::<RoomId, usize>::new();
+        for (mutation, outcome) in mutations.iter().zip(&replayed) {
+            if outcome.is_none() {
+                *missing_by_room.entry(mutation.room_id.clone()).or_default() += 1;
+            }
+        }
+        let mut final_by_room = BTreeMap::new();
+        for (room_id, missing_count) in missing_by_room {
+            let (current_revision, _) = load_or_create_room_head(connection, &room_id).await?;
+            final_by_room.insert(room_id, advance_revision(current_revision, missing_count)?);
+        }
+        for (mutation, outcome) in materialized.iter_mut().zip(&replayed) {
+            if outcome.is_none() {
+                let final_revision =
+                    final_by_room
+                        .get(&mutation.room_id)
+                        .ok_or(MutationError::CorruptData(
+                            "missing final room revision for atomic batch",
+                        ))?;
+                materialize_final_room_revision(
+                    &mut mutation.state_json,
+                    &mut mutation.final_room_revision_json_pointer,
+                    *final_revision,
+                )?;
+            }
+        }
+    }
+
+    let mut outcomes = Vec::with_capacity(materialized.len());
+    for (mutation, replayed) in materialized.iter().zip(replayed) {
         let outcome = match replayed {
             Some(outcome) => outcome,
             None => create_resource_in_transaction(transaction, mutation).await?,
@@ -1056,9 +1602,26 @@ async fn create_resource_in_transaction(
         return replayed_create_outcome(stored, mutation);
     }
 
+    if let Some(expected) = mutation.unmatchable_expected_room_revision {
+        return Err(MutationError::StaleRevisionAboveRange {
+            expected,
+            actual: room_revision,
+        });
+    }
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
     let entity_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;
+    let state_json = if mutation.final_room_revision_json_pointer.is_some() {
+        let mut materialized = mutation.clone();
+        materialize_final_room_revision(
+            &mut materialized.state_json,
+            &mut materialized.final_room_revision_json_pointer,
+            next_room_revision,
+        )?;
+        materialized.state_json
+    } else {
+        mutation.state_json.clone()
+    };
 
     sqlx::query(
         "INSERT INTO resources (id, owner_principal_id, room_id, created_at) \
@@ -1077,7 +1640,7 @@ async fn create_resource_in_transaction(
     .bind(mutation.resource_id.as_str())
     .bind(mutation.room_id.as_str())
     .bind(entity_revision.as_i64())
-    .bind(&mutation.state_json)
+    .bind(&state_json)
     .bind(&mutation.occurred_at)
     .execute(&mut *connection)
     .await?;
@@ -1131,6 +1694,72 @@ async fn create_resource_in_transaction(
     })
 }
 
+async fn finalize_staged_resource_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    mut update: UpdateResourceMutation,
+    creates: &[CreateResourceMutation],
+) -> Result<Revision, MutationError> {
+    let connection = &mut **transaction;
+    ensure_room_exists(connection, &update.room_id).await?;
+    authorize_actor(connection, &update.room_id, &update.actor_principal_id).await?;
+
+    let mut replayed = Vec::with_capacity(creates.len());
+    for create in creates {
+        let outcome = load_record(
+            connection,
+            &create.actor_principal_id,
+            &create.operation,
+            &create.idempotency_key,
+        )
+        .await?
+        .map(|stored| replayed_create_outcome(stored, create))
+        .transpose()?;
+        if let Some(outcome) = &outcome {
+            validate_create_outcome(outcome, create)?;
+        }
+        replayed.push(outcome);
+    }
+    let replay_count = replayed.iter().filter(|outcome| outcome.is_some()).count();
+    if replay_count == creates.len() {
+        return replayed
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|outcome| outcome.receipt().room_revision())
+            .max()
+            .ok_or(MutationError::CorruptData(
+                "staged finalization replay has no receipt",
+            ));
+    }
+    if replay_count != 0 {
+        return Err(MutationError::CorruptData(
+            "staged finalization has a partially committed create batch",
+        ));
+    }
+
+    let (current_revision, _) = load_or_create_room_head(connection, &update.room_id).await?;
+    ensure_expected_revision(update.expected_room_revision, current_revision)?;
+    let final_revision = advance_revision(current_revision, creates.len() + 1)?;
+    materialize_final_room_revision(
+        &mut update.state_json,
+        &mut update.final_room_revision_json_pointer,
+        final_revision,
+    )?;
+    let mut creates = creates.to_vec();
+    for create in &mut creates {
+        materialize_final_room_revision(
+            &mut create.state_json,
+            &mut create.final_room_revision_json_pointer,
+            final_revision,
+        )?;
+    }
+    update_resource_in_transaction(transaction, &update).await?;
+    for create in &creates {
+        let outcome = create_resource_in_transaction(transaction, create).await?;
+        validate_create_outcome(&outcome, create)?;
+    }
+    Ok(final_revision)
+}
+
 async fn update_resource_in_transaction(
     transaction: &mut Transaction<'_, Sqlite>,
     mutation: &UpdateResourceMutation,
@@ -1180,8 +1809,19 @@ async fn update_resource_in_transaction(
     )?;
     let (room_revision, last_event_sequence) =
         load_or_create_room_head(connection, &mutation.room_id).await?;
-    ensure_expected_revision(Some(mutation.expected_room_revision), room_revision)?;
+    ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
+    let state_json = if mutation.final_room_revision_json_pointer.is_some() {
+        let mut materialized = mutation.clone();
+        materialize_final_room_revision(
+            &mut materialized.state_json,
+            &mut materialized.final_room_revision_json_pointer,
+            next_room_revision,
+        )?;
+        materialized.state_json
+    } else {
+        mutation.state_json.clone()
+    };
 
     let updated = sqlx::query(
         "UPDATE resource_states \
@@ -1189,7 +1829,7 @@ async fn update_resource_in_transaction(
          WHERE resource_id = ? AND revision = ?",
     )
     .bind(next_entity_revision.as_i64())
-    .bind(&mutation.state_json)
+    .bind(&state_json)
     .bind(&mutation.occurred_at)
     .bind(mutation.resource_id.as_str())
     .bind(entity_revision.as_i64())
@@ -1303,6 +1943,13 @@ fn next_persisted_revision(revision: Revision) -> Result<Revision, MutationError
     revision
         .checked_next()
         .map_err(|_| MutationError::RevisionExhausted)
+}
+
+fn advance_revision(mut revision: Revision, increment: usize) -> Result<Revision, MutationError> {
+    for _ in 0..increment {
+        revision = next_persisted_revision(revision)?;
+    }
+    Ok(revision)
 }
 
 async fn append_events(

@@ -18,5 +18,8 @@ The same model (`gpt-6.3-astra`) then drafted the five PRDs; the coordinator
 reconciled the drafts into `prds/` and parsed them into Anvil State. An earlier
 pass used GPT-6 Astra (`gpt-6-astra`); those revisions remain in Anvil history
 but are superseded by the current GPT-6.3 Astra revisions. Reviews are included
-as provenance; the source repository snapshot used for review is not carried
-into this project, and no implementation from it is reused.
+as provenance; implementation source from the former repository is not carried
+into this project, and no implementation is reused. Paths referenced by these
+reviews (`backend/docs/…`, `frontend/docs/…`, `frontend/mockups/…`, `DESIGN.md`,
+`PRODUCT.md`, `contracts/…`, `tickets/…`) are preserved under
+`docs/provenance/` with checksums; verify with `./scripts/verify-design-provenance`.

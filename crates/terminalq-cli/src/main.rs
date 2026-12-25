@@ -66,6 +66,21 @@ fn main() {
                 };
             match terminalq_cli::setup::prepare(&config.app) {
                 Ok(report) => {
+                    let provisioned = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| format!("cannot start setup runtime: {error}"))
+                        .and_then(|runtime| {
+                            runtime
+                                .block_on(terminalq_cli::setup::provision_selected_store(
+                                    &config.app,
+                                ))
+                                .map_err(|error| error.to_string())
+                        });
+                    if let Err(error) = provisioned {
+                        eprintln!("error: setup failed: {error}");
+                        std::process::exit(1);
+                    }
                     println!(
                         "setup complete: mode={} config_created={} existing_state_preserved={}",
                         report.mode.as_str(),
@@ -128,9 +143,9 @@ fn print_usage() {
     );
 }
 
-fn parse_flags(
-    args: &[String],
-) -> Result<(Option<std::path::PathBuf>, Option<String>, Option<String>), String> {
+type ParsedFlags = (Option<std::path::PathBuf>, Option<String>, Option<String>);
+
+fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut home = None;
     let mut mode = None;
     let mut port = None;
@@ -176,7 +191,7 @@ mod tests {
         assert!(summary.contains("api=terminalq-api"));
         assert!(summary.contains("runtime=terminalq-runtime"));
         assert!(summary.contains("domain_model=1"));
-        assert!(summary.contains("store_schema=2"));
+        assert!(summary.contains("store_schema=3"));
         assert!(summary.contains("mode=synthetic"));
     }
 

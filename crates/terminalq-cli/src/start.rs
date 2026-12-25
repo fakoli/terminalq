@@ -6,12 +6,16 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use terminalq_api::auth::{AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret};
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
-use terminalq_api::server::{ServerError, bind, serve_on_with_auth};
+use terminalq_api::server::{
+    ServerError, bind, initialize_services_with_ownership_and_preferences,
+    serve_on_with_auth_and_services,
+};
 
 static HANDOFF_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const HANDOFF_FILE_LIFETIME: std::time::Duration = BOOTSTRAP_LIFETIME;
@@ -32,9 +36,7 @@ impl BrowserHandoff {
             .unwrap_or_default()
             .as_nanos();
         let application_origin = format!("http://{local}");
-        let html_prefix = format!(
-            r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Starting TerminalQ</title></head><body><p>Opening TerminalQ…</p><button id="open-terminalq" type="button">Open TerminalQ</button><script>let bootstrapSecret=""#,
-        );
+        let html_prefix = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Starting TerminalQ</title></head><body><p>Opening TerminalQ…</p><button id="open-terminalq" type="button">Open TerminalQ</button><script>let bootstrapSecret=""#;
         let handoff_lifetime_ms = HANDOFF_FILE_LIFETIME.as_millis();
         let html_suffix = format!(
             r#"";const applicationOrigin="{application_origin}";let terminalqWindow;window.addEventListener("message",event=>{{if(event.source!==terminalqWindow||event.origin!==applicationOrigin)return;if(event.data?.type==="terminalq-bootstrap-ready"){{terminalqWindow.postMessage({{type:"terminalq-bootstrap",secret:bootstrapSecret}},applicationOrigin)}}else if(event.data?.type==="terminalq-bootstrap-complete"){{bootstrapSecret="";window.close()}}}});function openTerminalQ(){{terminalqWindow=window.open(`${{applicationOrigin}}/`,"terminalq")}}document.getElementById("open-terminalq").addEventListener("click",openTerminalQ);openTerminalQ();setTimeout(()=>{{bootstrapSecret="";window.close()}},{handoff_lifetime_ms})</script></body></html>"#,
@@ -108,12 +110,43 @@ fn default_browser_launcher() -> std::ffi::OsString {
     }
     #[cfg(target_os = "linux")]
     {
-        return "xdg-open".into();
+        "xdg-open".into()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         std::ffi::OsString::new()
     }
+}
+
+fn write_readiness(
+    config: &AppConfig,
+    live: &LiveDependencies,
+    local: SocketAddr,
+) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    let report = HealthReport::for_config(config, live);
+    match report.status {
+        HealthStatus::Ready => {
+            writeln!(
+                stdout,
+                "TerminalQ ready: http://{local} mode={} status=ready",
+                config.mode.as_str()
+            )
+            .map_err(|error| format!("cannot write readiness: {error}"))?;
+        }
+        HealthStatus::Unconfigured => {
+            writeln!(
+                stdout,
+                "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
+                config.mode.as_str(),
+                report.remediation.as_deref().unwrap_or("none")
+            )
+            .map_err(|error| format!("cannot write readiness: {error}"))?;
+        }
+    }
+    stdout
+        .flush()
+        .map_err(|error| format!("cannot flush readiness: {error}"))
 }
 
 /// Starts the local application, launches its private browser handoff and reports readiness.
@@ -124,80 +157,87 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
+        let ownership = Arc::new(
+            terminalq_store::startup::acquire_local_ownership(&config.store_path()).map_err(
+                |error| {
+                    ServerError::Store {
+                        message: error.to_string(),
+                    }
+                    .to_string()
+                },
+            )?,
+        );
         let (_, coordinated_pool) =
             crate::backup::initialize_application_store_for_runtime(&config.store_path())
                 .await
-                .map_err(|error| format!("store initialization failed: {error}"))?;
-        let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
-            .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
-        let (listener, local) = bind(port)
-            .await
-            .map_err(|error: ServerError| error.to_string())?;
-        let handoff = BrowserHandoff::create(config, local, &bootstrap)?;
-        drop(bootstrap);
-        let cleanup_path = handoff.path.clone();
-        let cleanup_auth = auth.clone();
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + HANDOFF_FILE_LIFETIME;
-            while cleanup_auth.bootstrap_pending() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-            cleanup_auth.expire_bootstrap();
-            let _ = fs::remove_file(cleanup_path);
-        });
+                .map_err(|error| {
+                    ServerError::Store {
+                        message: error.to_string(),
+                    }
+                    .to_string()
+                })?;
         let preferences = coordinated_pool.preference_store();
-        let server_config = config.clone();
-        let server_live = live.clone();
-        let server = tokio::spawn(async move {
-            let result = serve_on_with_auth(
-                listener,
-                server_config,
-                server_live,
-                auth,
+        let service_ownership = Arc::clone(&ownership);
+        let run_result = async move {
+            let prepared = initialize_services_with_ownership_and_preferences(
+                config,
+                service_ownership,
                 preferences,
             )
             .await
-            .map_err(|error| error.to_string());
-            let close = coordinated_pool
-                .close()
-                .await
-                .map_err(|error| format!("cannot close coordinated store pool: {error}"));
-            result.and(close)
-        });
-        if let Err(error) = launch_browser(&handoff.path) {
-            server.abort();
-            return Err(error);
-        }
-        {
-            let mut stdout = io::stdout().lock();
-            let report = HealthReport::for_config(config, live);
-            match report.status {
-                HealthStatus::Ready => {
-                    writeln!(
-                        stdout,
-                        "TerminalQ ready: http://{local} mode={} status=ready",
-                        config.mode.as_str()
-                    )
-                    .map_err(|error| format!("cannot write readiness: {error}"))?;
-                }
-                HealthStatus::Unconfigured => {
-                    writeln!(
-                        stdout,
-                        "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
-                        config.mode.as_str(),
-                        report.remediation.as_deref().unwrap_or("none")
-                    )
-                    .map_err(|error| format!("cannot write readiness: {error}"))?;
-                }
-            }
-            stdout
-                .flush()
-                .map_err(|error| format!("cannot flush readiness: {error}"))?;
-        }
-        server
-            .await
-            .map_err(|_| "local server task stopped unexpectedly".to_owned())?
             .map_err(|error| error.to_string())?;
-        Ok::<(), String>(())
+            let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
+                .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
+            let (listener, local) = bind(port)
+                .await
+                .map_err(|error: ServerError| error.to_string())?;
+            let services = prepared.start_dispatcher();
+            let handoff = BrowserHandoff::create(config, local, &bootstrap)?;
+            drop(bootstrap);
+            let cleanup_path = handoff.path.clone();
+            let cleanup_auth = auth.clone();
+            let cleanup = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + HANDOFF_FILE_LIFETIME;
+                while cleanup_auth.bootstrap_pending()
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                cleanup_auth.expire_bootstrap();
+                let _ = fs::remove_file(cleanup_path);
+            });
+            let server = tokio::spawn(serve_on_with_auth_and_services(
+                listener,
+                config.clone(),
+                live.clone(),
+                auth,
+                services,
+            ));
+            if let Err(error) = launch_browser(&handoff.path) {
+                cleanup.abort();
+                server.abort();
+                let _ = server.await;
+                return Err(error);
+            }
+            if let Err(error) = write_readiness(config, live, local) {
+                cleanup.abort();
+                server.abort();
+                let _ = server.await;
+                return Err(error);
+            }
+            let server_result = server
+                .await
+                .map_err(|_| "local server task stopped unexpectedly".to_owned())?
+                .map_err(|error| error.to_string());
+            cleanup.abort();
+            server_result
+        }
+        .await;
+        let close_result = coordinated_pool
+            .close()
+            .await
+            .map_err(|error| format!("cannot close coordinated store pool: {error}"));
+        drop(ownership);
+        run_result.and(close_result)
     })
 }

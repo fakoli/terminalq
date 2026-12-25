@@ -12,6 +12,7 @@ use terminalq_store::tx::{
 };
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
+const DISPATCH_MIGRATION: &str = include_str!("../migrations/0003_event_dispatch_cursors.sql");
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(1);
 
 struct TestStore {
@@ -53,6 +54,10 @@ async fn test_store() -> TestStore {
         .execute(&pool)
         .await
         .expect("apply ownership migration");
+    sqlx::raw_sql(DISPATCH_MIGRATION)
+        .execute(&pool)
+        .await
+        .expect("apply dispatch migration");
 
     sqlx::query("INSERT INTO principals (id, kind, display_name, created_at) VALUES ('prn_owner', 'human', 'Desk Owner', '2026-01-01T00:00:00Z')")
         .execute(&pool)
@@ -129,6 +134,8 @@ fn create_request(
         room_id: room("room_night_wire"),
         resource_id: resource(resource_id),
         expected_room_revision: Some(expected_revision),
+        unmatchable_expected_room_revision: None,
+        final_room_revision_json_pointer: None,
         state_json: r#"{"status":"filed"}"#.to_string(),
         occurred_at: "2026-01-01T00:00:01Z".to_string(),
         events: event_ids
@@ -798,7 +805,8 @@ async fn nonexistent_room_is_distinguished_from_existing_room_authorization_deni
             actor_principal_id: principal("prn_owner"),
             room_id: missing_room,
             resource_id: resource("submission_missing_room"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event(
@@ -869,7 +877,8 @@ async fn authoritative_resource_scope_blocks_cross_room_mutation_and_mismatched_
             actor_principal_id: principal("prn_room_b_owner"),
             room_id: room("room_other"),
             resource_id: resource("submission_room_a"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"cross-room"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event(
@@ -1020,7 +1029,8 @@ async fn stale_conditional_update_preserves_committed_state_and_event_history() 
             actor_principal_id: principal("prn_owner"),
             room_id: room("room_night_wire"),
             resource_id: resource("submission_update"),
-            expected_room_revision: Revision::zero(),
+            expected_room_revision: Some(Revision::zero()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"overwritten"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![event("evt_update.stale", "submission_update", "complete")],
@@ -1234,4 +1244,147 @@ async fn concurrent_batches_serialize_and_loser_rolls_back_every_job() {
         .unwrap()
         .is_some();
     assert_ne!(left_exists, right_exists);
+}
+
+#[tokio::test]
+async fn authorized_snapshot_binds_metadata_resources_and_watermark_under_concurrent_writes() {
+    const WRITE_COUNT: usize = 64;
+    let database = test_store().await;
+    let writer_store = database.store.clone();
+    let writer = tokio::spawn(async move {
+        for index in 0..WRITE_COUNT {
+            let resource_id = format!("snapshot_{index:03}");
+            let mutation = CreateResourceMutation {
+                actor_principal_id: principal("prn_owner"),
+                operation: "snapshot.coherence".to_string(),
+                idempotency_key: key(&format!("snapshot-key:{index:03}")),
+                request_fingerprint: RequestFingerprint::from_bytes(
+                    format!("snapshot={index}").as_bytes(),
+                ),
+                room_id: room("room_night_wire"),
+                resource_id: resource(&resource_id),
+                expected_room_revision: None,
+                unmatchable_expected_room_revision: None,
+                final_room_revision_json_pointer: Some("/room_revision".to_string()),
+                state_json: serde_json::json!({"room_revision": 0}).to_string(),
+                occurred_at: "2026-01-01T00:00:01Z".to_string(),
+                events: vec![event(
+                    &format!("evt_snapshot.{index:03}"),
+                    &resource_id,
+                    "complete",
+                )],
+            };
+            writer_store
+                .create_resource(mutation)
+                .await
+                .expect("concurrent snapshot writer");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    loop {
+        let snapshot = database
+            .store
+            .authorized_room_snapshot(&room("room_night_wire"), &principal("prn_owner"))
+            .await
+            .expect("consistent authorized snapshot");
+        let maximum_resource_revision = snapshot
+            .resources()
+            .iter()
+            .map(|resource| {
+                serde_json::from_str::<serde_json::Value>(resource.state_json())
+                    .expect("resource JSON")["room_revision"]
+                    .as_u64()
+                    .expect("bound room revision")
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            maximum_resource_revision,
+            snapshot.metadata().revision().get(),
+            "metadata and resources came from different SQLite snapshots"
+        );
+        assert_eq!(
+            snapshot.metadata().last_event_sequence(),
+            i64::try_from(maximum_resource_revision).expect("event watermark")
+        );
+        if writer.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    writer.await.expect("writer task");
+}
+
+#[tokio::test]
+async fn staged_finalization_materializes_final_revision_in_every_linked_create() {
+    let database = test_store().await;
+    database
+        .store
+        .create_resource(create_request(
+            "submission_staged",
+            "request:staged01",
+            b"prompt=staged",
+            Revision::zero(),
+            &["evt_staged.active"],
+        ))
+        .await
+        .expect("create staged submission");
+
+    let update = UpdateResourceMutation {
+        actor_principal_id: principal("prn_owner"),
+        room_id: room("room_night_wire"),
+        resource_id: resource("submission_staged"),
+        expected_room_revision: Some(Revision::new(1).unwrap()),
+        final_room_revision_json_pointer: Some("/room_revision".to_string()),
+        state_json: serde_json::json!({"status": "filed", "room_revision": 0}).to_string(),
+        occurred_at: "2026-01-01T00:00:01Z".to_string(),
+        events: vec![event(
+            "evt_staged.complete",
+            "submission_staged",
+            "complete",
+        )],
+    };
+    let mut first = unguarded_create_request(
+        "submission_linked_first",
+        "request:linked01",
+        b"linked=first",
+        "evt_linked.first",
+    );
+    first.final_room_revision_json_pointer = Some("/room_revision".to_string());
+    first.state_json = serde_json::json!({"room_revision": 0}).to_string();
+    let mut second = unguarded_create_request(
+        "submission_linked_second",
+        "request:linked02",
+        b"linked=second",
+        "evt_linked.second",
+    );
+    second.final_room_revision_json_pointer = Some("/room_revision".to_string());
+    second.state_json = serde_json::json!({"room_revision": 0}).to_string();
+
+    let final_revision = database
+        .store
+        .finalize_staged_resource_atomically(update, vec![first, second])
+        .await
+        .expect("finalize staged resource");
+    assert_eq!(final_revision, Revision::new(4).unwrap());
+
+    for resource_id in [
+        "submission_staged",
+        "submission_linked_first",
+        "submission_linked_second",
+    ] {
+        let state = database
+            .store
+            .resource_state(&resource(resource_id))
+            .await
+            .expect("read resource state")
+            .expect("resource exists");
+        let state: serde_json::Value =
+            serde_json::from_str(state.state_json()).expect("valid state JSON");
+        assert_eq!(
+            state["room_revision"], 4,
+            "{resource_id} must bind the final transaction revision"
+        );
+    }
 }

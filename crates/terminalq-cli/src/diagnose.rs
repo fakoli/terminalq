@@ -42,8 +42,7 @@ fn running_terminalq_is_ready(port: u16, mode: &str, instance_id: &str) -> bool 
     };
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let request =
-        format!("GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let request = "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
     }

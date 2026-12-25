@@ -1,0 +1,1069 @@
+openapi: 3.1.0
+info:
+  title: TerminalQ REST API
+  version: 0.1.0
+  summary: Contract for the TerminalQ Night Wire web UI.
+  description: |
+    REST + Server-Sent Events contract between the TerminalQ web UI and the
+    TerminalQ backend. This document is the source of truth for the interface:
+    the backend MUST fulfil it, and the front end is developed and tested
+    against it (fixtures in `contracts/examples/`).
+
+    Conventions:
+    - Base path `/api/v1`; JSON bodies are UTF-8 `application/json`; errors use
+      `application/problem+json` (RFC 9457).
+    - Timestamps are ISO 8601 in UTC with a `Z` suffix.
+    - Money is a number rounded to 2 dp; percent weights are 0–100 rounded to 1 dp;
+      "points" are percentage points rounded to 1 dp.
+    - Every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+    - v1 assumes a local, single-user server bound to loopback. Authentication is
+      deployment-specific (see `backend/docs/06-security-and-config.md`); clients
+      MUST be able to send a `Authorization: Bearer <token>` header when the
+      server enables auth.
+    - `mode=synthetic` MUST be deterministic: the same questions produce the same
+      threads, in the same order, without network calls. This is what web-UI
+      tests and the demo fixtures rely on.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local default
+tags:
+  - name: System
+  - name: Desk
+  - name: Agents
+  - name: Portfolio
+  - name: Mandate
+  - name: Starters
+  - name: Threads
+  - name: Events
+paths:
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      tags: [System]
+      summary: Liveness, version and operating mode
+      responses:
+        '200':
+          description: Server is reachable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /api/v1/desk:
+    get:
+      operationId: getDesk
+      tags: [Desk]
+      summary: Current desk session
+      description: |
+        Returns the active session (identity, mode, opened time) and the id of the
+        thread currently shown on the wire, if any. The web UI polls/loads this
+        on first paint and updates it from `session.updated` events.
+      responses:
+        '200':
+          description: Desk session state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeskState'
+        '500':
+          $ref: '#/components/responses/ProblemInternal'
+  /api/v1/agents:
+    get:
+      operationId: listAgents
+      tags: [Agents]
+      summary: The desk roster with live status
+      description: |
+        The five specialist agents (ATLAS, MARA, VIGIL, QUILL, LEDGER in v1) with
+        their identity, current status and the short activity line shown under
+        their name in the desk rail.
+      responses:
+        '200':
+          description: Current roster.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentRoster'
+  /api/v1/portfolio:
+    get:
+      operationId: getPortfolio
+      tags: [Portfolio]
+      summary: The book as of the last close, with cap status and targets
+      description: |
+        Holdings and weights are computed by the backend from the local store.
+        `cap_status` is derived from the current mandate cap and MUST agree with
+        the mandate the user sees. `target_mix` is the desk target allocation.
+      responses:
+        '200':
+          description: Portfolio snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Portfolio'
+        '503':
+          $ref: '#/components/responses/ProblemUnavailable'
+  /api/v1/mandate:
+    get:
+      operationId: getMandate
+      tags: [Mandate]
+      summary: Current mandate and the option vocabulary
+      description: |
+        Returns the mandate in force (risk band, horizon, coverage), the derived
+        single-name cap, its summary line, and the options the UI renders in the
+        three selects. The UI MUST NOT hardcode option labels or cap values.
+      responses:
+        '200':
+          description: Current mandate.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mandate'
+    patch:
+      operationId: updateMandate
+      tags: [Mandate]
+      summary: Change one or more mandate fields and re-brief the active thread
+      description: |
+        Partial update. Any effective change MUST:
+        (1) validate the new values against the option vocabulary;
+        (2) recompute derived values (cap, portfolio `cap_status`, summary);
+        (3) start a re-brief of the active thread (`rebrief.status: queued`,
+            `thread.status: re_briefing`, events `mandate.updated` and then
+            `lede.filed` / `dispatch.filed` / `thread.status` with the new
+            revision);
+        (4) return the updated mandate immediately; the workload is asynchronous.
+        If the patch changes nothing, `rebrief.status` is `none` and no events are
+        emitted beyond `mandate.updated`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MandatePatch'
+      responses:
+        '200':
+          description: Mandate updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MandateUpdateResponse'
+        '400':
+          $ref: '#/components/responses/ProblemBadRequest'
+        '422':
+          $ref: '#/components/responses/ProblemValidation'
+  /api/v1/starters:
+    get:
+      operationId: listStarters
+      tags: [Starters]
+      summary: Suggested questions for the scenario chips
+      description: |
+        Starter questions shown above the ask bar as chips. Synthetic mode returns
+        the three authored demo scenarios (AAPL earnings, portfolio drift, NVDA
+        print); live mode returns whatever the desk suggests for the current book.
+      responses:
+        '200':
+          description: Starter questions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Starters'
+  /api/v1/threads:
+    get:
+      operationId: listThreads
+      tags: [Threads]
+      summary: Recent threads (newest first)
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/ThreadStatus'
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Thread summaries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThreadList'
+    post:
+      operationId: createThread
+      tags: [Threads]
+      summary: Ask the desk a question (creates a thread)
+      description: |
+        Creates a thread for the question. The response is `201 Created` with the
+        thread in `convening` state (lede null, dispatches possibly empty) and a
+        `Location` header for the canonical GET. The desk then convenes
+        asynchronously; the UI receives `agent.status`, `dispatch.filed`,
+        `lede.filed`, `ledger.updated` and `thread.status` events on
+        `/api/v1/events`, or can poll `GET /api/v1/threads/{thread_id}`.
+
+        If `starter_id` is supplied it MUST match a starter from `/starters` and
+        its question is used (the `question` field is still required and must
+        equal it in synthetic mode).
+        `focus_agent` (or an `@mention` the backend chooses to parse) narrows the
+        orchestration to that agent; the thread echoes it.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Optional client-generated key; replaying the same key returns the original 201 response.
+          schema:
+            type: string
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ThreadCreateRequest'
+      responses:
+        '201':
+          description: Thread created (convening).
+          headers:
+            Location:
+              description: Canonical URL of the created thread.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thread'
+        '400':
+          $ref: '#/components/responses/ProblemBadRequest'
+        '409':
+          description: An Idempotency-Key was reused with a different request body.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ProblemValidation'
+        '503':
+          $ref: '#/components/responses/ProblemUnavailable'
+  /api/v1/threads/{thread_id}:
+    get:
+      operationId: getThread
+      tags: [Threads]
+      summary: A thread with its lede, dispatches and ledger
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ThreadId'
+      responses:
+        '200':
+          description: Thread state (partial while convening or re-briefing).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Thread'
+        '404':
+          $ref: '#/components/responses/ProblemNotFound'
+  /api/v1/events:
+    get:
+      operationId: streamEvents
+      tags: [Events]
+      summary: Server-Sent Events stream of desk, thread and mandate changes
+      description: |
+        Long-lived `text/event-stream` connection. Each event has an `id:` (monotonic
+        sequence, usable as `Last-Event-ID` on reconnect), an `event:` name and a
+        JSON `data:` payload. A comment heartbeat (`: ping`) is sent at least every
+        15 seconds.
+
+        Event names and payload schemas:
+        | event             | data schema                 |
+        |-------------------|-----------------------------|
+        | session.updated   | EventSessionUpdated         |
+        | agent.status      | EventAgentStatus            |
+        | thread.created    | EventThreadCreated          |
+        | dispatch.filed    | EventDispatchFiled          |
+        | lede.filed        | EventLedeFiled              |
+        | ledger.updated    | EventLedgerUpdated          |
+        | thread.status     | EventThreadStatus           |
+        | mandate.updated   | EventMandateUpdated         |
+
+        Ordering: events for one thread MUST be delivered in ascending `revision`
+        order. The stream is per-session; `thread_id` filters to that thread's
+        events (plus mandate/session events, which carry no thread filter).
+        On reconnect with `Last-Event-ID`, the server MUST replay missed events
+        from its persisted event log (bounded retention, at least 24h / 10,000
+        events) and then continue live. If replay is unavailable the server MUST
+        send `event: stream.reset` with `{"reason":"replay_unavailable"}` so the
+        client re-fetches current state.
+      parameters:
+        - name: thread_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SSE stream. Never closes except on client disconnect or server shutdown.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-cache
+            Connection:
+              schema:
+                type: string
+                const: keep-alive
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  SSE framing. Example:
+                  ```
+                  id: 412
+                  event: dispatch.filed
+                  data: {"thread_id":"th_04c7a9f2","revision":2,"dispatch":{...}}
+
+                  ```
+        '503':
+          $ref: '#/components/responses/ProblemUnavailable'
+components:
+  responses:
+    ProblemBadRequest:
+      description: Malformed request.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProblemValidation:
+      description: Request failed validation (details in `errors`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProblemNotFound:
+      description: Resource does not exist.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProblemUnavailable:
+      description: A required dependency (store, provider, model) is unavailable.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ProblemInternal:
+      description: Unexpected server error.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details, extended with a stable `code` and optional field errors.
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          default: 'about:blank'
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          enum:
+            - validation_failed
+            - bad_request
+            - not_found
+            - conflict
+            - idempotency_conflict
+            - unavailable
+            - upstream_failure
+            - thread_failed
+            - internal
+        errors:
+          type: array
+          items:
+            type: object
+            required: [loc, msg, type]
+            properties:
+              loc:
+                type: array
+                items:
+                  anyOf:
+                    - type: string
+                    - type: integer
+              msg:
+                type: string
+              type:
+                type: string
+        retry_after:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+    Health:
+      type: object
+      required: [status, version, mode, time]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        mode:
+          $ref: '#/components/schemas/Mode'
+        time:
+          type: string
+          format: date-time
+      additionalProperties: false
+    Mode:
+      type: string
+      enum: [synthetic, live]
+    DeskState:
+      type: object
+      required: [session_id, opened_at, mode, active_thread_id, updated_at]
+      properties:
+        session_id:
+          type: string
+          pattern: '^[0-9A-Z]{2}-[0-9A-Z]{3}$'
+          examples: ['04-C7A']
+        opened_at:
+          type: string
+          format: date-time
+        mode:
+          $ref: '#/components/schemas/Mode'
+        active_thread_id:
+          anyOf:
+            - $ref: '#/components/schemas/ThreadId'
+            - type: 'null'
+        updated_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+    AgentStatus:
+      type: string
+      enum: [ready, reading, dissent, watching]
+    Agent:
+      type: object
+      required: [id, callsign, role, mark, status, activity]
+      properties:
+        id:
+          type: string
+          pattern: '^[A-Z]{2,8}$'
+          examples: [ATLAS]
+        callsign:
+          type: string
+          examples: [Atlas]
+        role:
+          type: string
+          examples: [desk chief]
+        mark:
+          type: string
+          minLength: 1
+          maxLength: 3
+          examples: [A]
+        status:
+          $ref: '#/components/schemas/AgentStatus'
+        activity:
+          type: string
+          description: Short status line under the agent name (never wraps in the rail).
+          maxLength: 40
+          examples: [wrote the lede]
+      additionalProperties: false
+    AgentRoster:
+      type: object
+      required: [agents, updated_at]
+      properties:
+        agents:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/Agent'
+        updated_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+    Holding:
+      type: object
+      required: [symbol, weight_pct, last, change_pct]
+      properties:
+        symbol:
+          type: string
+          pattern: '^[A-Z0-9.-]{1,12}$'
+        name:
+          type: string
+        weight_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Weight in percent, rounded to 1 dp.
+        last:
+          type: [number, 'null']
+          description: Last price; null for cash or missing quotes.
+        change_pct:
+          type: [number, 'null']
+          description: Daily change in percent; null when unavailable.
+        flags:
+          type: array
+          items:
+            type: string
+            enum: [cap]
+          default: []
+      additionalProperties: false
+    CapStatus:
+      type: object
+      description: >-
+        Server-owned single-name cap assessment. `over_pts` is weight_pct minus cap_pct
+        (positive means over). `text` is the exact sentence the book panel shows.
+      required: [symbol, weight_pct, cap_pct, over_pts, status, text]
+      properties:
+        symbol:
+          type: string
+        weight_pct:
+          type: number
+        cap_pct:
+          type: number
+        over_pts:
+          type: number
+        status:
+          type: string
+          enum: [over, inside]
+        text:
+          type: string
+          examples: ['AAPL 22.1% — 7.1 pts over the 15% single-name cap']
+      additionalProperties: false
+    TargetMix:
+      type: object
+      required: [equity_pct, fixed_income_pct, cash_pct, text]
+      properties:
+        equity_pct:
+          type: number
+        fixed_income_pct:
+          type: number
+        cash_pct:
+          type: number
+        text:
+          type: string
+          examples: ['Target 84% eq · 15% FI · 1% cash']
+      additionalProperties: false
+    Portfolio:
+      type: object
+      required: [as_of, currency, total_value, holdings, cap_status, target_mix]
+      properties:
+        as_of:
+          type: string
+          format: date
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          examples: [USD]
+        total_value:
+          type: number
+        holdings:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Holding'
+        cap_status:
+          anyOf:
+            - $ref: '#/components/schemas/CapStatus'
+            - type: 'null'
+        target_mix:
+          $ref: '#/components/schemas/TargetMix'
+      additionalProperties: false
+    MandateChoice:
+      type: object
+      required: [value, label, short]
+      properties:
+        value:
+          type: string
+        label:
+          type: string
+        short:
+          type: string
+      additionalProperties: false
+    RiskBandOption:
+      type: object
+      required: [value, label, short, cap_pct]
+      properties:
+        value:
+          type: string
+          enum: [conservative, balanced, active]
+        label:
+          type: string
+        short:
+          type: string
+        cap_pct:
+          type: number
+      additionalProperties: false
+    MandateOptions:
+      type: object
+      required: [risk_bands, horizons, coverages]
+      properties:
+        risk_bands:
+          type: array
+          items:
+            $ref: '#/components/schemas/RiskBandOption'
+        horizons:
+          type: array
+          items:
+            $ref: '#/components/schemas/MandateChoice'
+        coverages:
+          type: array
+          items:
+            $ref: '#/components/schemas/MandateChoice'
+      additionalProperties: false
+    Mandate:
+      type: object
+      required: [risk_band, horizon, coverage, cap_pct, summary, options, updated_at]
+      properties:
+        risk_band:
+          type: string
+          enum: [conservative, balanced, active]
+        horizon:
+          type: string
+          enum: [5y, 10y, 20y]
+        coverage:
+          type: string
+          enum: [us, usdm, global]
+        cap_pct:
+          type: number
+        summary:
+          type: string
+          examples: ['Balanced · 15% cap · 10Y · US+DM']
+        options:
+          $ref: '#/components/schemas/MandateOptions'
+        updated_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+    MandatePatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        risk_band:
+          type: string
+          enum: [conservative, balanced, active]
+        horizon:
+          type: string
+          enum: [5y, 10y, 20y]
+        coverage:
+          type: string
+          enum: [us, usdm, global]
+    MandateRebrief:
+      type: object
+      required: [thread_id, status]
+      properties:
+        thread_id:
+          anyOf:
+            - $ref: '#/components/schemas/ThreadId'
+            - type: 'null'
+        status:
+          type: string
+          enum: [queued, none]
+      additionalProperties: false
+    MandateUpdateResponse:
+      type: object
+      required: [mandate, rebrief]
+      properties:
+        mandate:
+          $ref: '#/components/schemas/Mandate'
+        rebrief:
+          $ref: '#/components/schemas/MandateRebrief'
+      additionalProperties: false
+    Starter:
+      type: object
+      required: [id, label, question]
+      properties:
+        id:
+          type: string
+          pattern: '^[a-z0-9-]{3,40}$'
+        label:
+          type: string
+          maxLength: 24
+          examples: ['AAPL · earnings']
+        question:
+          type: string
+          maxLength: 500
+      additionalProperties: false
+    Starters:
+      type: object
+      required: [starters]
+      properties:
+        starters:
+          type: array
+          maxItems: 6
+          items:
+            $ref: '#/components/schemas/Starter'
+      additionalProperties: false
+    SourceRef:
+      type: object
+      description: An expandable source chip on a lede or dispatch.
+      required: [label, detail]
+      properties:
+        label:
+          type: string
+          examples: ['FRED · DGS10']
+        detail:
+          type: string
+          examples: ['10-year Treasury yield 4.02% on 19 Dec 2026, −8 bp week over week.']
+      additionalProperties: false
+    Verdict:
+      type: object
+      required: [stance, move, window]
+      properties:
+        stance:
+          type: string
+          examples: [HOLD & TRIM]
+        move:
+          type: string
+          examples: ['−7.1 pts to 15% · ≈ $8,650']
+        window:
+          type: string
+          examples: ['into strength, before 06 Jan']
+      additionalProperties: false
+    Dissent:
+      type: object
+      required: [agent, text]
+      properties:
+        agent:
+          type: string
+          pattern: '^[A-Z]{2,8}$'
+          examples: [VIGIL]
+        text:
+          type: string
+        thread_dispatch_id:
+          type: string
+      additionalProperties: false
+    Confidence:
+      type: string
+      enum: [high, moderate, low]
+    Lede:
+      type: object
+      required: [agent, filed_at, confidence, headline, body, verdict, dissent, sources, foot_note]
+      properties:
+        agent:
+          type: string
+          pattern: '^[A-Z]{2,8}$'
+          examples: [ATLAS]
+        filed_at:
+          type: string
+          format: date-time
+        confidence:
+          $ref: '#/components/schemas/Confidence'
+        headline:
+          type: string
+        body:
+          type: string
+        verdict:
+          $ref: '#/components/schemas/Verdict'
+        dissent:
+          anyOf:
+            - $ref: '#/components/schemas/Dissent'
+            - type: 'null'
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceRef'
+        foot_note:
+          type: string
+      additionalProperties: false
+    Dispatch:
+      type: object
+      required: [id, agent, role, filed_at, latency_ms, headline, body, sources, query, dissent]
+      properties:
+        id:
+          type: string
+          pattern: '^d_[a-z0-9]{4,32}$'
+        agent:
+          type: string
+          pattern: '^[A-Z]{2,8}$'
+        role:
+          type: string
+        filed_at:
+          type: string
+          format: date-time
+        latency_ms:
+          type: integer
+          minimum: 0
+        headline:
+          type: string
+        body:
+          type: string
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceRef'
+        query:
+          type: [string, 'null']
+          description: Query/provider call shown when the user expands "Show query".
+        dissent:
+          type: boolean
+      additionalProperties: false
+    LedgerEntry:
+      type: object
+      required: [tag, text, status]
+      properties:
+        tag:
+          type: string
+          examples: [FINNHUB]
+        text:
+          type: string
+          examples: ['EPS differs $0.04']
+        status:
+          type: string
+          enum: [ok, flag, warn]
+      additionalProperties: false
+    Ledger:
+      type: object
+      required: [source_count, conflicts, entries, note]
+      properties:
+        source_count:
+          type: integer
+          minimum: 0
+        conflicts:
+          type: integer
+          minimum: 0
+        entries:
+          type: array
+          description: Display order; flagged entries MUST appear within the first three.
+          items:
+            $ref: '#/components/schemas/LedgerEntry'
+        note:
+          type: string
+          description: Synthetic-demo or disclaimer note shown under the ledger.
+      additionalProperties: false
+    ThreadStatus:
+      type: string
+      enum: [convening, ready, re_briefing, failed]
+    ThreadId:
+      type: string
+      pattern: '^th_[a-z0-9]{8,32}$'
+      examples: [th_04c7a9f2]
+    ThreadCounts:
+      type: object
+      required: [filed, dissent]
+      properties:
+        filed:
+          type: integer
+          minimum: 0
+        dissent:
+          type: integer
+          minimum: 0
+      additionalProperties: false
+    Thread:
+      type: object
+      required:
+        - thread_id
+        - question
+        - status
+        - created_at
+        - updated_at
+        - revision
+        - agent_count
+        - convened_ms
+        - focus_agent
+        - starter_id
+        - lede
+        - dispatches
+        - counts
+        - ledger
+        - disclaimer
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        question:
+          type: string
+          minLength: 1
+          maxLength: 500
+        status:
+          $ref: '#/components/schemas/ThreadStatus'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+          minimum: 0
+          description: Increases by 1 on every persisted change to the thread.
+        agent_count:
+          type: integer
+          minimum: 1
+          description: Number of agents that convened on this question.
+        convened_ms:
+          type: [integer, 'null']
+          description: Total convening time in ms; null until the thread is ready.
+        focus_agent:
+          type: [string, 'null']
+          pattern: '^[A-Z]{2,8}$'
+        starter_id:
+          type: [string, 'null']
+        lede:
+          anyOf:
+            - $ref: '#/components/schemas/Lede'
+            - type: 'null'
+        dispatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Dispatch'
+        counts:
+          $ref: '#/components/schemas/ThreadCounts'
+        ledger:
+          anyOf:
+            - $ref: '#/components/schemas/Ledger'
+            - type: 'null'
+        disclaimer:
+          type: string
+        error:
+          anyOf:
+            - $ref: '#/components/schemas/Problem'
+            - type: 'null'
+      additionalProperties: false
+    ThreadCreateRequest:
+      type: object
+      required: [question]
+      additionalProperties: false
+      properties:
+        question:
+          type: string
+          minLength: 1
+          maxLength: 500
+        focus_agent:
+          type: [string, 'null']
+          pattern: '^[A-Z]{2,8}$'
+        starter_id:
+          type: [string, 'null']
+          pattern: '^[a-z0-9-]{3,40}$'
+    ThreadSummary:
+      type: object
+      required: [thread_id, question, status, created_at, counts]
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        question:
+          type: string
+        status:
+          $ref: '#/components/schemas/ThreadStatus'
+        created_at:
+          type: string
+          format: date-time
+        counts:
+          $ref: '#/components/schemas/ThreadCounts'
+      additionalProperties: false
+    ThreadList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ThreadSummary'
+        next_cursor:
+          type: [string, 'null']
+      additionalProperties: false
+    EventSessionUpdated:
+      type: object
+      required: [session]
+      properties:
+        session:
+          $ref: '#/components/schemas/DeskState'
+      additionalProperties: false
+    EventAgentStatus:
+      type: object
+      required: [agent]
+      properties:
+        agent:
+          $ref: '#/components/schemas/Agent'
+      additionalProperties: false
+    EventThreadCreated:
+      type: object
+      required: [thread]
+      properties:
+        thread:
+          $ref: '#/components/schemas/Thread'
+      additionalProperties: false
+    EventDispatchFiled:
+      type: object
+      required: [thread_id, revision, dispatch]
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        revision:
+          type: integer
+          minimum: 1
+        dispatch:
+          $ref: '#/components/schemas/Dispatch'
+      additionalProperties: false
+    EventLedeFiled:
+      type: object
+      required: [thread_id, revision, lede]
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        revision:
+          type: integer
+          minimum: 1
+        lede:
+          $ref: '#/components/schemas/Lede'
+      additionalProperties: false
+    EventLedgerUpdated:
+      type: object
+      required: [thread_id, revision, ledger]
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        revision:
+          type: integer
+          minimum: 1
+        ledger:
+          $ref: '#/components/schemas/Ledger'
+      additionalProperties: false
+    EventThreadStatus:
+      type: object
+      required: [thread_id, revision, status, counts]
+      properties:
+        thread_id:
+          $ref: '#/components/schemas/ThreadId'
+        revision:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/ThreadStatus'
+        counts:
+          $ref: '#/components/schemas/ThreadCounts'
+        convened_ms:
+          type: [integer, 'null']
+      additionalProperties: false
+    EventMandateUpdated:
+      type: object
+      required: [mandate, rebrief]
+      properties:
+        mandate:
+          $ref: '#/components/schemas/Mandate'
+        rebrief:
+          $ref: '#/components/schemas/MandateRebrief'
+      additionalProperties: false

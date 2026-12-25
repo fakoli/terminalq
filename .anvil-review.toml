@@ -1,0 +1,40 @@
+# Repository-level Anvil Review policy and execution defaults.
+# Read strictly from base_sha by anvil-review (never from an unmerged PR head).
+
+ignore_paths = ["docs/provenance/**"]
+
+[tier_thresholds]
+light_max_lines = 250
+light_max_files = 5
+
+[policy_docs]
+always_include = ["AGENTS.md"]
+
+[defaults]
+harness = "agy"
+model = "gemini-helium-high"
+effort = "high"
+concurrency_preset = "parallel"
+timeout = 600
+tier = "auto"
+max_cost_usd = 0.50
+adjudicator_harness = "agy"
+adjudicator_model = "gemini-4-neon-medium"
+adjudicator_effort = "medium"
+adjudicator_fallback_harness = "codex"
+adjudicator_fallback_model = "gpt-6.3-astra"
+adjudicator_fallback_effort = "medium"
+fallback_harness = "pi"
+fallback_model = "anvil/llm.primary"
+fallback_effort = "low"
+
+[defaults.tiers.light]
+effort = "high"
+
+[defaults.tiers.standard]
+effort = "high"
+
+[defaults.tiers.deep]
+effort = "high"
+max_cost_usd = 1.00
+timeout = 900

@@ -11,12 +11,11 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+fs2 = "0.4.3"
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 terminalq-domain = { path = "../terminalq-domain" }
-
-[dev-dependencies]
 tokio.workspace = true

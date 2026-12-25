@@ -254,22 +254,22 @@ async fn upgrades_supported_v1_without_losing_state_ownership_revisions_or_event
     let report = migrate(&pool).await.expect("upgrade supported database");
 
     assert_eq!(report.from_version, 1);
-    assert_eq!(report.to_version, 2);
-    assert_eq!(report.applied_versions, vec![2]);
+    assert_eq!(report.to_version, terminalq_store::STORE_SCHEMA_VERSION);
+    assert_eq!(report.applied_versions, vec![2, 3]);
     assert_eq!(committed_snapshot(&pool).await, before);
     assert_eq!(
         inspect(&pool)
             .await
             .expect("inspect upgraded schema")
             .version,
-        2
+        terminalq_store::STORE_SCHEMA_VERSION
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        i64::from(terminalq_store::STORE_SCHEMA_VERSION)
     );
 }
 
@@ -281,11 +281,11 @@ async fn fresh_database_applies_all_versions_and_repeated_migration_is_a_noop() 
 
     let first = migrate(&pool).await.expect("initialize fresh database");
     assert_eq!(first.from_version, 0);
-    assert_eq!(first.to_version, 2);
-    assert_eq!(first.applied_versions, vec![1, 2]);
+    assert_eq!(first.to_version, terminalq_store::STORE_SCHEMA_VERSION);
+    assert_eq!(first.applied_versions, vec![1, 2, 3]);
 
     let second = migrate(&pool).await.expect("repeat migration");
-    assert_eq!(second.from_version, 2);
+    assert_eq!(second.from_version, terminalq_store::STORE_SCHEMA_VERSION);
     assert!(second.applied_versions.is_empty());
 }
 
@@ -350,13 +350,16 @@ async fn failed_fresh_initialization_rolls_back_and_retry_succeeds() {
         .initialize()
         .await
         .expect("retry after a failed fresh initialization");
-    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(
+        inspect(&pool).await.unwrap().version,
+        terminalq_store::STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        i64::from(terminalq_store::STORE_SCHEMA_VERSION)
     );
 }
 
@@ -389,20 +392,23 @@ async fn concurrent_fresh_initializers_converge_on_one_complete_schema() {
         result.expect("concurrent fresh initializer must recover cleanly");
     }
 
-    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(
+        inspect(&pool).await.unwrap().version,
+        terminalq_store::STORE_SCHEMA_VERSION
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        i64::from(terminalq_store::STORE_SCHEMA_VERSION)
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("PRAGMA user_version")
             .fetch_one(&pool)
             .await
             .unwrap(),
-        2
+        i64::from(terminalq_store::STORE_SCHEMA_VERSION)
     );
 }
 
@@ -562,6 +568,8 @@ async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
             room_id: room.clone(),
             resource_id: resource.clone(),
             expected_room_revision: Some(Revision::zero()),
+            unmatchable_expected_room_revision: None,
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"filed"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:01Z".to_string(),
             events: vec![
@@ -593,7 +601,8 @@ async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
             actor_principal_id: owner,
             room_id: room,
             resource_id: resource,
-            expected_room_revision: Revision::new(1).unwrap(),
+            expected_room_revision: Some(Revision::new(1).unwrap()),
+            final_room_revision_json_pointer: None,
             state_json: r#"{"status":"complete"}"#.to_string(),
             occurred_at: "2026-01-01T00:00:02Z".to_string(),
             events: vec![
@@ -629,14 +638,14 @@ async fn supported_upgrade_accepts_legitimate_create_then_update_history() {
 
     let report = migrate(&pool).await.expect("upgrade with update history");
     assert_eq!(report.from_version, 1);
-    assert_eq!(report.to_version, 2);
-    assert_eq!(report.applied_versions, vec![2]);
+    assert_eq!(report.to_version, terminalq_store::STORE_SCHEMA_VERSION);
+    assert_eq!(report.applied_versions, vec![2, 3]);
     assert_eq!(
         inspect(&pool)
             .await
             .expect("inspect upgraded store")
             .version,
-        2
+        terminalq_store::STORE_SCHEMA_VERSION
     );
     let floor: i64 = sqlx::query_scalar(
         "SELECT first_retained_sequence FROM durable_event_retention_floors
