@@ -354,13 +354,6 @@ export function isConflictProblemError(
   return error instanceof ApiProblemError && error.isConflict;
 }
 
-export function isAuthorizationFailureError(error: unknown): boolean {
-  return (
-    error instanceof ApiResponseError &&
-    (error.status === 401 || error.status === 403 || error.status === 404)
-  );
-}
-
 export interface PendingInputState<TInput> {
   readonly pendingInput: TInput | null;
   readonly lastProblem: ApiProblemError | null;

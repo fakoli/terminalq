@@ -1355,4 +1355,210 @@ describe("useRoomStream browser SSE hook, reset recovery, and polling fallback",
 
     unmount();
   });
+
+  it("does not fire onAuthorizationLost on initial sign-in or async principal hydration and restores initialSnapshot seeding after room switches", async () => {
+    const firstStream = createControlledSseStream();
+    const secondStream = createControlledSseStream();
+    const thirdStream = createControlledSseStream();
+    const generalSnapshot = structuredClone(GOLDEN_SNAPSHOT);
+    generalSnapshot.room.room_id = "room_general";
+    generalSnapshot.watermark.event_seq = 12;
+    generalSnapshot.contributions = generalSnapshot.contributions.map((c) => ({
+      ...c,
+      room_id: "room_general",
+    }));
+    generalSnapshot.artifacts = generalSnapshot.artifacts.map((a) => ({
+      ...a,
+      room_id: "room_general",
+    }));
+    generalSnapshot.evidence = generalSnapshot.evidence.map((e) => ({
+      ...e,
+      room_id: "room_general",
+    }));
+    if (generalSnapshot.filing) {
+      generalSnapshot.filing.room_id = "room_general";
+    }
+
+    const streamRequests: Array<{ url: string; lastEventId: string | null }> = [];
+    let snapshotCalls = 0;
+
+    const fetchImpl: FetchImplementation = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/snapshot")) {
+        snapshotCalls += 1;
+        return jsonResponse(snapshotAt(60, 12));
+      }
+      if (url.endsWith("/events")) {
+        streamRequests.push({ url, lastEventId: headerValue(init, "Last-Event-ID") });
+        if (streamRequests.length === 1) {
+          return firstStream.response;
+        }
+        if (streamRequests.length === 2) {
+          return secondStream.response;
+        }
+        return thirdStream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+    const onAuthorizationLost = vi.fn();
+
+    // Start signed out (null), then sign in (null -> prn_owner_human) with an initialSnapshot.
+    const { result, rerender, unmount } = renderHook(
+      ({
+        roomId,
+        principalId,
+        initialSnapshot,
+      }: {
+        roomId: string;
+        principalId: string | null | undefined;
+        initialSnapshot: RoomSnapshot | null;
+      }) =>
+        useRoomStream({
+          roomId,
+          principalId,
+          apiClient,
+          transport,
+          initialSnapshot,
+          onAuthorizationLost,
+        }),
+      {
+        initialProps: {
+          roomId: "room_night_wire",
+          principalId: null as string | null | undefined,
+          initialSnapshot: snapshotAt(42, 7) as RoomSnapshot | null,
+        },
+      },
+    );
+
+    expect(result.current.status).toBe("unauthorized");
+    expect(onAuthorizationLost).not.toHaveBeenCalled();
+
+    // Sign in: null -> prn_owner_human must NOT fire identity_changed and MUST seed initialSnapshot (watermark 42).
+    rerender({
+      roomId: "room_night_wire",
+      principalId: "prn_owner_human",
+      initialSnapshot: snapshotAt(42, 7),
+    });
+
+    await waitFor(() => expect(result.current.status).toBe("open"));
+    expect(result.current.watermark).toBe(42);
+    expect(snapshotCalls).toBe(0);
+    expect(onAuthorizationLost).not.toHaveBeenCalled();
+    expect(streamRequests[0]).toEqual({
+      url: "/api/v1/rooms/room_night_wire/events",
+      lastEventId: "42",
+    });
+
+    // Switch directly to prn_other_human -> fires identity_changed once and fetches fresh snapshot (60).
+    rerender({
+      roomId: "room_night_wire",
+      principalId: "prn_other_human",
+      initialSnapshot: snapshotAt(42, 7),
+    });
+
+    await waitFor(() => expect(result.current.watermark).toBe(60));
+    expect(snapshotCalls).toBe(1);
+    expect(onAuthorizationLost).toHaveBeenCalledTimes(1);
+    expect(onAuthorizationLost).toHaveBeenCalledWith("identity_changed");
+
+    // Later switching to a new room under prn_other_human can seed its fresh initialSnapshot cleanly.
+    rerender({
+      roomId: "room_general",
+      principalId: "prn_other_human",
+      initialSnapshot: generalSnapshot,
+    });
+
+    await waitFor(() => expect(result.current.watermark).toBe(12));
+    expect(snapshotCalls).toBe(1);
+    expect(streamRequests.at(-1)).toEqual({
+      url: "/api/v1/rooms/room_general/events",
+      lastEventId: "12",
+    });
+
+    unmount();
+  });
+
+  it("aborts in-flight event snapshot refreshes on SSE disconnect so they cannot cancel reconnect backoff", async () => {
+    vi.useFakeTimers();
+
+    const firstStream = createControlledSseStream();
+    const secondStream = createControlledSseStream();
+    let snapshotCalls = 0;
+    let streamCalls = 0;
+    let secondSnapshotSignal: AbortSignal | undefined;
+    const secondSnapshotReject: { fn: ((reason?: unknown) => void) | null } = { fn: null };
+
+    const fetchImpl: FetchImplementation = async (input, init) => {
+      const url = String(input);
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) {
+          return jsonResponse(snapshotAt(42, 7));
+        }
+        secondSnapshotSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          secondSnapshotReject.fn = reject;
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      if (url === "/api/v1/rooms/room_night_wire/events") {
+        streamCalls += 1;
+        return streamCalls === 1 ? firstStream.response : secondStream.response;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+
+    const apiClient = createApiClient({ fetchImplementation: fetchImpl });
+    const transport = createFetchRoomStreamTransport({ fetchImplementation: fetchImpl });
+
+    const { result, unmount } = renderHook(() =>
+      useRoomStream({
+        roomId: "room_night_wire",
+        apiClient,
+        transport,
+        reconnectDelaysMs: [250],
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.status).toBe("open");
+
+    // Push event 43 to start an in-flight snapshot refresh, then drop the SSE stream before it resolves.
+    await act(async () => {
+      firstStream.push(encodeDurableFrame(makeContributionEvent(43, "ctb_0043")));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(snapshotCalls).toBe(2);
+    expect(secondSnapshotSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      firstStream.error(new Error("transient socket reset"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // In-flight refresh MUST be aborted and hook must remain in reconnect backoff (not prematurely in polling).
+    expect(secondSnapshotSignal?.aborted).toBe(true);
+    secondSnapshotReject.fn?.(new Error("late failure must be ignored"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.status).toBe("connecting");
+    expect(result.current.transportMode).toBe("sse");
+
+    // Reconnect timer fires at 250ms and opens the second SSE stream.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(streamCalls).toBe(2);
+    expect(result.current.status).toBe("open");
+
+    unmount();
+  });
 });

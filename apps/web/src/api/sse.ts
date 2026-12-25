@@ -420,10 +420,6 @@ export function createSseFrameParser(
     }
 
     frameBytes += completedLineBytes + 1;
-    if (frameBytes > maxFrameBytes) {
-      resetFrameState();
-      throw new ApiPayloadError();
-    }
 
     const colonIndex = line.indexOf(":");
     if (colonIndex <= 0) {

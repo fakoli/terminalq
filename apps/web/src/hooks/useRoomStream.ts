@@ -82,6 +82,7 @@ interface InitialEventSnapshot {
 interface PrincipalSession {
   readonly principalId: Identifier | null | undefined;
   readonly transitionCount: number;
+  readonly suppressSeedForRoomId: string | null;
 }
 
 function roomEvents(
@@ -230,30 +231,49 @@ export function useRoomStream({
   onAuthorizationLost,
 }: UseRoomStreamOptions): RoomStreamState {
   // StrictMode-safe principal transition tracking via React state.
+  // Only departing an authenticated principal (string -> different value) counts as
+  // an identity change; initial sign-in (null -> string) and async auth hydration
+  // (undefined -> string) preserve normal seeding and do not fire authorization loss.
   const [principalSession, setPrincipalSession] = useState<PrincipalSession>(() => ({
     principalId,
     transitionCount: 0,
+    suppressSeedForRoomId: null,
   }));
   let currentPrincipalSession = principalSession;
   if (principalSession.principalId !== principalId) {
+    const departedAuthenticatedPrincipal = typeof principalSession.principalId === "string";
     currentPrincipalSession = {
       principalId,
-      transitionCount: principalSession.transitionCount + 1,
+      transitionCount: departedAuthenticatedPrincipal
+        ? principalSession.transitionCount + 1
+        : principalSession.transitionCount,
+      suppressSeedForRoomId: departedAuthenticatedPrincipal ? roomId : null,
+    };
+    setPrincipalSession(currentPrincipalSession);
+  } else if (
+    principalSession.suppressSeedForRoomId !== null &&
+    principalSession.suppressSeedForRoomId !== roomId
+  ) {
+    currentPrincipalSession = {
+      ...principalSession,
+      suppressSeedForRoomId: null,
     };
     setPrincipalSession(currentPrincipalSession);
   }
   const principalTransitionCount = currentPrincipalSession.transitionCount;
-  const principalHasTransitioned = principalTransitionCount > 0;
+  const suppressInitialSeed =
+    currentPrincipalSession.suppressSeedForRoomId !== null &&
+    currentPrincipalSession.suppressSeedForRoomId === roomId;
 
   const initialSnapshotRef = useRef<InitialEventSnapshot | null>(null);
   initialSnapshotRef.current = stableInitialEventSnapshot(
     initialSnapshotRef.current,
     roomId,
     principalId,
-    principalHasTransitioned ? NO_EVENTS : initialEvents,
+    suppressInitialSeed ? NO_EVENTS : initialEvents,
   );
   const scopedInitialEvents = initialSnapshotRef.current.events;
-  const scopedInitialRoomSnapshot = principalHasTransitioned
+  const scopedInitialRoomSnapshot = suppressInitialSeed
     ? null
     : scopedSnapshot(roomId, principalId, initialSnapshot);
   const scopedInitialRoomSnapshotRef = useRef<RoomSnapshot | null>(scopedInitialRoomSnapshot);
@@ -298,8 +318,8 @@ export function useRoomStream({
     }
 
     const activeRoomId = roomId;
-    const seedSnapshot = principalHasTransitioned ? null : scopedInitialRoomSnapshotRef.current;
-    const seedEvents = principalHasTransitioned ? NO_EVENTS : scopedInitialEvents;
+    const seedSnapshot = suppressInitialSeed ? null : scopedInitialRoomSnapshotRef.current;
+    const seedEvents = suppressInitialSeed ? NO_EVENTS : scopedInitialEvents;
 
     // Stream-only compatibility mode when caller passes a custom transport without an apiClient.
     const streamOnlyMode = transport !== undefined && apiClient === undefined;
@@ -345,10 +365,7 @@ export function useRoomStream({
         clearTimeout(pollTimer);
         pollTimer = null;
       }
-      if (refreshRetryTimer !== null) {
-        clearTimeout(refreshRetryTimer);
-        refreshRetryTimer = null;
-      }
+      clearRefreshRetryTimer();
     }
 
     function clearRefreshRetryTimer(): void {
@@ -478,6 +495,7 @@ export function useRoomStream({
       }
       clearTimers();
       closeSubscription();
+      abortSnapshotFetch();
       setState((current) => ({
         ...current,
         roomId: activeRoomId,
@@ -661,6 +679,7 @@ export function useRoomStream({
         return;
       }
       closeSubscription();
+      abortSnapshotFetch();
 
       if (error !== null) {
         const authReason = authLossReasonFromError(error);
@@ -861,22 +880,24 @@ export function useRoomStream({
   }, [
     apiClient,
     effectivePollingIntervalMs,
-    principalHasTransitioned,
     principalId,
     principalTransitionCount,
     reconnectDelaysKey,
     roomId,
     scopedInitialEvents,
+    suppressInitialSeed,
     transport,
   ]);
 
   if (state.roomId !== roomId || state.principalId !== principalId) {
-    const principalChanged = state.principalId !== principalId || principalHasTransitioned;
+    const departedPrincipal =
+      typeof state.principalId === "string" && state.principalId !== principalId;
+    const hideSeed = departedPrincipal || suppressInitialSeed;
     return initialState(
       roomId,
       principalId,
-      principalChanged ? NO_EVENTS : scopedInitialEvents,
-      principalChanged ? null : scopedInitialRoomSnapshot,
+      hideSeed ? NO_EVENTS : scopedInitialEvents,
+      hideSeed ? null : scopedInitialRoomSnapshot,
     );
   }
   return state;
