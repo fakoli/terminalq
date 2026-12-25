@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -12,10 +15,12 @@ use terminalq_runtime::night_wire_desk::{
     DeskSubmissionCommand, NightWireDeskRuntime, extract_mentioned_principal_ids,
 };
 use terminalq_runtime::night_wire_mandate::{
-    MandateConflictCode, MandateError, MandateUpdateCommand, RebriefStatus,
+    FixedMandateClock, MandateClock, MandateConflictCode, MandateError, MandateUpdateCommand,
+    NightWireMandateCoordinator, RebriefStatus,
 };
 use terminalq_runtime::submission::{
-    NightWireSubmissionService, SubmissionError, SyntheticSubmissionStore,
+    NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, SubmissionCommand, SubmissionError,
+    SyntheticSubmissionStore,
 };
 use terminalq_store::tx::AtomicMutationStore;
 
@@ -1411,4 +1416,441 @@ async fn durable_events_match_sse_entity_bindings_and_payload_contracts() {
             other => panic!("unexpected durable event type: {other}"),
         }
     }
+}
+
+#[derive(Debug)]
+struct SteppingClock {
+    timestamps: Vec<&'static str>,
+    index: AtomicU64,
+}
+
+impl SteppingClock {
+    fn new(timestamps: Vec<&'static str>) -> Self {
+        Self {
+            timestamps,
+            index: AtomicU64::new(0),
+        }
+    }
+}
+
+impl MandateClock for SteppingClock {
+    fn now_utc(&self) -> String {
+        let idx = usize::try_from(self.index.fetch_add(1, Ordering::Relaxed)).unwrap_or(0);
+        let clamped = idx.min(self.timestamps.len() - 1);
+        self.timestamps[clamped].to_string()
+    }
+}
+
+#[tokio::test]
+async fn concurrent_scenario_switch_and_unguarded_mandate_update_never_commit_stale_scenario() {
+    // Regression for F1: an unguarded mandate update racing against a scenario switch
+    // (AAPL -> NVDA) must commit a re-brief matching the exact scenario active at commit.
+    for iteration in 0..8 {
+        let harness = setup_harness(&format!("f1-race-{iteration}")).await;
+        let desk = harness.desk();
+        let _ = desk
+            .open_room("room_night_wire", "prn_owner_human")
+            .await
+            .expect("open room with AAPL");
+
+        let desk_a = desk.clone();
+        let desk_b = desk.clone();
+        let nvda_task = tokio::spawn(async move {
+            desk_a
+                .submit(desk_cmd(
+                    ScenarioId::NvdaPrint.prompt(),
+                    &format!("f1-nvda-{iteration:04}"),
+                    Some("str_nvda_print"),
+                    &[],
+                    None,
+                ))
+                .await
+        });
+        let mandate_task = tokio::spawn(async move {
+            desk_b
+                .update_mandate(MandateUpdateCommand {
+                    room_id: "room_night_wire".to_string(),
+                    actor_principal_id: "prn_owner_human".to_string(),
+                    risk_band: Some("conservative".to_string()),
+                    horizon: None,
+                    coverage: None,
+                    expected_revision: None,
+                    idempotency_key: Some(format!("f1-mandate-{iteration:04}")),
+                })
+                .await
+        });
+
+        let nvda_res = nvda_task
+            .await
+            .expect("nvda join")
+            .expect("nvda submission succeeds");
+        let mandate_res = mandate_task
+            .await
+            .expect("mandate join")
+            .expect("mandate update succeeds");
+
+        let snap = desk
+            .room_snapshot("room_night_wire", "prn_owner_human")
+            .await
+            .expect("snapshot");
+        assert_snapshot_integrity(&snap);
+
+        let current_verdict = snap
+            .artifacts
+            .iter()
+            .find_map(|a| match a {
+                SnapshotArtifact::Verdict(v) if v.status == "current" => Some(v),
+                _ => None,
+            })
+            .expect("current verdict");
+
+        // Whichever order serialized inside SQLite, the final current verdict MUST be
+        // Conservative NVDA (`HOLD · NO ADD`):
+        // - If mandate committed first (rev < nvda_res.revision), NVDA ran under Conservative.
+        // - If NVDA committed first (nvda_res.revision < mandate_res.room_revision), the
+        //   mandate CAS retry MUST have re-read NVDA as the active scenario.
+        assert_eq!(
+            current_verdict.stance_label.as_deref(),
+            Some("HOLD · NO ADD"),
+            "iteration={iteration} nvda_rev={} mandate_rev={}",
+            nvda_res.revision,
+            mandate_res.room_revision
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_room() {
+    // Regression for F2: filing via legacy service.submit and then submitting via
+    // submit_desk (unsupported or filed) must preserve all legacy contributions,
+    // briefings, verdicts, evidence, and participants.
+    let harness = setup_harness("f2-legacy-merge").await;
+    let service = harness.submission_service();
+
+    let legacy = service
+        .submit(SubmissionCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            prompt: NIGHT_WIRE_STARTER_PROMPT.to_string(),
+            idempotency_key: "f2-legacy-0001".to_string(),
+            expected_revision: Some(0),
+        })
+        .await
+        .expect("legacy submission succeeds");
+    let legacy_snap = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("legacy snapshot");
+    assert_eq!(legacy_snap.contributions.len(), 1);
+    assert_eq!(legacy_snap.artifacts.len(), 2);
+    assert_eq!(legacy_snap.evidence.len(), 1);
+
+    let unsupported = service
+        .submit_desk(desk_cmd(
+            "What is Bitcoin doing today?",
+            "f2-desk-unsupported-0001",
+            None,
+            &[],
+            Some(legacy.revision),
+        ))
+        .await
+        .expect("unsupported desk submission succeeds");
+    assert_eq!(unsupported.status, SubmissionStatus::Unsupported);
+
+    let merged = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("enriched snapshot preserves legacy history");
+    assert_eq!(merged.filing.as_ref(), Some(&unsupported.filing));
+    assert_eq!(
+        merged.contributions.len(),
+        1,
+        "legacy contribution must remain visible"
+    );
+    assert_eq!(
+        merged.contributions[0]["contribution_id"],
+        legacy.dispatches[0].contribution_id
+    );
+    assert_eq!(
+        merged.evidence.len(),
+        1,
+        "legacy evidence must remain visible"
+    );
+    assert!(merged.artifacts.iter().any(|a| matches!(
+        a,
+        SnapshotArtifact::Briefing(b) if legacy.artifact_ids.contains(&b.artifact_id)
+    )));
+    assert!(merged.artifacts.iter().any(|a| matches!(
+        a,
+        SnapshotArtifact::Verdict(v) if legacy.artifact_ids.contains(&v.artifact_id)
+    )));
+    assert!(merged.starters.is_some());
+
+    // Now file a full 5-agent desk scenario: contribution orders stay strictly ascending
+    // and both legacy + desk briefings are preserved.
+    let filed = service
+        .submit_desk(desk_cmd(
+            ScenarioId::AaplEarnings.prompt(),
+            "f2-desk-filed-0001",
+            Some("str_aapl_earnings"),
+            &[],
+            Some(unsupported.revision),
+        ))
+        .await
+        .expect("desk filed submission after legacy succeeds");
+    assert_eq!(filed.status, SubmissionStatus::Filed);
+
+    let after_filed = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("merged snapshot after filed desk");
+    assert_eq!(after_filed.contributions.len(), 8);
+    assert!(
+        after_filed
+            .contributions
+            .windows(2)
+            .all(|w| { w[0]["order"].as_u64().unwrap() < w[1]["order"].as_u64().unwrap() })
+    );
+    let briefing_count = after_filed
+        .artifacts
+        .iter()
+        .filter(|a| matches!(a, SnapshotArtifact::Briefing(_)))
+        .count();
+    assert_eq!(briefing_count, 2);
+}
+
+#[tokio::test]
+async fn concurrent_identical_guarded_retries_replay_instead_of_returning_stale_revision() {
+    // Regression for F3: concurrent identical requests with expected_revision Some(R)
+    // and the same idempotency_key must all return the identical committed result.
+    let harness = setup_harness("f3-guarded-replay").await;
+    let desk = harness.desk();
+
+    let mut submit_tasks = Vec::new();
+    for _ in 0..8 {
+        let desk = desk.clone();
+        submit_tasks.push(tokio::spawn(async move {
+            desk.submit(desk_cmd(
+                ScenarioId::AaplEarnings.prompt(),
+                "f3-guarded-submit-key",
+                Some("str_aapl_earnings"),
+                &[],
+                Some(0),
+            ))
+            .await
+        }));
+    }
+    let mut first_submit = None;
+    for task in submit_tasks {
+        let res = task
+            .await
+            .expect("submit join")
+            .expect("guarded identical retry must replay, not return StaleRevision");
+        if let Some(ref expected) = first_submit {
+            assert_eq!(&res, expected);
+        } else {
+            first_submit = Some(res);
+        }
+    }
+    let rev_after_submit = first_submit.expect("at least one result").revision;
+
+    let mut mandate_tasks = Vec::new();
+    for _ in 0..8 {
+        let desk = desk.clone();
+        mandate_tasks.push(tokio::spawn(async move {
+            desk.update_mandate(MandateUpdateCommand {
+                room_id: "room_night_wire".to_string(),
+                actor_principal_id: "prn_owner_human".to_string(),
+                risk_band: Some("conservative".to_string()),
+                horizon: None,
+                coverage: None,
+                expected_revision: Some(rev_after_submit),
+                idempotency_key: Some("f3-guarded-mandate-key".to_string()),
+            })
+            .await
+        }));
+    }
+    let mut first_mandate = None;
+    for task in mandate_tasks {
+        let res = task
+            .await
+            .expect("mandate join")
+            .expect("guarded identical mandate retry must replay, not return StaleRevision");
+        if let Some(ref expected) = first_mandate {
+            assert_eq!(&res, expected);
+        } else {
+            first_mandate = Some(res);
+        }
+    }
+}
+
+#[tokio::test]
+async fn corrupt_desk_resource_fails_closed_on_update_mandate_without_aapl_fallback() {
+    // Regression for F4: a corrupt desk resource in SQLite must return CorruptState
+    // instead of silently substituting AAPL on mandate update.
+    let harness = setup_harness("f4-fail-closed").await;
+    let desk = harness.desk();
+    let _ = desk
+        .open_room("room_night_wire", "prn_owner_human")
+        .await
+        .expect("open room");
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&harness.store_path))
+        .await
+        .expect("connect direct sqlite");
+    sqlx::query(
+        "UPDATE resource_states SET state_json = '{\"kind\":\"night_wire_desk_submission\",\"corrupt\":true}' \
+         WHERE resource_id LIKE 'sub_nw_%'",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject corrupt desk state");
+    pool.close().await;
+
+    let err = desk
+        .update_mandate(MandateUpdateCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            risk_band: Some("conservative".to_string()),
+            horizon: None,
+            coverage: None,
+            expected_revision: None,
+            idempotency_key: Some("f4-fail-closed-0001".to_string()),
+        })
+        .await
+        .expect_err("corrupt desk state must fail closed");
+    assert!(matches!(err, MandateError::CorruptState(_)));
+}
+
+#[tokio::test]
+async fn snapshot_timestamps_advance_after_mandate_update_with_advancing_clock() {
+    // Regression for F5: after a submission at T1 and a mandate update at T2 > T1,
+    // both snapshot.generated_at and snapshot.watermark.captured_at must reflect T2.
+    let harness = setup_harness("f5-timestamps").await;
+    let clock = Arc::new(SteppingClock::new(vec![
+        "2026-12-22T22:45:00Z",
+        "2026-12-22T22:51:30Z",
+    ]));
+    let desk = NightWireDeskRuntime::new(harness.store.clone()).with_clock(clock);
+
+    let sub = desk
+        .submit(desk_cmd(
+            ScenarioId::AaplEarnings.prompt(),
+            "f5-submit-t1",
+            Some("str_aapl_earnings"),
+            &[],
+            Some(0),
+        ))
+        .await
+        .expect("T1 submission");
+    assert_eq!(sub.generated_at, "2026-12-22T22:45:00Z");
+
+    let upd = desk
+        .update_mandate(MandateUpdateCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            risk_band: Some("conservative".to_string()),
+            horizon: None,
+            coverage: None,
+            expected_revision: Some(sub.revision),
+            idempotency_key: Some("f5-mandate-t2".to_string()),
+        })
+        .await
+        .expect("T2 mandate update");
+    assert_eq!(upd.mandate.created_at, "2026-12-22T22:51:30Z");
+
+    let snap = desk
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("snapshot after T2");
+    assert_snapshot_integrity(&snap);
+    assert_eq!(snap.generated_at, "2026-12-22T22:51:30Z");
+    assert_eq!(snap.watermark.captured_at, "2026-12-22T22:51:30Z");
+}
+
+#[tokio::test]
+async fn preexisting_bot_room_member_retains_membership_metadata_and_gains_night_wire_fields() {
+    // Regression for F6: when prn_vigil_bot is already in room_members, the enriched
+    // snapshot must merge Night Wire callsign/mark/activity fields without duplicating it.
+    let harness = setup_harness("f6-existing-bot").await;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(&harness.store_path))
+        .await
+        .expect("connect direct sqlite");
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_vigil_bot', 'bot', 'Stored Vigil', '2026-12-20T10:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed vigil principal");
+    sqlx::query(
+        "INSERT INTO room_members (room_id, principal_id, role) \
+         VALUES ('room_night_wire', 'prn_vigil_bot', 'member')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed vigil membership");
+    pool.close().await;
+
+    let desk = harness.desk();
+    let snap = desk
+        .open_room("room_night_wire", "prn_owner_human")
+        .await
+        .expect("open room with pre-existing vigil member");
+    assert_snapshot_integrity(&snap);
+
+    let vigils: Vec<_> = snap
+        .participants
+        .iter()
+        .filter(|p| p["principal_id"] == "prn_vigil_bot")
+        .collect();
+    assert_eq!(vigils.len(), 1, "prn_vigil_bot must not be duplicated");
+    assert_eq!(vigils[0]["joined_at"], "2026-12-20T10:00:00Z");
+    assert_eq!(vigils[0]["callsign"], "VIGIL");
+    assert_eq!(vigils[0]["mark"], "V");
+    assert_eq!(vigils[0]["handle"], "@risk");
+    assert_eq!(vigils[0]["specialty"], "risk officer");
+    assert_eq!(vigils[0]["activity_status"], "dissent");
+}
+
+#[tokio::test]
+async fn desk_persisted_resources_round_trip_cleanly_through_mandate_coordinator() {
+    // Regression for F8/F9: verify strict schema interoperability between NightWireDeskRuntime
+    // and NightWireMandateCoordinator::room_state across submissions and mandate updates.
+    let harness = setup_harness("f8-interop").await;
+    let clock = Arc::new(FixedMandateClock::new("2026-12-22T22:45:00Z").expect("clock"));
+    let desk = NightWireDeskRuntime::new(harness.store.clone()).with_clock(clock);
+
+    let opened = desk
+        .open_room("room_night_wire", "prn_owner_human")
+        .await
+        .expect("open room");
+    let _ = desk
+        .update_mandate(MandateUpdateCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            risk_band: Some("active".to_string()),
+            horizon: Some("20y".to_string()),
+            coverage: Some("global".to_string()),
+            expected_revision: Some(opened.revision),
+            idempotency_key: Some("f8-interop-mandate-0001".to_string()),
+        })
+        .await
+        .expect("update mandate");
+
+    let coordinator = NightWireMandateCoordinator::new(harness.store.clone());
+    let state = coordinator
+        .room_state("room_night_wire", "prn_owner_human")
+        .await
+        .expect("NightWireMandateCoordinator must decode all desk-persisted resources");
+    assert_eq!(state.mandates.len(), 2);
+    assert_eq!(state.briefings.len(), 2);
+    assert_eq!(state.books.len(), 2);
+    assert_eq!(state.verdicts.len(), 2);
+    assert_eq!(state.ledgers.len(), 2);
+    assert_eq!(state.current_mandate().unwrap().mandate.risk_band, "active");
 }

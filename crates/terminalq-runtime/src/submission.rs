@@ -26,9 +26,7 @@ use crate::night_wire_desk::{
     DeskSubmissionCommand, DeskSubmissionRecord, NightWireDeskRuntime,
     build_enriched_desk_snapshot, has_night_wire_desk_or_mandate_resources,
 };
-use crate::night_wire_mandate::{
-    MandateError, MandateUpdateCommand, MandateUpdateResult, NightWireMandateCoordinator,
-};
+use crate::night_wire_mandate::{MandateError, MandateUpdateCommand, MandateUpdateResult};
 use crate::synthetic::SyntheticError;
 
 pub const NIGHT_WIRE_STARTER_PROMPT: &str =
@@ -310,13 +308,6 @@ impl NightWireSubmissionService {
     /// validated synthetic store.
     pub fn desk(&self) -> NightWireDeskRuntime {
         NightWireDeskRuntime::new(self.store.clone())
-    }
-
-    /// Returns a versioned Night Wire mandate coordinator sharing this service's
-    /// validated synthetic store and wired to the 3×3 scenario matrix generator.
-    pub fn mandate_coordinator(&self) -> NightWireMandateCoordinator {
-        self.desk()
-            .mandate_coordinator_for_scenario(terminalq_finance::ScenarioId::AaplEarnings)
     }
 
     /// Opens a synthetic Night Wire desk room, seeding the initial balanced
