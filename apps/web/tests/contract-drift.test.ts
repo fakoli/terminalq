@@ -259,6 +259,34 @@ type _ContractTypeAssertions = [
   AssertTrue<ExactType<RoomRole, components["schemas"]["RoomSummary"]["role"]>>,
   AssertTrue<ExactKeys<keyof RoomSummary, keyof components["schemas"]["RoomSummary"]>>,
   AssertTrue<ExactKeys<keyof RoomList, keyof components["schemas"]["RoomList"]>>,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["ServiceUpdateRequest"],
+      | "expected_revision"
+      | "account_label"
+      | "granted_scopes"
+      | "permitted_bot_ids"
+      | "permitted_room_ids"
+      | "processing_policy"
+      | "expires_at"
+      | "renew_binding"
+      | "idempotency_key"
+    >
+  >,
+  AssertTrue<
+    ExactKeys<
+      keyof components["schemas"]["MemoryUpdateRequest"],
+      | "expected_revision"
+      | "excluded_from_recall"
+      | "expires_at"
+      | "scope"
+      | "room_id"
+      | "bot_id"
+      | "visibility"
+      | "confirmation_status"
+      | "idempotency_key"
+    >
+  >,
 ];
 
 const CONTRACT_TYPE_ASSERTIONS_OK: _ContractTypeAssertions[number] = true;

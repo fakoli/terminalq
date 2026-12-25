@@ -3761,7 +3761,7 @@ export interface components {
             expires_at?: string | null;
             renew_binding?: boolean;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
-        } | unknown | unknown | unknown | unknown | unknown | unknown | unknown;
+        } & (unknown | unknown | unknown | unknown | unknown | unknown | unknown);
         /** @description Owner-only immediate revocation and disconnection of a personal service binding. */
         ServiceRevokeRequest: {
             expected_revision: number;
@@ -3958,7 +3958,7 @@ export interface components {
             visibility?: components["schemas"]["ResourceVisibility"];
             confirmation_status?: components["schemas"]["MemoryConfirmationStatus"];
             idempotency_key?: components["schemas"]["IdempotencyKey"];
-        } | unknown | unknown | unknown | unknown | unknown | unknown | unknown;
+        } & (unknown | unknown | unknown | unknown | unknown | unknown | unknown);
         /** @description Create a new superseding corrected memory version while preserving historical lineage. */
         MemoryCorrectRequest: {
             expected_revision: number;

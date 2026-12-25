@@ -1236,6 +1236,22 @@ def test_privacy_contract_guardrails_fail_closed(tmp_path: Path) -> None:
     errors, _ = validate.validate_contracts(root_enum)
     assert any("Contribution" in err and "kind" in err for err in errors), errors
 
+    # 6. Revoked ServiceBinding missing revoked_at fails closed against ServiceBindingList schema.
+    root_revoked = _make_fixture_repo(tmp_path / "privacy-revoked-missing-ts")
+    services_path = root_revoked / "contracts" / "examples" / "services.json"
+    services_path.parent.mkdir(parents=True, exist_ok=True)
+    services_doc = json.loads(
+        (REPOSITORY_ROOT / "contracts" / "examples" / "services.json").read_text(encoding="utf-8")
+    )
+    revoked_item = dict(services_doc["items"][0])
+    revoked_item["status"] = "revoked"
+    revoked_item["vault_status"] = "revoked"
+    revoked_item.pop("revoked_at", None)
+    services_doc["items"][0] = revoked_item
+    services_path.write_text(json.dumps(services_doc, indent=2) + "\n", encoding="utf-8")
+    errors, _ = validate.validate_contracts(root_revoked)
+    assert any("services.json" in err and "revoked_at" in err for err in errors), errors
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-q", str(Path(__file__).resolve()), *sys.argv[1:]]))

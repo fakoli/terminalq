@@ -9608,6 +9608,7 @@ components:
               const: revoked
           required: [status]
         then:
+          required: [revoked_at]
           properties:
             vault_status:
               const: revoked
@@ -9737,14 +9738,15 @@ components:
           type: boolean
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
-      anyOf:
-      - required: [account_label]
-      - required: [granted_scopes]
-      - required: [permitted_bot_ids]
-      - required: [permitted_room_ids]
-      - required: [processing_policy]
-      - required: [expires_at]
-      - required: [renew_binding]
+      allOf:
+      - anyOf:
+        - required: [account_label]
+        - required: [granted_scopes]
+        - required: [permitted_bot_ids]
+        - required: [permitted_room_ids]
+        - required: [processing_policy]
+        - required: [expires_at]
+        - required: [renew_binding]
     ServiceRevokeRequest:
       type: object
       additionalProperties: false
@@ -10326,14 +10328,15 @@ components:
           $ref: '#/components/schemas/MemoryConfirmationStatus'
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
-      anyOf:
-      - required: [excluded_from_recall]
-      - required: [expires_at]
-      - required: [scope]
-      - required: [room_id]
-      - required: [bot_id]
-      - required: [visibility]
-      - required: [confirmation_status]
+      allOf:
+      - anyOf:
+        - required: [excluded_from_recall]
+        - required: [expires_at]
+        - required: [scope]
+        - required: [room_id]
+        - required: [bot_id]
+        - required: [visibility]
+        - required: [confirmation_status]
     MemoryCorrectRequest:
       type: object
       additionalProperties: false
