@@ -135,6 +135,29 @@ describe("typed component contracts", () => {
     await expect(result).rejects.not.toThrow("do-not-report");
   });
 
+  it("bounds untrusted JSON nesting, node count and payload size with typed errors", async () => {
+    const room = JSON.stringify(roomFixture);
+    const deepObject = `${'{"next":'.repeat(20_000)}null${"}".repeat(20_000)}`;
+    const deepArray = `${"[".repeat(20_000)}null${"]".repeat(20_000)}`;
+    const wideArray = `[${Array.from({ length: 20_000 }, () => "null").join(",")}]`;
+    const oversizedString = JSON.stringify("x".repeat(1_100_000));
+    const client = createApiClient({ baseUrl: "http://terminalq.test/api/v1" });
+
+    for (const untrustedValue of [deepObject, deepArray, wideArray, oversizedString]) {
+      server.use(
+        http.get(
+          "http://terminalq.test/api/v1/rooms",
+          () =>
+            new HttpResponse(`{"rooms":[${room}],"untrusted":${untrustedValue}}`, {
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+
+      await expect(client.listRooms()).rejects.toBeInstanceOf(ApiPayloadError);
+    }
+  });
+
   it("rejects calendar-invalid RFC3339-shaped timestamps", async () => {
     server.use(
       http.get("http://terminalq.test/api/v1/rooms", () =>

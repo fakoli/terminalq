@@ -144,6 +144,9 @@ const AUTHORITATIVE_INTEGER_KEYS = new Set([
   "contribution_count",
 ]);
 const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
+const MAX_JSON_SCAN_DEPTH = 64;
+const MAX_JSON_SCAN_NODES = 10_000;
+const MAX_JSON_PAYLOAD_CODE_UNITS = 1_000_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -241,7 +244,20 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
 }
 
 function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
+  if (rawPayload.length > MAX_JSON_PAYLOAD_CODE_UNITS) {
+    return null;
+  }
+
   let cursor = 0;
+  let scannedNodes = 0;
+
+  function claimNode(depth: number): boolean {
+    if (depth > MAX_JSON_SCAN_DEPTH || scannedNodes >= MAX_JSON_SCAN_NODES) {
+      return false;
+    }
+    scannedNodes += 1;
+    return true;
+  }
 
   function skipWhitespace(): void {
     while (/\s/u.test(rawPayload[cursor] ?? "")) {
@@ -295,7 +311,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     return numberToken;
   }
 
-  function skipArray(): boolean {
+  function skipArray(depth: number): boolean {
     if (!consume("[")) {
       return false;
     }
@@ -304,7 +320,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       cursor += 1;
       return true;
     }
-    while (skipValue()) {
+    while (skipValue(depth + 1)) {
       skipWhitespace();
       if (rawPayload[cursor] === "]") {
         cursor += 1;
@@ -318,7 +334,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     return false;
   }
 
-  function skipObject(): boolean {
+  function skipObject(depth: number): boolean {
     if (!consume("{")) {
       return false;
     }
@@ -334,7 +350,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
         return false;
       }
       keys.add(key);
-      if (!consume(":") || !skipValue()) {
+      if (!consume(":") || !skipValue(depth + 1)) {
         return false;
       }
       skipWhitespace();
@@ -349,17 +365,20 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     }
   }
 
-  function skipValue(): boolean {
+  function skipValue(depth: number): boolean {
+    if (!claimNode(depth)) {
+      return false;
+    }
     skipWhitespace();
     const character = rawPayload[cursor];
     if (character === '"') {
       return parseString() !== null;
     }
     if (character === "{") {
-      return skipObject();
+      return skipObject(depth);
     }
     if (character === "[") {
-      return skipArray();
+      return skipArray(depth);
     }
     for (const literal of ["true", "false", "null"]) {
       if (rawPayload.startsWith(literal, cursor)) {
@@ -371,7 +390,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function parseRoom(): RoomAuthoritativeIntegerValues | null {
-    if (!consume("{")) {
+    if (!claimNode(2) || !consume("{")) {
       return null;
     }
     const keys = new Set<string>();
@@ -388,13 +407,16 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       }
       keys.add(key);
       if (AUTHORITATIVE_INTEGER_KEYS.has(key)) {
+        if (!claimNode(3)) {
+          return null;
+        }
         const numberToken = parseNumberToken();
         const value = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
         if (value === null) {
           return null;
         }
         integers[key as AuthoritativeIntegerKey] = value;
-      } else if (!skipValue()) {
+      } else if (!skipValue(3)) {
         return null;
       }
       skipWhitespace();
@@ -424,7 +446,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function parseRooms(): AuthoritativeIntegerValues | null {
-    if (!consume("[")) {
+    if (!claimNode(1) || !consume("[")) {
       return null;
     }
     const rooms: RoomAuthoritativeIntegerValues[] = [];
@@ -451,7 +473,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     }
   }
 
-  if (!consume("{")) {
+  if (!claimNode(0) || !consume("{")) {
     return null;
   }
   const rootKeys = new Set<string>();
@@ -472,7 +494,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       if (!rooms) {
         return null;
       }
-    } else if (!skipValue()) {
+    } else if (!skipValue(1)) {
       return null;
     }
     skipWhitespace();
