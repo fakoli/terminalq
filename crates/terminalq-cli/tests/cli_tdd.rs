@@ -538,6 +538,9 @@ fn start_fails_before_browser_or_readiness_for_invalid_store_shapes() {
         let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
         assert!(setup.status.success(), "setup for {shape}");
         let store = home.join("synthetic/store.sqlite3");
+        if shape != "corrupt" {
+            std::fs::remove_file(&store).expect("replace provisioned store with invalid fixture");
+        }
         match shape {
             "corrupt" => {
                 std::fs::write(&store, b"not a sqlite database").expect("write corrupt database")

@@ -13,13 +13,14 @@ use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{
-    ServerError, bind, initialize_services, router_with_auth_and_sse,
-    serve_on_with_auth_and_services,
+    ServerError, bind, initialize_services, router_with_auth_and_services,
+    router_with_auth_and_sse, serve_on_with_auth_and_services,
 };
 use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeError, UtcClock};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_runtime::submission::NIGHT_WIRE_STARTER_PROMPT;
 use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
 use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
@@ -169,6 +170,22 @@ fn public_sse_request(cookie: &str) -> Request<Body> {
         .header("last-event-id", "0")
         .body(Body::empty())
         .expect("public SSE request")
+}
+
+async fn next_public_event_frame(response: &mut axum::response::Response) -> String {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_millis(500), response.body_mut().frame())
+            .await
+            .expect("public SSE event arrives promptly")
+            .expect("public SSE body remains open")
+            .expect("public SSE body frame")
+            .into_data()
+            .expect("public SSE data frame");
+        let frame = String::from_utf8(frame.to_vec()).expect("UTF-8 public SSE frame");
+        if !frame.contains("event: heartbeat") {
+            return frame;
+        }
+    }
 }
 
 fn production_config(label: &str) -> AppConfig {
@@ -1302,6 +1319,141 @@ async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history()
         .expect("dispatch resumes after retained gap")
         .expect("event frame");
     assert_eq!(event.id(), Some(4));
+}
+
+#[tokio::test]
+async fn public_sse_observes_staged_submission_progress_and_interim_snapshot() {
+    let config = production_config("submission-public-progress");
+    std::fs::create_dir_all(&config.live_root).expect("create isolated live state root");
+    let services = initialize_services(&config)
+        .await
+        .expect("initialize production services")
+        .start_dispatcher();
+    let secret = "d".repeat(64);
+    let app = router_with_auth_and_services(
+        config.clone(),
+        LiveDependencies::default(),
+        AuthState::from_bootstrap_secret(&secret, Mode::Synthetic),
+        services,
+    );
+    let bootstrap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"secret":"{secret}"}}"#)))
+                .expect("bootstrap request"),
+        )
+        .await
+        .expect("bootstrap response");
+    assert_eq!(bootstrap.status(), StatusCode::OK);
+    let cookie = bootstrap
+        .headers()
+        .get(SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("ASCII cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    let mut events = app
+        .clone()
+        .oneshot(public_sse_request(&cookie))
+        .await
+        .expect("public SSE response");
+    assert_eq!(events.status(), StatusCode::OK);
+    assert_eq!(
+        events.headers().get(CONTENT_TYPE),
+        Some(&axum::http::HeaderValue::from_static("text/event-stream"))
+    );
+
+    let submission_app = app.clone();
+    let submission_cookie = cookie.clone();
+    let submission = tokio::spawn(async move {
+        submission_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/rooms/room_night_wire/submissions")
+                    .header(HOST, "127.0.0.1:7313")
+                    .header(ORIGIN, "http://127.0.0.1:7313")
+                    .header(COOKIE, submission_cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+                            "idempotency_key": "public-sse:staged-progress",
+                            "expected_revision": 0,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("submission request"),
+            )
+            .await
+            .expect("submission response")
+    });
+
+    let pending = next_public_event_frame(&mut events).await;
+    assert!(
+        pending.starts_with("id: 1\nevent: submission.filing\ndata: "),
+        "{pending}"
+    );
+    assert!(pending.contains("\"status\":\"pending\""), "{pending}");
+
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/rooms/room_night_wire/snapshot")
+                .header(HOST, "127.0.0.1:7313")
+                .header(ORIGIN, "http://127.0.0.1:7313")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("interim snapshot request"),
+        )
+        .await
+        .expect("interim snapshot response");
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &snapshot
+            .into_body()
+            .collect()
+            .await
+            .expect("interim snapshot body")
+            .to_bytes(),
+    )
+    .expect("interim snapshot JSON");
+    assert_eq!(snapshot["revision"], 1);
+    assert_eq!(snapshot["filing"]["steps"][0]["status"], "active");
+    assert_eq!(snapshot["filing"]["steps"][1]["status"], "pending");
+    assert_eq!(snapshot["artifacts"].as_array().map(Vec::len), Some(0));
+
+    let active = next_public_event_frame(&mut events).await;
+    assert!(
+        active.starts_with("id: 2\nevent: submission.filing\ndata: "),
+        "{active}"
+    );
+    assert!(active.contains("\"status\":\"active\""), "{active}");
+
+    let submission = submission.await.expect("submission task");
+    assert_eq!(submission.status(), StatusCode::OK);
+
+    let completed = next_public_event_frame(&mut events).await;
+    assert!(
+        completed.starts_with("id: 3\nevent: submission.filing\ndata: "),
+        "{completed}"
+    );
+    assert!(completed.contains("\"status\":\"complete\""), "{completed}");
+
+    drop(events);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&config.home);
 }
 
 #[tokio::test]

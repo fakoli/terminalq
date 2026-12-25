@@ -1325,6 +1325,7 @@ mod tests {
                 resource_id: ResourceId::parse("submission_cancel_burst")
                     .expect("resource id"),
                 expected_room_revision: None,
+                final_room_revision_json_pointer: None,
                 state_json: r#"{"status":"filed"}"#.to_owned(),
                 occurred_at: "2026-01-01T00:00:00Z".to_owned(),
                 events: vec![NewEvent::new(

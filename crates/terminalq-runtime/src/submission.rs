@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
+use terminalq_store::dispatch::EventDispatchHandle;
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
     AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, RoomResourceState,
@@ -112,6 +113,26 @@ impl SyntheticSubmissionStore {
         synthetic_path: impl AsRef<Path>,
         live_path: impl AsRef<Path>,
     ) -> Result<Self, SubmissionError> {
+        Self::from_isolated_paths_with_optional_dispatcher(synthetic_path, live_path, None)
+    }
+
+    pub fn from_isolated_paths_with_dispatcher(
+        synthetic_path: impl AsRef<Path>,
+        live_path: impl AsRef<Path>,
+        dispatcher: EventDispatchHandle,
+    ) -> Result<Self, SubmissionError> {
+        Self::from_isolated_paths_with_optional_dispatcher(
+            synthetic_path,
+            live_path,
+            Some(dispatcher),
+        )
+    }
+
+    fn from_isolated_paths_with_optional_dispatcher(
+        synthetic_path: impl AsRef<Path>,
+        live_path: impl AsRef<Path>,
+        dispatcher: Option<EventDispatchHandle>,
+    ) -> Result<Self, SubmissionError> {
         let synthetic_path = synthetic_path.as_ref();
         let live_path = live_path.as_ref();
         if !is_mode_store_path(synthetic_path, "synthetic")
@@ -139,9 +160,13 @@ impl SyntheticSubmissionStore {
             }
         }
 
-        Ok(Self {
-            store: AtomicMutationStore::connect_lazy(synthetic_path),
-        })
+        let store = match dispatcher {
+            Some(dispatcher) => {
+                AtomicMutationStore::connect_lazy_with_dispatcher(synthetic_path, dispatcher)
+            }
+            None => AtomicMutationStore::connect_lazy(synthetic_path),
+        };
+        Ok(Self { store })
     }
 }
 

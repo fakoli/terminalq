@@ -8,9 +8,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
-use std::fmt;
+use serde_json::value::RawValue;
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
 use terminalq_store::tx::MutationError;
 
@@ -23,71 +22,46 @@ pub use terminalq_runtime::submission::{
 const INVALID_REVISION_MARKER: &str =
     "expected_revision must be a non-negative integer when present";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedRevision {
+    FitsU64(u64),
+    AboveU64,
+}
+
+impl ExpectedRevision {
+    const fn unmatchable_guard(self) -> u64 {
+        match self {
+            Self::FitsU64(value) => value,
+            Self::AboveU64 => u64::MAX,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionRequest {
     pub prompt: String,
     pub idempotency_key: String,
     #[serde(default, deserialize_with = "deserialize_non_null_revision")]
-    pub expected_revision: Option<u64>,
+    pub expected_revision: Option<ExpectedRevision>,
 }
 
-fn deserialize_non_null_revision<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+fn deserialize_non_null_revision<'de, D>(
+    deserializer: D,
+) -> Result<Option<ExpectedRevision>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct RevisionVisitor;
-
-    impl<'de> Visitor<'de> for RevisionVisitor {
-        type Value = Option<u64>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str(INVALID_REVISION_MARKER)
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(Some(value))
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            u64::try_from(value)
-                .map(Some)
-                .map_err(|_| E::custom(INVALID_REVISION_MARKER))
-        }
-
-        fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Err(E::custom(INVALID_REVISION_MARKER))
-        }
-
-        fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Err(E::custom(INVALID_REVISION_MARKER))
-        }
-
-        fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Err(E::custom(INVALID_REVISION_MARKER))
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Err(E::custom(INVALID_REVISION_MARKER))
-        }
+    let raw = Box::<RawValue>::deserialize(deserializer)?;
+    let literal = raw.get();
+    if literal.is_empty() || !literal.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(serde::de::Error::custom(INVALID_REVISION_MARKER));
     }
 
-    deserializer.deserialize_any(RevisionVisitor)
+    Ok(Some(match literal.parse::<u64>() {
+        Ok(value) => ExpectedRevision::FitsU64(value),
+        Err(_) => ExpectedRevision::AboveU64,
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,7 +244,9 @@ async fn submit(
         actor_principal_id: session.principal.principal_id.to_string(),
         prompt: request.prompt,
         idempotency_key: request.idempotency_key,
-        expected_revision: request.expected_revision,
+        expected_revision: request
+            .expected_revision
+            .map(ExpectedRevision::unmatchable_guard),
     };
     match service.submit(command).await {
         Ok(result) => routes::json_response(StatusCode::OK, result),
@@ -353,7 +329,7 @@ mod tests {
         let request = SubmissionRequest {
             prompt: NIGHT_WIRE_STARTER_PROMPT.to_string(),
             idempotency_key: "night-wire:0001".to_string(),
-            expected_revision: Some(0),
+            expected_revision: Some(ExpectedRevision::FitsU64(0)),
         };
         assert_eq!(request.validate(), Ok(()));
 
@@ -364,6 +340,39 @@ mod tests {
                 invalid.validate(),
                 Err(SubmissionRequestError::IdempotencyKey)
             );
+        }
+    }
+
+    #[test]
+    fn arbitrary_size_revision_literals_parse_without_overflow() {
+        let fits = serde_json::from_str::<SubmissionRequest>(&format!(
+            r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":18446744073709551615}}"#,
+            prompt = NIGHT_WIRE_STARTER_PROMPT,
+        ))
+        .expect("u64 maximum revision");
+        assert_eq!(
+            fits.expected_revision,
+            Some(ExpectedRevision::FitsU64(u64::MAX))
+        );
+
+        for literal in [
+            "18446744073709551616",
+            "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let over = serde_json::from_str::<SubmissionRequest>(&format!(
+                r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":{literal}}}"#,
+                prompt = NIGHT_WIRE_STARTER_PROMPT,
+            ))
+            .expect("arbitrary-size integer literal");
+            assert_eq!(over.expected_revision, Some(ExpectedRevision::AboveU64));
+        }
+
+        for literal in ["-18446744073709551616", "18446744073709551616.5"] {
+            let rejected = serde_json::from_str::<SubmissionRequest>(&format!(
+                r#"{{"prompt":{prompt:?},"idempotency_key":"night-wire:0001","expected_revision":{literal}}}"#,
+                prompt = NIGHT_WIRE_STARTER_PROMPT,
+            ));
+            assert!(rejected.is_err(), "{literal}");
         }
     }
 

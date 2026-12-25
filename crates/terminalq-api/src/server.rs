@@ -17,7 +17,9 @@ use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_runtime::submission::{NightWireSubmissionService, SyntheticSubmissionStore};
 use terminalq_store::STORE_SCHEMA_VERSION;
-use terminalq_store::dispatch::{DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatcher};
+use terminalq_store::dispatch::{
+    DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
+};
 use terminalq_store::events::EventStore;
 use terminalq_store::tx::AtomicMutationStore;
 use tokio::net::TcpListener;
@@ -265,7 +267,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_services(config, live, auth, None, None)
+    router_with_optional_services(config, live, auth, None, None, None)
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -275,7 +277,7 @@ pub fn router_with_auth_and_preferences(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Router {
-    router_with_optional_services(config, live, auth, Some(preferences), None)
+    router_with_optional_services(config, live, auth, Some(preferences), None, None)
 }
 
 /// Builds the local router with authenticated room-scoped SSE delivery.
@@ -285,7 +287,7 @@ pub fn router_with_auth_and_sse(
     auth: AuthState,
     sse: crate::sse::SseService,
 ) -> Router {
-    router_with_optional_services(config, live, auth, None, Some(sse))
+    router_with_optional_services(config, live, auth, None, Some(sse), None)
 }
 
 /// Builds the production router and retains the publishing mutation store used
@@ -303,10 +305,18 @@ pub fn router_with_auth_and_services(
         dispatcher,
         ownership,
     } = services;
-    router_with_optional_services(config, live, auth, Some(preferences), Some(sse))
-        .layer(Extension(mutations))
-        .layer(Extension(dispatcher))
-        .layer(Extension(ownership))
+    let submission_dispatcher = dispatcher.handle();
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        Some(sse),
+        Some(submission_dispatcher),
+    )
+    .layer(Extension(mutations))
+    .layer(Extension(dispatcher))
+    .layer(Extension(ownership))
 }
 
 fn router_with_optional_services(
@@ -315,14 +325,23 @@ fn router_with_optional_services(
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
     sse: Option<crate::sse::SseService>,
+    submission_dispatcher: Option<EventDispatchHandle>,
 ) -> Router {
     let submission = match config.mode {
-        crate::config::Mode::Synthetic => SyntheticSubmissionStore::from_isolated_paths(
-            config.store_path(),
-            config.live_root.join("store.sqlite3"),
-        )
-        .ok()
-        .map(NightWireSubmissionService::new),
+        crate::config::Mode::Synthetic => {
+            let store = match submission_dispatcher {
+                Some(dispatcher) => SyntheticSubmissionStore::from_isolated_paths_with_dispatcher(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                    dispatcher,
+                ),
+                None => SyntheticSubmissionStore::from_isolated_paths(
+                    config.store_path(),
+                    config.live_root.join("store.sqlite3"),
+                ),
+            };
+            store.ok().map(NightWireSubmissionService::new)
+        }
         crate::config::Mode::Live => None,
     };
     router_with_components(config, live, auth, preferences, submission, sse)

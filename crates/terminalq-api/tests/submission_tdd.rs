@@ -549,17 +549,13 @@ async fn unsupported_route_result_replays_and_key_reuse_conflicts_before_prompt_
 }
 
 #[tokio::test]
-async fn invalid_revisions_and_malformed_json_return_safe_typed_validation_problems() {
+async fn revision_boundaries_and_malformed_json_return_safe_typed_problems() {
     let test = authenticated_app(owner(), Mode::Synthetic).await;
     let invalid_revisions = [
         request(NIGHT_WIRE_STARTER_PROMPT, "route-key:null01", Value::Null),
         request(NIGHT_WIRE_STARTER_PROMPT, "route-key:neg001", json!(-1)),
         request(NIGHT_WIRE_STARTER_PROMPT, "route-key:frac01", json!(1.5)),
         request(NIGHT_WIRE_STARTER_PROMPT, "route-key:string", json!("1")),
-        Body::from(format!(
-            "{{\"prompt\":{prompt:?},\"idempotency_key\":\"route-key:over01\",\"expected_revision\":18446744073709551616}}",
-            prompt = NIGHT_WIRE_STARTER_PROMPT
-        )),
     ];
     for body in invalid_revisions {
         let (status, problem) =
@@ -570,19 +566,28 @@ async fn invalid_revisions_and_malformed_json_return_safe_typed_validation_probl
         assert_eq!(problem["errors"][0]["code"], "invalid_type");
     }
 
-    let (range_status, range_problem) = submit(
-        test.app.clone(),
-        &test.cookie,
-        "room_night_wire",
-        request(
-            NIGHT_WIRE_STARTER_PROMPT,
-            "route-key:range1",
-            json!(9_223_372_036_854_775_808_u64),
+    let stale_revisions = [
+        ("route-key:range1", "9223372036854775808"),
+        ("route-key:over01", "18446744073709551616"),
+        (
+            "route-key:huge01",
+            "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
         ),
-    )
-    .await;
-    assert_eq!(range_status, StatusCode::CONFLICT);
-    assert_eq!(range_problem["code"], "stale_revision");
+    ];
+    for (idempotency_key, expected_revision) in stale_revisions {
+        let (status, problem) = submit(
+            test.app.clone(),
+            &test.cookie,
+            "room_night_wire",
+            Body::from(format!(
+                "{{\"prompt\":{prompt:?},\"idempotency_key\":{idempotency_key:?},\"expected_revision\":{expected_revision}}}",
+                prompt = NIGHT_WIRE_STARTER_PROMPT,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(problem["code"], "stale_revision");
+    }
 
     let (malformed_status, malformed_problem) = submit(
         test.app.clone(),

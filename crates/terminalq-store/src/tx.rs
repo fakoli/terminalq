@@ -691,14 +691,26 @@ impl AtomicMutationStore {
     /// Creates a lazy SQLite handle for a configured durable store path.
     /// Opening and schema validation remain fail-closed on first use.
     pub fn connect_lazy(path: impl AsRef<Path>) -> Self {
+        Self::new(Self::lazy_pool(path))
+    }
+
+    /// Creates a lazy SQLite handle that wakes the shared durable dispatcher
+    /// after each successful commit.
+    pub fn connect_lazy_with_dispatcher(
+        path: impl AsRef<Path>,
+        dispatcher: EventDispatchHandle,
+    ) -> Self {
+        Self::with_dispatcher(Self::lazy_pool(path), dispatcher)
+    }
+
+    fn lazy_pool(path: impl AsRef<Path>) -> SqlitePool {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
             .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
+        SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(options);
-        Self::new(pool)
+            .connect_lazy_with(options)
     }
 
     /// Confirms the versioned migration installed the durable mutation tables.
@@ -826,7 +838,11 @@ impl AtomicMutationStore {
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result =
             finalize_staged_resource_in_transaction(&mut transaction, update, &creates).await;
-        finish_transaction(transaction, result).await
+        let revision = finish_transaction(transaction, result).await?;
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.wake();
+        }
+        Ok(revision)
     }
 
     pub async fn update_resource(
