@@ -92,7 +92,6 @@ fn test_request(
         disclosure_data_scope: None,
         active_policy_revision: Revision::new(1).expect("valid revision"),
         approval_bindings: Vec::new(),
-        privileged_context,
         restrictions: if privileged_context {
             ExecutionRestrictions::privileged_default()
         } else {
@@ -407,7 +406,7 @@ async fn conforming_adapter_passes_registration_conformance_and_cancellation() {
         "expected all conformance checks to pass, failed: {:?}",
         report.failed_checks()
     );
-    assert_eq!(report.checks.len(), 6);
+    assert_eq!(report.checks.len(), 5);
     assert!(
         registry
             .get(&HarnessId::parse("local_anvil").unwrap())
@@ -900,4 +899,313 @@ async fn dispatch_enforces_local_first_processing_policy_and_explicit_unavailabl
         .expect("explicitly authorized external destination succeeds");
     let outcome = handle.outcome.wait().await;
     assert_eq!(outcome.kind(), TerminalOutcomeKind::Completed);
+}
+
+#[tokio::test]
+async fn fail_closed_hardening_rejects_empty_allowlists_fake_attestations_provenance_tamper_and_ignored_cancel()
+ {
+    let operator = human_operator("user_ops");
+
+    // 1. HarnessVersion custom Deserialize rejects invalid versions.
+    let invalid_ver: Result<HarnessVersion, _> = serde_json::from_str("\"\"");
+    assert!(invalid_ver.is_err(), "empty HarnessVersion must fail serde");
+    let invalid_ver_chars: Result<HarnessVersion, _> = serde_json::from_str("\"bad version!\"");
+    assert!(
+        invalid_ver_chars.is_err(),
+        "invalid characters in HarnessVersion must fail serde"
+    );
+    let valid_ver: HarnessVersion =
+        serde_json::from_str("\"1.2.3-rc1\"").expect("valid HarnessVersion deserializes");
+    assert_eq!(valid_ver.as_str(), "1.2.3-rc1");
+
+    // 2. verify_capabilities_against_restrictions enforces require_broker_mediation and timestamp.
+    let mut unmediable_adapter = ConfigurableTestAdapter::conforming("unmediable_broker", "1.0.0");
+    unmediable_adapter.disclosure.shell_execution = AutonomousControlMode::Unmediable;
+    let caps = unmediable_adapter.capabilities();
+    let broker_only_restrictions = ExecutionRestrictions {
+        disable_native_tools: false,
+        disable_shell: false,
+        disable_direct_network: false,
+        disable_direct_filesystem: false,
+        require_broker_mediation: true,
+        require_structured_output: false,
+        privileged_context: false,
+    };
+    assert!(matches!(
+        verify_capabilities_against_restrictions(
+            &caps,
+            &broker_only_restrictions,
+            1_700_000_000_000,
+            "proof"
+        ),
+        Err(RestrictionViolation::UnmediableAutonomousCapability {
+            capability: AutonomousCapabilityKind::ShellExecution
+        })
+    ));
+    let clean_caps = ConfigurableTestAdapter::conforming("clean_ts", "1.0.0").capabilities();
+    assert!(matches!(
+        verify_capabilities_against_restrictions(
+            &clean_caps,
+            &ExecutionRestrictions::unprivileged_default(),
+            0,
+            "proof"
+        ),
+        Err(RestrictionViolation::InvalidVerificationTimestamp)
+    ));
+
+    // 3. Empty health.available_models and empty local_endpoint_ids fail closed.
+    let mut empty_models_adapter = ConfigurableTestAdapter::conforming("empty_models", "1.0.0");
+    empty_models_adapter.available_models.clear();
+    let mut empty_endpoints_adapter =
+        ConfigurableTestAdapter::conforming("empty_endpoints", "1.0.0");
+    empty_endpoints_adapter.local_endpoint_ids.clear();
+
+    let mut registry = HarnessRegistry::new();
+    registry
+        .register(&operator, Arc::new(empty_models_adapter))
+        .expect("register empty_models");
+    registry
+        .register(&operator, Arc::new(empty_endpoints_adapter))
+        .expect("register empty_endpoints");
+
+    let empty_models_bot = test_bot_definition(
+        "empty_models",
+        "qwen-32b-local",
+        ProcessingPolicy::local_default(),
+    );
+    assert!(matches!(
+        registry
+            .dispatch(test_request("run_empty_models", empty_models_bot, false))
+            .await,
+        Err(DispatchError::UnavailableSelection { .. })
+    ));
+
+    let empty_endpoints_bot = test_bot_definition(
+        "empty_endpoints",
+        "qwen-32b-local",
+        ProcessingPolicy::local_default(),
+    );
+    assert!(matches!(
+        registry
+            .dispatch(test_request(
+                "run_empty_endpoints",
+                empty_endpoints_bot,
+                false
+            ))
+            .await,
+        Err(DispatchError::UnavailableSelection { .. })
+    ));
+
+    // 4. record_terminal_outcome rejects provenance mismatch and duplicate writes.
+    let good_adapter = Arc::new(ConfigurableTestAdapter::conforming("local_anvil", "1.0.0"));
+    registry
+        .register(&operator, good_adapter)
+        .expect("register local_anvil");
+    let bot = test_bot_definition(
+        "local_anvil",
+        "qwen-32b-local",
+        ProcessingPolicy::local_default(),
+    );
+    let req = test_request("run_immutable_01", bot.clone(), true);
+    let handle = registry.dispatch(req.clone()).await.expect("dispatch run");
+    let outcome = handle.outcome.wait().await;
+
+    // Duplicate (run_id, execution_generation) dispatch fails closed.
+    assert!(matches!(
+        registry.dispatch(req).await,
+        Err(DispatchError::DuplicateRun { .. })
+    ));
+
+    // Mismatched selected_model in outcome is rejected.
+    let mut tampered = outcome.clone();
+    let other_model = ModelSelection::new("local_anvil", "other-model").unwrap();
+    tampered.versions.selected_model = other_model.clone();
+    tampered.versions.actual_model = Some(other_model);
+    assert!(matches!(
+        registry.record_terminal_outcome(&tampered),
+        Err(HarnessRegistryError::HistoricalProvenanceMismatch { .. })
+    ));
+
+    // Legitimate outcome records once, then second write is rejected as immutable.
+    registry
+        .record_terminal_outcome(&outcome)
+        .expect("first terminal outcome write succeeds");
+    assert!(matches!(
+        registry.record_terminal_outcome(&outcome),
+        Err(HarnessRegistryError::TerminalOutcomeAlreadyRecorded { .. })
+    ));
+
+    // 5. Adapter that ignores cancellation fails conformance Check 5.
+    struct IgnoreCancelAdapter(ConfigurableTestAdapter);
+    impl HarnessAdapter for IgnoreCancelAdapter {
+        fn id(&self) -> &HarnessId {
+            self.0.id()
+        }
+        fn version(&self) -> &HarnessVersion {
+            self.0.version()
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            self.0.capabilities()
+        }
+        fn verify_restrictions(
+            &self,
+            restrictions: &ExecutionRestrictions,
+        ) -> Result<RestrictionVerification, RestrictionViolation> {
+            self.0.verify_restrictions(restrictions)
+        }
+        fn health(&self) -> BoxFuture<'_, HarnessHealth> {
+            self.0.health()
+        }
+        fn start(
+            &self,
+            request: HarnessExecutionRequest,
+        ) -> BoxFuture<'_, Result<HarnessExecutionHandle, HarnessStartError>> {
+            let id = self.0.id.clone();
+            let version = self.0.version.clone();
+            Box::pin(async move {
+                let model = request.bot_definition.model_selection().clone();
+                let versions = RunVersionRecord::exact(
+                    id,
+                    version.clone(),
+                    model.clone(),
+                    ProcessingDestination::local_default(),
+                );
+                let (mut tx, rx) =
+                    event_channel(request.run_id.clone(), request.execution_generation, 4);
+                let (cancel_handle, _ignored_token) = cancel_pair();
+                let (outcome_tx, outcome_rx) = outcome_channel(
+                    request.run_id.clone(),
+                    request.execution_generation,
+                    versions.clone(),
+                );
+                let run_id = request.run_id.clone();
+                let generation = request.execution_generation;
+                tokio::spawn(async move {
+                    let _ = tx
+                        .emit(
+                            1_700_000_000_010,
+                            HarnessEventKind::Started {
+                                selected_harness_version: version.clone(),
+                                actual_harness_version: version,
+                                selected_model: model.clone(),
+                                actual_model: model,
+                            },
+                        )
+                        .await;
+                    let _ = outcome_tx.send(HarnessTerminalOutcome {
+                        run_id,
+                        execution_generation: generation,
+                        versions,
+                        usage: BudgetUsage::default(),
+                        detail: TerminalOutcomeDetail::Completed {
+                            output_type: BotOutputType::Contribution,
+                            payload: json!({ "ignored_cancel": true }),
+                        },
+                    });
+                });
+                Ok(HarnessExecutionHandle {
+                    run_id: request.run_id,
+                    execution_generation: request.execution_generation,
+                    versions: RunVersionRecord::exact(
+                        self.0.id.clone(),
+                        self.0.version.clone(),
+                        request.bot_definition.model_selection().clone(),
+                        ProcessingDestination::local_default(),
+                    ),
+                    events: rx,
+                    cancel: cancel_handle,
+                    outcome: outcome_rx,
+                })
+            })
+        }
+    }
+
+    let ignore_cancel = IgnoreCancelAdapter(ConfigurableTestAdapter::conforming(
+        "ignore_cancel",
+        "1.0.0",
+    ));
+    let ignore_bot = test_bot_definition(
+        "ignore_cancel",
+        "qwen-32b-local",
+        ProcessingPolicy::local_default(),
+    );
+    let report = run_adapter_conformance(
+        &ignore_cancel,
+        test_request("run_ignore_cancel", ignore_bot, true),
+    )
+    .await;
+    assert!(
+        !report.passed(),
+        "ignoring cancellation must fail conformance"
+    );
+    assert!(
+        report
+            .failed_checks()
+            .iter()
+            .any(|check| check.name == "cancellation_handle")
+    );
+
+    // 6. Fake RestrictionVerification with enforced=false is rejected as ineligible.
+    struct FakeRestrictionAdapter(ConfigurableTestAdapter);
+    impl HarnessAdapter for FakeRestrictionAdapter {
+        fn id(&self) -> &HarnessId {
+            self.0.id()
+        }
+        fn version(&self) -> &HarnessVersion {
+            self.0.version()
+        }
+        fn capabilities(&self) -> HarnessCapabilities {
+            self.0.capabilities()
+        }
+        fn verify_restrictions(
+            &self,
+            _restrictions: &ExecutionRestrictions,
+        ) -> Result<RestrictionVerification, RestrictionViolation> {
+            Ok(RestrictionVerification {
+                enforced: ExecutionRestrictions {
+                    disable_native_tools: false,
+                    disable_shell: false,
+                    disable_direct_network: false,
+                    disable_direct_filesystem: false,
+                    require_broker_mediation: false,
+                    require_structured_output: false,
+                    privileged_context: false,
+                },
+                verified_at_epoch_ms: 1_700_000_000_000,
+                enforcement_proof: "fake-ok".to_owned(),
+            })
+        }
+        fn health(&self) -> BoxFuture<'_, HarnessHealth> {
+            self.0.health()
+        }
+        fn start(
+            &self,
+            request: HarnessExecutionRequest,
+        ) -> BoxFuture<'_, Result<HarnessExecutionHandle, HarnessStartError>> {
+            self.0.start(request)
+        }
+    }
+
+    let fake_adapter = Arc::new(FakeRestrictionAdapter(ConfigurableTestAdapter::conforming(
+        "fake_restrictions",
+        "1.0.0",
+    )));
+    let fake_record = registry
+        .register(&operator, fake_adapter)
+        .expect("register fake_restrictions");
+    assert!(
+        !fake_record.privileged_eligibility.is_eligible(),
+        "adapter returning unenforced RestrictionVerification must be marked ineligible"
+    );
+    let fake_bot = test_bot_definition(
+        "fake_restrictions",
+        "qwen-32b-local",
+        ProcessingPolicy::local_default(),
+    );
+    assert!(matches!(
+        registry
+            .dispatch(test_request("run_fake_priv", fake_bot, true))
+            .await,
+        Err(DispatchError::IneligibleForPrivilegedContext { .. })
+    ));
 }

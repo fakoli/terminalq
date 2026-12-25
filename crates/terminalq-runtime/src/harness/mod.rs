@@ -38,8 +38,18 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const MAX_HARNESS_VERSION_LEN: usize = 64;
 
 /// Exact version string of a registered harness adapter.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct HarnessVersion(String);
+
+impl<'de> Deserialize<'de> for HarnessVersion {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Error returned when a harness version string is malformed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +303,62 @@ pub struct RestrictionVerification {
     pub enforcement_proof: String,
 }
 
+impl RestrictionVerification {
+    /// Verifies that this attestation actually enforces every restriction requested,
+    /// carries a valid SQLite-compatible timestamp, and provides a non-blank proof.
+    pub fn satisfies(&self, requested: &ExecutionRestrictions) -> Result<(), RestrictionViolation> {
+        if self.verified_at_epoch_ms == 0 || self.verified_at_epoch_ms > i64::MAX as u64 {
+            return Err(RestrictionViolation::InvalidVerificationTimestamp);
+        }
+        if self.enforcement_proof.trim().is_empty() {
+            return Err(RestrictionViolation::EmptyEnforcementProof);
+        }
+        let checks = [
+            (
+                requested.disable_native_tools,
+                self.enforced.disable_native_tools,
+                "disable_native_tools",
+            ),
+            (
+                requested.disable_shell,
+                self.enforced.disable_shell,
+                "disable_shell",
+            ),
+            (
+                requested.disable_direct_network,
+                self.enforced.disable_direct_network,
+                "disable_direct_network",
+            ),
+            (
+                requested.disable_direct_filesystem,
+                self.enforced.disable_direct_filesystem,
+                "disable_direct_filesystem",
+            ),
+            (
+                requested.require_broker_mediation,
+                self.enforced.require_broker_mediation,
+                "require_broker_mediation",
+            ),
+            (
+                requested.require_structured_output,
+                self.enforced.require_structured_output,
+                "require_structured_output",
+            ),
+            (
+                requested.privileged_context,
+                self.enforced.privileged_context,
+                "privileged_context",
+            ),
+        ];
+        for (required, actual, name) in checks {
+            if required && !actual {
+                return Err(RestrictionViolation::UnenforcedRestriction { restriction: name });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Error returned when an adapter cannot enforce requested restrictions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestrictionViolation {
@@ -303,6 +369,10 @@ pub enum RestrictionViolation {
     UnsupportedRestriction {
         restriction: String,
     },
+    UnenforcedRestriction {
+        restriction: &'static str,
+    },
+    InvalidVerificationTimestamp,
     EmptyEnforcementProof,
 }
 
@@ -319,6 +389,15 @@ impl fmt::Display for RestrictionViolation {
             Self::UnsupportedRestriction { restriction } => {
                 write!(f, "harness cannot enforce restriction {restriction}")
             }
+            Self::UnenforcedRestriction { restriction } => {
+                write!(
+                    f,
+                    "restriction verification did not confirm enforcement of {restriction}"
+                )
+            }
+            Self::InvalidVerificationTimestamp => f.write_str(
+                "restriction verification timestamp must be positive and SQLite-compatible",
+            ),
             Self::EmptyEnforcementProof => {
                 f.write_str("restriction verification must include a non-blank enforcement proof")
             }
@@ -376,11 +455,17 @@ pub struct HarnessExecutionRequest {
     pub disclosure_data_scope: Option<String>,
     pub active_policy_revision: Revision,
     pub approval_bindings: Vec<ApprovalBinding>,
-    pub privileged_context: bool,
     pub restrictions: ExecutionRestrictions,
     pub budget: TurnBudget,
     pub prompt_payload: String,
     pub expected_output_type: BotOutputType,
+}
+
+impl HarnessExecutionRequest {
+    /// Returns whether this request carries privileged context.
+    pub const fn is_privileged_context(&self) -> bool {
+        self.restrictions.privileged_context
+    }
 }
 
 /// Error returned if [`HarnessAdapter::start`] fails before a handle is created.
@@ -547,6 +632,9 @@ pub fn verify_capabilities_against_restrictions(
     verified_at_epoch_ms: u64,
     enforcement_proof: impl Into<String>,
 ) -> Result<RestrictionVerification, RestrictionViolation> {
+    if verified_at_epoch_ms == 0 || verified_at_epoch_ms > i64::MAX as u64 {
+        return Err(RestrictionViolation::InvalidVerificationTimestamp);
+    }
     let disclosure = &capabilities.autonomous_disclosure;
     if restrictions.disable_native_tools && disclosure.native_tool_execution.is_unmediable() {
         return Err(RestrictionViolation::UnmediableAutonomousCapability {
@@ -569,13 +657,10 @@ pub fn verify_capabilities_against_restrictions(
             capability: AutonomousCapabilityKind::DirectFilesystemAccess,
         });
     }
-    if restrictions.privileged_context && !disclosure.is_eligible_for_privileged_context() {
-        let capability = disclosure
-            .unmediable_capabilities()
-            .into_iter()
-            .next()
-            .unwrap_or(AutonomousCapabilityKind::NativeToolExecution);
-        return Err(RestrictionViolation::UnmediableAutonomousCapability { capability });
+    if restrictions.privileged_context || restrictions.require_broker_mediation {
+        if let Some(capability) = disclosure.unmediable_capabilities().into_iter().next() {
+            return Err(RestrictionViolation::UnmediableAutonomousCapability { capability });
+        }
     }
     if restrictions.require_structured_output && !capabilities.supports_structured_output {
         return Err(RestrictionViolation::StructuredOutputUnsupported);

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use terminalq_domain::bot::{
     BotId, BotOutputType, BotVersion, HarnessId, ModelSelection, ProcessingDestination,
@@ -11,6 +12,7 @@ use terminalq_domain::bot::{
 };
 use terminalq_domain::bot_run::{BotRunId, BudgetUsage, ExecutionGeneration, TurnId};
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
+use tokio::time::timeout;
 
 use crate::harness::events::{
     AuthorizationDenialReason, HarnessTerminalOutcome, OutcomeValidationError, RunVersionRecord,
@@ -21,6 +23,9 @@ use crate::harness::{
     HarnessExecutionHandle, HarnessExecutionRequest, HarnessHealthStatus, HarnessStartError,
     HarnessVersion, ProcessingDestinationKind, RestrictionViolation,
 };
+
+/// Maximum time a conformance check waits for a single event or terminal outcome.
+pub const CONFORMANCE_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Operator enablement status of a registered harness adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +142,14 @@ pub enum HarnessRegistryError {
     UnknownHistoricalRun {
         run_id: BotRunId,
     },
+    TerminalOutcomeAlreadyRecorded {
+        run_id: BotRunId,
+        execution_generation: ExecutionGeneration,
+    },
+    HistoricalProvenanceMismatch {
+        run_id: BotRunId,
+        reason: String,
+    },
     OutcomeValidationFailed(OutcomeValidationError),
 }
 
@@ -180,6 +193,19 @@ impl fmt::Display for HarnessRegistryError {
             Self::UnknownHistoricalRun { run_id } => {
                 write!(f, "no historical run record exists for {run_id}")
             }
+            Self::TerminalOutcomeAlreadyRecorded {
+                run_id,
+                execution_generation,
+            } => write!(
+                f,
+                "terminal outcome for {run_id} (generation {execution_generation}) is already recorded and immutable"
+            ),
+            Self::HistoricalProvenanceMismatch { run_id, reason } => {
+                write!(
+                    f,
+                    "terminal outcome provenance for {run_id} does not match recorded selection: {reason}"
+                )
+            }
             Self::OutcomeValidationFailed(err) => write!(f, "outcome validation failed: {err}"),
         }
     }
@@ -190,6 +216,10 @@ impl std::error::Error for HarnessRegistryError {}
 /// Fail-closed errors returned when [`HarnessRegistry::dispatch`] refuses or fails a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchError {
+    DuplicateRun {
+        run_id: BotRunId,
+        execution_generation: ExecutionGeneration,
+    },
     UnavailableSelection {
         requested_harness: HarnessId,
         requested_model: ModelSelection,
@@ -238,6 +268,14 @@ impl DispatchError {
             destination,
         );
         let detail = match self {
+            Self::DuplicateRun {
+                run_id,
+                execution_generation,
+            } => TerminalOutcomeDetail::InvalidOutput {
+                reason: format!(
+                    "duplicate dispatch for run {run_id} generation {execution_generation}"
+                ),
+            },
             Self::UnavailableSelection {
                 requested_harness,
                 requested_model,
@@ -320,6 +358,13 @@ impl DispatchError {
 impl fmt::Display for DispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateRun {
+                run_id,
+                execution_generation,
+            } => write!(
+                f,
+                "duplicate dispatch for run {run_id} generation {execution_generation}"
+            ),
             Self::UnavailableSelection {
                 requested_harness,
                 requested_model,
@@ -392,34 +437,58 @@ pub fn evaluate_privileged_eligibility(
     capabilities: &HarnessCapabilities,
 ) -> PrivilegedContextEligibility {
     let unmediable = capabilities.autonomous_disclosure.unmediable_capabilities();
+    let privileged_restrictions = ExecutionRestrictions::privileged_default();
+    let verification = adapter.verify_restrictions(&privileged_restrictions);
+    derive_privileged_eligibility(unmediable, &privileged_restrictions, verification).0
+}
+
+fn derive_privileged_eligibility(
+    unmediable: Vec<AutonomousCapabilityKind>,
+    privileged_restrictions: &ExecutionRestrictions,
+    verification: Result<crate::harness::RestrictionVerification, RestrictionViolation>,
+) -> (PrivilegedContextEligibility, bool) {
     if !unmediable.is_empty() {
         let names = unmediable
             .iter()
             .map(|cap| cap.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        return PrivilegedContextEligibility::Ineligible {
-            unmediable_capabilities: unmediable,
-            reason: format!("harness declares unmediable autonomous execution path(s): {names}"),
-        };
-    }
-    match adapter.verify_restrictions(&ExecutionRestrictions::privileged_default()) {
-        Ok(verification) if !verification.enforcement_proof.trim().is_empty() => {
-            PrivilegedContextEligibility::Eligible
-        }
-        Ok(_) => PrivilegedContextEligibility::Ineligible {
-            unmediable_capabilities: Vec::new(),
-            reason: "restriction verification returned an empty enforcement proof".to_owned(),
-        },
-        Err(violation) => PrivilegedContextEligibility::Ineligible {
-            unmediable_capabilities: match violation {
-                RestrictionViolation::UnmediableAutonomousCapability { capability } => {
-                    vec![capability]
-                }
-                _ => Vec::new(),
+        // A harness disclosing unmediable autonomous paths must reject privileged restrictions.
+        let consistent = verification.is_err();
+        return (
+            PrivilegedContextEligibility::Ineligible {
+                unmediable_capabilities: unmediable,
+                reason: format!(
+                    "harness declares unmediable autonomous execution path(s): {names}"
+                ),
             },
-            reason: violation.to_string(),
+            consistent,
+        );
+    }
+
+    match verification {
+        Ok(attestation) => match attestation.satisfies(privileged_restrictions) {
+            Ok(()) => (PrivilegedContextEligibility::Eligible, true),
+            Err(violation) => (
+                PrivilegedContextEligibility::Ineligible {
+                    unmediable_capabilities: Vec::new(),
+                    reason: violation.to_string(),
+                },
+                false,
+            ),
         },
+        Err(violation) => (
+            PrivilegedContextEligibility::Ineligible {
+                unmediable_capabilities: match violation {
+                    RestrictionViolation::UnmediableAutonomousCapability { capability } => {
+                        vec![capability]
+                    }
+                    _ => Vec::new(),
+                },
+                reason: violation.to_string(),
+            },
+            false,
+        ),
     }
 }
 
@@ -564,7 +633,7 @@ impl HarnessRegistry {
     }
 
     /// Records the final validated terminal outcome for a previously dispatched run
-    /// without altering its selected harness or model versions.
+    /// without altering its selected harness or model versions or allowing overwrites.
     pub fn record_terminal_outcome(
         &mut self,
         outcome: &HarnessTerminalOutcome,
@@ -582,6 +651,49 @@ impl HarnessRegistry {
             .ok_or_else(|| HarnessRegistryError::UnknownHistoricalRun {
                 run_id: outcome.run_id.clone(),
             })?;
+        if record.terminal_outcome.is_some() {
+            return Err(HarnessRegistryError::TerminalOutcomeAlreadyRecorded {
+                run_id: outcome.run_id.clone(),
+                execution_generation: outcome.execution_generation,
+            });
+        }
+        if outcome.versions.selected_harness_id != record.versions.selected_harness_id {
+            return Err(HarnessRegistryError::HistoricalProvenanceMismatch {
+                run_id: outcome.run_id.clone(),
+                reason: format!(
+                    "selected_harness_id {} != recorded {}",
+                    outcome.versions.selected_harness_id, record.versions.selected_harness_id
+                ),
+            });
+        }
+        if outcome.versions.selected_harness_version != record.versions.selected_harness_version {
+            return Err(HarnessRegistryError::HistoricalProvenanceMismatch {
+                run_id: outcome.run_id.clone(),
+                reason: format!(
+                    "selected_harness_version {} != recorded {}",
+                    outcome.versions.selected_harness_version,
+                    record.versions.selected_harness_version
+                ),
+            });
+        }
+        if outcome.versions.selected_model != record.versions.selected_model {
+            return Err(HarnessRegistryError::HistoricalProvenanceMismatch {
+                run_id: outcome.run_id.clone(),
+                reason: format!(
+                    "selected_model {}:{} != recorded {}:{}",
+                    outcome.versions.selected_model.provider_alias(),
+                    outcome.versions.selected_model.model_id(),
+                    record.versions.selected_model.provider_alias(),
+                    record.versions.selected_model.model_id()
+                ),
+            });
+        }
+        if outcome.versions.destination != record.versions.destination {
+            return Err(HarnessRegistryError::HistoricalProvenanceMismatch {
+                run_id: outcome.run_id.clone(),
+                reason: "destination does not match recorded authorized destination".to_owned(),
+            });
+        }
         record.versions.actual_harness_id = outcome.versions.actual_harness_id.clone();
         record.versions.actual_harness_version = outcome.versions.actual_harness_version.clone();
         record.versions.actual_model = outcome.versions.actual_model.clone();
@@ -618,6 +730,16 @@ impl HarnessRegistry {
         &mut self,
         request: HarnessExecutionRequest,
     ) -> Result<HarnessExecutionHandle, DispatchError> {
+        if self.historical_runs.iter().any(|record| {
+            record.run_id == request.run_id
+                && record.execution_generation == request.execution_generation
+        }) {
+            return Err(DispatchError::DuplicateRun {
+                run_id: request.run_id,
+                execution_generation: request.execution_generation,
+            });
+        }
+
         let requested_harness = request.bot_definition.harness().clone();
         let requested_model = request.bot_definition.model_selection().clone();
 
@@ -669,19 +791,18 @@ impl HarnessRegistry {
                 ),
             });
         }
-        if let ProcessingDestination::Local { endpoint_id } = &authorized_destination
-            && !capabilities.local_endpoint_ids.is_empty()
-            && !capabilities.local_endpoint_ids.contains(endpoint_id)
-        {
-            return Err(DispatchError::UnavailableSelection {
-                requested_harness,
-                requested_model,
-                reason: format!("harness does not serve local endpoint {endpoint_id}"),
-            });
+        if let ProcessingDestination::Local { endpoint_id } = &authorized_destination {
+            if !capabilities.local_endpoint_ids.contains(endpoint_id) {
+                return Err(DispatchError::UnavailableSelection {
+                    requested_harness,
+                    requested_model,
+                    reason: format!("harness does not serve local endpoint {endpoint_id}"),
+                });
+            }
         }
 
         // 2. Enforce privileged-context eligibility before any privileged context reaches the adapter.
-        if request.privileged_context {
+        if request.is_privileged_context() {
             if let PrivilegedContextEligibility::Ineligible {
                 unmediable_capabilities,
                 reason,
@@ -693,8 +814,7 @@ impl HarnessRegistry {
                     reason,
                 });
             }
-            if !request.restrictions.privileged_context
-                || !request.restrictions.disable_native_tools
+            if !request.restrictions.disable_native_tools
                 || !request.restrictions.disable_shell
                 || !request.restrictions.disable_direct_network
                 || !request.restrictions.disable_direct_filesystem
@@ -708,15 +828,13 @@ impl HarnessRegistry {
             }
         }
 
-        // 3. Verify application-enforced restrictions on the adapter.
+        // 3. Verify application-enforced restrictions on the adapter and validate the returned attestation.
         let verification = adapter
             .verify_restrictions(&request.restrictions)
             .map_err(DispatchError::RestrictionVerificationFailed)?;
-        if verification.enforcement_proof.trim().is_empty() {
-            return Err(DispatchError::RestrictionVerificationFailed(
-                RestrictionViolation::EmptyEnforcementProof,
-            ));
-        }
+        verification
+            .satisfies(&request.restrictions)
+            .map_err(DispatchError::RestrictionVerificationFailed)?;
 
         // 4. Verify output type compatibility.
         if !capabilities
@@ -733,8 +851,22 @@ impl HarnessRegistry {
             });
         }
 
-        // 5. Verify live health and explicit model availability (never silent substitution).
+        // 5. Verify live health identity/timestamp and explicit model availability (never silent substitution).
         let health = adapter.health().await;
+        if health.harness_id != requested_harness
+            || health.harness_version != harness_version
+            || health.checked_at_epoch_ms == 0
+            || health.checked_at_epoch_ms > i64::MAX as u64
+        {
+            return Err(DispatchError::StartFailed(
+                HarnessStartError::ProviderFailure {
+                    code: "invalid_health_response".to_owned(),
+                    message: "harness health response failed identity, version or timestamp checks"
+                        .to_owned(),
+                    retryable: false,
+                },
+            ));
+        }
         if health.status == HarnessHealthStatus::Unavailable {
             return Err(DispatchError::UnavailableSelection {
                 requested_harness,
@@ -744,9 +876,7 @@ impl HarnessRegistry {
                     .unwrap_or_else(|| "harness adapter reported unavailable health".to_owned()),
             });
         }
-        if !health.available_models.is_empty()
-            && !health.available_models.contains(&requested_model)
-        {
+        if !health.available_models.contains(&requested_model) {
             return Err(DispatchError::UnavailableSelection {
                 requested_harness,
                 requested_model: requested_model.clone(),
@@ -758,19 +888,21 @@ impl HarnessRegistry {
             });
         }
 
+        let expected_run_id = request.run_id.clone();
+        let expected_generation = request.execution_generation;
         let historical_record = HistoricalRunRecord {
-            run_id: request.run_id.clone(),
+            run_id: expected_run_id.clone(),
             turn_id: request.turn_id.clone(),
-            execution_generation: request.execution_generation,
+            execution_generation: expected_generation,
             bot_id: request.bot_definition.bot_id().clone(),
             bot_version: request.bot_definition.version(),
             versions: RunVersionRecord::unexecuted(
                 requested_harness.clone(),
-                harness_version,
-                requested_model,
+                harness_version.clone(),
+                requested_model.clone(),
                 authorized_destination,
             ),
-            privileged_context: request.privileged_context,
+            privileged_context: request.is_privileged_context(),
             terminal_outcome: None,
         };
 
@@ -778,6 +910,21 @@ impl HarnessRegistry {
             .start(request)
             .await
             .map_err(DispatchError::StartFailed)?;
+        if handle.run_id != expected_run_id
+            || handle.execution_generation != expected_generation
+            || handle.versions.selected_harness_id != requested_harness
+            || handle.versions.selected_harness_version != harness_version
+            || handle.versions.selected_model != requested_model
+        {
+            let _ = handle.cancel.cancel("mismatched_execution_handle");
+            return Err(DispatchError::StartFailed(
+                HarnessStartError::ProviderFailure {
+                    code: "mismatched_execution_handle".to_owned(),
+                    message: "adapter returned an execution handle whose identity or selected versions did not match the request".to_owned(),
+                    retryable: false,
+                },
+            ));
+        }
         self.historical_runs.push(historical_record);
         Ok(handle)
     }
@@ -791,7 +938,6 @@ pub async fn run_adapter_conformance(
     let harness_id = adapter.id().clone();
     let harness_version = adapter.version().clone();
     let capabilities = adapter.capabilities();
-    let privileged_eligibility = evaluate_privileged_eligibility(adapter, &capabilities);
     let mut checks = Vec::new();
 
     // Check 1: Capability discovery consistency & required protocol features.
@@ -812,31 +958,30 @@ pub async fn run_adapter_conformance(
         },
     });
 
-    // Check 2: Autonomous-capability disclosure matches restriction verification.
-    let disclosure_unmediable = capabilities.autonomous_disclosure.unmediable_capabilities();
-    let privileged_verification =
-        adapter.verify_restrictions(&ExecutionRestrictions::privileged_default());
-    let restriction_consistent = if disclosure_unmediable.is_empty() {
-        matches!(
-            &privileged_verification,
-            Ok(verification) if !verification.enforcement_proof.trim().is_empty()
-        )
-    } else {
-        // An adapter disclosing unmediable autonomous paths must reject privileged restrictions.
-        privileged_verification.is_err()
-    };
+    // Check 2: Single evaluation of autonomous-capability disclosure & restriction verification.
+    let unmediable = capabilities.autonomous_disclosure.unmediable_capabilities();
+    let had_unmediable = !unmediable.is_empty();
+    let privileged_restrictions = ExecutionRestrictions::privileged_default();
+    let privileged_verification = adapter.verify_restrictions(&privileged_restrictions);
+    let (privileged_eligibility, restriction_consistent) = derive_privileged_eligibility(
+        unmediable,
+        &privileged_restrictions,
+        privileged_verification,
+    );
     checks.push(ConformanceCheckResult {
         name: "autonomous_disclosure_and_restrictions",
         passed: restriction_consistent,
         detail: if restriction_consistent {
-            if disclosure_unmediable.is_empty() {
-                "adapter verified privileged restriction enforcement with non-blank proof".to_owned()
+            if !had_unmediable {
+                "adapter verified privileged restriction enforcement with valid attestation"
+                    .to_owned()
             } else {
                 "adapter disclosed unmediable autonomous capability and rejected privileged restrictions"
                     .to_owned()
             }
         } else {
-            "autonomous disclosure contradicted verify_restrictions(privileged_default)".to_owned()
+            "autonomous disclosure contradicted verify_restrictions(privileged_default) or failed attestation validation"
+                .to_owned()
         },
     });
 
@@ -844,77 +989,125 @@ pub async fn run_adapter_conformance(
     let health = adapter.health().await;
     let health_ok = health.harness_id == harness_id
         && health.harness_version == harness_version
-        && health.checked_at_epoch_ms > 0;
+        && health.checked_at_epoch_ms > 0
+        && health.checked_at_epoch_ms <= i64::MAX as u64;
     checks.push(ConformanceCheckResult {
         name: "health_check",
         passed: health_ok,
         detail: if health_ok {
             format!("health reported status {}", health.status)
         } else {
-            "health response had mismatched identity/version or zero timestamp".to_owned()
+            "health response had mismatched identity/version or invalid timestamp".to_owned()
         },
     });
 
+    // Prepare distinct identity for the cancellation probe so Check 5 never collides with Check 4.
+    let mut cancel_probe_request = probe_request.clone();
+    if let Ok(next_gen) = cancel_probe_request.execution_generation.checked_next() {
+        cancel_probe_request.execution_generation = next_gen;
+    } else if let Ok(cancel_run_id) = BotRunId::parse(format!("{}_cancel", probe_request.run_id)) {
+        cancel_probe_request.run_id = cancel_run_id;
+    }
+
     // Check 4: Execution start, normalized public events and typed terminal outcome without silent substitution.
-    let cancel_probe_request = probe_request.clone();
+    let probe_run_id = probe_request.run_id.clone();
+    let probe_gen = probe_request.execution_generation;
+    let probe_model = probe_request.bot_definition.model_selection().clone();
     match adapter.start(probe_request).await {
         Ok(mut handle) => {
             let mut prev_seq = 0u64;
             let mut event_error: Option<String> = None;
-            while let Some(event) = handle.events.recv().await {
-                if event.run_id != handle.run_id {
-                    event_error = Some(format!(
-                        "event run_id {} did not match handle {}",
-                        event.run_id, handle.run_id
-                    ));
-                    break;
+            if handle.run_id != probe_run_id || handle.execution_generation != probe_gen {
+                event_error = Some(
+                    "handle run_id or execution_generation did not match probe request".to_owned(),
+                );
+            } else if handle.versions.selected_harness_id != harness_id
+                || handle.versions.selected_harness_version != harness_version
+                || handle.versions.selected_model != probe_model
+            {
+                event_error =
+                    Some("handle selected versions did not match probe request".to_owned());
+            } else {
+                loop {
+                    match timeout(CONFORMANCE_STEP_TIMEOUT, handle.events.recv()).await {
+                        Ok(Some(event)) => {
+                            if event.run_id != probe_run_id {
+                                event_error = Some(format!(
+                                    "event run_id {} did not match probe {}",
+                                    event.run_id, probe_run_id
+                                ));
+                                break;
+                            }
+                            if event.execution_generation != probe_gen {
+                                event_error = Some(format!(
+                                    "event generation {} did not match probe {}",
+                                    event.execution_generation, probe_gen
+                                ));
+                                break;
+                            }
+                            if event.sequence <= prev_seq {
+                                event_error = Some(format!(
+                                    "non-monotonic event sequence {} after {}",
+                                    event.sequence, prev_seq
+                                ));
+                                break;
+                            }
+                            if let Err(err) = validate_public_event(&event) {
+                                event_error = Some(err.to_string());
+                                break;
+                            }
+                            prev_seq = event.sequence;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            event_error = Some("timed out awaiting public event stream".to_owned());
+                            break;
+                        }
+                    }
                 }
-                if event.execution_generation != handle.execution_generation {
-                    event_error = Some(format!(
-                        "event generation {} did not match handle {}",
-                        event.execution_generation, handle.execution_generation
-                    ));
-                    break;
-                }
-                if event.sequence <= prev_seq {
-                    event_error = Some(format!(
-                        "non-monotonic event sequence {} after {}",
-                        event.sequence, prev_seq
-                    ));
-                    break;
-                }
-                if let Err(err) = validate_public_event(&event) {
-                    event_error = Some(err.to_string());
-                    break;
-                }
-                prev_seq = event.sequence;
             }
-            let outcome = handle.outcome.wait().await;
-            let outcome_validation = outcome.validate_no_silent_substitution();
-            let run_ok = event_error.is_none()
-                && prev_seq > 0
-                && outcome.run_id == handle.run_id
-                && outcome.execution_generation == handle.execution_generation
-                && outcome_validation.is_ok();
-            checks.push(ConformanceCheckResult {
-                name: "execution_and_public_events",
-                passed: run_ok,
-                detail: if run_ok {
-                    format!(
-                        "received {prev_seq} validated public event(s) and typed outcome {}",
-                        outcome.kind()
-                    )
-                } else if let Some(err) = event_error {
-                    format!("public event contract violation: {err}")
-                } else if prev_seq == 0 {
-                    "adapter emitted zero normalized public events during conformance probe"
-                        .to_owned()
-                } else if let Err(err) = outcome_validation {
-                    format!("outcome provenance violation: {err}")
-                } else {
-                    "outcome run_id or execution_generation did not match handle".to_owned()
-                },
-            });
+
+            match timeout(CONFORMANCE_STEP_TIMEOUT, handle.outcome.wait()).await {
+                Ok(outcome) => {
+                    let outcome_validation = outcome.validate_no_silent_substitution();
+                    let identity_ok = outcome.run_id == probe_run_id
+                        && outcome.execution_generation == probe_gen
+                        && outcome.versions.selected_harness_id == harness_id
+                        && outcome.versions.selected_harness_version == harness_version
+                        && outcome.versions.selected_model == probe_model;
+                    let run_ok = event_error.is_none()
+                        && prev_seq > 0
+                        && identity_ok
+                        && outcome_validation.is_ok();
+                    checks.push(ConformanceCheckResult {
+                        name: "execution_and_public_events",
+                        passed: run_ok,
+                        detail: if run_ok {
+                            format!(
+                                "received {prev_seq} validated public event(s) and typed outcome {}",
+                                outcome.kind()
+                            )
+                        } else if let Some(err) = event_error {
+                            format!("public event contract violation: {err}")
+                        } else if prev_seq == 0 {
+                            "adapter emitted zero normalized public events during conformance probe"
+                                .to_owned()
+                        } else if let Err(err) = outcome_validation {
+                            format!("outcome provenance violation: {err}")
+                        } else {
+                            "outcome identity or selected versions did not match probe request"
+                                .to_owned()
+                        },
+                    });
+                }
+                Err(_) => {
+                    checks.push(ConformanceCheckResult {
+                        name: "execution_and_public_events",
+                        passed: false,
+                        detail: "timed out awaiting terminal outcome".to_owned(),
+                    });
+                }
+            }
         }
         Err(err) => {
             checks.push(ConformanceCheckResult {
@@ -925,33 +1118,76 @@ pub async fn run_adapter_conformance(
         }
     }
 
-    // Check 5: Cancellation handle contract.
+    // Check 5: Cancellation handle contract (must settle as Cancelled within timeout).
+    let cancel_run_id = cancel_probe_request.run_id.clone();
+    let cancel_gen = cancel_probe_request.execution_generation;
     match adapter.start(cancel_probe_request).await {
         Ok(mut handle) => {
             let signaled = handle.cancel.cancel("conformance_cancellation_probe");
             let cancelled_flag = handle.cancel.is_cancelled();
-            let mut event_valid = true;
-            while let Some(event) = handle.events.recv().await {
-                if validate_public_event(&event).is_err() {
-                    event_valid = false;
-                    break;
+            let mut prev_seq = 0u64;
+            let mut event_error: Option<String> = None;
+            if handle.run_id != cancel_run_id || handle.execution_generation != cancel_gen {
+                event_error =
+                    Some("cancellation probe handle identity did not match request".to_owned());
+            } else {
+                loop {
+                    match timeout(CONFORMANCE_STEP_TIMEOUT, handle.events.recv()).await {
+                        Ok(Some(event)) => {
+                            if event.run_id != cancel_run_id
+                                || event.execution_generation != cancel_gen
+                                || event.sequence <= prev_seq
+                                || validate_public_event(&event).is_err()
+                            {
+                                event_error = Some(
+                                    "cancellation probe emitted invalid or mismatched public event"
+                                        .to_owned(),
+                                );
+                                break;
+                            }
+                            prev_seq = event.sequence;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            event_error =
+                                Some("timed out awaiting cancellation event stream".to_owned());
+                            break;
+                        }
+                    }
                 }
             }
-            let outcome = handle.outcome.wait().await;
-            let cancel_ok = signaled
-                && cancelled_flag
-                && event_valid
-                && outcome.validate_no_silent_substitution().is_ok();
-            checks.push(ConformanceCheckResult {
-                name: "cancellation_handle",
-                passed: cancel_ok,
-                detail: if cancel_ok {
-                    format!("cancellation probe settled with outcome {}", outcome.kind())
-                } else {
-                    "cancellation probe failed handle state, event safety or provenance check"
-                        .to_owned()
-                },
-            });
+            match timeout(CONFORMANCE_STEP_TIMEOUT, handle.outcome.wait()).await {
+                Ok(outcome) => {
+                    let cancel_ok = signaled
+                        && cancelled_flag
+                        && event_error.is_none()
+                        && outcome.run_id == cancel_run_id
+                        && outcome.execution_generation == cancel_gen
+                        && outcome.kind() == TerminalOutcomeKind::Cancelled
+                        && outcome.validate_no_silent_substitution().is_ok();
+                    checks.push(ConformanceCheckResult {
+                        name: "cancellation_handle",
+                        passed: cancel_ok,
+                        detail: if cancel_ok {
+                            "cancellation probe settled with typed Cancelled outcome".to_owned()
+                        } else if let Some(err) = event_error {
+                            err
+                        } else {
+                            format!(
+                                "cancellation probe did not settle as Cancelled (got {})",
+                                outcome.kind()
+                            )
+                        },
+                    });
+                }
+                Err(_) => {
+                    checks.push(ConformanceCheckResult {
+                        name: "cancellation_handle",
+                        passed: false,
+                        detail: "timed out awaiting cancelled terminal outcome".to_owned(),
+                    });
+                }
+            }
         }
         Err(err) => {
             checks.push(ConformanceCheckResult {
@@ -961,20 +1197,6 @@ pub async fn run_adapter_conformance(
             });
         }
     }
-
-    // Check 6: Typed terminal outcome taxonomy completeness.
-    let distinct_kinds: std::collections::BTreeSet<_> =
-        TerminalOutcomeKind::ALL.into_iter().collect();
-    let taxonomy_ok = distinct_kinds.contains(&TerminalOutcomeKind::ProviderFailure)
-        && distinct_kinds.contains(&TerminalOutcomeKind::AuthorizationDenied)
-        && distinct_kinds.contains(&TerminalOutcomeKind::UnavailableSelection)
-        && distinct_kinds.contains(&TerminalOutcomeKind::InvalidOutput)
-        && distinct_kinds.len() == TerminalOutcomeKind::ALL.len();
-    checks.push(ConformanceCheckResult {
-        name: "terminal_outcome_taxonomy",
-        passed: taxonomy_ok,
-        detail: "terminal outcomes distinguish completed, provider_failure, authorization_denied, unavailable_selection, invalid_output, cancelled and timed_out".to_owned(),
-    });
 
     ConformanceReport {
         harness_id,

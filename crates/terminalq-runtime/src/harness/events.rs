@@ -596,29 +596,29 @@ impl HarnessTerminalOutcome {
     /// Verifies R003: an unavailable selection must never be satisfied by silently
     /// substituting a different harness, harness version, or model.
     pub fn validate_no_silent_substitution(&self) -> Result<(), OutcomeValidationError> {
-        if let Some(actual_id) = &self.versions.actual_harness_id
-            && actual_id != &self.versions.selected_harness_id
-        {
-            return Err(OutcomeValidationError::SilentHarnessSubstitution {
-                selected: self.versions.selected_harness_id.clone(),
-                actual: actual_id.clone(),
-            });
+        if let Some(actual_id) = &self.versions.actual_harness_id {
+            if actual_id != &self.versions.selected_harness_id {
+                return Err(OutcomeValidationError::SilentHarnessSubstitution {
+                    selected: self.versions.selected_harness_id.clone(),
+                    actual: actual_id.clone(),
+                });
+            }
         }
-        if let Some(actual_version) = &self.versions.actual_harness_version
-            && actual_version != &self.versions.selected_harness_version
-        {
-            return Err(OutcomeValidationError::SilentHarnessVersionSubstitution {
-                selected: self.versions.selected_harness_version.clone(),
-                actual: actual_version.clone(),
-            });
+        if let Some(actual_version) = &self.versions.actual_harness_version {
+            if actual_version != &self.versions.selected_harness_version {
+                return Err(OutcomeValidationError::SilentHarnessVersionSubstitution {
+                    selected: self.versions.selected_harness_version.clone(),
+                    actual: actual_version.clone(),
+                });
+            }
         }
-        if let Some(actual_model) = &self.versions.actual_model
-            && actual_model != &self.versions.selected_model
-        {
-            return Err(OutcomeValidationError::SilentModelSubstitution {
-                selected: self.versions.selected_model.clone(),
-                actual: actual_model.clone(),
-            });
+        if let Some(actual_model) = &self.versions.actual_model {
+            if actual_model != &self.versions.selected_model {
+                return Err(OutcomeValidationError::SilentModelSubstitution {
+                    selected: self.versions.selected_model.clone(),
+                    actual: actual_model.clone(),
+                });
+            }
         }
         if matches!(self.detail, TerminalOutcomeDetail::Completed { .. }) {
             if self.versions.actual_harness_id.is_none()
