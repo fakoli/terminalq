@@ -461,8 +461,9 @@ describe("MandatePanel (R015 / AC 1)", () => {
       expect(screen.getByRole("alert").textContent).toContain("Mandate update failed");
     });
     expect(riskSelect.value).toBe("balanced");
+    expect(riskSelect.getAttribute("aria-invalid")).toBe("true");
 
-    // Parent setting and then clearing its error prop must not resurrect stale local errors.
+    // Parent replacing local risk_band failure with an unrelated non-null error must clear aria-invalid on risk_band.
     rerender(
       <MandatePanel
         mandate={BASE_MANDATE}
@@ -471,11 +472,30 @@ describe("MandatePanel (R015 / AC 1)", () => {
       />,
     );
     expect(screen.getByRole("alert").textContent).toContain(CONFLICT_PROBLEM.detail);
+    expect(riskSelect.getAttribute("aria-invalid")).toBeNull();
 
+    // Parent clearing its error prop must not resurrect stale local errors.
     rerender(
       <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onUpdateMandate} error={null} />,
     );
     expect(screen.queryByRole("alert")).toBeNull();
+
+    // Explicit { ok: false, problem } outcome with malformed problem must still surface a fallback alert (never fail silently).
+    const onMalformedOutcome = vi.fn(
+      () =>
+        Promise.resolve({
+          ok: false as const,
+          problem: malformedPayload as unknown as Problem,
+        }),
+    );
+    rerender(
+      <MandatePanel mandate={BASE_MANDATE} onUpdateMandate={onMalformedOutcome} error={null} />,
+    );
+    fireEvent.change(riskSelect, { target: { value: "conservative" } });
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Mandate update failed");
+    });
+    expect(riskSelect.value).toBe("balanced");
   });
 
   it("also reverts and preserves focus on HTTP 409 MandateConflictProblem and renders loading/empty states", async () => {
@@ -819,6 +839,9 @@ describe("LedgerPanel (R015 / AC 3 / D005)", () => {
     expect(screen.getByRole("status").textContent).toContain(CONFLICT_PROBLEM.detail);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(<LedgerPanel ledger={null} error={{ ...CONFLICT_PROBLEM, title: "" }} />);
+    expect(screen.getByRole("status").textContent).toContain("Ledger unavailable");
 
     rerender(
       <LedgerPanel

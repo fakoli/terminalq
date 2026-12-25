@@ -229,8 +229,8 @@ function extractProblemFromError(err: unknown): WireProblem {
 }
 
 function extractProblemFromOutcome(outcome: unknown): WireProblem | null {
-  if (isRecord(outcome) && outcome.ok === false && isProblemLike(outcome.problem)) {
-    return outcome.problem;
+  if (isRecord(outcome) && outcome.ok === false) {
+    return extractProblemFromError(outcome.problem);
   }
   return null;
 }
@@ -382,7 +382,7 @@ export function MandatePanelView({
     if (!activeError) {
       return undefined;
     }
-    if (errorField === field) {
+    if (error === null && errorField === field) {
       return true;
     }
     if (activeFieldErrors.some((item) => item.field === field)) {
@@ -512,17 +512,12 @@ export function MandatePanel({
 
   useEffect(() => {
     isUpdatingRef.current = isUpdating;
-    if (!isUpdating && !inFlightRef.current) {
-      setPendingSelection(null);
-    }
   }, [isUpdating]);
 
-  // Clear stale local errors whenever the parent updates or clears its controlled error prop.
+  // Clear stale local errors and field highlight whenever the parent updates its controlled error prop.
   useEffect(() => {
     setLocalError(null);
-    if (error === null) {
-      setErrorField(null);
-    }
+    setErrorField(null);
   }, [error]);
 
   const summaryText = mandate

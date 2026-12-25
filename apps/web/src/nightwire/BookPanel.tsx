@@ -164,16 +164,13 @@ function resolveQuoteDisplay(
   numericValue: number | null | undefined,
   displayText: string | undefined,
 ): string {
-  if (numericValue === null) {
-    return EM_DASH;
-  }
   if (displayText && displayText.trim().length > 0) {
     return displayText;
   }
-  if (numericValue !== undefined) {
-    return String(numericValue);
+  if (numericValue === null || numericValue === undefined) {
+    return EM_DASH;
   }
-  return EM_DASH;
+  return String(numericValue);
 }
 
 function resolveChangeToneClass(position: BookPositionView, displayText: string): string {

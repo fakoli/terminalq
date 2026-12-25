@@ -163,7 +163,9 @@ export function LedgerPanelView({
           </div>
         ) : error ? (
           <div className="nightwire-side-problem" role="status">
-            <span className="nightwire-side-problem-title">{error.title}</span>
+            <span className="nightwire-side-problem-title">
+              {error.title || "Ledger unavailable"}
+            </span>
             <span className="nightwire-side-problem-detail">{error.detail}</span>
             {onRetry ? (
               <div>
