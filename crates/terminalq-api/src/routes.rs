@@ -1,6 +1,10 @@
 //! Session bootstrap routes and loopback request trust guards.
 
 use crate::auth::{AuthError, AuthState, Session};
+use crate::errors::{
+    BootstrapUnauthorizedCode, ForbiddenCode, NotFoundCode, ProblemDetails, safe_known_instance,
+    sanitize_problem_instance,
+};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
@@ -34,25 +38,6 @@ struct RouteState {
 #[serde(deny_unknown_fields)]
 struct BootstrapRequest {
     secret: String,
-}
-
-#[derive(Serialize)]
-struct Problem<'a> {
-    r#type: &'static str,
-    title: &'static str,
-    status: u16,
-    detail: &'static str,
-    code: &'static str,
-    instance: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    errors: Option<Vec<ProblemFieldError>>,
-}
-
-#[derive(Serialize)]
-struct ProblemFieldError {
-    field: &'static str,
-    code: &'static str,
-    message: &'static str,
 }
 
 #[derive(Default)]
@@ -151,24 +136,11 @@ fn build_router(state: RouteState, include_snapshot: bool) -> Router {
 
 /// Rejects DNS-rebinding and cross-origin requests before any route reads a body.
 pub async fn enforce_local_request(request: Request, next: Next) -> Response {
-    let instance = safe_problem_instance(request.uri().path());
+    let instance = safe_known_instance(request.uri().path());
     if let Err(code) = trusted_request(request.headers(), request.method().as_str() != "GET") {
         return forbidden(code, instance);
     }
     next.run(request).await
-}
-
-fn safe_problem_instance(path: &str) -> &'static str {
-    match path {
-        "/" => "/",
-        "/api/v1/health" => "/api/v1/health",
-        "/api/v1/diagnostics" => "/api/v1/diagnostics",
-        "/api/v1/mode" => "/api/v1/mode",
-        BOOTSTRAP_PATH => BOOTSTRAP_PATH,
-        SESSION_PATH => SESSION_PATH,
-        PREFERENCES_PATH => PREFERENCES_PATH,
-        _ => UNKNOWN_PATH,
-    }
 }
 
 async fn bootstrap(
@@ -213,14 +185,11 @@ async fn bootstrap(
 
     match state.auth.exchange(&payload.secret) {
         Ok(established) => bootstrap_success(established.session, &established.credential),
-        Err(AuthError::InvalidBootstrapSecret) => problem(
-            StatusCode::UNAUTHORIZED,
-            "https://terminalq.local/problems/bootstrap-unauthorized",
-            "Unauthorized",
-            "Bootstrap exchange failed; no credential was issued.",
-            "invalid_bootstrap_secret",
+        Err(AuthError::InvalidBootstrapSecret) => ProblemDetails::bootstrap_unauthorized(
+            BootstrapUnauthorizedCode::InvalidBootstrapSecret,
             uri.path(),
-        ),
+        )
+        .into_response(),
         Err(AuthError::EntropyUnavailable | AuthError::StateUnavailable) => {
             internal_problem(uri.path())
         }
@@ -463,86 +432,32 @@ pub(crate) fn validation(
     code: &'static str,
     message: &'static str,
 ) -> Response {
-    let body = Problem {
-        r#type: "https://terminalq.local/problems/validation-error",
-        title: "Validation failed",
-        status: StatusCode::BAD_REQUEST.as_u16(),
-        detail: "Request validation failed; field identifiers and safe messages are listed in errors.",
-        code: "validation_error",
-        instance,
-        errors: Some(vec![ProblemFieldError {
-            field,
-            code,
-            message,
-        }]),
-    };
-    problem_response(StatusCode::BAD_REQUEST, body)
+    ProblemDetails::validation_field(instance, field, code, message).into_response()
 }
 
 pub(crate) fn internal_problem(instance: &str) -> Response {
-    problem(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "https://terminalq.local/problems/internal-error",
-        "Internal error",
-        "An internal error occurred.",
-        "internal_error",
-        instance,
-    )
+    ProblemDetails::internal(instance).into_response()
 }
 
 pub(crate) fn unauthorized(instance: &str) -> Response {
-    problem(
-        StatusCode::UNAUTHORIZED,
-        "https://terminalq.local/problems/unauthorized",
-        "Unauthorized",
-        "A valid application session is required.",
-        "unauthorized",
-        instance,
-    )
+    ProblemDetails::unauthorized(instance).into_response()
 }
 
 fn not_found(instance: &str) -> Response {
-    problem(
-        StatusCode::NOT_FOUND,
-        "https://terminalq.local/problems/not-found",
-        "Not found",
-        "The requested resource is not available.",
-        "room_not_found",
-        instance,
-    )
+    ProblemDetails::not_found(NotFoundCode::RoomNotFound, instance).into_response()
 }
 
 fn stale_revision(instance: &str) -> Response {
-    problem(
-        StatusCode::CONFLICT,
-        "https://terminalq.local/problems/stale-revision-conflict",
-        "Conflict",
-        "The preferences revision is stale.",
-        "stale_revision",
-        instance,
-    )
+    ProblemDetails::stale_revision_conflict(instance).into_response()
 }
 
 fn unavailable(instance: &str) -> Response {
-    problem(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "https://terminalq.local/problems/unavailable",
-        "Service unavailable",
-        "The store is temporarily unavailable.",
-        "store_unavailable",
-        instance,
-    )
+    ProblemDetails::unavailable(instance).into_response()
 }
 
 pub(crate) fn forbidden(code: &'static str, instance: &str) -> Response {
-    problem(
-        StatusCode::FORBIDDEN,
-        "https://terminalq.local/problems/forbidden",
-        "Forbidden",
-        "Request host, origin or authorization is not permitted.",
-        code,
-        instance,
-    )
+    let code = ForbiddenCode::parse(code).unwrap_or(ForbiddenCode::Forbidden);
+    ProblemDetails::forbidden(code, instance).into_response()
 }
 
 pub(crate) fn problem(
@@ -553,28 +468,10 @@ pub(crate) fn problem(
     code: &'static str,
     instance: &str,
 ) -> Response {
-    let body = Problem {
-        r#type: problem_type,
-        title,
-        status: status.as_u16(),
-        detail,
-        code,
-        instance,
-        errors: None,
-    };
-    problem_response(status, body)
-}
-
-fn problem_response(status: StatusCode, body: Problem<'_>) -> Response {
-    let mut response = (status, Json(body)).into_response();
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    let instance = sanitize_problem_instance(instance);
+    ProblemDetails::from_non_validation_parts(status, problem_type, title, detail, code, &instance)
+        .unwrap_or_else(|_| ProblemDetails::internal(&instance))
+        .into_response()
 }
 
 pub(crate) fn is_application_json(headers: &HeaderMap) -> bool {

@@ -143,8 +143,122 @@ export interface RoomStreamTransport {
   subscribe(roomId: string, handlers: RoomStreamHandlers): RoomStreamSubscription;
 }
 
+export type ProblemVariantName =
+  | "ValidationProblem"
+  | "UnauthorizedProblem"
+  | "BootstrapUnauthorizedProblem"
+  | "ForbiddenProblem"
+  | "NotFoundProblem"
+  | "SubmissionConflictProblem"
+  | "StaleRevisionConflictProblem"
+  | "InternalProblem"
+  | "UnavailableProblem";
+
+export type KnownValidationProblem = Readonly<{
+  type: "https://terminalq.local/problems/validation-error";
+  title: "Validation failed";
+  status: 400;
+  detail: "Request validation failed; field identifiers and safe messages are listed in errors.";
+  code: "validation_error";
+  instance: string;
+  errors: readonly Readonly<ProblemFieldError>[];
+}>;
+
+export type KnownUnauthorizedProblem = Readonly<{
+  type: "https://terminalq.local/problems/unauthorized";
+  title: "Unauthorized";
+  status: 401;
+  detail: "A valid application session is required.";
+  code: "unauthorized";
+  instance: string;
+}>;
+
+export type KnownBootstrapUnauthorizedProblem = Readonly<{
+  type: "https://terminalq.local/problems/bootstrap-unauthorized";
+  title: "Unauthorized";
+  status: 401;
+  detail: "Bootstrap exchange failed; no credential was issued.";
+  code: "unauthorized" | "invalid_bootstrap_secret";
+  instance: string;
+}>;
+
+export type KnownForbiddenProblem = Readonly<{
+  type: "https://terminalq.local/problems/forbidden";
+  title: "Forbidden";
+  status: 403;
+  detail: "Request host, origin or authorization is not permitted.";
+  code: "forbidden_host" | "forbidden_origin" | "forbidden";
+  instance: string;
+}>;
+
+export type KnownNotFoundProblem = Readonly<{
+  type: "https://terminalq.local/problems/not-found";
+  title: "Not found";
+  status: 404;
+  detail: "The requested resource is not available.";
+  code: "room_not_found" | "not_found";
+  instance: string;
+}>;
+
+export type KnownSubmissionConflictProblem = Readonly<{
+  type: "https://terminalq.local/problems/submission-conflict";
+  title: "Conflict";
+  status: 409;
+  detail: "The submission could not be accepted because of a conflict.";
+  code: "conflicting_idempotency_key" | "stale_revision";
+  instance: string;
+}>;
+
+export type KnownStaleRevisionConflictProblem = Readonly<{
+  type: "https://terminalq.local/problems/stale-revision-conflict";
+  title: "Conflict";
+  status: 409;
+  detail: "The preferences revision is stale.";
+  code: "stale_revision";
+  instance: string;
+}>;
+
+export type KnownInternalProblem = Readonly<{
+  type: "https://terminalq.local/problems/internal-error";
+  title: "Internal error";
+  status: 500;
+  detail: "An internal error occurred.";
+  code: "internal_error";
+  instance: string;
+}>;
+
+export type KnownUnavailableProblem = Readonly<{
+  type: "https://terminalq.local/problems/unavailable";
+  title: "Service unavailable";
+  status: 503;
+  detail: "The store is temporarily unavailable.";
+  code: "store_unavailable";
+  instance: string;
+}>;
+
+export type ConflictProblem = KnownSubmissionConflictProblem | KnownStaleRevisionConflictProblem;
+
+export type KnownProblem =
+  | KnownValidationProblem
+  | KnownUnauthorizedProblem
+  | KnownBootstrapUnauthorizedProblem
+  | KnownForbiddenProblem
+  | KnownNotFoundProblem
+  | KnownSubmissionConflictProblem
+  | KnownStaleRevisionConflictProblem
+  | KnownInternalProblem
+  | KnownUnavailableProblem;
+
+export const PROBLEM_MEDIA_TYPE = "application/problem+json";
+
 export interface ApiClient {
   listRooms(signal?: AbortSignal): Promise<RoomList>;
+  createSubmission(
+    roomId: Identifier,
+    submission: SubmissionRequest,
+    signal?: AbortSignal,
+  ): Promise<SubmissionResult>;
+  updatePreferences(update: PreferencesUpdate, signal?: AbortSignal): Promise<Preferences>;
 }
 
 export type FetchImplementation = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -157,11 +271,72 @@ export interface ApiClientOptions {
 export class ApiResponseError extends Error {
   readonly status: number;
 
-  constructor(status: number) {
-    super(`TerminalQ API request failed with status ${status}`);
+  constructor(status: number, message = `TerminalQ API request failed with status ${status}`) {
+    super(message);
     this.name = "ApiResponseError";
     this.status = status;
   }
+}
+
+export class ApiProblemError<P extends KnownProblem = KnownProblem> extends ApiResponseError {
+  readonly problem: P;
+  readonly variant: ProblemVariantName;
+  readonly problemType: P["type"];
+  readonly title: P["title"];
+  readonly detail: P["detail"];
+  readonly code: P["code"];
+  readonly instance: string;
+  readonly errors: readonly Readonly<ProblemFieldError>[];
+  readonly isValidation: boolean;
+  readonly isConflict: boolean;
+
+  constructor(problem: P) {
+    const variant = classifyProblemVariant(problem);
+    super(problem.status, problem.detail);
+    this.name = "ApiProblemError";
+    this.problem = problem;
+    this.variant = variant;
+    this.problemType = problem.type;
+    this.title = problem.title;
+    this.detail = problem.detail;
+    this.code = problem.code;
+    this.instance = problem.instance;
+    this.errors =
+      problem.status === 400 && "errors" in problem ? problem.errors : emptyProblemFieldErrors;
+    this.isValidation = variant === "ValidationProblem";
+    this.isConflict =
+      variant === "SubmissionConflictProblem" || variant === "StaleRevisionConflictProblem";
+  }
+}
+
+export function isApiProblemError(error: unknown): error is ApiProblemError {
+  return error instanceof ApiProblemError;
+}
+
+export function isValidationProblemError(
+  error: unknown,
+): error is ApiProblemError<KnownValidationProblem> {
+  return error instanceof ApiProblemError && error.isValidation;
+}
+
+export function isConflictProblemError(
+  error: unknown,
+): error is ApiProblemError<ConflictProblem> {
+  return error instanceof ApiProblemError && error.isConflict;
+}
+
+export interface PendingInputState<TInput> {
+  readonly pendingInput: TInput | null;
+  readonly lastProblem: ApiProblemError | null;
+  readonly hasConflict: boolean;
+  readonly submitting: boolean;
+}
+
+export interface PendingInputController<TInput> {
+  getState(): PendingInputState<TInput>;
+  setPendingInput(input: TInput | null): void;
+  clearProblem(): void;
+  submit<TResult>(operation: (input: TInput) => Promise<TResult>): Promise<TResult>;
 }
 
 export class ApiPayloadError extends Error {
@@ -198,14 +373,82 @@ type RoomContractKeysMatchSchema = readonly [
 const ROOM_CONTRACT_KEYS_MATCH_SCHEMA: RoomContractKeysMatchSchema = [true, true];
 void ROOM_CONTRACT_KEYS_MATCH_SCHEMA;
 
+const PROBLEM_BASE_KEYS = [
+  "type",
+  "title",
+  "status",
+  "detail",
+  "code",
+  "instance",
+] as const;
+const VALIDATION_PROBLEM_KEYS = [
+  "type",
+  "title",
+  "status",
+  "detail",
+  "code",
+  "instance",
+  "errors",
+] as const satisfies readonly (keyof Problem)[];
+const PROBLEM_FIELD_ERROR_KEYS = [
+  "field",
+  "code",
+  "message",
+] as const satisfies readonly (keyof ProblemFieldError)[];
+
+type AssertAssignable<Sub, Super> = Sub extends Super ? true : never;
+type ReadonlyValidationProblem = Omit<ValidationProblem, "errors"> & {
+  readonly errors: readonly Readonly<ProblemFieldError>[];
+};
+type ProblemContractMatchesSchema = readonly [
+  AssertExactKeys<(typeof VALIDATION_PROBLEM_KEYS)[number], keyof Problem>,
+  AssertExactKeys<(typeof PROBLEM_FIELD_ERROR_KEYS)[number], keyof ProblemFieldError>,
+  AssertExactKeys<keyof KnownValidationProblem, keyof ValidationProblem>,
+  AssertAssignable<KnownValidationProblem, ReadonlyValidationProblem>,
+  AssertAssignable<KnownUnauthorizedProblem, UnauthorizedProblem>,
+  AssertAssignable<KnownBootstrapUnauthorizedProblem, BootstrapUnauthorizedProblem>,
+  AssertAssignable<KnownForbiddenProblem, ForbiddenProblem>,
+  AssertAssignable<KnownNotFoundProblem, NotFoundProblem>,
+  AssertAssignable<KnownSubmissionConflictProblem, SubmissionConflictProblem>,
+  AssertAssignable<KnownStaleRevisionConflictProblem, StaleRevisionConflictProblem>,
+  AssertAssignable<KnownInternalProblem, InternalProblem>,
+  AssertAssignable<KnownUnavailableProblem, UnavailableProblem>,
+];
+const PROBLEM_CONTRACT_MATCHES_SCHEMA: ProblemContractMatchesSchema = [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+];
+void PROBLEM_CONTRACT_MATCHES_SCHEMA;
+
+const emptyProblemFieldErrors: readonly Readonly<ProblemFieldError>[] = Object.freeze([]);
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
+const PROBLEM_FIELD_PATTERN = /^[$A-Za-z_][A-Za-z0-9_.\[\]-]*$/;
+const PROBLEM_CODE_PATTERN = /^[a-z][a-z0-9_.]*$/;
+const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
+const FORBIDDEN_PROBLEM_CONTROL_PATTERN = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
+const FORBIDDEN_PROBLEM_TERM_PATTERN = /(?:secret|token|password|cookie|bearer)/i;
+const FORBIDDEN_PROBLEM_PHRASE_PATTERN = /(?:submitted\s+value|value\s+was)/iu;
+const MAX_PROBLEM_TEXT_CHARS = 240;
+const MAX_PROBLEM_FIELD_LENGTH = 120;
+const MAX_PROBLEM_INSTANCE_LENGTH = 240;
+const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 const AUTHORITATIVE_INTEGER_KEYS: ReadonlySet<string> = new Set<AuthoritativeRoomIntegerField>([
   "revision",
   "participant_count",
   "contribution_count",
 ]);
-const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
+const JSON_NUMBER_STICKY_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/uy;
 const MAX_JSON_SCAN_DEPTH = 64;
 const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
 const MAX_CONTRACT_INTEGER_DIGITS = 1024;
@@ -317,12 +560,20 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
   return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
 }
 
-function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
-  let cursor = 0;
+interface JsonScanner {
+  skipWhitespace(): void;
+  peek(): string | undefined;
+  advance(): void;
+  atEnd(): boolean;
+  consume(character: string): boolean;
+  parseString(): string | null;
+  parseNumberToken(): string | null;
+  skipValue(depth: number): boolean;
+  skipObject(depth: number): boolean;
+}
 
-  function claimNode(depth: number): boolean {
-    return depth <= MAX_JSON_SCAN_DEPTH;
-  }
+function createJsonScanner(rawPayload: string): JsonScanner {
+  let cursor = 0;
 
   function skipWhitespace(): void {
     while (/\s/u.test(rawPayload[cursor] ?? "")) {
@@ -368,16 +619,17 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
 
   function parseNumberToken(): string | null {
     skipWhitespace();
-    const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0] ?? null;
-    if (!numberToken) {
+    JSON_NUMBER_STICKY_PATTERN.lastIndex = cursor;
+    const match = JSON_NUMBER_STICKY_PATTERN.exec(rawPayload);
+    if (!match) {
       return null;
     }
-    cursor += numberToken.length;
-    return numberToken;
+    cursor = JSON_NUMBER_STICKY_PATTERN.lastIndex;
+    return match[0];
   }
 
   function skipArray(depth: number): boolean {
-    if (!consume("[")) {
+    if (depth > MAX_JSON_SCAN_DEPTH || !consume("[")) {
       return false;
     }
     skipWhitespace();
@@ -400,7 +652,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function skipObject(depth: number): boolean {
-    if (!consume("{")) {
+    if (depth > MAX_JSON_SCAN_DEPTH || !consume("{")) {
       return false;
     }
     const keys = new Set<string>();
@@ -431,7 +683,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function skipValue(depth: number): boolean {
-    if (!claimNode(depth)) {
+    if (depth > MAX_JSON_SCAN_DEPTH) {
       return false;
     }
     skipWhitespace();
@@ -454,45 +706,63 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     return parseNumberToken() !== null;
   }
 
+  return {
+    skipWhitespace,
+    peek: () => rawPayload[cursor],
+    advance: () => {
+      cursor += 1;
+    },
+    atEnd: () => {
+      skipWhitespace();
+      return cursor === rawPayload.length;
+    },
+    consume,
+    parseString,
+    parseNumberToken,
+    skipValue,
+    skipObject,
+  };
+}
+
+function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
+  const scanner = createJsonScanner(rawPayload);
+
   function parseRoom(): RoomAuthoritativeIntegerValues | null {
-    if (!claimNode(2) || !consume("{")) {
+    if (!scanner.consume("{")) {
       return null;
     }
     const keys = new Set<string>();
     const integers: Partial<RoomAuthoritativeIntegerValues> = {};
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       return null;
     }
     while (true) {
-      const key = parseString();
-      if (key === null || keys.has(key) || !consume(":")) {
+      const key = scanner.parseString();
+      if (key === null || keys.has(key) || !scanner.consume(":")) {
         return null;
       }
       keys.add(key);
       if (AUTHORITATIVE_INTEGER_KEYS.has(key)) {
-        if (!claimNode(3)) {
-          return null;
-        }
-        const numberToken = parseNumberToken();
+        const numberToken = scanner.parseNumberToken();
         const value = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
         if (value === null) {
           return null;
         }
         integers[key as AuthoritativeIntegerKey] = value;
-      } else if (!skipValue(3)) {
+      } else if (!scanner.skipValue(3)) {
         return null;
       }
-      skipWhitespace();
-      if (rawPayload[cursor] === "}") {
-        cursor += 1;
+      scanner.skipWhitespace();
+      if (scanner.peek() === "}") {
+        scanner.advance();
         break;
       }
-      if (rawPayload[cursor] !== ",") {
+      if (scanner.peek() !== ",") {
         return null;
       }
-      cursor += 1;
+      scanner.advance();
     }
     if (
       keys.size !== ROOM_SUMMARY_KEYS.length ||
@@ -511,13 +781,13 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function parseRooms(): AuthoritativeIntegerValues | null {
-    if (!claimNode(1) || !consume("[")) {
+    if (!scanner.consume("[")) {
       return null;
     }
     const rooms: RoomAuthoritativeIntegerValues[] = [];
-    skipWhitespace();
-    if (rawPayload[cursor] === "]") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "]") {
+      scanner.advance();
       return rooms;
     }
     while (true) {
@@ -526,31 +796,31 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
         return null;
       }
       rooms.push(room);
-      skipWhitespace();
-      if (rawPayload[cursor] === "]") {
-        cursor += 1;
+      scanner.skipWhitespace();
+      if (scanner.peek() === "]") {
+        scanner.advance();
         return rooms;
       }
-      if (rawPayload[cursor] !== ",") {
+      if (scanner.peek() !== ",") {
         return null;
       }
-      cursor += 1;
+      scanner.advance();
     }
   }
 
-  if (!claimNode(0) || !consume("{")) {
+  if (!scanner.consume("{")) {
     return null;
   }
   const rootKeys = new Set<string>();
   let rooms: AuthoritativeIntegerValues | null = null;
   while (true) {
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       break;
     }
-    const key = parseString();
-    if (key === null || rootKeys.has(key) || !consume(":")) {
+    const key = scanner.parseString();
+    if (key === null || rootKeys.has(key) || !scanner.consume(":")) {
       return null;
     }
     rootKeys.add(key);
@@ -559,21 +829,20 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       if (!rooms) {
         return null;
       }
-    } else if (!skipValue(1)) {
+    } else if (!scanner.skipValue(1)) {
       return null;
     }
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       break;
     }
-    if (rawPayload[cursor] !== ",") {
+    if (scanner.peek() !== ",") {
       return null;
     }
-    cursor += 1;
+    scanner.advance();
   }
-  skipWhitespace();
-  return cursor === rawPayload.length && rootKeys.size === 1 && rootKeys.has("rooms") ? rooms : null;
+  return scanner.atEnd() && rootKeys.size === 1 && rootKeys.has("rooms") ? rooms : null;
 }
 
 function parseRoomListText(rawPayload: string): RoomList {
@@ -622,7 +891,10 @@ function apiUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
 }
 
-async function readResponseBodyText(response: Response): Promise<string> {
+async function readResponseBodyText(
+  response: Response,
+  maxBytes: number = MAX_JSON_PAYLOAD_BYTES,
+): Promise<string> {
   const body = response.body;
   if (body && typeof body.getReader === "function") {
     const reader = body.getReader();
@@ -635,7 +907,7 @@ async function readResponseBodyText(response: Response): Promise<string> {
         break;
       }
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_JSON_PAYLOAD_BYTES) {
+      if (totalBytes > maxBytes) {
         try {
           void Promise.resolve(reader.cancel()).catch(() => undefined);
         } catch {
@@ -650,10 +922,618 @@ async function readResponseBodyText(response: Response): Promise<string> {
   }
 
   const rawPayload = await response.text();
-  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > maxBytes) {
     throw new ApiPayloadError();
   }
   return rawPayload;
+}
+
+function classifyProblemVariant(problem: KnownProblem): ProblemVariantName {
+  switch (problem.type) {
+    case "https://terminalq.local/problems/validation-error":
+      return "ValidationProblem";
+    case "https://terminalq.local/problems/unauthorized":
+      return "UnauthorizedProblem";
+    case "https://terminalq.local/problems/bootstrap-unauthorized":
+      return "BootstrapUnauthorizedProblem";
+    case "https://terminalq.local/problems/forbidden":
+      return "ForbiddenProblem";
+    case "https://terminalq.local/problems/not-found":
+      return "NotFoundProblem";
+    case "https://terminalq.local/problems/submission-conflict":
+      return "SubmissionConflictProblem";
+    case "https://terminalq.local/problems/stale-revision-conflict":
+      return "StaleRevisionConflictProblem";
+    case "https://terminalq.local/problems/internal-error":
+      return "InternalProblem";
+    case "https://terminalq.local/problems/unavailable":
+      return "UnavailableProblem";
+  }
+}
+
+function isProblemMediaType(contentType: string | null): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const semicolon = contentType.indexOf(";");
+  const mediaType = (semicolon === -1 ? contentType : contentType.slice(0, semicolon)).trim();
+  return mediaType.toLowerCase() === PROBLEM_MEDIA_TYPE;
+}
+
+function unicodeScalarLength(value: string): number {
+  let count = 0;
+  for (const _char of value) {
+    count += 1;
+  }
+  return count;
+}
+
+export function isSafeProblemText(value: string, maxChars: number = MAX_PROBLEM_TEXT_CHARS): boolean {
+  const length = unicodeScalarLength(value);
+  if (length === 0 || length > maxChars) {
+    return false;
+  }
+  if (FORBIDDEN_PROBLEM_CONTROL_PATTERN.test(value)) {
+    return false;
+  }
+  if (FORBIDDEN_PROBLEM_TERM_PATTERN.test(value)) {
+    return false;
+  }
+  if (FORBIDDEN_PROBLEM_PHRASE_PATTERN.test(value)) {
+    return false;
+  }
+  return true;
+}
+
+function isValidProblemInstance(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= MAX_PROBLEM_INSTANCE_LENGTH &&
+    PROBLEM_INSTANCE_PATTERN.test(value) &&
+    !value.split("/").some((segment) => segment === "..")
+  );
+}
+
+function parseProblemFieldError(value: unknown): Readonly<ProblemFieldError> | null {
+  if (!isRecord(value) || !hasExactKeys(value, PROBLEM_FIELD_ERROR_KEYS)) {
+    return null;
+  }
+  const { field, code, message } = value;
+  if (
+    typeof field !== "string" ||
+    field.length === 0 ||
+    field.length > MAX_PROBLEM_FIELD_LENGTH ||
+    !PROBLEM_FIELD_PATTERN.test(field) ||
+    typeof code !== "string" ||
+    !PROBLEM_CODE_PATTERN.test(code) ||
+    typeof message !== "string" ||
+    !isSafeProblemText(message, MAX_PROBLEM_TEXT_CHARS)
+  ) {
+    return null;
+  }
+  return Object.freeze({ field, code, message });
+}
+
+function scanJsonObjectWithoutDuplicateKeys(
+  rawPayload: string,
+  exactRootIntegerKeys: ReadonlySet<string>,
+): ReadonlyMap<string, ContractInteger> | null {
+  const scanner = createJsonScanner(rawPayload);
+  const rootIntegers = new Map<string, ContractInteger>();
+
+  if (!scanner.consume("{")) {
+    return null;
+  }
+  const keys = new Set<string>();
+  scanner.skipWhitespace();
+  if (scanner.peek() === "}") {
+    scanner.advance();
+    return scanner.atEnd() ? rootIntegers : null;
+  }
+  while (true) {
+    const key = scanner.parseString();
+    if (key === null || keys.has(key) || !scanner.consume(":")) {
+      return null;
+    }
+    keys.add(key);
+    if (exactRootIntegerKeys.has(key)) {
+      const numberToken = scanner.parseNumberToken();
+      const exact = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
+      if (exact === null) {
+        return null;
+      }
+      rootIntegers.set(key, exact);
+    } else if (!scanner.skipValue(1)) {
+      return null;
+    }
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
+      break;
+    }
+    if (scanner.peek() !== ",") {
+      return null;
+    }
+    scanner.advance();
+  }
+  return scanner.atEnd() ? rootIntegers : null;
+}
+
+const problemExactIntegerKeys: ReadonlySet<string> = new Set<string>(["status"]);
+const revisionExactIntegerKeys: ReadonlySet<string> = new Set<string>(["revision"]);
+
+export function parseProblemText(rawPayload: string, expectedHttpStatus: number): KnownProblem {
+  if (
+    !Number.isInteger(expectedHttpStatus) ||
+    expectedHttpStatus < 400 ||
+    expectedHttpStatus > 599 ||
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_PROBLEM_PAYLOAD_BYTES
+  ) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanJsonObjectWithoutDuplicateKeys(rawPayload, problemExactIntegerKeys);
+  if (!exactIntegers || exactIntegers.get("status") !== expectedHttpStatus) {
+    throw new ApiPayloadError();
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+
+  if (!isRecord(parsed)) {
+    throw new ApiPayloadError();
+  }
+
+  const { type, title, detail, code, instance } = parsed;
+  const status = expectedHttpStatus;
+  if (
+    typeof type !== "string" ||
+    typeof title !== "string" ||
+    typeof detail !== "string" ||
+    typeof code !== "string" ||
+    !isValidProblemInstance(instance)
+  ) {
+    throw new ApiPayloadError();
+  }
+
+  if (
+    status === 400 &&
+    type === "https://terminalq.local/problems/validation-error" &&
+    title === "Validation failed" &&
+    detail ===
+      "Request validation failed; field identifiers and safe messages are listed in errors." &&
+    code === "validation_error"
+  ) {
+    if (!hasExactKeys(parsed, VALIDATION_PROBLEM_KEYS) || !Array.isArray(parsed.errors)) {
+      throw new ApiPayloadError();
+    }
+    if (parsed.errors.length === 0) {
+      throw new ApiPayloadError();
+    }
+    const fieldErrors: Readonly<ProblemFieldError>[] = [];
+    for (const item of parsed.errors) {
+      const validated = parseProblemFieldError(item);
+      if (!validated) {
+        throw new ApiPayloadError();
+      }
+      fieldErrors.push(validated);
+    }
+    return Object.freeze({
+      type,
+      title,
+      status,
+      detail,
+      code,
+      instance,
+      errors: Object.freeze(fieldErrors),
+    });
+  }
+
+  if (!hasExactKeys(parsed, PROBLEM_BASE_KEYS)) {
+    throw new ApiPayloadError();
+  }
+
+  if (
+    status === 401 &&
+    type === "https://terminalq.local/problems/unauthorized" &&
+    title === "Unauthorized" &&
+    detail === "A valid application session is required." &&
+    code === "unauthorized"
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 401 &&
+    type === "https://terminalq.local/problems/bootstrap-unauthorized" &&
+    title === "Unauthorized" &&
+    detail === "Bootstrap exchange failed; no credential was issued." &&
+    (code === "unauthorized" || code === "invalid_bootstrap_secret")
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 403 &&
+    type === "https://terminalq.local/problems/forbidden" &&
+    title === "Forbidden" &&
+    detail === "Request host, origin or authorization is not permitted." &&
+    (code === "forbidden_host" || code === "forbidden_origin" || code === "forbidden")
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 404 &&
+    type === "https://terminalq.local/problems/not-found" &&
+    title === "Not found" &&
+    detail === "The requested resource is not available." &&
+    (code === "room_not_found" || code === "not_found")
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 409 &&
+    type === "https://terminalq.local/problems/submission-conflict" &&
+    title === "Conflict" &&
+    detail === "The submission could not be accepted because of a conflict." &&
+    (code === "conflicting_idempotency_key" || code === "stale_revision")
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 409 &&
+    type === "https://terminalq.local/problems/stale-revision-conflict" &&
+    title === "Conflict" &&
+    detail === "The preferences revision is stale." &&
+    code === "stale_revision"
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 500 &&
+    type === "https://terminalq.local/problems/internal-error" &&
+    title === "Internal error" &&
+    detail === "An internal error occurred." &&
+    code === "internal_error"
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  if (
+    status === 503 &&
+    type === "https://terminalq.local/problems/unavailable" &&
+    title === "Service unavailable" &&
+    detail === "The store is temporarily unavailable." &&
+    code === "store_unavailable"
+  ) {
+    return Object.freeze({ type, title, status, detail, code, instance });
+  }
+
+  throw new ApiPayloadError();
+}
+
+export async function parseProblemResponse(
+  response: Response,
+): Promise<ApiProblemError | ApiResponseError> {
+  if (!Number.isInteger(response.status) || response.status < 100 || response.status > 599) {
+    throw new ApiPayloadError();
+  }
+  const contentType =
+    response.headers && typeof response.headers.get === "function"
+      ? response.headers.get("content-type")
+      : null;
+  if (!isProblemMediaType(contentType)) {
+    return new ApiResponseError(response.status);
+  }
+  if (response.status < 400 || response.status > 599) {
+    throw new ApiPayloadError();
+  }
+  const rawPayload = await readResponseBodyText(response, MAX_PROBLEM_PAYLOAD_BYTES);
+  const problem = parseProblemText(rawPayload, response.status);
+  return new ApiProblemError(problem);
+}
+
+const PREFERENCES_KEYS = [
+  "principal_id",
+  "last_selected_room_id",
+  "last_selected_status",
+  "unavailable_notice",
+  "revision",
+  "updated_at",
+] as const satisfies readonly (keyof Preferences)[];
+
+const FILING_STEP_KEYS = [
+  "step_id",
+  "label",
+  "status",
+  "started_at",
+  "completed_at",
+] as const satisfies readonly (keyof FilingStep)[];
+
+const FILING_PROGRESS_KEYS = [
+  "submission_id",
+  "room_id",
+  "status",
+  "steps",
+  "started_at",
+  "completed_at",
+  "scope_explanation",
+] as const satisfies readonly (keyof FilingProgress)[];
+
+const DISPATCH_SUMMARY_KEYS = [
+  "contribution_id",
+  "author",
+  "title",
+  "summary",
+  "stance",
+] as const satisfies readonly (keyof DispatchSummary)[];
+
+const SUBMISSION_RESULT_KEYS = [
+  "submission_id",
+  "room_id",
+  "status",
+  "scope_explanation",
+  "revision",
+  "filing",
+  "dispatches",
+  "artifact_ids",
+  "lede",
+  "generated_at",
+] as const satisfies readonly (keyof SubmissionResult)[];
+
+function isIdentifier(value: unknown): value is Identifier {
+  return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
+}
+
+function isNullableTimestamp(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && isUtcTimestamp(value));
+}
+
+function isPrincipalSummary(value: unknown): value is PrincipalSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  const requiredOk =
+    Object.hasOwn(value, "principal_id") &&
+    Object.hasOwn(value, "kind") &&
+    Object.hasOwn(value, "display_name");
+  const allowedOk = keys.every(
+    (key) => key === "principal_id" || key === "kind" || key === "display_name" || key === "handle",
+  );
+  return (
+    requiredOk &&
+    allowedOk &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    (value.handle === undefined || typeof value.handle === "string")
+  );
+}
+
+function isFilingStep(value: unknown): value is FilingStep {
+  if (!isRecord(value) || !hasExactKeys(value, FILING_STEP_KEYS)) {
+    return false;
+  }
+  return (
+    isIdentifier(value.step_id) &&
+    typeof value.label === "string" &&
+    (value.status === "pending" ||
+      value.status === "active" ||
+      value.status === "complete" ||
+      value.status === "skipped") &&
+    isNullableTimestamp(value.started_at) &&
+    isNullableTimestamp(value.completed_at)
+  );
+}
+
+function isFilingProgress(value: unknown): value is FilingProgress {
+  if (!isRecord(value) || !hasExactKeys(value, FILING_PROGRESS_KEYS)) {
+    return false;
+  }
+  if (
+    !isIdentifier(value.submission_id) ||
+    !isIdentifier(value.room_id) ||
+    (value.status !== "filed" && value.status !== "unsupported") ||
+    !Array.isArray(value.steps) ||
+    !value.steps.every(isFilingStep) ||
+    typeof value.started_at !== "string" ||
+    !isUtcTimestamp(value.started_at) ||
+    !isNullableTimestamp(value.completed_at)
+  ) {
+    return false;
+  }
+  return value.status === "filed"
+    ? value.scope_explanation === null
+    : typeof value.scope_explanation === "string" && value.scope_explanation.length >= 1;
+}
+
+function isDispatchSummary(value: unknown): value is DispatchSummary {
+  if (!isRecord(value) || !hasExactKeys(value, DISPATCH_SUMMARY_KEYS)) {
+    return false;
+  }
+  return (
+    isIdentifier(value.contribution_id) &&
+    isPrincipalSummary(value.author) &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    (value.stance === "supports" || value.stance === "challenges" || value.stance === "neutral")
+  );
+}
+
+function parseSubmissionResultText(rawPayload: string): SubmissionResult {
+  const exactIntegers = scanJsonObjectWithoutDuplicateKeys(rawPayload, revisionExactIntegerKeys);
+  const exactRevision = exactIntegers?.get("revision");
+  if (!exactIntegers || typeof exactRevision !== "number") {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (!isRecord(parsed) || !hasExactKeys(parsed, SUBMISSION_RESULT_KEYS)) {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isIdentifier(parsed.submission_id) ||
+    !isIdentifier(parsed.room_id) ||
+    (parsed.status !== "filed" && parsed.status !== "unsupported") ||
+    !isFilingProgress(parsed.filing) ||
+    parsed.filing.submission_id !== parsed.submission_id ||
+    parsed.filing.room_id !== parsed.room_id ||
+    parsed.filing.status !== parsed.status ||
+    !Array.isArray(parsed.dispatches) ||
+    !parsed.dispatches.every(isDispatchSummary) ||
+    !Array.isArray(parsed.artifact_ids) ||
+    !parsed.artifact_ids.every(isIdentifier) ||
+    typeof parsed.generated_at !== "string" ||
+    !isUtcTimestamp(parsed.generated_at)
+  ) {
+    throw new ApiPayloadError();
+  }
+  if (parsed.status === "filed") {
+    if (
+      parsed.scope_explanation !== null ||
+      typeof parsed.lede !== "string" ||
+      parsed.lede.length === 0 ||
+      parsed.dispatches.length === 0 ||
+      parsed.artifact_ids.length === 0
+    ) {
+      throw new ApiPayloadError();
+    }
+  } else {
+    if (
+      typeof parsed.scope_explanation !== "string" ||
+      parsed.scope_explanation.length === 0 ||
+      parsed.lede !== null ||
+      parsed.dispatches.length !== 0 ||
+      parsed.artifact_ids.length !== 0
+    ) {
+      throw new ApiPayloadError();
+    }
+  }
+  return { ...(parsed as unknown as SubmissionResult), revision: exactRevision };
+}
+
+function parsePreferencesText(rawPayload: string): Preferences {
+  const exactIntegers = scanJsonObjectWithoutDuplicateKeys(rawPayload, revisionExactIntegerKeys);
+  const exactRevision = exactIntegers?.get("revision");
+  if (!exactIntegers || typeof exactRevision !== "number") {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (!isRecord(parsed) || !hasExactKeys(parsed, PREFERENCES_KEYS)) {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isIdentifier(parsed.principal_id) ||
+    typeof parsed.updated_at !== "string" ||
+    !isUtcTimestamp(parsed.updated_at)
+  ) {
+    throw new ApiPayloadError();
+  }
+  if (parsed.last_selected_status === "available") {
+    if (!isIdentifier(parsed.last_selected_room_id) || parsed.unavailable_notice !== null) {
+      throw new ApiPayloadError();
+    }
+  } else if (parsed.last_selected_status === "unavailable") {
+    if (
+      !isIdentifier(parsed.last_selected_room_id) ||
+      typeof parsed.unavailable_notice !== "string" ||
+      parsed.unavailable_notice.length === 0
+    ) {
+      throw new ApiPayloadError();
+    }
+  } else if (parsed.last_selected_status === "none") {
+    if (parsed.last_selected_room_id !== null || parsed.unavailable_notice !== null) {
+      throw new ApiPayloadError();
+    }
+  } else {
+    throw new ApiPayloadError();
+  }
+  return { ...(parsed as unknown as Preferences), revision: exactRevision };
+}
+
+function clonePendingInput<TInput>(value: TInput): TInput {
+  return structuredClone(value);
+}
+
+/**
+ * Coordinates a pending user input draft (for example a submission or preference update)
+ * across an asynchronous API call: clears the draft only when the request succeeds without
+ * intervening edits, and preserves pending user input verbatim while rethrowing typed
+ * `ApiProblemError` instances on conflict (`409`) or other request failures.
+ */
+export function createPendingInputController<TInput>(
+  initialInput: TInput | null = null,
+): PendingInputController<TInput> {
+  let pendingInput: TInput | null = initialInput === null ? null : clonePendingInput(initialInput);
+  let lastProblem: ApiProblemError | null = null;
+  let inFlightCount = 0;
+  let editVersion = 0;
+  let attemptSeq = 0;
+
+  return {
+    getState(): PendingInputState<TInput> {
+      return Object.freeze({
+        pendingInput: pendingInput === null ? null : clonePendingInput(pendingInput),
+        lastProblem,
+        hasConflict: lastProblem?.isConflict ?? false,
+        submitting: inFlightCount > 0,
+      });
+    },
+
+    setPendingInput(input: TInput | null): void {
+      editVersion += 1;
+      pendingInput = input === null ? null : clonePendingInput(input);
+    },
+
+    clearProblem(): void {
+      lastProblem = null;
+    },
+
+    async submit<TResult>(operation: (input: TInput) => Promise<TResult>): Promise<TResult> {
+      if (pendingInput === null) {
+        throw new Error("No pending user input to submit");
+      }
+      const submittedVersion = editVersion;
+      const submittedDraft = clonePendingInput(pendingInput);
+      attemptSeq += 1;
+      const myAttempt = attemptSeq;
+      inFlightCount += 1;
+      try {
+        const result = await operation(submittedDraft);
+        if (editVersion === submittedVersion && myAttempt === attemptSeq) {
+          pendingInput = null;
+        }
+        if (myAttempt === attemptSeq) {
+          lastProblem = null;
+        }
+        return result;
+      } catch (error) {
+        if (myAttempt === attemptSeq) {
+          lastProblem = isApiProblemError(error) ? error : null;
+        }
+        throw error;
+      } finally {
+        inFlightCount -= 1;
+      }
+    },
+  };
 }
 
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
@@ -664,16 +1544,59 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     async listRooms(signal) {
       const response = await request(apiUrl(baseUrl, "rooms"), {
         credentials: "same-origin",
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json, application/problem+json" },
         signal,
       });
 
       if (!response.ok) {
-        throw new ApiResponseError(response.status);
+        throw await parseProblemResponse(response);
       }
 
       const rawPayload = await readResponseBodyText(response);
       return parseRoomListText(rawPayload);
+    },
+
+    async createSubmission(roomId, submission, signal) {
+      if (!IDENTIFIER_PATTERN.test(roomId)) {
+        throw new RangeError("Invalid room identifier");
+      }
+      const response = await request(apiUrl(baseUrl, `rooms/${roomId}/submissions`), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json, application/problem+json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(submission),
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await parseProblemResponse(response);
+      }
+
+      const rawPayload = await readResponseBodyText(response);
+      return parseSubmissionResultText(rawPayload);
+    },
+
+    async updatePreferences(update, signal) {
+      const response = await request(apiUrl(baseUrl, "preferences"), {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json, application/problem+json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(update),
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await parseProblemResponse(response);
+      }
+
+      const rawPayload = await readResponseBodyText(response);
+      return parsePreferencesText(rawPayload);
     },
   };
 }
