@@ -1,0 +1,181 @@
+import { expect, test as base } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
+
+export const SEED_ROOM_ID = "room_night_wire";
+export const NIGHT_WIRE_STARTER_PROMPT =
+  "Review the synthetic book against the mandate and highlight dissent.";
+
+export interface SyntheticBackendTarget {
+  readonly origin: string;
+  readonly handoffUrl: string;
+  readonly bootstrapSecret: string;
+}
+
+export interface RestartedBackendTarget {
+  readonly origin: string;
+  readonly handoffUrl: string;
+}
+
+function requiredEnv(name: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) {
+    throw new Error(
+      `Missing required environment variable ${name}. Run ./scripts/test-e2e to launch isolated synthetic tq backends.`,
+    );
+  }
+  return value;
+}
+
+function assertLoopbackOrigin(origin: string, name: string): string {
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
+    throw new Error(`${name} must be an explicit 127.0.0.1 loopback origin; got ${origin}`);
+  }
+  return origin;
+}
+
+export async function authenticateViaHandoff(
+  context: BrowserContext,
+  target: Pick<SyntheticBackendTarget, "origin" | "handoffUrl">,
+): Promise<Page> {
+  const handoffPage = await context.newPage();
+  const popupPromise = context.waitForEvent("page", { timeout: 10_000 });
+  // Attach a no-op rejection handler so a navigation failure in goto() never surfaces an unhandled rejection.
+  void popupPromise.catch(() => undefined);
+
+  const handoffClosed = new Promise<void>((resolve) => {
+    handoffPage.once("close", () => resolve());
+  });
+
+  try {
+    await handoffPage.goto(target.handoffUrl);
+
+    const appPage = await popupPromise;
+    await appPage.waitForURL(`${target.origin}/`, { timeout: 10_000 });
+
+    // Wait for the real HttpOnly SameSite=Strict tq_session cookie scoped to /api/v1.
+    await expect
+      .poll(
+        async () => {
+          const cookies = await context.cookies(`${target.origin}/api/v1/session`);
+          return cookies.some(
+            (cookie) =>
+              cookie.name === "tq_session" &&
+              cookie.httpOnly &&
+              cookie.path === "/api/v1" &&
+              cookie.sameSite === "Strict",
+          );
+        },
+        {
+          message:
+            "Bootstrap handoff did not establish an HttpOnly SameSite=Strict /api/v1 tq_session cookie",
+          timeout: 10_000,
+        },
+      )
+      .toBe(true);
+
+    let closeTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        handoffClosed,
+        new Promise<void>((resolve) => {
+          closeTimer = setTimeout(resolve, 2_000);
+        }),
+      ]);
+    } finally {
+      if (closeTimer !== undefined) {
+        clearTimeout(closeTimer);
+      }
+    }
+
+    await appPage.waitForLoadState("networkidle");
+
+    const sessionResponse = await context.request.get(`${target.origin}/api/v1/session`, {
+      headers: { Accept: "application/json" },
+    });
+    expect(sessionResponse.status()).toBe(200);
+
+    return appPage;
+  } finally {
+    if (!handoffPage.isClosed()) {
+      await handoffPage.close();
+    }
+  }
+}
+
+export async function seedNightWireRoomAndSelect(
+  context: BrowserContext,
+  origin: string,
+  idempotencyKey: string,
+): Promise<void> {
+  const submitResponse = await context.request.post(
+    `${origin}/api/v1/rooms/${encodeURIComponent(SEED_ROOM_ID)}/submissions`,
+    {
+      headers: {
+        Origin: origin,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      data: {
+        prompt: NIGHT_WIRE_STARTER_PROMPT,
+        idempotency_key: idempotencyKey,
+        expected_revision: 0,
+      },
+    },
+  );
+  if (!submitResponse.ok()) {
+    throw new Error(
+      `Failed seeding Night Wire submission (HTTP ${submitResponse.status()}): ${await submitResponse.text()}`,
+    );
+  }
+
+  const prefsGet = await context.request.get(`${origin}/api/v1/preferences`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!prefsGet.ok()) {
+    throw new Error(
+      `Failed reading preferences (HTTP ${prefsGet.status()}): ${await prefsGet.text()}`,
+    );
+  }
+  const prefs = (await prefsGet.json()) as { revision: number };
+
+  const prefsPut = await context.request.put(`${origin}/api/v1/preferences`, {
+    headers: {
+      Origin: origin,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    data: {
+      last_selected_room_id: SEED_ROOM_ID,
+      expected_revision: prefs.revision,
+    },
+  });
+  if (!prefsPut.ok()) {
+    throw new Error(
+      `Failed updating last_selected_room_id preference (HTTP ${prefsPut.status()}): ${await prefsPut.text()}`,
+    );
+  }
+}
+
+export const test = base.extend<{
+  backend: SyntheticBackendTarget;
+  restartedBackend: RestartedBackendTarget;
+}>({
+  backend: async ({}, use) => {
+    await use({
+      origin: assertLoopbackOrigin(requiredEnv("TERMINALQ_E2E_ORIGIN"), "TERMINALQ_E2E_ORIGIN"),
+      handoffUrl: requiredEnv("TERMINALQ_E2E_HANDOFF_URL"),
+      bootstrapSecret: requiredEnv("TERMINALQ_E2E_BOOTSTRAP_SECRET"),
+    });
+  },
+  restartedBackend: async ({}, use) => {
+    await use({
+      origin: assertLoopbackOrigin(
+        requiredEnv("TERMINALQ_E2E_RESTARTED_ORIGIN"),
+        "TERMINALQ_E2E_RESTARTED_ORIGIN",
+      ),
+      handoffUrl: requiredEnv("TERMINALQ_E2E_RESTARTED_HANDOFF_URL"),
+    });
+  },
+});
+
+export { expect };
