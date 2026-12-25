@@ -129,10 +129,34 @@ export type ContributionCreatedEvent = RoomEventEnvelope<"contribution.created",
 export type ArtifactPublishedEvent = RoomEventEnvelope<"artifact.published", ArtifactPublishedPayload>;
 export type RoomEvent = SubmissionFilingEvent | ContributionCreatedEvent | ArtifactPublishedEvent;
 
+export interface RoomStreamHeartbeat {
+  readonly at: Timestamp;
+  readonly room_id: Identifier;
+}
+
+export type RoomStreamResetReason =
+  | "replay_expired"
+  | "sequence_gap"
+  | "authorization_changed"
+  | "queue_overflow";
+
+export interface RoomStreamReset {
+  readonly required: true;
+  readonly reason: RoomStreamResetReason;
+  readonly snapshot_url: string;
+}
+
 export interface RoomStreamHandlers {
   readonly onOpen: () => void;
   readonly onEvent: (event: RoomEvent) => void;
+  readonly onHeartbeat?: (heartbeat: RoomStreamHeartbeat) => void;
+  readonly onReset?: (reset: RoomStreamReset) => void;
+  readonly onClose?: () => void;
   readonly onError: (error: Error) => void;
+}
+
+export interface RoomStreamSubscribeOptions {
+  readonly lastEventId?: number | null;
 }
 
 export interface RoomStreamSubscription {
@@ -140,7 +164,11 @@ export interface RoomStreamSubscription {
 }
 
 export interface RoomStreamTransport {
-  subscribe(roomId: string, handlers: RoomStreamHandlers): RoomStreamSubscription;
+  subscribe(
+    roomId: string,
+    handlers: RoomStreamHandlers,
+    options?: RoomStreamSubscribeOptions,
+  ): RoomStreamSubscription;
 }
 
 export type ProblemVariantName =
@@ -253,6 +281,7 @@ export const PROBLEM_MEDIA_TYPE = "application/problem+json";
 
 export interface ApiClient {
   listRooms(signal?: AbortSignal): Promise<RoomList>;
+  getRoomSnapshot(roomId: Identifier, signal?: AbortSignal): Promise<RoomSnapshot>;
   createSubmission(
     roomId: Identifier,
     submission: SubmissionRequest,
@@ -323,6 +352,13 @@ export function isConflictProblemError(
   error: unknown,
 ): error is ApiProblemError<ConflictProblem> {
   return error instanceof ApiProblemError && error.isConflict;
+}
+
+export function isAuthorizationFailureError(error: unknown): boolean {
+  return (
+    error instanceof ApiResponseError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
 }
 
 export interface PendingInputState<TInput> {
@@ -1424,6 +1460,554 @@ function parseSubmissionResultText(rawPayload: string): SubmissionResult {
   return { ...(parsed as unknown as SubmissionResult), revision: exactRevision };
 }
 
+function hasAllowedKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): boolean {
+  const allowed = new Set([...required, ...optional]);
+  return (
+    required.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => allowed.has(key))
+  );
+}
+
+function isSafeIntegerAtLeast(value: unknown, minimum: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isIdentifierArray(value: unknown): value is Identifier[] {
+  return Array.isArray(value) && value.every(isIdentifier);
+}
+
+function isRoomDescriptor(value: unknown, expectedRoomId?: Identifier): value is RoomDescriptor {
+  if (
+    !isRecord(value) ||
+    !hasExactKeys(value, [
+      "room_id",
+      "title",
+      "profile",
+      "owner_principal_id",
+      "revision",
+      "created_at",
+    ])
+  ) {
+    return false;
+  }
+  return (
+    isIdentifier(value.room_id) &&
+    (expectedRoomId === undefined || value.room_id === expectedRoomId) &&
+    typeof value.title === "string" &&
+    (value.profile === "night_wire" || value.profile === "general") &&
+    isIdentifier(value.owner_principal_id) &&
+    isSafeIntegerAtLeast(value.revision, 0) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at)
+  );
+}
+
+function isWatermark(value: unknown): value is Watermark {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["event_seq", "captured_at"]) &&
+    isSafeIntegerAtLeast(value.event_seq, 0) &&
+    typeof value.captured_at === "string" &&
+    isUtcTimestamp(value.captured_at)
+  );
+}
+
+function isParticipant(value: unknown): value is Participant {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["principal_id", "kind", "display_name", "role", "status", "joined_at"],
+      ["handle", "specialty"],
+    ) &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    (value.handle === undefined || typeof value.handle === "string") &&
+    (value.role === "owner" || value.role === "member" || value.role === "bot") &&
+    (value.specialty === undefined ||
+      value.specialty === null ||
+      typeof value.specialty === "string") &&
+    (value.status === "active" || value.status === "invited" || value.status === "removed") &&
+    typeof value.joined_at === "string" &&
+    isUtcTimestamp(value.joined_at)
+  );
+}
+
+function isContribution(value: unknown, roomId: Identifier): value is Contribution {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "contribution_id",
+        "room_id",
+        "order",
+        "author",
+        "kind",
+        "title",
+        "summary",
+        "body",
+        "status",
+        "revision",
+        "created_at",
+        "evidence_ids",
+      ],
+      ["stance", "linked_contribution_ids"],
+    ) &&
+    isIdentifier(value.contribution_id) &&
+    value.room_id === roomId &&
+    isSafeIntegerAtLeast(value.order, 1) &&
+    isPrincipalSummary(value.author) &&
+    (value.kind === "message" || value.kind === "dispatch" || value.kind === "synthesis") &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    typeof value.body === "string" &&
+    (value.status === "filing" || value.status === "filed" || value.status === "superseded") &&
+    (value.stance === undefined ||
+      value.stance === null ||
+      value.stance === "supports" ||
+      value.stance === "challenges" ||
+      value.stance === "neutral") &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    isIdentifierArray(value.evidence_ids) &&
+    (value.linked_contribution_ids === undefined || isIdentifierArray(value.linked_contribution_ids))
+  );
+}
+
+function isDissentItem(value: unknown): value is DissentItem {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "dissent_id",
+      "contributor",
+      "label",
+      "position",
+      "rationale",
+      "evidence_ids",
+    ]) &&
+    isIdentifier(value.dissent_id) &&
+    isPrincipalSummary(value.contributor) &&
+    (value.label === "challenge" || value.label === "objection") &&
+    typeof value.position === "string" &&
+    typeof value.rationale === "string" &&
+    isIdentifierArray(value.evidence_ids)
+  );
+}
+
+function isBriefingArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasAllowedKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "title",
+        "lede",
+        "version",
+        "status",
+        "contribution_ids",
+        "evidence_ids",
+      ],
+      ["supersedes"],
+    ) &&
+    typeof value.title === "string" &&
+    typeof value.lede === "string" &&
+    isSafeIntegerAtLeast(value.version, 1) &&
+    (value.supersedes === undefined ||
+      value.supersedes === null ||
+      isIdentifier(value.supersedes)) &&
+    isIdentifierArray(value.contribution_ids) &&
+    isIdentifierArray(value.evidence_ids)
+  );
+}
+
+function isMandateArtifact(value: Record<string, unknown>): boolean {
+  const cap = value.cap;
+  const targets = value.targets;
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "mandate_text",
+      "risk_band",
+      "cap",
+      "targets",
+      "status",
+    ]) &&
+    typeof value.mandate_text === "string" &&
+    typeof value.risk_band === "string" &&
+    isRecord(cap) &&
+    hasExactKeys(cap, ["max_weight_pct", "cap_label", "cap_status", "cap_detail"]) &&
+    isFiniteNumber(cap.max_weight_pct) &&
+    typeof cap.cap_label === "string" &&
+    (cap.cap_status === "within_cap" ||
+      cap.cap_status === "above_cap" ||
+      cap.cap_status === "not_evaluated") &&
+    typeof cap.cap_detail === "string" &&
+    Array.isArray(targets) &&
+    targets.every(
+      (target) =>
+        isRecord(target) &&
+        hasExactKeys(target, [
+          "target_id",
+          "label",
+          "target_pct",
+          "target_display",
+          "status_label",
+          "detail",
+        ]) &&
+        isIdentifier(target.target_id) &&
+        typeof target.label === "string" &&
+        isFiniteNumber(target.target_pct) &&
+        typeof target.target_display === "string" &&
+        typeof target.status_label === "string" &&
+        typeof target.detail === "string",
+    )
+  );
+}
+
+function isBookArtifact(value: Record<string, unknown>): boolean {
+  const totals = value.totals;
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "as_of",
+      "positions",
+      "totals",
+      "warnings",
+      "status",
+    ]) &&
+    typeof value.as_of === "string" &&
+    isUtcTimestamp(value.as_of) &&
+    Array.isArray(value.positions) &&
+    value.positions.every(
+      (position) =>
+        isRecord(position) &&
+        hasExactKeys(position, [
+          "position_id",
+          "symbol",
+          "name",
+          "weight_pct",
+          "weight_display",
+          "market_value",
+          "market_value_display",
+          "status_label",
+        ]) &&
+        isIdentifier(position.position_id) &&
+        typeof position.symbol === "string" &&
+        typeof position.name === "string" &&
+        isFiniteNumber(position.weight_pct) &&
+        typeof position.weight_display === "string" &&
+        isFiniteNumber(position.market_value) &&
+        typeof position.market_value_display === "string" &&
+        typeof position.status_label === "string",
+    ) &&
+    isRecord(totals) &&
+    hasExactKeys(totals, ["market_value", "market_value_display", "position_count"]) &&
+    isFiniteNumber(totals.market_value) &&
+    typeof totals.market_value_display === "string" &&
+    isSafeIntegerAtLeast(totals.position_count, 0) &&
+    isStringArray(value.warnings)
+  );
+}
+
+function isLedgerArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "entries",
+      "status",
+    ]) &&
+    Array.isArray(value.entries) &&
+    value.entries.every(
+      (entry) =>
+        isRecord(entry) &&
+        hasExactKeys(entry, [
+          "entry_id",
+          "recorded_at",
+          "label",
+          "detail",
+          "status_label",
+          "amount",
+          "amount_display",
+        ]) &&
+        isIdentifier(entry.entry_id) &&
+        typeof entry.recorded_at === "string" &&
+        isUtcTimestamp(entry.recorded_at) &&
+        typeof entry.label === "string" &&
+        typeof entry.detail === "string" &&
+        typeof entry.status_label === "string" &&
+        isFiniteNumber(entry.amount) &&
+        typeof entry.amount_display === "string",
+    )
+  );
+}
+
+function isVerdictArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "verdict",
+      "verdict_code",
+      "confidence_label",
+      "dissent",
+      "status",
+    ]) &&
+    typeof value.verdict === "string" &&
+    typeof value.verdict_code === "string" &&
+    typeof value.confidence_label === "string" &&
+    Array.isArray(value.dissent) &&
+    value.dissent.every(isDissentItem)
+  );
+}
+
+function isWatchlistArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "items",
+      "status",
+    ]) &&
+    Array.isArray(value.items) &&
+    value.items.every(
+      (item) =>
+        isRecord(item) &&
+        hasExactKeys(item, [
+          "item_id",
+          "symbol",
+          "label",
+          "observation_display",
+          "status_label",
+          "note",
+          "observation_time",
+          "evidence_ids",
+        ]) &&
+        isIdentifier(item.item_id) &&
+        typeof item.symbol === "string" &&
+        typeof item.label === "string" &&
+        typeof item.observation_display === "string" &&
+        typeof item.status_label === "string" &&
+        typeof item.note === "string" &&
+        typeof item.observation_time === "string" &&
+        isUtcTimestamp(item.observation_time) &&
+        isIdentifierArray(item.evidence_ids),
+    )
+  );
+}
+
+function isArtifact(value: unknown, roomId: Identifier): value is Artifact {
+  if (
+    !isRecord(value) ||
+    !isIdentifier(value.artifact_id) ||
+    value.room_id !== roomId ||
+    typeof value.kind !== "string" ||
+    !isSafeIntegerAtLeast(value.revision, 1) ||
+    typeof value.created_at !== "string" ||
+    !isUtcTimestamp(value.created_at) ||
+    (value.status !== "current" && value.status !== "superseded")
+  ) {
+    return false;
+  }
+  switch (value.kind) {
+    case "briefing":
+      return isBriefingArtifact(value);
+    case "mandate":
+      return isMandateArtifact(value);
+    case "book":
+      return isBookArtifact(value);
+    case "ledger":
+      return isLedgerArtifact(value);
+    case "verdict":
+      return isVerdictArtifact(value);
+    case "watchlist":
+      return isWatchlistArtifact(value);
+    default:
+      return false;
+  }
+}
+
+function isEvidenceItem(value: unknown, roomId: Identifier): value is EvidenceItem {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "evidence_id",
+      "room_id",
+      "source_name",
+      "source_kind",
+      "title",
+      "locator",
+      "excerpt",
+      "observation_time",
+      "retrieved_at",
+    ]) &&
+    isIdentifier(value.evidence_id) &&
+    value.room_id === roomId &&
+    typeof value.source_name === "string" &&
+    (value.source_kind === "filing" ||
+      value.source_kind === "market_data" ||
+      value.source_kind === "portfolio" ||
+      value.source_kind === "calculation" ||
+      value.source_kind === "document") &&
+    typeof value.title === "string" &&
+    typeof value.locator === "string" &&
+    typeof value.excerpt === "string" &&
+    typeof value.observation_time === "string" &&
+    isUtcTimestamp(value.observation_time) &&
+    typeof value.retrieved_at === "string" &&
+    isUtcTimestamp(value.retrieved_at)
+  );
+}
+
+function isSnapshotCounts(value: unknown): value is SnapshotCounts {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "participants",
+      "human_participants",
+      "bot_participants",
+      "contributions",
+      "messages",
+      "dispatches",
+      "syntheses",
+      "evidence_items",
+      "dissent_items",
+    ]) &&
+    isSafeIntegerAtLeast(value.participants, 0) &&
+    isSafeIntegerAtLeast(value.human_participants, 0) &&
+    isSafeIntegerAtLeast(value.bot_participants, 0) &&
+    isSafeIntegerAtLeast(value.contributions, 0) &&
+    isSafeIntegerAtLeast(value.messages, 0) &&
+    isSafeIntegerAtLeast(value.dispatches, 0) &&
+    isSafeIntegerAtLeast(value.syntheses, 0) &&
+    isSafeIntegerAtLeast(value.evidence_items, 0) &&
+    isSafeIntegerAtLeast(value.dissent_items, 0)
+  );
+}
+
+export function isValidRoomSnapshot(
+  value: unknown,
+  expectedRoomId?: Identifier,
+): value is RoomSnapshot {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      [
+        "room",
+        "mode",
+        "synthetic",
+        "revision",
+        "watermark",
+        "participants",
+        "contributions",
+        "artifacts",
+        "evidence",
+        "counts",
+        "generated_at",
+      ],
+      ["filing"],
+    ) ||
+    !isRoomDescriptor(value.room, expectedRoomId)
+  ) {
+    return false;
+  }
+  const roomId = value.room.room_id;
+  return (
+    (value.mode === "synthetic" || value.mode === "live") &&
+    typeof value.synthetic === "boolean" &&
+    value.synthetic === (value.mode === "synthetic") &&
+    isSafeIntegerAtLeast(value.revision, 0) &&
+    isWatermark(value.watermark) &&
+    Array.isArray(value.participants) &&
+    value.participants.every(isParticipant) &&
+    Array.isArray(value.contributions) &&
+    value.contributions.every((contribution) => isContribution(contribution, roomId)) &&
+    Array.isArray(value.artifacts) &&
+    value.artifacts.every((artifact) => isArtifact(artifact, roomId)) &&
+    Array.isArray(value.evidence) &&
+    value.evidence.every((evidence) => isEvidenceItem(evidence, roomId)) &&
+    isSnapshotCounts(value.counts) &&
+    (value.filing === undefined ||
+      (isFilingProgress(value.filing) && value.filing.room_id === roomId)) &&
+    typeof value.generated_at === "string" &&
+    isUtcTimestamp(value.generated_at)
+  );
+}
+
+export function parseRoomSnapshotText(
+  rawPayload: string,
+  expectedRoomId?: Identifier,
+): RoomSnapshot {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanJsonObjectWithoutDuplicateKeys(rawPayload, revisionExactIntegerKeys);
+  const exactRevision = exactIntegers?.get("revision");
+  if (!exactIntegers || typeof exactRevision !== "number") {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (!isValidRoomSnapshot(parsed, expectedRoomId)) {
+    throw new ApiPayloadError();
+  }
+  return {
+    ...parsed,
+    revision: exactRevision,
+    watermark: {
+      ...parsed.watermark,
+      event_seq: parsed.watermark.event_seq === 0 ? 0 : parsed.watermark.event_seq,
+    },
+  };
+}
+
+export function hasJsonObjectWithoutDuplicateKeys(rawPayload: string): boolean {
+  return scanJsonObjectWithoutDuplicateKeys(rawPayload, emptyExactIntegerKeys) !== null;
+}
+
+const emptyExactIntegerKeys: ReadonlySet<string> = new Set<string>();
+
 function parsePreferencesText(rawPayload: string): Preferences {
   const exactIntegers = scanJsonObjectWithoutDuplicateKeys(rawPayload, revisionExactIntegerKeys);
   const exactRevision = exactIntegers?.get("revision");
@@ -1554,6 +2138,24 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
 
       const rawPayload = await readResponseBodyText(response);
       return parseRoomListText(rawPayload);
+    },
+
+    async getRoomSnapshot(roomId, signal) {
+      if (!IDENTIFIER_PATTERN.test(roomId)) {
+        throw new RangeError("Invalid room identifier");
+      }
+      const response = await request(apiUrl(baseUrl, `rooms/${roomId}/snapshot`), {
+        credentials: "same-origin",
+        headers: { Accept: "application/json, application/problem+json" },
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await parseProblemResponse(response);
+      }
+
+      const rawPayload = await readResponseBodyText(response);
+      return parseRoomSnapshotText(rawPayload, roomId);
     },
 
     async createSubmission(roomId, submission, signal) {
