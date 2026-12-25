@@ -382,6 +382,11 @@ pub struct CreateResourceMutation {
     pub resource_id: ResourceId,
     /// Optional compare-and-swap guard against the current room revision.
     pub expected_room_revision: Option<Revision>,
+    /// Compare-and-swap guard from a contract revision above SQLite's signed
+    /// integer range. It is checked with the same precedence as
+    /// [`Self::expected_room_revision`]: after idempotent replay and
+    /// idempotency-key conflict resolution, and before any write.
+    pub unmatchable_expected_room_revision: Option<u64>,
     /// Optional JSON pointer whose integer value is replaced, inside the
     /// serialized transaction, with this atomic batch's final room revision.
     pub final_room_revision_json_pointer: Option<String>,
@@ -600,6 +605,10 @@ pub enum MutationError {
         expected: Revision,
         actual: Revision,
     },
+    StaleRevisionAboveRange {
+        expected: u64,
+        actual: Revision,
+    },
     ActorNotRoomMember,
     RoomNotFound,
     ResourceNotFound,
@@ -617,6 +626,10 @@ impl fmt::Display for MutationError {
                 formatter.write_str("idempotency key was already used for a different request")
             }
             Self::StaleRevision { expected, actual } => write!(
+                formatter,
+                "stale room revision: expected {expected}, current revision is {actual}"
+            ),
+            Self::StaleRevisionAboveRange { expected, actual } => write!(
                 formatter,
                 "stale room revision: expected {expected}, current revision is {actual}"
             ),
@@ -1156,6 +1169,21 @@ fn validate_create(mutation: &CreateResourceMutation) -> Result<(), MutationErro
             "idempotency operation must not be blank",
         ));
     }
+    if mutation.expected_room_revision.is_some()
+        && mutation.unmatchable_expected_room_revision.is_some()
+    {
+        return Err(MutationError::InvalidMutation(
+            "create resource cannot carry two expected room revisions",
+        ));
+    }
+    if mutation
+        .unmatchable_expected_room_revision
+        .is_some_and(|expected| expected <= i64::MAX as u64)
+    {
+        return Err(MutationError::InvalidMutation(
+            "unmatchable expected room revision must exceed SQLite's integer range",
+        ));
+    }
     validate_mutation_body(
         &mutation.state_json,
         &mutation.occurred_at,
@@ -1551,6 +1579,12 @@ async fn create_resource_in_transaction(
         return replayed_create_outcome(stored, mutation);
     }
 
+    if let Some(expected) = mutation.unmatchable_expected_room_revision {
+        return Err(MutationError::StaleRevisionAboveRange {
+            expected,
+            actual: room_revision,
+        });
+    }
     ensure_expected_revision(mutation.expected_room_revision, room_revision)?;
     let next_room_revision = next_persisted_revision(room_revision)?;
     let entity_revision = Revision::new(1).map_err(|_| MutationError::RevisionExhausted)?;

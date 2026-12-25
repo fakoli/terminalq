@@ -682,6 +682,55 @@ async fn revision_boundaries_and_malformed_json_return_safe_typed_problems() {
 }
 
 #[tokio::test]
+async fn overflow_revision_key_reuse_conflicts_before_stale_revision_check() {
+    let test = authenticated_app(owner(), Mode::Synthetic).await;
+    let (first_status, first) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        request(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "route-key:overflow-reuse",
+            json!(0),
+        ),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK, "unexpected response: {first}");
+    assert_eq!(first["revision"], 5);
+
+    let (conflict_status, problem) = submit(
+        test.app.clone(),
+        &test.cookie,
+        "room_night_wire",
+        Body::from(format!(
+            "{{\"prompt\":{prompt:?},\"idempotency_key\":\"route-key:overflow-reuse\",\"expected_revision\":9223372036854775808}}",
+            prompt = NIGHT_WIRE_STARTER_PROMPT,
+        )),
+    )
+    .await;
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(problem["code"], "conflicting_idempotency_key");
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test.store
+            .room_revision(&room)
+            .await
+            .expect("revision")
+            .get(),
+        5
+    );
+    assert_eq!(
+        test.store
+            .committed_events(&room, 0)
+            .await
+            .expect("events")
+            .len(),
+        12
+    );
+    remove_test_root(test);
+}
+
+#[tokio::test]
 async fn mathematically_exact_integer_revision_lexemes_match_the_contract() {
     let test = authenticated_app(owner(), Mode::Synthetic).await;
     let raw = |prompt: &str, key: &str, literal: &str| {

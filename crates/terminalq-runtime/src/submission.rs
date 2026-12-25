@@ -298,7 +298,7 @@ impl NightWireSubmissionService {
             .map_err(|_| SubmissionError::InvalidRequest)?;
         let idempotency_key = IdempotencyKey::parse(&command.idempotency_key)
             .map_err(|_| SubmissionError::InvalidRequest)?;
-        let actual_revision = self
+        let _actual_revision = self
             .store
             .authorized_room_revision(&room_id, &actor_principal_id)
             .await
@@ -306,13 +306,11 @@ impl NightWireSubmissionService {
         if command.room_id != fixture.room_id {
             return Err(SubmissionError::RoomMismatch);
         }
+        let unmatchable_expected_revision = command
+            .expected_revision
+            .filter(|value| *value > i64::MAX as u64);
         let expected_revision = match command.expected_revision {
-            Some(value) if value > i64::MAX as u64 => {
-                return Err(SubmissionError::StaleRevision {
-                    expected: value,
-                    actual: actual_revision.get(),
-                });
-            }
+            Some(value) if value > i64::MAX as u64 => None,
             Some(value) => Some(Revision::new(value).map_err(|_| SubmissionError::InvalidRequest)?),
             None => None,
         };
@@ -329,7 +327,7 @@ impl NightWireSubmissionService {
             .iter()
             .any(|candidate| normalize_prompt(candidate) == normalized_prompt);
         let committed_revision = if supported {
-            let (progress, final_update, linked_creates) = supported_stages(
+            let (mut progress, final_update, linked_creates) = supported_stages(
                 &fixture,
                 &identifiers,
                 &room_id,
@@ -338,6 +336,7 @@ impl NightWireSubmissionService {
                 &fingerprint,
                 expected_revision,
             )?;
+            progress.unmatchable_expected_room_revision = unmatchable_expected_revision;
             let progress_outcome = self
                 .store
                 .create_resource(progress)
@@ -380,16 +379,18 @@ impl NightWireSubmissionService {
                 })?
                 .map_err(map_mutation_error)?
         } else {
+            let mut unsupported = unsupported_request(
+                &fixture,
+                &identifiers,
+                &room_id,
+                &actor_principal_id,
+                &idempotency_key,
+                &fingerprint,
+                expected_revision,
+            )?;
+            unsupported.unmatchable_expected_room_revision = unmatchable_expected_revision;
             self.store
-                .create_resource(unsupported_request(
-                    &fixture,
-                    &identifiers,
-                    &room_id,
-                    &actor_principal_id,
-                    &idempotency_key,
-                    &fingerprint,
-                    expected_revision,
-                )?)
+                .create_resource(unsupported)
                 .await
                 .map_err(map_mutation_error)?
                 .receipt()
@@ -1104,6 +1105,7 @@ fn supported_requests(
             } else {
                 None
             },
+            unmatchable_expected_room_revision: None,
             final_room_revision_json_pointer: (resource_index == 0)
                 .then(|| "/result/revision".to_string()),
             state_json: state.to_string(),
@@ -1148,6 +1150,7 @@ fn unsupported_request(
         resource_id: ResourceId::parse(&identifiers.submission_id)
             .map_err(|_| SubmissionError::InvalidRequest)?,
         expected_room_revision: expected_revision,
+        unmatchable_expected_room_revision: None,
         final_room_revision_json_pointer: Some("/result/revision".to_string()),
         state_json: state.to_string(),
         occurred_at: fixture.capture_timestamp.clone(),
@@ -1299,6 +1302,12 @@ fn map_mutation_error(error: MutationError) -> SubmissionError {
             expected: expected.get(),
             actual: actual.get(),
         },
+        MutationError::StaleRevisionAboveRange { expected, actual } => {
+            SubmissionError::StaleRevision {
+                expected,
+                actual: actual.get(),
+            }
+        }
         other => SubmissionError::Persistence(other),
     }
 }

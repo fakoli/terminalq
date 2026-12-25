@@ -37,12 +37,29 @@ pub async fn provision_night_wire_store(path: &Path) -> Result<(), sqlx::Error> 
     let _provision_lock = acquire_provision_lock(path)
         .await
         .map_err(sqlx::Error::Io)?;
+    // Serialize provisioning against the single active server. The provision
+    // lock is always acquired first, then the startup ownership lock, matching
+    // startup's order (prepare uses only the provision lock and releases it
+    // before initialize_services takes ownership). A setup invoked while a
+    // server owns the store fails closed before opening SQLite or touching any
+    // database sidecar.
+    let _ownership = crate::startup::acquire_local_ownership(path).map_err(map_ownership_error)?;
     let validated = open_validated_store(path).map_err(sqlx::Error::Io)?;
     let result = initialize_store(path).await;
     if result.is_err() && validated.created {
         cleanup_store(path);
     }
     result
+}
+
+fn map_ownership_error(error: crate::startup::StoreOwnershipError) -> sqlx::Error {
+    match error {
+        crate::startup::StoreOwnershipError::AlreadyOwned => sqlx::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            error.to_string(),
+        )),
+        crate::startup::StoreOwnershipError::Io(error) => sqlx::Error::Io(error),
+    }
 }
 
 fn open_validated_store(path: &Path) -> std::io::Result<ValidatedStoreFile> {
@@ -190,9 +207,19 @@ async fn initialize_store(path: &Path) -> Result<(), sqlx::Error> {
     let wal_preexisting = wal_path.exists();
     let shm_preexisting = shm_path.exists();
     let pool = crate::startup::open_local(path, true).await?;
-    let checkpoint: (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-        .fetch_one(&pool)
-        .await?;
+    let checkpoint_result: Result<(i64, i64, i64), sqlx::Error> =
+        sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&pool)
+            .await;
+    let checkpoint = match checkpoint_result {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            // Close every connection before the caller can remove the store
+            // or any sidecar on the failed fresh-provisioning path.
+            pool.close().await;
+            return Err(error);
+        }
+    };
     if checkpoint.0 != 0 || checkpoint.1 != checkpoint.2 {
         pool.close().await;
         return Err(sqlx::Error::Protocol(format!(
@@ -332,10 +359,62 @@ fn set_private_file_permissions(file: &File) -> std::io::Result<()> {
 
 fn cleanup_store(path: &Path) {
     let _ = std::fs::remove_file(path);
-    let _ = std::fs::remove_file(PathBuf::from(format!("{}-wal", path.display())));
-    let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", path.display())));
+    let _ = std::fs::remove_file(sidecar_path(path, "-wal"));
+    let _ = std::fs::remove_file(sidecar_path(path, "-shm"));
 }
 
 fn unsafe_path(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn cleanup_store_preserves_non_utf8_sidecar_path_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-provision-cleanup-nonutf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scratch root");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("private scratch root");
+
+        let name = OsString::from_vec(b"store-\xff.sqlite3".to_vec());
+        let store = root.join(&name);
+        let wal = sidecar_path(&store, "-wal");
+        let shm = sidecar_path(&store, "-shm");
+        std::fs::write(&store, b"store").expect("write store");
+        std::fs::write(&wal, b"wal").expect("write non-utf8 wal sidecar");
+        std::fs::write(&shm, b"shm").expect("write non-utf8 shm sidecar");
+
+        // The lossy display form is a distinct pathname; cleanup must never
+        // touch it instead of the real byte-preserving sidecar names.
+        let lossy_wal = PathBuf::from(format!("{}-wal", store.display()));
+        let lossy_shm = PathBuf::from(format!("{}-shm", store.display()));
+        assert_ne!(lossy_wal, wal, "lossy sidecar path must differ");
+        std::fs::write(&lossy_wal, b"sentinel-wal").expect("write lossy wal sentinel");
+        std::fs::write(&lossy_shm, b"sentinel-shm").expect("write lossy shm sentinel");
+
+        cleanup_store(&store);
+
+        assert!(
+            !store.exists() && !wal.exists() && !shm.exists(),
+            "cleanup must remove the store and its byte-preserving sidecars"
+        );
+        assert_eq!(
+            std::fs::read(&lossy_wal).expect("lossy wal sentinel preserved"),
+            b"sentinel-wal"
+        );
+        assert_eq!(
+            std::fs::read(&lossy_shm).expect("lossy shm sentinel preserved"),
+            b"sentinel-shm"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

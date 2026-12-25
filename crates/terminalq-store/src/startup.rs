@@ -193,22 +193,37 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
         .connect_with(connect)
         .await?;
 
+    let initialized = initialize_opened_pool(&pool, plan, seed_night_wire).await;
+    if let Err(error) = initialized {
+        // Never leave SQLite connections open when returning a failed open to
+        // callers that may remove a freshly created store and its sidecars.
+        pool.close().await;
+        return Err(error);
+    }
+    Ok(pool)
+}
+
+async fn initialize_opened_pool(
+    pool: &SqlitePool,
+    plan: StoreOpenPlan,
+    seed_night_wire: bool,
+) -> Result<(), sqlx::Error> {
     let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
     if plan == StoreOpenPlan::Empty {
-        initialize_fresh_store(&pool).await?;
+        initialize_fresh_store(pool).await?;
     } else {
         if plan == StoreOpenPlan::LegacyBaseline {
-            baseline_initial_migration(&pool).await?;
+            baseline_initial_migration(pool).await?;
         }
         MIGRATOR
-            .run(&pool)
+            .run(pool)
             .await
             .map_err(|error| sqlx::Error::Protocol(format!("store migration failed: {error}")))?;
         sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
-            .execute(&pool)
+            .execute(pool)
             .await?;
     }
-    validate_schema(&pool).await?;
+    validate_schema(pool).await?;
 
     sqlx::query(
         "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
@@ -217,7 +232,7 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
     .bind(SEED_OWNER_PRINCIPAL_ID)
     .bind(SEED_OWNER_DISPLAY_NAME)
     .bind(SEED_CREATED_AT)
-    .execute(&pool)
+    .execute(pool)
     .await?;
     if seed_night_wire {
         sqlx::query(
@@ -228,10 +243,10 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
         .bind(SEED_OWNER_PRINCIPAL_ID)
         .bind(SEED_ROOM_TITLE)
         .bind(SEED_CREATED_AT)
-        .execute(&pool)
+        .execute(pool)
         .await?;
     }
-    Ok(pool)
+    Ok(())
 }
 
 struct InspectionCopy {

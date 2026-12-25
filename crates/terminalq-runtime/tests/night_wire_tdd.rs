@@ -929,6 +929,56 @@ async fn revision_above_sqlite_range_is_a_well_formed_stale_guard() {
     std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
 }
 
+#[tokio::test]
+async fn wide_revision_key_reuse_conflict_matches_in_range_precedence() {
+    let test_store = initialized_store("wide-revision-reuse", 0).await;
+    let service = test_store.service();
+    let first = service
+        .submit(command(
+            NIGHT_WIRE_STARTER_PROMPT,
+            "night-wire:wide-reuse",
+            Some(0),
+        ))
+        .await
+        .expect("initial submission");
+    assert_eq!(first.revision, 5);
+
+    for expected in [1_u64, 9_223_372_036_854_775_808] {
+        let error = service
+            .submit(command(
+                NIGHT_WIRE_STARTER_PROMPT,
+                "night-wire:wide-reuse",
+                Some(expected),
+            ))
+            .await
+            .expect_err("reused idempotency key must conflict before revision checks");
+        assert!(
+            matches!(error, SubmissionError::IdempotencyConflict),
+            "expected {expected} produced {error:?}"
+        );
+    }
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    assert_eq!(
+        test_store
+            .store
+            .room_revision(&room)
+            .await
+            .expect("room revision")
+            .get(),
+        5
+    );
+    assert_eq!(
+        test_store
+            .store
+            .committed_events(&room, 0)
+            .await
+            .expect("committed events")
+            .len(),
+        12
+    );
+    std::fs::remove_dir_all(test_store.root).expect("remove scratch directory");
+}
+
 #[cfg(unix)]
 fn make_private_dir(path: &Path) {
     use std::os::unix::fs::PermissionsExt;

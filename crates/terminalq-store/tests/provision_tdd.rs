@@ -2,6 +2,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_store::provision::{lock_store_path, provision_night_wire_store};
+use terminalq_store::startup::{StoreOwnershipError, acquire_local_ownership, open_local};
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
 
@@ -496,4 +497,168 @@ async fn provisioning_rejects_wal_foreign_partial_and_future_stores_without_muta
         assert_no_store_sidecars(&store, &format!("{label} after rejection"));
         std::fs::remove_dir_all(root).expect("remove scratch root");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_store_preserves_non_utf8_sidecar_path_bytes_on_failed_provisioning() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = scratch_root("nonutf8-cleanup");
+    let synthetic_root = root.join("synthetic");
+    create_private_dir(&synthetic_root);
+    let name = OsString::from_vec(b"store-\xff.sqlite3".to_vec());
+    let store = synthetic_root.join(&name);
+    let wal = PathBuf::from(sidecar_bytes(&store, "-wal"));
+    let shm = PathBuf::from(sidecar_bytes(&store, "-shm"));
+    // A rejected store-recovery sidecar forces initialize_store to fail after
+    // the fresh store file has been created, exercising cleanup_store.
+    std::fs::create_dir(&wal).expect("create rejected WAL sidecar directory");
+    std::fs::write(&shm, b"shm").expect("create non-utf8 shm sidecar");
+
+    let lossy_shm = PathBuf::from(format!("{}-shm", store.display()));
+    assert_ne!(lossy_shm, shm, "lossy path must differ from byte path");
+    std::fs::write(&lossy_shm, b"lossy-sentinel").expect("write lossy shm sentinel");
+
+    let error = provision_night_wire_store(&store)
+        .await
+        .expect_err("rejected sidecar must fail provisioning");
+    assert!(
+        error.to_string().contains("regular files"),
+        "unexpected failure: {error}"
+    );
+    assert!(
+        !store.exists(),
+        "failed fresh provisioning must remove store"
+    );
+    assert!(!shm.exists(), "cleanup must remove real non-utf8 shm bytes");
+    assert_eq!(
+        std::fs::read(&lossy_shm).expect("lossy sentinel preserved"),
+        b"lossy-sentinel",
+        "cleanup must not touch the lossy display-path sibling"
+    );
+    std::fs::remove_dir_all(root).expect("remove scratch root");
+}
+
+fn sidecar_bytes(path: &Path, suffix: &str) -> std::ffi::OsString {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    sidecar
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_and_start_serialize_and_repeated_setup_preserves_active_store_sidecars() {
+    let root = scratch_root("active-server");
+    let synthetic_root = root.join("synthetic");
+    let store = synthetic_root.join("store.sqlite3");
+    let wal_path = PathBuf::from(sidecar_bytes(&store, "-wal"));
+    let shm_path = PathBuf::from(sidecar_bytes(&store, "-shm"));
+    create_private_dir(&synthetic_root);
+
+    let setup_store = store.clone();
+    let setup_task = tokio::spawn(async move { provision_night_wire_store(&setup_store).await });
+    let start_store = store.clone();
+    let start_task = tokio::spawn(async move {
+        loop {
+            match acquire_local_ownership(&start_store) {
+                Ok(ownership) => {
+                    let pool = open_local(&start_store, true).await?;
+                    return Ok::<_, sqlx::Error>((ownership, pool));
+                }
+                Err(StoreOwnershipError::AlreadyOwned) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(StoreOwnershipError::Io(error)) => return Err(sqlx::Error::Io(error)),
+            }
+        }
+    });
+
+    let setup_result = setup_task.await.expect("setup task joins");
+    if let Err(error) = &setup_result {
+        assert!(
+            error
+                .to_string()
+                .contains("already in use by another TerminalQ server"),
+            "concurrent setup must fail only on active ownership, got: {error}"
+        );
+    }
+    let (ownership, active_pool) = start_task
+        .await
+        .expect("start task joins")
+        .expect("start acquires ownership and opens store");
+
+    sqlx::query("PRAGMA wal_autocheckpoint = 0")
+        .execute(&active_pool)
+        .await
+        .expect("disable auto checkpoint on active server");
+    sqlx::query("UPDATE rooms SET title = 'Active Server Room' WHERE id = ?")
+        .bind(terminalq_store::startup::SEED_ROOM_ID)
+        .execute(&active_pool)
+        .await
+        .expect("write through active server");
+    assert!(
+        wal_path.is_file(),
+        "active server retains an uncheckpointed WAL"
+    );
+    assert!(shm_path.is_file(), "active server retains its SHM sidecar");
+    let store_before = std::fs::read(&store).expect("read active store image");
+    let wal_before = std::fs::read(&wal_path).expect("read active WAL image");
+
+    let mut repeated = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        repeated.push(tokio::spawn(async move {
+            provision_night_wire_store(&store).await
+        }));
+    }
+    for task in repeated {
+        let error = task
+            .await
+            .expect("repeated setup task joins")
+            .expect_err("setup must fail while server owns store");
+        assert!(
+            error
+                .to_string()
+                .contains("already in use by another TerminalQ server"),
+            "repeated setup did not report exclusive ownership: {error}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&store).expect("read store after rejected setup"),
+        store_before,
+        "rejected setup must not mutate the active store image"
+    );
+    assert_eq!(
+        std::fs::read(&wal_path).expect("read WAL after rejected setup"),
+        wal_before,
+        "rejected setup must not checkpoint, truncate or unlink the active WAL"
+    );
+    assert!(
+        shm_path.is_file(),
+        "rejected setup must not unlink the active SHM sidecar"
+    );
+    let title: String = sqlx::query_scalar("SELECT title FROM rooms WHERE id = ?")
+        .bind(terminalq_store::startup::SEED_ROOM_ID)
+        .fetch_one(&active_pool)
+        .await
+        .expect("active server connection remains consistent");
+    assert_eq!(title, "Active Server Room");
+
+    active_pool.close().await;
+    drop(ownership);
+    provision_night_wire_store(&store)
+        .await
+        .expect("setup succeeds after server releases ownership");
+    let reopened = open_local(&store, true)
+        .await
+        .expect("authoritative store reopens after serialized provisioning");
+    let preserved: String = sqlx::query_scalar("SELECT title FROM rooms WHERE id = ?")
+        .bind(terminalq_store::startup::SEED_ROOM_ID)
+        .fetch_one(&reopened)
+        .await
+        .expect("read persisted active-server write");
+    assert_eq!(preserved, "Active Server Room");
+    reopened.close().await;
+    std::fs::remove_dir_all(root).expect("remove scratch root");
 }
