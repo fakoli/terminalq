@@ -398,21 +398,26 @@ impl NightWireSubmissionService {
             }
         }
 
+        let has_addressed = command
+            .addressed_principal_ids
+            .as_deref()
+            .is_some_and(|ids| !ids.is_empty());
         let is_desk_request = command.starter_id.is_some()
-            || command.addressed_principal_ids.is_some()
+            || has_addressed
             || terminalq_finance::match_synthetic_prompt(&command.prompt).is_some()
             || !extract_mentioned_principal_ids(&command.prompt).is_empty();
 
+        let fixture = night_wire_submission_fixture()?;
+        let _actual_revision = self
+            .store
+            .authorized_room_revision(&room_id, &actor_principal_id)
+            .await
+            .map_err(map_mutation_error)?;
+        if command.room_id != fixture.room_id {
+            return Err(SubmissionError::RoomMismatch);
+        }
+
         if is_desk_request {
-            let fixture = night_wire_submission_fixture()?;
-            let _actual_revision = self
-                .store
-                .authorized_room_revision(&room_id, &actor_principal_id)
-                .await
-                .map_err(map_mutation_error)?;
-            if command.room_id != fixture.room_id {
-                return Err(SubmissionError::RoomMismatch);
-            }
             self.submit_desk(DeskSubmissionCommand {
                 room_id: command.room_id,
                 actor_principal_id: command.actor_principal_id,
@@ -424,11 +429,23 @@ impl NightWireSubmissionService {
             })
             .await
         } else {
-            let fallback = terminalq_finance::build_scope_fallback(
-                &command.prompt,
-                terminalq_finance::MandateConfig::default(),
-            )
-            .scope_explanation;
+            let normalized_prompt = normalize_prompt(&command.prompt);
+            let is_legacy_supported = fixture
+                .supported_prompts
+                .iter()
+                .any(|candidate| normalize_prompt(candidate) == normalized_prompt);
+            let unsupported_explanation = if is_legacy_supported {
+                None
+            } else {
+                let active_mandate = self
+                    .desk()
+                    .active_mandate_config(&room_id, &actor_principal_id)
+                    .await?;
+                Some(
+                    terminalq_finance::build_scope_fallback(&command.prompt, active_mandate)
+                        .scope_explanation,
+                )
+            };
             self.submit_inner(
                 SubmissionCommand {
                     room_id: command.room_id,
@@ -437,7 +454,7 @@ impl NightWireSubmissionService {
                     idempotency_key: command.idempotency_key,
                     expected_revision: command.expected_revision,
                 },
-                Some(fallback),
+                unsupported_explanation,
             )
             .await
         }
@@ -511,7 +528,7 @@ impl NightWireSubmissionService {
         };
 
         let normalized_prompt = normalize_prompt(&command.prompt);
-        let fingerprint = request_fingerprint(&command)?;
+        let fingerprint = request_fingerprint(&command, unsupported_explanation.is_some())?;
         let identifiers = SubmissionIdentifiers::new(
             &command.room_id,
             &command.actor_principal_id,
@@ -1380,13 +1397,26 @@ fn replace_identifiers(value: &mut Value, identifiers: &SubmissionIdentifiers) {
     }
 }
 
-fn request_fingerprint(command: &SubmissionCommand) -> Result<RequestFingerprint, SubmissionError> {
-    let fingerprint = serde_json::to_vec(&json!({
-        "room_id": command.room_id,
-        "prompt": command.prompt,
-        "expected_revision": command.expected_revision,
-    }))
-    .map_err(|error| SubmissionError::Script(error.to_string()))?;
+fn request_fingerprint(
+    command: &SubmissionCommand,
+    routed_fallback: bool,
+) -> Result<RequestFingerprint, SubmissionError> {
+    let payload = if routed_fallback {
+        json!({
+            "room_id": command.room_id,
+            "prompt": command.prompt,
+            "expected_revision": command.expected_revision,
+            "scope_mode": "night_wire_desk",
+        })
+    } else {
+        json!({
+            "room_id": command.room_id,
+            "prompt": command.prompt,
+            "expected_revision": command.expected_revision,
+        })
+    };
+    let fingerprint =
+        serde_json::to_vec(&payload).map_err(|error| SubmissionError::Script(error.to_string()))?;
     Ok(RequestFingerprint::from_bytes(fingerprint))
 }
 

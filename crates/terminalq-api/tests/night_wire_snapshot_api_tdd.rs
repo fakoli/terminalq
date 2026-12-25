@@ -584,7 +584,8 @@ async fn addressed_principal_ids_scopes_execution_and_unsupported_prompt_names_s
         json!({
             "prompt": "Should I buy TSLA calls tomorrow morning?",
             "idempotency_key": "nw-unsup:0001",
-            "starter_id": null
+            "starter_id": null,
+            "addressed_principal_ids": []
         })
         .to_string(),
     )
@@ -592,7 +593,7 @@ async fn addressed_principal_ids_scopes_execution_and_unsupported_prompt_names_s
     assert_eq!(unsup_null_status, StatusCode::OK);
     assert_eq!(
         unsup_null_replay, unsup,
-        "omitted starter_id and explicit starter_id: null must be equivalent"
+        "omitted starter_id/addressed_principal_ids and explicit null/[] must be equivalent"
     );
 }
 
@@ -804,8 +805,9 @@ async fn legacy_starter_replay_and_cross_operation_idempotency_remain_consistent
         rev_after_mandate
     );
 
-    // 5. A fresh legacy NIGHT_WIRE_STARTER_PROMPT with explicit `"starter_id": null`
-    // after mandate activation behaves identically to omitting starter_id and still files.
+    // 5. A fresh legacy NIGHT_WIRE_STARTER_PROMPT with explicit `"starter_id": null` and
+    // `"addressed_principal_ids": []` after mandate activation behaves identically to omitting
+    // both fields: it still files AND replays cleanly when omitted.
     let (fresh_legacy_status, _, fresh_legacy) = post_submission(
         &test.app,
         &test.cookie,
@@ -813,13 +815,55 @@ async fn legacy_starter_replay_and_cross_operation_idempotency_remain_consistent
         json!({
             "prompt": NIGHT_WIRE_STARTER_PROMPT,
             "idempotency_key": "legacy-key:0002",
-            "starter_id": null
+            "starter_id": null,
+            "addressed_principal_ids": []
         })
         .to_string(),
     )
     .await;
     assert_eq!(fresh_legacy_status, StatusCode::OK);
     assert_eq!(fresh_legacy["status"], "filed");
+
+    let (fresh_replay_status, _, fresh_replay) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "legacy-key:0002"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(fresh_replay_status, StatusCode::OK);
+    assert_eq!(
+        fresh_replay, fresh_legacy,
+        "omitted addressed_principal_ids and [] must replay identically"
+    );
+
+    // 5b. Unmatched free-form prompt after PATCH /mandate (conservative) reflects the
+    // room's active conservative mandate summary rather than stale Balanced default.
+    let (unsup_after_status, _, unsup_after) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": "Should I buy TSLA options today?",
+            "idempotency_key": "unsup-after-mandate:0001"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(unsup_after_status, StatusCode::OK);
+    assert_eq!(unsup_after["status"], "unsupported");
+    let after_explanation = unsup_after["scope_explanation"]
+        .as_str()
+        .expect("scope_explanation after mandate update");
+    assert!(
+        after_explanation.contains("Conservative · 10% cap · 10Y · US+DM"),
+        "expected updated conservative mandate summary in scope_explanation, got: {after_explanation}"
+    );
+    assert!(!after_explanation.contains("Balanced · 15% cap"));
 
     // 6. Conversely, committing a desk key and reusing it with a legacy prompt also conflicts (409).
     let (desk_status, _, desk_res) = post_submission(
