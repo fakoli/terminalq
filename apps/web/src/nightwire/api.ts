@@ -1,0 +1,1414 @@
+import {
+  ApiPayloadError,
+  ApiProblemError,
+  ApiResponseError,
+  IDENTIFIER_PATTERN,
+  PROBLEM_MEDIA_TYPE,
+  UTF8_ENCODER,
+  hasAllowedKeys,
+  hasExactKeys,
+  hasJsonObjectWithoutDuplicateKeys,
+  hasMediaType,
+  isApiProblemError,
+  isConflictProblemError,
+  isIdentifier,
+  isPrincipalSummary,
+  isRecord,
+  isSafeIntegerAtLeast,
+  isUtcTimestamp,
+  isValidationProblemError,
+  parseProblemText,
+  type Artifact,
+  type ArtifactPublishedEvent,
+  type BookArtifact,
+  type BookTotals,
+  type BriefingArtifact,
+  type Contribution,
+  type ContributionCreatedEvent,
+  type DispatchSummary,
+  type DissentItem,
+  type EvidenceItem,
+  type FetchImplementation,
+  type FilingProgress,
+  type FilingStep,
+  type Identifier,
+  type KnownProblem,
+  type LedgerArtifact,
+  type LedgerEntry,
+  type MandateArtifact,
+  type MandateCap,
+  type MandateTarget,
+  type MandateUpdatedEvent,
+  type Participant,
+  type Position,
+  type Principal,
+  type PrincipalSummary,
+  type Problem,
+  type ProblemFieldError,
+  type ProblemVariantName,
+  type RoomDescriptor,
+  type RoomEvent,
+  type RoomSnapshot,
+  type RoomStreamHandlers,
+  type RoomStreamHeartbeat,
+  type RoomStreamReset,
+  type RoomStreamResetReason,
+  type RoomStreamSubscribeOptions,
+  type RoomStreamSubscription,
+  type RoomStreamTransport,
+  type Session,
+  type SnapshotCounts,
+  type SubmissionFilingEvent,
+  type SubmissionRequest,
+  type SubmissionResult,
+  type Timestamp,
+  type VerdictArtifact,
+  type WatchlistArtifact,
+  type WatchlistItem,
+  type Watermark,
+} from "../api/client";
+import type { components } from "../api/schema";
+import {
+  DEFAULT_POLLING_INTERVAL_MS,
+  DEFAULT_RECONNECT_DELAYS_MS,
+  deduplicateRoomSnapshot,
+  mergeRoomEvent,
+  type SnapshotConvergenceResult,
+} from "../api/sse";
+
+export {
+  DEFAULT_POLLING_INTERVAL_MS,
+  DEFAULT_RECONNECT_DELAYS_MS,
+  IDENTIFIER_PATTERN,
+  PROBLEM_MEDIA_TYPE,
+  deduplicateRoomSnapshot,
+  isApiProblemError,
+  isConflictProblemError,
+  isValidationProblemError,
+  mergeRoomEvent,
+};
+
+export type {
+  Artifact,
+  ArtifactPublishedEvent,
+  BookArtifact,
+  BookTotals,
+  BriefingArtifact,
+  Contribution,
+  ContributionCreatedEvent,
+  DispatchSummary,
+  DissentItem,
+  EvidenceItem,
+  FetchImplementation,
+  FilingProgress,
+  FilingStep,
+  Identifier,
+  KnownProblem,
+  LedgerArtifact,
+  LedgerEntry,
+  MandateArtifact,
+  MandateCap,
+  MandateTarget,
+  MandateUpdatedEvent,
+  Participant,
+  Position,
+  Principal,
+  PrincipalSummary,
+  Problem,
+  ProblemFieldError,
+  ProblemVariantName,
+  RoomDescriptor,
+  RoomEvent,
+  RoomSnapshot,
+  RoomStreamHandlers,
+  RoomStreamHeartbeat,
+  RoomStreamReset,
+  RoomStreamResetReason,
+  RoomStreamSubscribeOptions,
+  RoomStreamSubscription,
+  RoomStreamTransport,
+  Session,
+  SnapshotConvergenceResult,
+  SnapshotCounts,
+  SubmissionFilingEvent,
+  SubmissionRequest,
+  SubmissionResult,
+  Timestamp,
+  VerdictArtifact,
+  WatchlistArtifact,
+  WatchlistItem,
+  Watermark,
+};
+
+export type MandateRiskBandOption = components["schemas"]["MandateRiskBandOption"];
+export type MandateSelectOption = components["schemas"]["MandateSelectOption"];
+export type MandateOptions = components["schemas"]["MandateOptions"];
+export type MandateUpdateRequest = components["schemas"]["MandateUpdateRequest"];
+export type MandateUpdateResult = components["schemas"]["MandateUpdateResult"];
+export type MandateConflictProblem = components["schemas"]["MandateConflictProblem"];
+export type BookCapStatus = components["schemas"]["BookCapStatus"];
+export type ProvenanceLedgerEntry = components["schemas"]["ProvenanceLedgerEntry"];
+export type StarterPrompt = components["schemas"]["StarterPrompt"];
+export type ParticipantActivityStatus = NonNullable<Participant["activity_status"]>;
+export type NightWireMode = RoomSnapshot["mode"];
+
+export type KnownMandateConflictProblem = Readonly<{
+  type: "https://terminalq.local/problems/mandate-conflict";
+  title: "Conflict";
+  status: 409;
+  detail: "The mandate update could not be accepted because of a conflict.";
+  code: "conflicting_idempotency_key" | "stale_revision";
+  instance: string;
+}>;
+
+export type NightWireKnownProblem = KnownProblem | KnownMandateConflictProblem;
+export type NightWireProblemVariantName = ProblemVariantName | "MandateConflictProblem";
+
+type AssertAssignable<Sub, Super> = Sub extends Super ? true : never;
+type MandateConflictParity = AssertAssignable<KnownMandateConflictProblem, MandateConflictProblem>;
+const MANDATE_CONFLICT_PARITY: MandateConflictParity = true;
+void MANDATE_CONFLICT_PARITY;
+
+export const DEFAULT_NIGHT_WIRE_API_BASE_URL = "/api/v1";
+
+const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
+const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
+const MAX_PROBLEM_INSTANCE_LENGTH = 240;
+const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
+const emptyFieldErrors: readonly Readonly<ProblemFieldError>[] = Object.freeze([]);
+
+const participantActivityStatuses: ReadonlySet<string> = new Set<ParticipantActivityStatus>([
+  "ready",
+  "reading",
+  "dissent",
+  "watching",
+  "awaiting_approval",
+  "paused",
+  "unavailable",
+]);
+
+const PROBLEM_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
+
+export class MandateConflictProblemError extends ApiResponseError {
+  readonly problem: KnownMandateConflictProblem;
+  readonly variant: "MandateConflictProblem" = "MandateConflictProblem";
+  readonly problemType: KnownMandateConflictProblem["type"];
+  readonly title: KnownMandateConflictProblem["title"];
+  readonly detail: KnownMandateConflictProblem["detail"];
+  readonly code: KnownMandateConflictProblem["code"];
+  readonly instance: string;
+  readonly errors: readonly Readonly<ProblemFieldError>[] = emptyFieldErrors;
+  readonly isValidation = false;
+  readonly isConflict = true;
+  readonly isMandateConflict = true;
+
+  constructor(problem: KnownMandateConflictProblem) {
+    super(problem.status, problem.detail);
+    this.name = "MandateConflictProblemError";
+    this.problem = problem;
+    this.problemType = problem.type;
+    this.title = problem.title;
+    this.detail = problem.detail;
+    this.code = problem.code;
+    this.instance = problem.instance;
+  }
+}
+
+export type NightWireProblemError = ApiProblemError | MandateConflictProblemError;
+
+export function isMandateConflictProblemError(
+  error: unknown,
+): error is MandateConflictProblemError {
+  return error instanceof MandateConflictProblemError;
+}
+
+export function isNightWireProblemError(error: unknown): error is NightWireProblemError {
+  return isApiProblemError(error) || isMandateConflictProblemError(error);
+}
+
+export function isNightWireConflictError(error: unknown): boolean {
+  return isConflictProblemError(error) || isMandateConflictProblemError(error);
+}
+
+function normalizeBaseUrl(baseUrl: string = DEFAULT_NIGHT_WIRE_API_BASE_URL): string {
+  return baseUrl.replace(/\/$/, "");
+}
+
+function assertValidRoomId(roomId: string): Identifier {
+  if (!IDENTIFIER_PATTERN.test(roomId)) {
+    throw new RangeError("Invalid room identifier");
+  }
+  return roomId;
+}
+
+export function buildNightWireSessionUrl(
+  baseUrl: string = DEFAULT_NIGHT_WIRE_API_BASE_URL,
+): string {
+  return `${normalizeBaseUrl(baseUrl)}/session`;
+}
+
+export function buildNightWireSnapshotUrl(
+  roomId: string,
+  baseUrl: string = DEFAULT_NIGHT_WIRE_API_BASE_URL,
+): string {
+  const validRoomId = assertValidRoomId(roomId);
+  return `${normalizeBaseUrl(baseUrl)}/rooms/${validRoomId}/snapshot`;
+}
+
+export function buildNightWireSubmissionUrl(
+  roomId: string,
+  baseUrl: string = DEFAULT_NIGHT_WIRE_API_BASE_URL,
+): string {
+  const validRoomId = assertValidRoomId(roomId);
+  return `${normalizeBaseUrl(baseUrl)}/rooms/${validRoomId}/submissions`;
+}
+
+export function buildNightWireMandateUrl(
+  roomId: string,
+  baseUrl: string = DEFAULT_NIGHT_WIRE_API_BASE_URL,
+): string {
+  const validRoomId = assertValidRoomId(roomId);
+  return `${normalizeBaseUrl(baseUrl)}/rooms/${validRoomId}/mandate`;
+}
+
+export function buildNightWireGetInit(signal?: AbortSignal): RequestInit {
+  return {
+    method: "GET",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json, application/problem+json",
+    },
+    ...(signal ? { signal } : {}),
+  };
+}
+
+export function buildNightWireSubmissionInit(
+  submission: SubmissionRequest,
+  signal?: AbortSignal,
+): RequestInit {
+  return {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json, application/problem+json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(submission),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+export function buildNightWireMandatePatchInit(
+  update: MandateUpdateRequest,
+  signal?: AbortSignal,
+): RequestInit {
+  return {
+    method: "PATCH",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json, application/problem+json",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(update),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number = MAX_JSON_PAYLOAD_BYTES,
+): Promise<string> {
+  const body = response.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          void Promise.resolve(reader.cancel()).catch(() => undefined);
+        } catch {
+          // Cancellation failures must not mask the payload error.
+        }
+        throw new ApiPayloadError();
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
+  }
+
+  const rawPayload = await response.text();
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > maxBytes) {
+    throw new ApiPayloadError();
+  }
+  return rawPayload;
+}
+
+function isValidProblemInstance(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= MAX_PROBLEM_INSTANCE_LENGTH &&
+    PROBLEM_INSTANCE_PATTERN.test(value) &&
+    !value.split("/").some((segment) => segment === "..")
+  );
+}
+
+export function parseNightWireProblemText(
+  rawPayload: string,
+  expectedHttpStatus: number,
+): NightWireKnownProblem {
+  if (
+    !Number.isInteger(expectedHttpStatus) ||
+    expectedHttpStatus < 400 ||
+    expectedHttpStatus > 599 ||
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_PROBLEM_PAYLOAD_BYTES ||
+    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+  ) {
+    throw new ApiPayloadError();
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+
+  if (
+    expectedHttpStatus === 409 &&
+    isRecord(parsed) &&
+    hasExactKeys(parsed, PROBLEM_BASE_KEYS) &&
+    parsed.status === 409 &&
+    parsed.type === "https://terminalq.local/problems/mandate-conflict" &&
+    parsed.title === "Conflict" &&
+    parsed.detail === "The mandate update could not be accepted because of a conflict." &&
+    (parsed.code === "conflicting_idempotency_key" || parsed.code === "stale_revision") &&
+    isValidProblemInstance(parsed.instance)
+  ) {
+    return Object.freeze({
+      type: parsed.type,
+      title: parsed.title,
+      status: 409,
+      detail: parsed.detail,
+      code: parsed.code,
+      instance: parsed.instance,
+    });
+  }
+
+  return parseProblemText(rawPayload, expectedHttpStatus);
+}
+
+export async function parseNightWireProblemResponse(
+  response: Response,
+): Promise<NightWireProblemError | ApiResponseError> {
+  if (!Number.isInteger(response.status) || response.status < 100 || response.status > 599) {
+    throw new ApiPayloadError();
+  }
+  const contentType =
+    response.headers && typeof response.headers.get === "function"
+      ? response.headers.get("content-type")
+      : null;
+  if (!hasMediaType(contentType, PROBLEM_MEDIA_TYPE)) {
+    return new ApiResponseError(response.status);
+  }
+  if (response.status < 400 || response.status > 599) {
+    throw new ApiPayloadError();
+  }
+  const rawPayload = await readBoundedResponseText(response, MAX_PROBLEM_PAYLOAD_BYTES);
+  const problem = parseNightWireProblemText(rawPayload, response.status);
+  if (problem.type === "https://terminalq.local/problems/mandate-conflict") {
+    return new MandateConflictProblemError(problem);
+  }
+  return new ApiProblemError(problem);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isIdentifierArray(value: unknown): value is Identifier[] {
+  return Array.isArray(value) && value.every(isIdentifier);
+}
+
+function isNullableTimestamp(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && isUtcTimestamp(value));
+}
+
+function isRoomDescriptor(value: unknown, expectedRoomId?: Identifier): value is RoomDescriptor {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "room_id",
+      "title",
+      "profile",
+      "owner_principal_id",
+      "revision",
+      "created_at",
+    ]) &&
+    isIdentifier(value.room_id) &&
+    (expectedRoomId === undefined || value.room_id === expectedRoomId) &&
+    typeof value.title === "string" &&
+    (value.profile === "night_wire" || value.profile === "general") &&
+    isIdentifier(value.owner_principal_id) &&
+    isSafeIntegerAtLeast(value.revision, 0) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at)
+  );
+}
+
+function isWatermark(value: unknown): value is Watermark {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["event_seq", "captured_at"]) &&
+    isSafeIntegerAtLeast(value.event_seq, 0) &&
+    typeof value.captured_at === "string" &&
+    isUtcTimestamp(value.captured_at)
+  );
+}
+
+function isNightWireParticipant(value: unknown): value is Participant {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["principal_id", "kind", "display_name", "role", "status", "joined_at"],
+      ["handle", "specialty", "callsign", "mark", "activity", "activity_status"],
+    ) &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    (value.handle === undefined || typeof value.handle === "string") &&
+    (value.role === "owner" || value.role === "member" || value.role === "bot") &&
+    (value.specialty === undefined ||
+      value.specialty === null ||
+      typeof value.specialty === "string") &&
+    (value.status === "active" || value.status === "invited" || value.status === "removed") &&
+    typeof value.joined_at === "string" &&
+    isUtcTimestamp(value.joined_at) &&
+    (value.callsign === undefined ||
+      (typeof value.callsign === "string" && value.callsign.length > 0)) &&
+    (value.mark === undefined || (typeof value.mark === "string" && value.mark.length > 0)) &&
+    (value.activity === undefined ||
+      value.activity === null ||
+      typeof value.activity === "string") &&
+    (value.activity_status === undefined ||
+      (typeof value.activity_status === "string" &&
+        participantActivityStatuses.has(value.activity_status)))
+  );
+}
+
+function isNightWireContribution(value: unknown, roomId: Identifier): value is Contribution {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "contribution_id",
+        "room_id",
+        "order",
+        "author",
+        "kind",
+        "title",
+        "summary",
+        "body",
+        "status",
+        "revision",
+        "created_at",
+        "evidence_ids",
+      ],
+      [
+        "stance",
+        "linked_contribution_ids",
+        "latency_ms",
+        "latency_display",
+        "dissent",
+        "query",
+      ],
+    ) &&
+    isIdentifier(value.contribution_id) &&
+    value.room_id === roomId &&
+    isSafeIntegerAtLeast(value.order, 1) &&
+    isPrincipalSummary(value.author) &&
+    (value.kind === "message" || value.kind === "dispatch" || value.kind === "synthesis") &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    typeof value.body === "string" &&
+    (value.status === "filing" || value.status === "filed" || value.status === "superseded") &&
+    (value.stance === undefined ||
+      value.stance === null ||
+      value.stance === "supports" ||
+      value.stance === "challenges" ||
+      value.stance === "neutral") &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    isIdentifierArray(value.evidence_ids) &&
+    (value.linked_contribution_ids === undefined ||
+      isIdentifierArray(value.linked_contribution_ids)) &&
+    (value.latency_ms === undefined ||
+      value.latency_ms === null ||
+      isSafeIntegerAtLeast(value.latency_ms, 0)) &&
+    (value.latency_display === undefined ||
+      value.latency_display === null ||
+      typeof value.latency_display === "string") &&
+    (value.dissent === undefined || typeof value.dissent === "boolean") &&
+    (value.query === undefined || value.query === null || typeof value.query === "string")
+  );
+}
+
+function isDissentItem(value: unknown): value is DissentItem {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "dissent_id",
+      "contributor",
+      "label",
+      "position",
+      "rationale",
+      "evidence_ids",
+    ]) &&
+    isIdentifier(value.dissent_id) &&
+    isPrincipalSummary(value.contributor) &&
+    (value.label === "challenge" || value.label === "objection") &&
+    typeof value.position === "string" &&
+    typeof value.rationale === "string" &&
+    isIdentifierArray(value.evidence_ids)
+  );
+}
+
+function isBriefingArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasAllowedKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "title",
+        "lede",
+        "version",
+        "status",
+        "contribution_ids",
+        "evidence_ids",
+      ],
+      ["supersedes"],
+    ) &&
+    typeof value.title === "string" &&
+    typeof value.lede === "string" &&
+    isSafeIntegerAtLeast(value.version, 1) &&
+    (value.supersedes === undefined ||
+      value.supersedes === null ||
+      isIdentifier(value.supersedes)) &&
+    isIdentifierArray(value.contribution_ids) &&
+    isIdentifierArray(value.evidence_ids)
+  );
+}
+
+function isMandateRiskBandOption(value: unknown): value is MandateRiskBandOption {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["value", "label", "short", "cap_pct"]) &&
+    typeof value.value === "string" &&
+    value.value.length > 0 &&
+    typeof value.label === "string" &&
+    value.label.length > 0 &&
+    typeof value.short === "string" &&
+    value.short.length > 0 &&
+    isFiniteNumber(value.cap_pct)
+  );
+}
+
+function isMandateSelectOption(value: unknown): value is MandateSelectOption {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["value", "label", "short"]) &&
+    typeof value.value === "string" &&
+    value.value.length > 0 &&
+    typeof value.label === "string" &&
+    value.label.length > 0 &&
+    typeof value.short === "string" &&
+    value.short.length > 0
+  );
+}
+
+function isMandateOptions(value: unknown): value is MandateOptions {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["risk_bands", "horizons", "coverages"]) &&
+    Array.isArray(value.risk_bands) &&
+    value.risk_bands.every(isMandateRiskBandOption) &&
+    Array.isArray(value.horizons) &&
+    value.horizons.every(isMandateSelectOption) &&
+    Array.isArray(value.coverages) &&
+    value.coverages.every(isMandateSelectOption)
+  );
+}
+
+function isNightWireMandateArtifact(value: Record<string, unknown>): boolean {
+  const cap = value.cap;
+  const targets = value.targets;
+  return (
+    hasAllowedKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "mandate_text",
+        "risk_band",
+        "cap",
+        "targets",
+        "status",
+      ],
+      ["horizon", "coverage", "summary", "options"],
+    ) &&
+    typeof value.mandate_text === "string" &&
+    typeof value.risk_band === "string" &&
+    (value.horizon === undefined || typeof value.horizon === "string") &&
+    (value.coverage === undefined || typeof value.coverage === "string") &&
+    (value.summary === undefined || typeof value.summary === "string") &&
+    (value.options === undefined || isMandateOptions(value.options)) &&
+    isRecord(cap) &&
+    hasExactKeys(cap, ["max_weight_pct", "cap_label", "cap_status", "cap_detail"]) &&
+    isFiniteNumber(cap.max_weight_pct) &&
+    typeof cap.cap_label === "string" &&
+    (cap.cap_status === "within_cap" ||
+      cap.cap_status === "above_cap" ||
+      cap.cap_status === "not_evaluated") &&
+    typeof cap.cap_detail === "string" &&
+    Array.isArray(targets) &&
+    targets.every(
+      (target) =>
+        isRecord(target) &&
+        hasExactKeys(target, [
+          "target_id",
+          "label",
+          "target_pct",
+          "target_display",
+          "status_label",
+          "detail",
+        ]) &&
+        isIdentifier(target.target_id) &&
+        typeof target.label === "string" &&
+        isFiniteNumber(target.target_pct) &&
+        typeof target.target_display === "string" &&
+        typeof target.status_label === "string" &&
+        typeof target.detail === "string",
+    )
+  );
+}
+
+function isBookCapStatus(value: unknown): value is BookCapStatus {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["status", "text"],
+      ["symbol", "weight_pct", "cap_pct", "over_pts"],
+    ) &&
+    (value.status === "over" ||
+      value.status === "inside" ||
+      value.status === "not_evaluated") &&
+    typeof value.text === "string" &&
+    (value.symbol === undefined || value.symbol === null || typeof value.symbol === "string") &&
+    (value.weight_pct === undefined ||
+      value.weight_pct === null ||
+      isFiniteNumber(value.weight_pct)) &&
+    (value.cap_pct === undefined || value.cap_pct === null || isFiniteNumber(value.cap_pct)) &&
+    (value.over_pts === undefined || value.over_pts === null || isFiniteNumber(value.over_pts))
+  );
+}
+
+function isNightWireBookArtifact(value: Record<string, unknown>): boolean {
+  const totals = value.totals;
+  return (
+    hasAllowedKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "as_of",
+        "positions",
+        "totals",
+        "warnings",
+        "status",
+      ],
+      ["cap_status", "target_mix_display"],
+    ) &&
+    typeof value.as_of === "string" &&
+    isUtcTimestamp(value.as_of) &&
+    Array.isArray(value.positions) &&
+    value.positions.every(
+      (position) =>
+        isRecord(position) &&
+        hasAllowedKeys(
+          position,
+          [
+            "position_id",
+            "symbol",
+            "name",
+            "weight_pct",
+            "weight_display",
+            "market_value",
+            "market_value_display",
+            "status_label",
+          ],
+          [
+            "last_price",
+            "last_display",
+            "change_pct",
+            "change_display",
+            "cap_eligible",
+            "flags",
+          ],
+        ) &&
+        isIdentifier(position.position_id) &&
+        typeof position.symbol === "string" &&
+        typeof position.name === "string" &&
+        isFiniteNumber(position.weight_pct) &&
+        typeof position.weight_display === "string" &&
+        isFiniteNumber(position.market_value) &&
+        typeof position.market_value_display === "string" &&
+        typeof position.status_label === "string" &&
+        (position.last_price === undefined ||
+          position.last_price === null ||
+          isFiniteNumber(position.last_price)) &&
+        (position.last_display === undefined || typeof position.last_display === "string") &&
+        (position.change_pct === undefined ||
+          position.change_pct === null ||
+          isFiniteNumber(position.change_pct)) &&
+        (position.change_display === undefined || typeof position.change_display === "string") &&
+        (position.cap_eligible === undefined || typeof position.cap_eligible === "boolean") &&
+        (position.flags === undefined || isStringArray(position.flags)),
+    ) &&
+    isRecord(totals) &&
+    hasExactKeys(totals, ["market_value", "market_value_display", "position_count"]) &&
+    isFiniteNumber(totals.market_value) &&
+    typeof totals.market_value_display === "string" &&
+    isSafeIntegerAtLeast(totals.position_count, 0) &&
+    isStringArray(value.warnings) &&
+    (value.cap_status === undefined || isBookCapStatus(value.cap_status)) &&
+    (value.target_mix_display === undefined || typeof value.target_mix_display === "string")
+  );
+}
+
+function isProvenanceLedgerEntry(value: unknown): value is ProvenanceLedgerEntry {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(value, ["entry_id", "tag", "text", "status"], ["recorded_at", "evidence_ids"]) &&
+    isIdentifier(value.entry_id) &&
+    typeof value.tag === "string" &&
+    typeof value.text === "string" &&
+    (value.status === "ok" || value.status === "flag" || value.status === "warn") &&
+    (value.recorded_at === undefined ||
+      (typeof value.recorded_at === "string" && isUtcTimestamp(value.recorded_at))) &&
+    (value.evidence_ids === undefined || isIdentifierArray(value.evidence_ids))
+  );
+}
+
+function isNightWireLedgerArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasAllowedKeys(
+      value,
+      ["artifact_id", "room_id", "kind", "revision", "created_at", "entries", "status"],
+      ["source_count", "conflict_count", "provenance_entries", "note"],
+    ) &&
+    Array.isArray(value.entries) &&
+    value.entries.every(
+      (entry) =>
+        isRecord(entry) &&
+        hasExactKeys(entry, [
+          "entry_id",
+          "recorded_at",
+          "label",
+          "detail",
+          "status_label",
+          "amount",
+          "amount_display",
+        ]) &&
+        isIdentifier(entry.entry_id) &&
+        typeof entry.recorded_at === "string" &&
+        isUtcTimestamp(entry.recorded_at) &&
+        typeof entry.label === "string" &&
+        typeof entry.detail === "string" &&
+        typeof entry.status_label === "string" &&
+        isFiniteNumber(entry.amount) &&
+        typeof entry.amount_display === "string",
+    ) &&
+    (value.source_count === undefined || isSafeIntegerAtLeast(value.source_count, 0)) &&
+    (value.conflict_count === undefined || isSafeIntegerAtLeast(value.conflict_count, 0)) &&
+    (value.provenance_entries === undefined ||
+      (Array.isArray(value.provenance_entries) &&
+        value.provenance_entries.every(isProvenanceLedgerEntry))) &&
+    (value.note === undefined || typeof value.note === "string")
+  );
+}
+
+function isNightWireVerdictArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasAllowedKeys(
+      value,
+      [
+        "artifact_id",
+        "room_id",
+        "kind",
+        "revision",
+        "created_at",
+        "verdict",
+        "verdict_code",
+        "confidence_label",
+        "dissent",
+        "status",
+      ],
+      ["stance_label", "move_summary", "window_label", "foot_note"],
+    ) &&
+    typeof value.verdict === "string" &&
+    typeof value.verdict_code === "string" &&
+    typeof value.confidence_label === "string" &&
+    Array.isArray(value.dissent) &&
+    value.dissent.every(isDissentItem) &&
+    (value.stance_label === undefined || typeof value.stance_label === "string") &&
+    (value.move_summary === undefined || typeof value.move_summary === "string") &&
+    (value.window_label === undefined || typeof value.window_label === "string") &&
+    (value.foot_note === undefined || typeof value.foot_note === "string")
+  );
+}
+
+function isWatchlistArtifact(value: Record<string, unknown>): boolean {
+  return (
+    hasExactKeys(value, [
+      "artifact_id",
+      "room_id",
+      "kind",
+      "revision",
+      "created_at",
+      "items",
+      "status",
+    ]) &&
+    Array.isArray(value.items) &&
+    value.items.every(
+      (item) =>
+        isRecord(item) &&
+        hasExactKeys(item, [
+          "item_id",
+          "symbol",
+          "label",
+          "observation_display",
+          "status_label",
+          "note",
+          "observation_time",
+          "evidence_ids",
+        ]) &&
+        isIdentifier(item.item_id) &&
+        typeof item.symbol === "string" &&
+        typeof item.label === "string" &&
+        typeof item.observation_display === "string" &&
+        typeof item.status_label === "string" &&
+        typeof item.note === "string" &&
+        typeof item.observation_time === "string" &&
+        isUtcTimestamp(item.observation_time) &&
+        isIdentifierArray(item.evidence_ids),
+    )
+  );
+}
+
+function isNightWireArtifact(value: unknown, roomId: Identifier): value is Artifact {
+  if (
+    !isRecord(value) ||
+    !isIdentifier(value.artifact_id) ||
+    value.room_id !== roomId ||
+    typeof value.kind !== "string" ||
+    !isSafeIntegerAtLeast(value.revision, 1) ||
+    typeof value.created_at !== "string" ||
+    !isUtcTimestamp(value.created_at) ||
+    (value.status !== "current" && value.status !== "superseded")
+  ) {
+    return false;
+  }
+  switch (value.kind) {
+    case "briefing":
+      return isBriefingArtifact(value);
+    case "mandate":
+      return isNightWireMandateArtifact(value);
+    case "book":
+      return isNightWireBookArtifact(value);
+    case "ledger":
+      return isNightWireLedgerArtifact(value);
+    case "verdict":
+      return isNightWireVerdictArtifact(value);
+    case "watchlist":
+      return isWatchlistArtifact(value);
+    default:
+      return false;
+  }
+}
+
+function isEvidenceItem(value: unknown, roomId: Identifier): value is EvidenceItem {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "evidence_id",
+      "room_id",
+      "source_name",
+      "source_kind",
+      "title",
+      "locator",
+      "excerpt",
+      "observation_time",
+      "retrieved_at",
+    ]) &&
+    isIdentifier(value.evidence_id) &&
+    value.room_id === roomId &&
+    typeof value.source_name === "string" &&
+    (value.source_kind === "filing" ||
+      value.source_kind === "market_data" ||
+      value.source_kind === "portfolio" ||
+      value.source_kind === "calculation" ||
+      value.source_kind === "document") &&
+    typeof value.title === "string" &&
+    typeof value.locator === "string" &&
+    typeof value.excerpt === "string" &&
+    typeof value.observation_time === "string" &&
+    isUtcTimestamp(value.observation_time) &&
+    typeof value.retrieved_at === "string" &&
+    isUtcTimestamp(value.retrieved_at)
+  );
+}
+
+function isSnapshotCounts(value: unknown): value is SnapshotCounts {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "participants",
+      "human_participants",
+      "bot_participants",
+      "contributions",
+      "messages",
+      "dispatches",
+      "syntheses",
+      "evidence_items",
+      "dissent_items",
+    ]) &&
+    isSafeIntegerAtLeast(value.participants, 0) &&
+    isSafeIntegerAtLeast(value.human_participants, 0) &&
+    isSafeIntegerAtLeast(value.bot_participants, 0) &&
+    isSafeIntegerAtLeast(value.contributions, 0) &&
+    isSafeIntegerAtLeast(value.messages, 0) &&
+    isSafeIntegerAtLeast(value.dispatches, 0) &&
+    isSafeIntegerAtLeast(value.syntheses, 0) &&
+    isSafeIntegerAtLeast(value.evidence_items, 0) &&
+    isSafeIntegerAtLeast(value.dissent_items, 0)
+  );
+}
+
+function isFilingStep(value: unknown): value is FilingStep {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["step_id", "label", "status", "started_at", "completed_at"]) &&
+    isIdentifier(value.step_id) &&
+    typeof value.label === "string" &&
+    (value.status === "pending" ||
+      value.status === "active" ||
+      value.status === "complete" ||
+      value.status === "skipped") &&
+    isNullableTimestamp(value.started_at) &&
+    isNullableTimestamp(value.completed_at)
+  );
+}
+
+function isNightWireFilingProgress(value: unknown): value is FilingProgress {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      [
+        "submission_id",
+        "room_id",
+        "status",
+        "steps",
+        "started_at",
+        "completed_at",
+        "scope_explanation",
+      ],
+      ["starter_id", "convened_ms"],
+    )
+  ) {
+    return false;
+  }
+  if (
+    !isIdentifier(value.submission_id) ||
+    !isIdentifier(value.room_id) ||
+    (value.status !== "filed" && value.status !== "unsupported") ||
+    !Array.isArray(value.steps) ||
+    !value.steps.every(isFilingStep) ||
+    typeof value.started_at !== "string" ||
+    !isUtcTimestamp(value.started_at) ||
+    !isNullableTimestamp(value.completed_at) ||
+    (value.starter_id !== undefined &&
+      value.starter_id !== null &&
+      !isIdentifier(value.starter_id)) ||
+    (value.convened_ms !== undefined &&
+      value.convened_ms !== null &&
+      !isSafeIntegerAtLeast(value.convened_ms, 0))
+  ) {
+    return false;
+  }
+  return value.status === "filed"
+    ? value.scope_explanation === null
+    : typeof value.scope_explanation === "string" && value.scope_explanation.length >= 1;
+}
+
+function isStarterPrompt(value: unknown): value is StarterPrompt {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["starter_id", "label", "prompt"]) &&
+    isIdentifier(value.starter_id) &&
+    typeof value.label === "string" &&
+    value.label.length > 0 &&
+    typeof value.prompt === "string" &&
+    value.prompt.length > 0
+  );
+}
+
+export function isValidNightWireSnapshot(
+  value: unknown,
+  expectedRoomId?: Identifier,
+): value is RoomSnapshot {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      [
+        "room",
+        "mode",
+        "synthetic",
+        "revision",
+        "watermark",
+        "participants",
+        "contributions",
+        "artifacts",
+        "evidence",
+        "counts",
+        "generated_at",
+      ],
+      ["filing", "starters"],
+    ) ||
+    !isRoomDescriptor(value.room, expectedRoomId)
+  ) {
+    return false;
+  }
+  const roomId = value.room.room_id;
+  return (
+    (value.mode === "synthetic" || value.mode === "live") &&
+    typeof value.synthetic === "boolean" &&
+    value.synthetic === (value.mode === "synthetic") &&
+    isSafeIntegerAtLeast(value.revision, 0) &&
+    isWatermark(value.watermark) &&
+    Array.isArray(value.participants) &&
+    value.participants.every(isNightWireParticipant) &&
+    Array.isArray(value.contributions) &&
+    value.contributions.every((contribution) => isNightWireContribution(contribution, roomId)) &&
+    Array.isArray(value.artifacts) &&
+    value.artifacts.every((artifact) => isNightWireArtifact(artifact, roomId)) &&
+    Array.isArray(value.evidence) &&
+    value.evidence.every((evidence) => isEvidenceItem(evidence, roomId)) &&
+    isSnapshotCounts(value.counts) &&
+    (value.filing === undefined ||
+      (isNightWireFilingProgress(value.filing) && value.filing.room_id === roomId)) &&
+    (value.starters === undefined ||
+      (Array.isArray(value.starters) && value.starters.every(isStarterPrompt))) &&
+    typeof value.generated_at === "string" &&
+    isUtcTimestamp(value.generated_at)
+  );
+}
+
+export function parseNightWireSnapshotText(
+  rawPayload: string,
+  expectedRoomId?: Identifier,
+): RoomSnapshot {
+  if (
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
+    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+  ) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (!isValidNightWireSnapshot(parsed, expectedRoomId)) {
+    throw new ApiPayloadError();
+  }
+  return deduplicateRoomSnapshot(parsed);
+}
+
+function isDispatchSummary(value: unknown): value is DispatchSummary {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["contribution_id", "author", "title", "summary", "stance"]) &&
+    isIdentifier(value.contribution_id) &&
+    isPrincipalSummary(value.author) &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    (value.stance === "supports" || value.stance === "challenges" || value.stance === "neutral")
+  );
+}
+
+export function parseNightWireSubmissionResultText(
+  rawPayload: string,
+  expectedRoomId?: Identifier,
+): SubmissionResult {
+  if (
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
+    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+  ) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isRecord(parsed) ||
+    !hasExactKeys(parsed, [
+      "submission_id",
+      "room_id",
+      "status",
+      "scope_explanation",
+      "revision",
+      "filing",
+      "dispatches",
+      "artifact_ids",
+      "lede",
+      "generated_at",
+    ])
+  ) {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isIdentifier(parsed.submission_id) ||
+    !isIdentifier(parsed.room_id) ||
+    (expectedRoomId !== undefined && parsed.room_id !== expectedRoomId) ||
+    (parsed.status !== "filed" && parsed.status !== "unsupported") ||
+    !isSafeIntegerAtLeast(parsed.revision, 0) ||
+    !isNightWireFilingProgress(parsed.filing) ||
+    parsed.filing.submission_id !== parsed.submission_id ||
+    parsed.filing.room_id !== parsed.room_id ||
+    parsed.filing.status !== parsed.status ||
+    !Array.isArray(parsed.dispatches) ||
+    !parsed.dispatches.every(isDispatchSummary) ||
+    !Array.isArray(parsed.artifact_ids) ||
+    !parsed.artifact_ids.every(isIdentifier) ||
+    typeof parsed.generated_at !== "string" ||
+    !isUtcTimestamp(parsed.generated_at)
+  ) {
+    throw new ApiPayloadError();
+  }
+  if (parsed.status === "filed") {
+    if (
+      parsed.scope_explanation !== null ||
+      typeof parsed.lede !== "string" ||
+      parsed.lede.length === 0 ||
+      parsed.dispatches.length === 0 ||
+      parsed.artifact_ids.length === 0
+    ) {
+      throw new ApiPayloadError();
+    }
+  } else {
+    if (
+      typeof parsed.scope_explanation !== "string" ||
+      parsed.scope_explanation.length === 0 ||
+      parsed.lede !== null ||
+      parsed.dispatches.length !== 0 ||
+      parsed.artifact_ids.length !== 0
+    ) {
+      throw new ApiPayloadError();
+    }
+  }
+  return parsed as unknown as SubmissionResult;
+}
+
+export function parseNightWireMandateUpdateResultText(
+  rawPayload: string,
+  expectedRoomId?: Identifier,
+): MandateUpdateResult {
+  if (
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
+    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+  ) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isRecord(parsed) ||
+    !hasAllowedKeys(
+      parsed,
+      ["mandate", "room_revision", "changed", "rebrief_status"],
+      ["superseded_artifact_id", "briefing_artifact_id"],
+    ) ||
+    !isRecord(parsed.mandate) ||
+    !isIdentifier(parsed.mandate.room_id) ||
+    (expectedRoomId !== undefined && parsed.mandate.room_id !== expectedRoomId) ||
+    parsed.mandate.kind !== "mandate" ||
+    !isNightWireArtifact(parsed.mandate, parsed.mandate.room_id) ||
+    !isSafeIntegerAtLeast(parsed.room_revision, 0) ||
+    typeof parsed.changed !== "boolean" ||
+    (parsed.rebrief_status !== "queued" &&
+      parsed.rebrief_status !== "completed" &&
+      parsed.rebrief_status !== "unchanged") ||
+    (parsed.superseded_artifact_id !== undefined &&
+      parsed.superseded_artifact_id !== null &&
+      !isIdentifier(parsed.superseded_artifact_id)) ||
+    (parsed.briefing_artifact_id !== undefined &&
+      parsed.briefing_artifact_id !== null &&
+      !isIdentifier(parsed.briefing_artifact_id))
+  ) {
+    throw new ApiPayloadError();
+  }
+  if (parsed.changed === false) {
+    if (
+      parsed.rebrief_status !== "unchanged" ||
+      (parsed.superseded_artifact_id !== undefined && parsed.superseded_artifact_id !== null) ||
+      (parsed.briefing_artifact_id !== undefined && parsed.briefing_artifact_id !== null)
+    ) {
+      throw new ApiPayloadError();
+    }
+  } else if (parsed.rebrief_status === "unchanged") {
+    throw new ApiPayloadError();
+  }
+  return parsed as unknown as MandateUpdateResult;
+}
+
+export function parseNightWireSessionText(rawPayload: string): Session {
+  if (
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
+    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+  ) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (
+    !isRecord(parsed) ||
+    !hasExactKeys(parsed, ["session_id", "principal", "mode", "issued_at", "expires_at"]) ||
+    typeof parsed.session_id !== "string" ||
+    parsed.session_id.length === 0 ||
+    (parsed.mode !== "synthetic" && parsed.mode !== "live") ||
+    typeof parsed.issued_at !== "string" ||
+    !isUtcTimestamp(parsed.issued_at) ||
+    typeof parsed.expires_at !== "string" ||
+    !isUtcTimestamp(parsed.expires_at) ||
+    !isRecord(parsed.principal) ||
+    !hasAllowedKeys(
+      parsed.principal,
+      ["principal_id", "kind", "display_name", "role", "owner_principal_id"],
+      ["handle"],
+    ) ||
+    !isIdentifier(parsed.principal.principal_id) ||
+    (parsed.principal.kind !== "human" && parsed.principal.kind !== "bot") ||
+    typeof parsed.principal.display_name !== "string" ||
+    (parsed.principal.handle !== undefined && typeof parsed.principal.handle !== "string") ||
+    (parsed.principal.role !== "owner" &&
+      parsed.principal.role !== "member" &&
+      parsed.principal.role !== "bot") ||
+    (parsed.principal.owner_principal_id !== null &&
+      !isIdentifier(parsed.principal.owner_principal_id))
+  ) {
+    throw new ApiPayloadError();
+  }
+  return parsed as unknown as Session;
+}
+
+/**
+ * Monotonic snapshot convergence for Night Wire:
+ * rejects cross-room snapshots and ignores any incoming snapshot whose
+ * `watermark.event_seq`, `revision`, or `room.revision` would regress state.
+ */
+export function convergeNightWireSnapshot(
+  current: RoomSnapshot | null,
+  incoming: RoomSnapshot,
+): SnapshotConvergenceResult {
+  const normalizedIncoming = deduplicateRoomSnapshot(incoming);
+  if (current === null) {
+    return { snapshot: normalizedIncoming, applied: true };
+  }
+  if (normalizedIncoming.room.room_id !== current.room.room_id) {
+    return { snapshot: current, applied: false };
+  }
+  if (normalizedIncoming.watermark.event_seq < current.watermark.event_seq) {
+    return { snapshot: current, applied: false };
+  }
+  if (
+    normalizedIncoming.revision < current.revision ||
+    normalizedIncoming.room.revision < current.room.revision
+  ) {
+    return { snapshot: current, applied: false };
+  }
+  return { snapshot: normalizedIncoming, applied: true };
+}
+
+/** Returns active specialist bot participants in authoritative server order. */
+export function selectNightWireDeskAgents(
+  participants: readonly Participant[],
+): readonly Participant[] {
+  return participants.filter(
+    (participant) => participant.kind === "bot" && participant.status !== "removed",
+  );
+}
+
+/** Selects the current authoritative artifact of a given kind from a snapshot. */
+export function selectCurrentArtifact<K extends Artifact["kind"]>(
+  artifacts: readonly Artifact[],
+  kind: K,
+): Extract<Artifact, { kind: K }> | null {
+  let latest: Extract<Artifact, { kind: K }> | null = null;
+  for (const artifact of artifacts) {
+    if (artifact.kind === kind && artifact.status === "current") {
+      const typed = artifact as Extract<Artifact, { kind: K }>;
+      if (latest === null || typed.revision >= latest.revision) {
+        latest = typed;
+      }
+    }
+  }
+  return latest;
+}
+
+/** Returns preserved briefing versions ordered newest version first. */
+export function selectBriefingVersions(
+  artifacts: readonly Artifact[],
+): readonly BriefingArtifact[] {
+  return artifacts
+    .filter((artifact): artifact is BriefingArtifact => artifact.kind === "briefing")
+    .sort((left, right) => right.version - left.version || right.revision - left.revision);
+}
