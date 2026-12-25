@@ -1508,6 +1508,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminalq-finance"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "terminalq-qualification"
 version = "0.1.0"
 dependencies = [
