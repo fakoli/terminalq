@@ -11,6 +11,7 @@ use terminalq_runtime::synthetic::{
     ScriptedScheduler, SyntheticEventType, SyntheticJob, SyntheticPlan, SyntheticRuntime,
 };
 use terminalq_store::idempotency::RequestFingerprint;
+use terminalq_store::migrations::migrate;
 use terminalq_store::tx::{
     AtomicMutationStore, CreateResourceMutation, NewEvent, UpdateResourceMutation,
 };
@@ -60,6 +61,7 @@ async fn initialized_store(actor_is_member: bool) -> AtomicMutationStore {
         .await
         .expect("seed non-member synthetic actor");
     }
+    migrate(&pool).await.expect("migrate synthetic test store");
     let store = AtomicMutationStore::new(pool);
     store.initialize().await.expect("initialize store");
     store

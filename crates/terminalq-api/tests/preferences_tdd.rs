@@ -199,8 +199,11 @@ async fn start_real_server(root: &std::path::Path, secret: &str) -> RealServer {
     let (listener, address) = bind(0).await.expect("bind production server path");
     let auth = AuthState::from_bootstrap_secret(secret, Mode::Synthetic);
     let live = LiveDependencies::default();
+    let preferences = PreferenceStore::open(config.store_path())
+        .await
+        .expect("open production preference store");
     let task = tokio::spawn(async move {
-        serve_on_with_auth(listener, config, live, auth)
+        serve_on_with_auth(listener, config, live, auth, preferences)
             .await
             .expect("serve production preference path");
     });

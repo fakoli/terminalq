@@ -430,7 +430,7 @@ fn preference_error(error: PreferenceError, instance: &'static str) -> Response 
         ),
         PreferenceError::StaleRevision { .. } => stale_revision(instance),
         PreferenceError::Storage(_)
-        | PreferenceError::Migration(_)
+        | PreferenceError::SchemaValidation(_)
         | PreferenceError::PrivateState(_)
         | PreferenceError::InvalidTimestamp
         | PreferenceError::PrincipalNotFound

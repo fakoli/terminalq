@@ -94,6 +94,9 @@ async fn context() -> TestContext {
     .await
     .expect("seed other room");
 
+    terminalq_store::migrations::migrate(&pool)
+        .await
+        .expect("migrate test store");
     let mutations = AtomicMutationStore::new(pool.clone());
     mutations.initialize().await.expect("initialize store");
     let service = SseService::with_timing(
@@ -1913,10 +1916,17 @@ async fn corrupt_event_in_one_room_does_not_starve_other_room_dispatch() {
         Duration::from_millis(5),
     );
 
-    let reset = tokio::time::timeout(Duration::from_millis(250), corrupt_room.next_frame())
-        .await
-        .expect("corrupt room is quarantined with reset")
-        .expect("corrupt room reset frame");
+    let reset_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    let reset = loop {
+        let remaining = reset_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, corrupt_room.next_frame())
+            .await
+            .expect("corrupt room is quarantined with reset")
+            .expect("corrupt room reset frame");
+        if frame.event() != "heartbeat" {
+            break frame;
+        }
+    };
     assert_eq!(reset.event(), "reset");
     assert_eq!(reset.data()["reason"], "sequence_gap");
     let deadline = tokio::time::Instant::now() + Duration::from_millis(250);

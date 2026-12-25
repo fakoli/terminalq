@@ -6,6 +6,7 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_store::idempotency::RequestFingerprint;
+use terminalq_store::migrations::migrate;
 use terminalq_store::tx::{
     AtomicMutationStore, CreateResourceMutation, MutationError, NewEvent, UpdateResourceMutation,
 };
@@ -74,6 +75,9 @@ async fn test_store() -> TestStore {
         .execute(&pool)
         .await
         .expect("seed editor membership");
+    migrate(&pool)
+        .await
+        .expect("migrate atomic mutation test store");
 
     let store = AtomicMutationStore::new(pool.clone());
     store

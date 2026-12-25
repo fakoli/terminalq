@@ -1312,6 +1312,9 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed room");
+        terminalq_store::migrations::migrate(&pool)
+            .await
+            .expect("migrate test store");
         let mutations = AtomicMutationStore::new(pool.clone());
         mutations.initialize().await.expect("initialize store");
         mutations

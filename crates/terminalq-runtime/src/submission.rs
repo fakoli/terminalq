@@ -147,37 +147,24 @@ impl SyntheticSubmissionStore {
         )
     }
 
+    /// Validates synthetic/live path isolation and wraps an already coordinated
+    /// store handle without opening an uncoordinated SQLite pool.
+    pub fn from_isolated_paths_with_store(
+        synthetic_path: impl AsRef<Path>,
+        live_path: impl AsRef<Path>,
+        store: AtomicMutationStore,
+    ) -> Result<Self, SubmissionError> {
+        validate_isolated_paths(synthetic_path.as_ref(), live_path.as_ref())?;
+        Ok(Self { store })
+    }
+
     fn from_isolated_paths_with_optional_dispatcher(
         synthetic_path: impl AsRef<Path>,
         live_path: impl AsRef<Path>,
         dispatcher: Option<EventDispatchHandle>,
     ) -> Result<Self, SubmissionError> {
         let synthetic_path = synthetic_path.as_ref();
-        let live_path = live_path.as_ref();
-        if !is_mode_store_path(synthetic_path, "synthetic")
-            || !is_mode_store_path(live_path, "live")
-        {
-            return Err(SubmissionError::SyntheticModeRequired);
-        }
-
-        let synthetic_root = validated_real_root(synthetic_path)?;
-        let live_root = validated_real_root(live_path)?;
-        if synthetic_root == live_root
-            || synthetic_root.starts_with(&live_root)
-            || live_root.starts_with(&synthetic_root)
-        {
-            return Err(SubmissionError::SyntheticModeRequired);
-        }
-        let synthetic_metadata = validated_store_metadata(synthetic_path, &synthetic_root)?;
-        if let Ok(live_metadata) = std::fs::symlink_metadata(live_path) {
-            validate_store_metadata(live_path, &live_root, &live_metadata)?;
-            if same_file(&synthetic_metadata, &live_metadata)
-                || std::fs::canonicalize(synthetic_path).ok()
-                    == std::fs::canonicalize(live_path).ok()
-            {
-                return Err(SubmissionError::SyntheticModeRequired);
-            }
-        }
+        validate_isolated_paths(synthetic_path, live_path.as_ref())?;
 
         let store = match dispatcher {
             Some(dispatcher) => {
@@ -187,6 +174,31 @@ impl SyntheticSubmissionStore {
         };
         Ok(Self { store })
     }
+}
+
+fn validate_isolated_paths(synthetic_path: &Path, live_path: &Path) -> Result<(), SubmissionError> {
+    if !is_mode_store_path(synthetic_path, "synthetic") || !is_mode_store_path(live_path, "live") {
+        return Err(SubmissionError::SyntheticModeRequired);
+    }
+
+    let synthetic_root = validated_real_root(synthetic_path)?;
+    let live_root = validated_real_root(live_path)?;
+    if synthetic_root == live_root
+        || synthetic_root.starts_with(&live_root)
+        || live_root.starts_with(&synthetic_root)
+    {
+        return Err(SubmissionError::SyntheticModeRequired);
+    }
+    let synthetic_metadata = validated_store_metadata(synthetic_path, &synthetic_root)?;
+    if let Ok(live_metadata) = std::fs::symlink_metadata(live_path) {
+        validate_store_metadata(live_path, &live_root, &live_metadata)?;
+        if same_file(&synthetic_metadata, &live_metadata)
+            || std::fs::canonicalize(synthetic_path).ok() == std::fs::canonicalize(live_path).ok()
+        {
+            return Err(SubmissionError::SyntheticModeRequired);
+        }
+    }
+    Ok(())
 }
 
 fn is_mode_store_path(path: &Path, mode: &str) -> bool {

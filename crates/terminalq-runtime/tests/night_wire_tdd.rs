@@ -108,10 +108,14 @@ async fn initialize_path(path: &Path, initial_revision: u64) -> AtomicMutationSt
     .execute(&pool)
     .await
     .expect("seed room");
+    terminalq_store::migrations::migrate(&pool)
+        .await
+        .expect("migrate test store");
     if initial_revision > 0 {
         sqlx::query(
-            "INSERT OR REPLACE INTO room_mutation_heads (room_id, revision, last_event_sequence) \
-             VALUES ('room_night_wire', ?, 0)",
+            "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence) \
+             VALUES ('room_night_wire', ?, 0) \
+             ON CONFLICT(room_id) DO UPDATE SET revision = excluded.revision, last_event_sequence = 0",
         )
         .bind(i64::try_from(initial_revision).expect("test revision"))
         .execute(&pool)

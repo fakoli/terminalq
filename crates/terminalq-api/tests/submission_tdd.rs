@@ -79,6 +79,9 @@ async fn initialized_store(path: &Path) -> AtomicMutationStore {
         .await
         .expect("seed room");
     }
+    terminalq_store::migrations::migrate(&pool)
+        .await
+        .expect("migrate test store");
     let store = AtomicMutationStore::new(pool);
     store.initialize().await.expect("initialize store");
     store

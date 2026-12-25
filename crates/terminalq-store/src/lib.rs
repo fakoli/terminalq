@@ -9,6 +9,7 @@
 pub mod dispatch;
 pub mod events;
 pub mod idempotency;
+pub mod migrations;
 pub mod preferences;
 pub mod provision;
 pub mod startup;

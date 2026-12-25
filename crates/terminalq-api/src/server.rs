@@ -164,6 +164,33 @@ pub async fn initialize_services(
     .map_err(|error| ServerError::Store {
         message: error.to_string(),
     })?;
+    let preferences = terminalq_store::preferences::PreferenceStore::new(pool);
+    initialize_services_with_ownership_and_preferences(config, Arc::new(ownership), preferences)
+        .await
+}
+
+/// Acquires exclusive store ownership and validates services over an already
+/// coordinated store handle without opening a second SQLite pool.
+pub async fn initialize_services_with_preferences(
+    config: &AppConfig,
+    preferences: terminalq_store::preferences::PreferenceStore,
+) -> Result<PreparedServerServices, ServerError> {
+    let ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(|error| ServerError::Store {
+            message: error.to_string(),
+        })?;
+    initialize_services_with_ownership_and_preferences(config, Arc::new(ownership), preferences)
+        .await
+}
+
+/// Validates services over an already acquired exclusive ownership guard and
+/// coordinated store handle without opening a second SQLite pool.
+pub async fn initialize_services_with_ownership_and_preferences(
+    config: &AppConfig,
+    ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+    preferences: terminalq_store::preferences::PreferenceStore,
+) -> Result<PreparedServerServices, ServerError> {
+    let pool = preferences.pool().clone();
     let mutations = AtomicMutationStore::new(pool.clone());
     mutations
         .initialize()
@@ -171,13 +198,20 @@ pub async fn initialize_services(
         .map_err(|error| ServerError::Store {
             message: error.to_string(),
         })?;
-    let preferences = terminalq_store::preferences::PreferenceStore::new(pool.clone());
     preferences
         .initialize()
         .await
         .map_err(|error| ServerError::Store {
             message: error.to_string(),
         })?;
+    terminalq_store::startup::ensure_managed_store_ready(
+        &pool,
+        matches!(config.mode, crate::config::Mode::Synthetic),
+    )
+    .await
+    .map_err(|error| ServerError::Store {
+        message: error.to_string(),
+    })?;
     let owner =
         PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|error| ServerError::Store {
             message: error.to_string(),
@@ -194,9 +228,11 @@ pub async fn initialize_services(
         })?;
     if matches!(config.mode, crate::config::Mode::Synthetic) {
         let live_store = config.live_root.join("store.sqlite3");
-        if let Ok(store) =
-            SyntheticSubmissionStore::from_isolated_paths(&config.store_path(), &live_store)
-        {
+        if let Ok(store) = SyntheticSubmissionStore::from_isolated_paths_with_store(
+            &config.store_path(),
+            &live_store,
+            mutations.clone(),
+        ) {
             let submission = NightWireSubmissionService::new(store);
             submission
                 .reconcile_orphaned_progress()
@@ -212,7 +248,7 @@ pub async fn initialize_services(
         pool,
         mutations,
         preferences,
-        ownership: Arc::new(ownership),
+        ownership,
     })
 }
 
@@ -292,7 +328,7 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_services(config, live, auth, None, None, None, None)
+    router_with_optional_services(config, live, auth, None, None, None, None, None)
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -302,7 +338,16 @@ pub fn router_with_auth_and_preferences(
     auth: AuthState,
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Router {
-    router_with_optional_services(config, live, auth, Some(preferences), None, None, None)
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        None,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Builds the local router with authenticated room-scoped SSE delivery.
@@ -312,7 +357,7 @@ pub fn router_with_auth_and_sse(
     auth: AuthState,
     sse: crate::sse::SseService,
 ) -> Router {
-    router_with_optional_services(config, live, auth, None, Some(sse), None, None)
+    router_with_optional_services(config, live, auth, None, Some(sse), None, None, None)
 }
 
 /// Builds the production router and retains the publishing mutation store used
@@ -338,6 +383,7 @@ pub fn router_with_auth_and_services(
         auth,
         Some(preferences),
         Some(sse),
+        Some(mutations.clone()),
         Some(submission_dispatcher),
         progress_schedule,
     )
@@ -346,24 +392,33 @@ pub fn router_with_auth_and_services(
     .layer(Extension(ownership))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn router_with_optional_services(
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
     sse: Option<crate::sse::SseService>,
+    submission_store: Option<AtomicMutationStore>,
     submission_dispatcher: Option<EventDispatchHandle>,
     progress_schedule: Option<ProgressSchedule>,
 ) -> Router {
     let submission = match config.mode {
         crate::config::Mode::Synthetic => {
-            let store = match submission_dispatcher {
-                Some(dispatcher) => SyntheticSubmissionStore::from_isolated_paths_with_dispatcher(
+            let store = match (submission_store, submission_dispatcher) {
+                (Some(store), _) => SyntheticSubmissionStore::from_isolated_paths_with_store(
                     config.store_path(),
                     config.live_root.join("store.sqlite3"),
-                    dispatcher,
+                    store,
                 ),
-                None => SyntheticSubmissionStore::from_isolated_paths(
+                (None, Some(dispatcher)) => {
+                    SyntheticSubmissionStore::from_isolated_paths_with_dispatcher(
+                        config.store_path(),
+                        config.live_root.join("store.sqlite3"),
+                        dispatcher,
+                    )
+                }
+                (None, None) => SyntheticSubmissionStore::from_isolated_paths(
                     config.store_path(),
                     config.live_root.join("store.sqlite3"),
                 ),
@@ -498,19 +553,22 @@ pub async fn serve_on(
     listener: TcpListener,
     config: AppConfig,
     live: LiveDependencies,
+    preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
     let auth = AuthState::disabled(config.mode);
-    serve_on_with_auth(listener, config, live, auth).await
+    serve_on_with_auth(listener, config, live, auth, preferences).await
 }
 
-/// Serves with the one-time authentication state created by the launcher.
+/// Serves with launcher-created authentication and an already coordinated store.
+/// The caller owns the maintenance lease for the lifetime of this future.
 pub async fn serve_on_with_auth(
     listener: TcpListener,
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
+    preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
-    let prepared = initialize_services(&config).await?;
+    let prepared = Box::pin(initialize_services_with_preferences(&config, preferences)).await?;
     let services = prepared.start_dispatcher();
     serve_on_with_auth_and_services(listener, config, live, auth, services).await
 }

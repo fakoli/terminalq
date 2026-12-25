@@ -1,6 +1,7 @@
 //! Production SQLite opening, initial migration and local owner seed.
 
 use fs2::FileExt;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -44,8 +45,16 @@ const BASE_TABLES: &[&str] = &[
     "durable_events",
     "idempotency_records",
 ];
-const V2_TABLES: &[&str] = &["user_preferences", "room_snapshots"];
+const V2_PREF_TABLES: &[&str] = &["user_preferences", "room_snapshots"];
+const V2_VERSIONED_TABLES: &[&str] = &[
+    "terminalq_schema_migrations",
+    "durable_event_retention_floors",
+];
 const V3_TABLES: &[&str] = &["event_dispatch_cursors"];
+const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
+    "room_mutation_heads_create_retention_floor",
+    "room_mutation_heads",
+)];
 const REQUIRED_INDEXES: &[(&str, &str)] = &[
     ("rooms_owner_principal_idx", "rooms"),
     ("room_members_principal_idx", "room_members"),
@@ -228,12 +237,64 @@ async fn initialize_opened_pool(
             .run(pool)
             .await
             .map_err(|error| sqlx::Error::Protocol(format!("store migration failed: {error}")))?;
+        ensure_versioned_migration_tables(pool).await?;
         sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
             .execute(pool)
             .await?;
     }
     validate_schema(pool).await?;
+    seed_local_defaults(pool, seed_night_wire).await
+}
 
+/// Ensures an already-migrated current-version store also carries the canonical
+/// SQLx migration ledger and local seed records before serving requests.
+pub async fn ensure_managed_store_ready(
+    pool: &SqlitePool,
+    seed_night_wire: bool,
+) -> Result<(), sqlx::Error> {
+    let inspection = crate::migrations::inspect(pool)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    if inspection.version != crate::STORE_SCHEMA_VERSION {
+        return Err(incompatible_schema());
+    }
+    let expected_version = i64::from(crate::STORE_SCHEMA_VERSION);
+    let has_ledger: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_ledger == 0 {
+        let mut script = String::from("BEGIN IMMEDIATE;\n");
+        script.push_str(MIGRATION_LEDGER_SQL);
+        for migration in MIGRATOR
+            .iter()
+            .filter(|migration| migration.version <= expected_version)
+        {
+            let description = migration.description.as_ref().replace('\'', "''");
+            let checksum = migration.checksum.iter().fold(
+                String::with_capacity(migration.checksum.len() * 2),
+                |mut hex, byte| {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{byte:02x}");
+                    hex
+                },
+            );
+            script.push_str(&format!(
+                "INSERT OR IGNORE INTO _sqlx_migrations \
+                 (version, description, success, checksum, execution_time) \
+                 VALUES ({}, '{}', TRUE, X'{}', 0);\n",
+                migration.version, description, checksum
+            ));
+        }
+        script.push_str("COMMIT;\n");
+        sqlx::raw_sql(&script).execute(pool).await?;
+    }
+    validate_schema(pool).await?;
+    seed_local_defaults(pool, seed_night_wire).await
+}
+
+async fn seed_local_defaults(pool: &SqlitePool, seed_night_wire: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
          VALUES (?, 'human', ?, ?)",
@@ -255,6 +316,40 @@ async fn initialize_opened_pool(
         .execute(pool)
         .await?;
     }
+    Ok(())
+}
+
+async fn ensure_versioned_migration_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let has_versioned: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema \
+         WHERE type = 'table' AND name = 'terminalq_schema_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut script = String::from("BEGIN IMMEDIATE;\n");
+    if has_versioned == 0 {
+        script.push_str(crate::migrations::VERSIONED_MIGRATION);
+        script.push('\n');
+    }
+    for migration in crate::migrations::MIGRATIONS.iter().copied() {
+        let checksum = Sha256::digest(migration.sql.as_bytes());
+        let checksum_hex = checksum.iter().fold(
+            String::with_capacity(checksum.len() * 2),
+            |mut hex, byte| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            },
+        );
+        let name = migration.name.replace('\'', "''");
+        script.push_str(&format!(
+            "INSERT OR IGNORE INTO terminalq_schema_migrations (version, name, checksum) \
+             VALUES ({}, '{}', X'{}');\n",
+            migration.version, name, checksum_hex
+        ));
+    }
+    script.push_str("COMMIT;\n");
+    sqlx::raw_sql(&script).execute(pool).await?;
     Ok(())
 }
 
@@ -494,6 +589,10 @@ async fn initialize_fresh_store(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     {
         script.push_str(migration.sql.as_ref());
         script.push('\n');
+        if migration.version == 2 {
+            script.push_str(crate::migrations::VERSIONED_MIGRATION);
+            script.push('\n');
+        }
         let description = migration.description.as_ref().replace('\'', "''");
         let checksum = migration.checksum.iter().fold(
             String::with_capacity(migration.checksum.len() * 2),
@@ -508,6 +607,27 @@ async fn initialize_fresh_store(pool: &SqlitePool) -> Result<(), sqlx::Error> {
              (version, description, success, checksum, execution_time) \
              VALUES ({}, '{}', TRUE, X'{}', 0);\n",
             migration.version, description, checksum
+        ));
+    }
+    for migration in crate::migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| i64::from(migration.version) <= expected_version)
+    {
+        let checksum = Sha256::digest(migration.sql.as_bytes());
+        let checksum_hex = checksum.iter().fold(
+            String::with_capacity(checksum.len() * 2),
+            |mut hex, byte| {
+                use std::fmt::Write;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            },
+        );
+        let name = migration.name.replace('\'', "''");
+        script.push_str(&format!(
+            "INSERT INTO terminalq_schema_migrations (version, name, checksum) \
+             VALUES ({}, '{}', X'{}');\n",
+            migration.version, name, checksum_hex
         ));
     }
     script.push_str(&format!(
@@ -549,6 +669,14 @@ async fn inspect_schema_before_open(pool: &SqlitePool) -> Result<StoreOpenPlan, 
         validate_exact_application_tables(&application_tables, schema_version)?;
         validate_required_schema(pool, schema_version).await?;
         validate_migration_ledger(pool, ledger_version).await?;
+        if schema_version >= 3 {
+            crate::migrations::validate_migration_history_on_pool(pool, schema_version)
+                .await
+                .map_err(|_| incompatible_schema())?;
+            crate::migrations::validate_retention_floors_on_pool(pool, schema_version)
+                .await
+                .map_err(|_| incompatible_schema())?;
+        }
         return Ok(StoreOpenPlan::Managed);
     }
 
@@ -608,7 +736,13 @@ async fn validate_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let application_tables = application_table_names(pool).await?;
     validate_exact_application_tables(&application_tables, crate::STORE_SCHEMA_VERSION)?;
     validate_required_schema(pool, crate::STORE_SCHEMA_VERSION).await?;
-    validate_migration_ledger(pool, version).await
+    validate_migration_ledger(pool, version).await?;
+    crate::migrations::validate_migration_history_on_pool(pool, crate::STORE_SCHEMA_VERSION)
+        .await
+        .map_err(|_| incompatible_schema())?;
+    crate::migrations::validate_retention_floors_on_pool(pool, crate::STORE_SCHEMA_VERSION)
+        .await
+        .map_err(|_| incompatible_schema())
 }
 
 async fn application_table_names(pool: &SqlitePool) -> Result<Vec<String>, sqlx::Error> {
@@ -627,20 +761,26 @@ fn validate_exact_application_tables(
     actual: &[String],
     schema_version: u32,
 ) -> Result<(), sqlx::Error> {
-    let mut expected: Vec<&str> = BASE_TABLES.to_vec();
-    if schema_version >= 2 {
-        expected.extend_from_slice(V2_TABLES);
-    }
-    if schema_version >= 3 {
-        expected.extend_from_slice(V3_TABLES);
-    }
-    expected.sort_unstable();
-    if actual.len() == expected.len()
-        && actual
-            .iter()
-            .zip(expected.iter())
-            .all(|(actual, expected)| actual.as_str() == *expected)
-    {
+    let matches_layout = |include_v2_versioned: bool| {
+        let mut expected: Vec<&str> = BASE_TABLES.to_vec();
+        if schema_version >= 2 {
+            expected.extend_from_slice(V2_PREF_TABLES);
+            if include_v2_versioned {
+                expected.extend_from_slice(V2_VERSIONED_TABLES);
+            }
+        }
+        if schema_version >= 3 {
+            expected.extend_from_slice(V3_TABLES);
+        }
+        expected.sort_unstable();
+        actual.len() == expected.len()
+            && actual
+                .iter()
+                .zip(expected.iter())
+                .all(|(actual, expected)| actual.as_str() == *expected)
+    };
+
+    if matches_layout(true) || (schema_version == 2 && matches_layout(false)) {
         Ok(())
     } else {
         Err(incompatible_schema())
@@ -660,12 +800,25 @@ async fn validate_required_schema(
         ));
     }
 
+    let has_v2_versioned = if schema_version >= 3 {
+        true
+    } else if schema_version == 2 {
+        has_schema_object(pool, "table", "terminalq_schema_migrations").await?
+    } else {
+        false
+    };
+
     for name in BASE_TABLES.iter().copied() {
         require_schema_object(pool, "table", name, name).await?;
     }
     if schema_version >= 2 {
-        for name in V2_TABLES.iter().copied() {
+        for name in V2_PREF_TABLES.iter().copied() {
             require_schema_object(pool, "table", name, name).await?;
+        }
+        if has_v2_versioned {
+            for name in V2_VERSIONED_TABLES.iter().copied() {
+                require_schema_object(pool, "table", name, name).await?;
+            }
         }
     }
     if schema_version >= 3 {
@@ -684,8 +837,13 @@ async fn validate_required_schema(
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
+    if has_v2_versioned {
+        for (name, table) in V2_VERSIONED_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
     validate_room_scope_unique_index(pool).await?;
-    validate_schema_object_definitions(pool, schema_version).await?;
+    validate_schema_object_definitions(pool, schema_version, has_v2_versioned).await?;
 
     // Resolve every column used by startup, authorization and durable events
     // before the listener or browser is visible.
@@ -708,6 +866,14 @@ async fn validate_required_schema(
         ] {
             sqlx::query(probe).fetch_optional(pool).await?;
         }
+        if has_v2_versioned {
+            for probe in [
+                "SELECT version, name, checksum FROM terminalq_schema_migrations LIMIT 0",
+                "SELECT room_id, first_retained_sequence FROM durable_event_retention_floors LIMIT 0",
+            ] {
+                sqlx::query(probe).fetch_optional(pool).await?;
+            }
+        }
     }
     if schema_version >= 3 {
         sqlx::query("SELECT room_id, last_dispatched_sequence FROM event_dispatch_cursors LIMIT 0")
@@ -720,6 +886,7 @@ async fn validate_required_schema(
 async fn validate_schema_object_definitions(
     pool: &SqlitePool,
     schema_version: u32,
+    include_v2_versioned: bool,
 ) -> Result<(), sqlx::Error> {
     let canonical = SqlitePoolOptions::new()
         .max_connections(1)
@@ -732,6 +899,11 @@ async fn validate_schema_object_definitions(
         sqlx::raw_sql(migration.sql.as_ref())
             .execute(&canonical)
             .await?;
+        if migration.version == 2 && include_v2_versioned {
+            sqlx::raw_sql(crate::migrations::VERSIONED_MIGRATION)
+                .execute(&canonical)
+                .await?;
+        }
     }
 
     let expected = application_schema_objects(&canonical).await?;
