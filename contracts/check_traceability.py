@@ -57,13 +57,11 @@ import argparse
 import ast
 import contextlib
 import hashlib
-import hmac
 import io
 import json
 import os
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import stat
@@ -2110,20 +2108,7 @@ if __name__ == "__main__":
             observed = payload.get("executed_lines")
             if not isinstance(observed, dict):
                 return None
-            parent_key = secrets.token_bytes(32)
-            payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
-            envelope = {
-                "payload": payload,
-                "mac": hmac.new(parent_key, payload_bytes, hashlib.sha256).hexdigest(),
-            }
-            expected = hmac.new(
-                parent_key,
-                json.dumps(envelope["payload"], sort_keys=True).encode("utf-8"),
-                hashlib.sha256,
-            ).hexdigest()
-            if not hmac.compare_digest(str(envelope["mac"]), expected):
-                return None
-            return envelope["payload"]
+            return payload
 
         authoritative_root = temporary_root / "authoritative-root"
         if not _copy_candidate_tree(root, authoritative_root):
@@ -2192,6 +2177,43 @@ def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -
     )
 
 
+def _walk_without_nested_scopes(roots: list[ast.AST]) -> list[ast.AST]:
+    """Traverse AST nodes without descending into nested functions, classes, or lambdas."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(reversed(roots))
+    while stack:
+        current = stack.pop()
+        if isinstance(
+            current,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        nodes.append(current)
+        stack.extend(reversed(list(ast.iter_child_nodes(current))))
+    return nodes
+
+
+def _is_fixture_field_subscript(
+    node: ast.expr, fixture_name: str, field: str
+) -> bool:
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == fixture_name
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+        and node.slice.value == field
+    )
+
+
+def _is_zero_int_constant(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and type(node.value) is int
+        and node.value == 0
+    )
+
+
 def _python_assertion_evidence(
     root: Path, reference: str, fixture_name: str
 ) -> tuple[set[str], list[tuple[set[str], ast.expr, int]]] | None:
@@ -2232,9 +2254,13 @@ def _python_assertion_evidence(
 
     assertions: list[tuple[set[str], ast.expr, int]] = []
     all_fields: set[str] = set()
-    for assertion in (node for node in ast.walk(function) if isinstance(node, ast.Assert)):
+    for assertion in (
+        node
+        for node in _walk_without_nested_scopes(list(function.body))
+        if isinstance(node, ast.Assert)
+    ):
         fields: set[str] = set()
-        for node in ast.walk(assertion.test):
+        for node in _walk_without_nested_scopes([assertion.test]):
             if not isinstance(node, ast.Subscript):
                 continue
             if not isinstance(node.value, ast.Name) or node.value.id != fixture_name:
@@ -2247,20 +2273,27 @@ def _python_assertion_evidence(
 
 
 def _asserts_nonzero_actual_exit(
-    assertions: list[tuple[set[str], ast.expr, int]]
+    assertions: list[tuple[set[str], ast.expr, int]],
+    fixture_name: str = "traceability_rejection",
 ) -> bool:
-    for fields, expression, _ in assertions:
-        if "actual_exit" not in fields or not isinstance(expression, ast.Compare):
+    for _, expression, _ in assertions:
+        if not isinstance(expression, ast.Compare):
             continue
-        values = [expression.left, *expression.comparators]
-        has_zero = any(
-            isinstance(value, ast.Constant)
-            and type(value.value) is int
-            and value.value == 0
-            for value in values
-        )
-        if has_zero and any(isinstance(operator, (ast.NotEq, ast.Gt, ast.Lt)) for operator in expression.ops):
-            return True
+        for left, operator, right in zip(
+            [expression.left, *expression.comparators],
+            expression.ops,
+            expression.comparators,
+        ):
+            if not isinstance(operator, (ast.NotEq, ast.Gt, ast.Lt)):
+                continue
+            if (
+                _is_fixture_field_subscript(left, fixture_name, "actual_exit")
+                and _is_zero_int_constant(right)
+            ) or (
+                _is_zero_int_constant(left)
+                and _is_fixture_field_subscript(right, fixture_name, "actual_exit")
+            ):
+                return True
     return False
 
 
@@ -2321,25 +2354,31 @@ def _python_fixture_marker_reference(
     return references[0] if len(references) == 1 else None
 
 
+def _observed_runner_lines(root: Path, reference: str) -> set[int] | None:
+    evidence = _ACTIVE_PYTEST_EVIDENCE.get()
+    executed = evidence.get("executed_lines") if isinstance(evidence, dict) else None
+    parts = _python_reference_parts(root, reference)
+    if not isinstance(executed, dict) or parts is None:
+        return None
+    try:
+        relative = parts[0].relative_to(root).as_posix()
+    except ValueError:
+        return None
+    observed = executed.get(relative)
+    if not isinstance(observed, list) or any(type(line) is not int for line in observed):
+        return None
+    return set(observed)
+
+
 def _assertions_executed_on_runner_lines(
     root: Path,
     reference: str,
     required: set[str],
     assertions: list[tuple[set[str], ast.expr, int]],
 ) -> bool:
-    evidence = _ACTIVE_PYTEST_EVIDENCE.get()
-    executed = evidence.get("executed_lines") if isinstance(evidence, dict) else None
-    parts = _python_reference_parts(root, reference)
-    if not isinstance(executed, dict) or parts is None:
+    observed_lines = _observed_runner_lines(root, reference)
+    if observed_lines is None:
         return False
-    try:
-        relative = parts[0].relative_to(root).as_posix()
-    except ValueError:
-        return False
-    observed = executed.get(relative)
-    if not isinstance(observed, list) or any(type(line) is not int for line in observed):
-        return False
-    observed_lines = set(observed)
     return all(
         any(field in fields and line in observed_lines for fields, _, line in assertions)
         for field in required
@@ -2365,23 +2404,31 @@ def _python_rejection_test_proves_result(
     assertion_evidence = _python_assertion_evidence(root, reference, "traceability_rejection")
     if assertion_evidence is None:
         return False
-    asserted, assertions = assertion_evidence
+    _, assertions = assertion_evidence
+    observed_lines = _observed_runner_lines(root, reference)
+    if observed_lines is None:
+        return False
+    executed_assertions = [
+        assertion for assertion in assertions if assertion[2] in observed_lines
+    ]
+    executed_fields: set[str] = set()
+    for fields, _, _ in executed_assertions:
+        executed_fields.update(fields)
     linked_exit = any(
         {"actual_exit", "expected_exit"}.issubset(fields)
-        for fields, _, _ in assertions
+        for fields, _, _ in executed_assertions
     )
     linked_diagnostic = any(
         {"actual_diagnostic", "expected_diagnostic"}.issubset(fields)
-        for fields, _, _ in assertions
+        for fields, _, _ in executed_assertions
     )
     return (
-        required.issubset(asserted)
-        and _assertions_executed_on_runner_lines(
-            root, reference, required, assertions
-        )
+        required.issubset(executed_fields)
         and linked_exit
         and linked_diagnostic
-        and _asserts_nonzero_actual_exit(assertions)
+        and _asserts_nonzero_actual_exit(
+            executed_assertions, "traceability_rejection"
+        )
     )
 
 
@@ -2633,11 +2680,15 @@ def _typescript_parser_output(path: Path, text: str) -> tuple[str | None, str | 
 
     with tempfile.TemporaryDirectory(prefix="terminalq-typescript-parser-") as directory:
         helper = Path(directory) / "parse.mjs"
+        parser_environment = os.environ.copy()
+        parser_environment.pop("NODE_OPTIONS", None)
+        parser_environment.pop("NODE_PATH", None)
         try:
             helper.write_text(_TYPESCRIPT_NODE_PARSER, encoding="utf-8")
             completed = subprocess.run(
                 [node, "--no-warnings", str(helper)],
                 input=parser_input,
+                env=parser_environment,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -3285,8 +3336,25 @@ def _typescript_dead_branch_ranges(
     return list(dict.fromkeys(ranges)), True
 
 
-def _typescript_pure_local_callables(tokens: list[tuple[str, str]]) -> set[str]:
+def _typescript_pure_local_callables(
+    tokens: list[tuple[str, str]],
+    statement_starters: set[str] | None = None,
+) -> set[str]:
     """Recognize the tiny side-effect-free concise-arrow subset safe at collection."""
+    terminating_keywords = {
+        "const",
+        "let",
+        "var",
+        "function",
+        "class",
+        "if",
+        "for",
+        "while",
+        "switch",
+        "try",
+        "import",
+        "void",
+    } | (statement_starters or set())
     callables: set[str] = set()
     index = 0
     while index + 6 < len(tokens):
@@ -3320,18 +3388,44 @@ def _typescript_pure_local_callables(tokens: list[tuple[str, str]]) -> set[str]:
         }
         cursor = close_parameters + 3
         consumed = 0
+        paren_depth = 0
+        expect_operand = True
         while cursor < len(tokens):
             kind, value = tokens[cursor]
-            if kind == "number" or (kind == "identifier" and value in parameters):
-                consumed += 1
+            if expect_operand:
+                if kind == "punctuation" and value == "(":
+                    paren_depth += 1
+                    cursor += 1
+                    continue
+                if kind == "punctuation" and value in {"+", "-"}:
+                    cursor += 1
+                    continue
+                if kind == "number" or (kind == "identifier" and value in parameters):
+                    consumed += 1
+                    expect_operand = False
+                    cursor += 1
+                    continue
+                break
+            if kind == "punctuation" and value == ")":
+                if paren_depth == 0:
+                    break
+                paren_depth -= 1
                 cursor += 1
                 continue
-            if kind == "punctuation" and value in {"(", ")", "+", "-", "*", "/", "%"}:
-                consumed += 1
+            if kind == "punctuation" and value in {"+", "-", "*", "/", "%"}:
+                expect_operand = True
                 cursor += 1
                 continue
             break
-        if consumed:
+        terminated_cleanly = (
+            cursor == len(tokens)
+            or tokens[cursor] in {("punctuation", ";"), ("punctuation", "}")}
+            or (
+                tokens[cursor][0] == "identifier"
+                and tokens[cursor][1] in terminating_keywords
+            )
+        )
+        if consumed and paren_depth == 0 and not expect_operand and terminated_cleanly:
             callables.add(name)
         index = max(index + 1, cursor)
     return callables
@@ -3345,8 +3439,10 @@ def _typescript_collection_control_error(
     path: Path,
 ) -> str | None:
     """Fail closed when static evidence cannot model module collection control."""
-    unsupported = {"await", "export", "throw"}
-    pure_local_callables = _typescript_pure_local_callables(tokens)
+    unsupported = {"await", "export", "return", "throw"}
+    pure_local_callables = _typescript_pure_local_callables(
+        tokens, test_bindings | suite_bindings
+    )
     for index, (kind, value) in enumerate(tokens):
         if any(start < index < end for start, end in runtime_callable_ranges):
             continue
@@ -4030,11 +4126,7 @@ def _rust_source_views(text: str) -> tuple[str, str] | None:
             continue
 
         if text[index] == "'":
-            char_end: int | None = None
-            if index + 2 < len(text) and text[index + 2] == "'" and text[index + 1] not in {"\n", "\r", "\\"}:
-                char_end = index + 3
-            elif index + 3 < len(text) and text[index + 1] == "\\" and text[index + 3] == "'":
-                char_end = index + 4
+            char_end = _rust_scan_char(text, index)
             if char_end is not None:
                 blank(structural, index, char_end)
                 index = char_end
@@ -4075,6 +4167,8 @@ def _rust_selected_test_body(text: str, selector: str) -> str | None:
 
 def _controlled_runner_environment(root: Path | None = None) -> dict[str, str]:
     environment = os.environ.copy()
+    environment.pop("NODE_OPTIONS", None)
+    environment.pop("NODE_PATH", None)
     environment["CARGO_NET_OFFLINE"] = "true"
     if root is not None:
         environment["TERMINALQ_TRACEABILITY_ROOT"] = str(root)
@@ -4265,7 +4359,8 @@ def _typescript_selected_test_body(
     tokens = _typescript_tokens(parsed)
     if tokens is None:
         return None
-    test_bindings, _ = _typescript_runner_bindings(tokens)
+    test_bindings, suite_bindings = _typescript_runner_bindings(tokens)
+    disabled_ranges = _typescript_disabled_suite_ranges(tokens, suite_bindings)
     modules = _typescript_runner_modules(tokens)
     if len(modules) != 1:
         return None
@@ -4274,6 +4369,8 @@ def _typescript_selected_test_body(
     candidates: list[list[tuple[str, str]]] = []
     for index, token in enumerate(tokens):
         if token[0] != "identifier" or token[1] not in test_bindings:
+            continue
+        if any(start < index < end for start, end in disabled_ranges):
             continue
         cursor = index + 1
         if cursor + 1 < len(tokens) and tokens[cursor : cursor + 2] == [
@@ -4318,10 +4415,6 @@ def _typescript_runner_timeout_seconds() -> int:
     except ValueError:
         return 120
     return timeout if 1 <= timeout <= 600 else 120
-
-
-def _typescript_selector_pattern(selector: str) -> str:
-    return f"(?:^| ){re.escape(selector)}$"
 
 
 def _typescript_installed_runner(
@@ -4428,20 +4521,44 @@ def _typescript_installed_runner(
     return True, bin_file, None
 
 
-_TYPESCRIPT_GATE_LOADER = """import { registerHooks } from "node:module";
+_TYPESCRIPT_GATE_LOADER = """import fs from "node:fs";
+import path from "node:path";
+import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 
 const shim = process.env.TERMINALQ_GATE_TS_SHIM;
+const originalSource = process.env.TERMINALQ_GATE_TS_ORIGINAL_SOURCE;
+const transformedSource = process.env.TERMINALQ_GATE_TS_TRANSFORMED_SOURCE;
+delete process.env.TERMINALQ_GATE_TS_SHIM;
+delete process.env.TERMINALQ_GATE_TS_ORIGINAL_SOURCE;
+delete process.env.TERMINALQ_GATE_TS_TRANSFORMED_SOURCE;
 if (typeof shim !== "string" || !shim) {
   throw new Error("gate TypeScript shim is unavailable");
 }
-const shimUrl = pathToFileURL(shim).href;
+const shimUrl = pathToFileURL(path.resolve(shim)).href;
+const originalUrl =
+  typeof originalSource === "string" && originalSource
+    ? pathToFileURL(path.resolve(originalSource)).href
+    : "";
+const transformedCode =
+  originalUrl && typeof transformedSource === "string" && transformedSource
+    ? fs.readFileSync(transformedSource, "utf8")
+    : null;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "vitest" || specifier === "@jest/globals") {
       return { url: shimUrl, shortCircuit: true };
     }
+    if (originalUrl && specifier === originalUrl) {
+      return { url: originalUrl, format: "module", shortCircuit: true };
+    }
     return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (originalUrl && transformedCode !== null && url === originalUrl) {
+      return { format: "module", source: transformedCode, shortCircuit: true };
+    }
+    return nextLoad(url, context);
   },
 });
 """
@@ -4450,43 +4567,74 @@ _TYPESCRIPT_GATE_SHIM = """import { isDeepStrictEqual } from "node:util";
 
 const registry = (globalThis.__terminalqGateTests ??= []);
 const suites = (globalThis.__terminalqGateSuites ??= []);
+let skipDepth = 0;
+let onlyDepth = 0;
 
 function fullName(name) {
   const prefix = suites.join(" ");
   return prefix ? `${prefix} ${name}` : name;
 }
 
+function registerTest(name, fn, baseMode) {
+  let mode = baseMode;
+  if (skipDepth > 0 && (mode === "test" || mode === "only")) {
+    mode = "skip";
+  } else if (onlyDepth > 0 && mode === "test") {
+    mode = "only";
+  }
+  registry.push({ name, fn, mode, fullName: fullName(name) });
+}
+
 export function test(name, fn) {
-  registry.push({ name, fn, mode: "test", fullName: fullName(name) });
+  registerTest(name, fn, "test");
 }
 export const it = test;
 test.skip = (name, fn) => {
-  registry.push({ name, fn, mode: "skip", fullName: fullName(name) });
+  registerTest(name, fn, "skip");
 };
 test.todo = (name) => {
-  registry.push({ name, fn: undefined, mode: "todo", fullName: fullName(name) });
+  registerTest(name, undefined, "todo");
 };
 test.only = (name, fn) => {
-  registry.push({ name, fn, mode: "only", fullName: fullName(name) });
+  registerTest(name, fn, "only");
 };
+test.skipIf = (condition) => (condition ? test.skip : test);
+test.runIf = (condition) => (condition ? test : test.skip);
 
-export function describe(name, fn) {
+function runSuite(name, fn, { skipped = false, focused = false } = {}) {
   suites.push(name);
+  if (skipped) {
+    skipDepth += 1;
+  }
+  if (focused) {
+    onlyDepth += 1;
+  }
   try {
-    fn();
+    if (typeof fn === "function") {
+      fn();
+    }
   } finally {
+    if (focused) {
+      onlyDepth -= 1;
+    }
+    if (skipped) {
+      skipDepth -= 1;
+    }
     suites.pop();
   }
 }
+
+export function describe(name, fn) {
+  runSuite(name, fn);
+}
 describe.skip = (name, fn) => {
-  suites.push(name);
-  try {
-    fn();
-  } finally {
-    suites.pop();
-  }
+  runSuite(name, fn, { skipped: true });
 };
-describe.only = describe;
+describe.only = (name, fn) => {
+  runSuite(name, fn, { focused: true });
+};
+describe.skipIf = (condition) => (condition ? describe.skip : describe);
+describe.runIf = (condition) => (condition ? describe : describe.skip);
 
 function failure(message) {
   throw new Error(message);
@@ -4607,16 +4755,24 @@ assert.fail = (message = "assertion failed") => {
 };
 
 export function beforeEach(fn) {
-  (globalThis.__terminalqGateBeforeEach ??= []).push(fn);
+  if (skipDepth === 0) {
+    (globalThis.__terminalqGateBeforeEach ??= []).push(fn);
+  }
 }
 export function afterEach(fn) {
-  (globalThis.__terminalqGateAfterEach ??= []).push(fn);
+  if (skipDepth === 0) {
+    (globalThis.__terminalqGateAfterEach ??= []).push(fn);
+  }
 }
 export function beforeAll(fn) {
-  (globalThis.__terminalqGateBeforeAll ??= []).push(fn);
+  if (skipDepth === 0) {
+    (globalThis.__terminalqGateBeforeAll ??= []).push(fn);
+  }
 }
 export function afterAll(fn) {
-  (globalThis.__terminalqGateAfterAll ??= []).push(fn);
+  if (skipDepth === 0) {
+    (globalThis.__terminalqGateAfterAll ??= []).push(fn);
+  }
 }
 export const jest = {};
 """
@@ -4654,11 +4810,15 @@ try {
   importError = error instanceof Error ? error.message : String(error);
 }
 
-const matches = registry.filter((entry) => entry.name === selector);
-if (!importError && matches.length === 1) {
-  const entry = matches[0];
+const allMatches = registry.filter((entry) => entry.name === selector);
+const focusActive = registry.some((entry) => entry.mode === "only");
+const activeMatches = allMatches.filter((entry) =>
+  focusActive ? entry.mode === "only" : entry.mode === "test"
+);
+if (!importError && activeMatches.length === 1) {
+  const entry = activeMatches[0];
   matchedFullName = entry.fullName || selector;
-  if (entry.mode === "skip" || entry.mode === "todo" || typeof entry.fn !== "function") {
+  if (typeof entry.fn !== "function") {
     failureMessage = "selected test is disabled or has no implementation";
   } else {
     try {
@@ -4681,10 +4841,14 @@ if (!importError && matches.length === 1) {
     }
   }
 } else if (!importError) {
-  failureMessage =
-    matches.length === 0
-      ? "selected test was not registered"
-      : "selected test was registered more than once";
+  if (activeMatches.length === 0) {
+    failureMessage =
+      allMatches.length > 0
+        ? "selected test is disabled or has no implementation"
+        : "selected test was not registered";
+  } else {
+    failureMessage = "selected test was registered more than once";
+  }
 }
 
 const report = {
@@ -4862,7 +5026,9 @@ def _typescript_exact_test_result(
                 shim.write_text(_TYPESCRIPT_GATE_SHIM, encoding="utf-8")
                 runner.write_text(_TYPESCRIPT_GATE_RUNNER, encoding="utf-8")
                 report = runner_root / "report.json"
-                execution_source = source
+                runner_environment = _controlled_runner_environment(root)
+                runner_environment.pop("TERMINALQ_GATE_TS_ORIGINAL_SOURCE", None)
+                runner_environment.pop("TERMINALQ_GATE_TS_TRANSFORMED_SOURCE", None)
                 if source.suffix in {".jsx", ".tsx"}:
                     try:
                         raw_source = source.read_text(encoding="utf-8")
@@ -4873,23 +5039,26 @@ def _typescript_exact_test_result(
                     )
                     if parsed_source is None or parser_error is not None:
                         return False
-                    execution_source = runner_root / "candidate.mjs"
+                    transformed_source = runner_root / "candidate.mjs"
                     try:
-                        execution_source.write_text(parsed_source, encoding="utf-8")
+                        transformed_source.write_text(parsed_source, encoding="utf-8")
                     except OSError:
                         return False
+                    runner_environment["TERMINALQ_GATE_TS_ORIGINAL_SOURCE"] = str(source)
+                    runner_environment["TERMINALQ_GATE_TS_TRANSFORMED_SOURCE"] = str(
+                        transformed_source
+                    )
                 command = [
                     node,
                     "--no-warnings",
                     "--import",
                     str(loader),
                     str(runner),
-                    str(execution_source),
+                    str(source),
                     selector,
                     module,
                     str(source),
                 ]
-                runner_environment = _controlled_runner_environment(root)
                 runner_environment["TERMINALQ_GATE_TS_SHIM"] = str(shim)
                 runner_environment["TERMINALQ_GATE_TS_REPORT"] = str(report)
                 completed = subprocess.run(
@@ -5210,13 +5379,127 @@ def _rust_root_expression(expression: list[tuple[str, str]]) -> bool:
     ]
 
 
-def _rust_should_panic_attribute(text: str) -> bool:
-    """Detect a should_panic attribute so panicking tests cannot prove fixtures."""
-    views = _rust_source_views(text)
-    if views is None:
+def _rust_should_panic_attribute(text: str, selector: str) -> bool:
+    """Detect a should_panic attribute attached to the selected test function."""
+    leaf = selector.rsplit("::", 1)[-1]
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", leaf) is None:
         return True
-    structural = views[1]
-    return re.search(r"\bshould_panic\b", structural) is not None
+    tokens = _rust_tokens(text)
+    if tokens is None:
+        return True
+    fn_indices = [
+        index
+        for index in range(len(tokens) - 2)
+        if tokens[index] == ("identifier", "fn")
+        and tokens[index + 1] == ("identifier", leaf)
+        and tokens[index + 2] == ("punctuation", "(")
+    ]
+    if len(fn_indices) != 1:
+        return True
+    cursor = fn_indices[0] - 1
+    # Skip optional FunctionQualifiers: const? async? (safe|unsafe)? (extern Abi?)?
+    if (
+        cursor >= 1
+        and tokens[cursor][0] == "string"
+        and tokens[cursor - 1] == ("identifier", "extern")
+    ):
+        cursor -= 2
+    elif cursor >= 0 and tokens[cursor] == ("identifier", "extern"):
+        cursor -= 1
+    if cursor >= 0 and tokens[cursor] in {
+        ("identifier", "unsafe"),
+        ("identifier", "safe"),
+    }:
+        cursor -= 1
+    if cursor >= 0 and tokens[cursor] == ("identifier", "async"):
+        cursor -= 1
+    if cursor >= 0 and tokens[cursor] == ("identifier", "const"):
+        cursor -= 1
+    # Skip optional Visibility: pub | pub(...)
+    if cursor >= 0 and tokens[cursor] == ("punctuation", ")"):
+        depth = 0
+        open_paren: int | None = None
+        scan = cursor
+        while scan >= 0:
+            if tokens[scan] == ("punctuation", ")"):
+                depth += 1
+            elif tokens[scan] == ("punctuation", "("):
+                depth -= 1
+                if depth == 0:
+                    open_paren = scan
+                    break
+            scan -= 1
+        if open_paren is None:
+            return True
+        if open_paren >= 1 and tokens[open_paren - 1] == ("identifier", "pub"):
+            inner = tokens[open_paren + 1 : cursor]
+            if not inner or any(
+                token[0] != "identifier" and token != ("punctuation", "::")
+                for token in inner
+            ):
+                return True
+            cursor = open_paren - 2
+        else:
+            return True
+    elif cursor >= 0 and tokens[cursor] == ("identifier", "pub"):
+        cursor -= 1
+    # Collect stacked outer attributes #[...] immediately preceding the selected fn.
+    attributes: list[list[tuple[str, str]]] = []
+    ended_at_inner_attribute = False
+    while cursor >= 0 and tokens[cursor] == ("punctuation", "]"):
+        depth = 0
+        open_bracket: int | None = None
+        scan = cursor
+        while scan >= 0:
+            if tokens[scan] == ("punctuation", "]"):
+                depth += 1
+            elif tokens[scan] == ("punctuation", "["):
+                depth -= 1
+                if depth == 0:
+                    open_bracket = scan
+                    break
+            scan -= 1
+        if open_bracket is None:
+            return True
+        if open_bracket >= 2 and tokens[open_bracket - 2 : open_bracket] == [
+            ("punctuation", "#"),
+            ("punctuation", "!"),
+        ]:
+            ended_at_inner_attribute = True
+            cursor = open_bracket - 3
+            break
+        if open_bracket >= 1 and tokens[open_bracket - 1] == ("punctuation", "#"):
+            attr_tokens = tokens[open_bracket + 1 : cursor]
+            if not attr_tokens:
+                return True
+            delimiters = {"(": ")", "[": "]", "{": "}"}
+            stack: list[str] = []
+            for kind, value in attr_tokens:
+                if kind != "punctuation":
+                    continue
+                if value in delimiters:
+                    stack.append(value)
+                elif value in delimiters.values():
+                    if not stack or delimiters[stack.pop()] != value:
+                        return True
+            if stack:
+                return True
+            attributes.append(attr_tokens)
+            cursor = open_bracket - 2
+            continue
+        return True
+    if (
+        not ended_at_inner_attribute
+        and cursor >= 0
+        and tokens[cursor]
+        not in {("punctuation", "{"), ("punctuation", "}"), ("punctuation", ";")}
+    ):
+        return True
+    return any(
+        token == ("identifier", "should_panic")
+        for attr_tokens in attributes
+        for token in attr_tokens
+    )
 
 
 def _rust_trusted_path_expression(
@@ -5522,90 +5805,6 @@ TYPESCRIPT_CONTROLLED_RESULTS_PREFIX = [
 ]
 
 
-def _typescript_expression_span(
-    tokens: list[tuple[str, str]], start: int
-) -> int:
-    expression_end = start
-    depth = 0
-    while expression_end < len(tokens):
-        current = tokens[expression_end]
-        if current[0] == "punctuation" and current[1] in {"(", "[", "{"}:
-            depth += 1
-        elif current[0] == "punctuation" and current[1] in {")", "]", "}"}:
-            if depth == 0:
-                break
-            depth -= 1
-        if depth == 0 and current in {
-            ("punctuation", ","),
-            ("punctuation", ";"),
-        }:
-            break
-        expression_end += 1
-    return expression_end
-
-
-def _typescript_binding_events(
-    tokens: list[tuple[str, str]],
-) -> list[tuple[int, int, str, list[tuple[str, str]]]]:
-    """Collect ordered declaration and reassignment events with token spans."""
-    events: list[tuple[int, int, str, list[tuple[str, str]]]] = []
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token[0] == "identifier" and token[1] in TYPESCRIPT_DECLARATION_KEYWORDS:
-            cursor = index + 1
-            last_end: int | None = None
-            while cursor + 1 < len(tokens):
-                if tokens[cursor][0] != "identifier":
-                    break
-                name = tokens[cursor][1]
-                if tokens[cursor + 1] != ("punctuation", "="):
-                    break
-                expression_start = cursor + 2
-                expression_end = _typescript_expression_span(tokens, expression_start)
-                events.append(
-                    (cursor, expression_end, name, tokens[expression_start:expression_end])
-                )
-                last_end = expression_end
-                if (
-                    expression_end < len(tokens)
-                    and tokens[expression_end] == ("punctuation", ",")
-                ):
-                    cursor = expression_end + 1
-                    continue
-                break
-            if last_end is None:
-                index += 1
-                continue
-            index = last_end + 1
-            continue
-        if (
-            token[0] == "identifier"
-            and token[1] not in TYPESCRIPT_DECLARATION_KEYWORDS
-            and index + 2 < len(tokens)
-            and tokens[index + 1] == ("punctuation", "=")
-            and tokens[index + 2] != ("punctuation", "=")
-            and (
-                index == 0
-                or tokens[index - 1]
-                not in {
-                    ("punctuation", "."),
-                    ("punctuation", ":"),
-                    ("punctuation", "="),
-                }
-            )
-        ):
-            expression_start = index + 2
-            expression_end = _typescript_expression_span(tokens, expression_start)
-            events.append(
-                (index, expression_end, token[1], tokens[expression_start:expression_end])
-            )
-            index = expression_end + 1
-            continue
-        index += 1
-    return events
-
-
 TYPESCRIPT_FIXTURE_UNSUPPORTED_IDENTIFIERS = {
     "if",
     "else",
@@ -5889,7 +6088,7 @@ def _runner_test_proves_fixture(
             text = source.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return False
-        if _rust_should_panic_attribute(text):
+        if _rust_should_panic_attribute(text, selector):
             return False
         body = _rust_selected_test_body(text, selector)
         if body is None:

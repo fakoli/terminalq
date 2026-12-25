@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import concurrent.futures
 import inspect
@@ -6075,6 +6076,412 @@ fn health_contract() {
         self.assertIsNone(check_traceability._RUNNER_EXECUTION_CACHE.get())
         self.assertIsNone(check_traceability._ACTIVE_PYTEST_EVIDENCE.get())
 
+    def test_accepts_rust_fixture_proof_with_unrelated_should_panic_test(self) -> None:
+        reference = self.write_rust_fixture_evidence_target()
+        source = self.root / "crates" / "demo" / "tests" / "health_tdd.rs"
+        original = source.read_text(encoding="utf-8")
+        source.write_text(
+            """#[test]
+#[should_panic(expected = "unrelated panic")]
+fn unrelated_panic_test() {
+    panic!("unrelated panic");
+}
+
+"""
+            + original,
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+
+    def test_rust_should_panic_attribute_scopes_to_selected_item_and_fails_closed(self) -> None:
+        unrelated_only = """
+#[test]
+#[should_panic]
+fn unrelated_panic() { panic!("boom"); }
+
+#[test]
+#[doc = "should_panic"]
+pub(crate) fn health_contract() {}
+"""
+        self.assertFalse(
+            check_traceability._rust_should_panic_attribute(
+                unrelated_only, "health_contract"
+            )
+        )
+        self.assertTrue(
+            check_traceability._rust_should_panic_attribute(
+                unrelated_only, "unrelated_panic"
+            )
+        )
+
+        with_inner_attr = """
+mod suite {
+    #![allow(unused)]
+    #[test]
+    pub(in super::suite) fn health_contract() {}
+}
+"""
+        self.assertFalse(
+            check_traceability._rust_should_panic_attribute(
+                with_inner_attr, "suite::health_contract"
+            )
+        )
+
+        rejected_cases = (
+            "#[test]\n#[should_panic]\nfn health_contract() {}\n",
+            '#[should_panic(expected = "boom")]\n#[test]\nfn health_contract() {}\n',
+            "#[test]\n#[cfg_attr(all(), should_panic)]\nfn health_contract() {}\n",
+            '#[test]\n#[cfg_attr(test, should_panic(expected = "x"))]\npub(crate) const async unsafe extern "C" fn health_contract() {}\n',
+            "wrap!(#[test] fn health_contract() {});\n",
+            "#[should_panic fn health_contract() {}\n",
+        )
+        for source_text in rejected_cases:
+            with self.subTest(source_text=source_text):
+                self.assertTrue(
+                    check_traceability._rust_should_panic_attribute(
+                        source_text, "health_contract"
+                    )
+                )
+
+        # Also verify E2E that #[cfg_attr(all(), should_panic)] on the selected test fails.
+        reference = self.write_rust_fixture_evidence_target()
+        source = self.root / "crates" / "demo" / "tests" / "health_tdd.rs"
+        original = source.read_text(encoding="utf-8")
+        source.write_text(
+            original.replace(
+                "#[test]\nfn health_contract() {",
+                "#[test]\n#[cfg_attr(all(), should_panic)]\nfn health_contract() {\n    panic!(\"early\");",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn("consumes primary fixture scenario", stderr)
+
+    def test_accepts_tsx_test_importing_sibling_typescript_helper(self) -> None:
+        self.write_typescript_test_target()
+        tests_dir = self.root / "apps" / "web" / "tests"
+        (tests_dir / "health.test.ts").unlink()
+        (tests_dir / "helper.ts").write_text(
+            'export const helperLabel: string = "ok";\n'
+            "export function formatLabel(prefix: string): string {\n"
+            "  return `${prefix}:${helperLabel}`;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (tests_dir / "view.test.tsx").write_text(
+            """import { expect, test } from "vitest";
+import { formatLabel } from "./helper.ts";
+
+const badge = <div />;
+void badge;
+test("health contract", () => {
+  expect(formatLabel("health")).toBe("health:ok");
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/view.test.tsx::health contract |"
+            ]
+        )
+        before_files = sorted(
+            path.relative_to(self.root).as_posix() for path in self.root.rglob("*")
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(0, result, stderr)
+        after_files = sorted(
+            path.relative_to(self.root).as_posix() for path in self.root.rglob("*")
+        )
+        self.assertEqual(before_files, after_files)
+
+    def test_accepts_active_typescript_test_with_skipped_same_name_siblings(self) -> None:
+        self.write_typescript_test_target()
+        source = self.root / "apps" / "web" / "tests" / "health.test.ts"
+        reference = "apps/web/tests/health.test.ts::health contract"
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+
+        source.write_text(
+            """import { describe, expect, test } from "vitest";
+
+describe.skip("legacy suite", () => {
+  test("health contract", () => {
+    throw new Error("skipped suite must not execute");
+  });
+});
+test.skip("health contract", () => {
+  throw new Error("skipped test must not execute");
+});
+test.todo("health contract");
+test("health contract", () => {
+  expect(1 + 1).toBe(2);
+});
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
+        # Focused describe.only with an unfocused same-name sibling also passes.
+        source.write_text(
+            """import { describe, expect, test } from "vitest";
+
+test("health contract", () => {
+  throw new Error("unfocused test must not execute");
+});
+describe.only("focused suite", () => {
+  test("health contract", () => {
+    expect("focused").toBe("focused");
+  });
+});
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(0, result, stderr)
+
+        # Skip-only still fails.
+        source.write_text(
+            """import { describe, test } from "vitest";
+
+describe.skip("legacy suite", () => {
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+
+        result, _, stderr = self.run_checker()
+        self.assertEqual(1, result)
+        self.assertIn(f"unresolved executable test {reference}", stderr)
+
+    def test_rejects_python_rejection_chained_comparison_bypass(self) -> None:
+        valid_expressions = (
+            'traceability_rejection["actual_exit"] != 0',
+            'traceability_rejection["actual_exit"] > 0',
+            'traceability_rejection["actual_exit"] < 0',
+            '0 != traceability_rejection["actual_exit"]',
+            '0 < traceability_rejection["actual_exit"]',
+            '0 > traceability_rejection["actual_exit"]',
+        )
+        for text in valid_expressions:
+            with self.subTest(valid=text):
+                expr = ast.parse(text, mode="eval").body
+                self.assertTrue(
+                    check_traceability._asserts_nonzero_actual_exit(
+                        [({"actual_exit"}, expr, 1)]
+                    )
+                )
+
+        invalid_expressions = (
+            'traceability_rejection["actual_exit"] == 0 < 1',
+            '0 == traceability_rejection["actual_exit"] != 1',
+            'traceability_rejection["actual_exit"] != False',
+            'traceability_rejection["actual_exit"] + 1 != 0',
+        )
+        for text in invalid_expressions:
+            with self.subTest(invalid=text):
+                expr = ast.parse(text, mode="eval").body
+                self.assertFalse(
+                    check_traceability._asserts_nonzero_actual_exit(
+                        [({"actual_exit"}, expr, 1)]
+                    )
+                )
+
+        for bypass in (
+            'assert traceability_rejection["actual_exit"] == 0 < 1',
+            'assert 0 == traceability_rejection["actual_exit"] != 1',
+        ):
+            with self.subTest(bypass=bypass):
+                (self.root / "tests" / "test_rejection_evidence.py").write_text(
+                    f"""import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+@pytest.mark.traceability_rejection("scenarios/controlled-invalid.json#health-contract-invalid")
+def test_controlled_rejection(traceability_scenario, traceability_rejection):
+    assert traceability_scenario["acceptance_criteria"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+    {bypass}
+    assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+""",
+                    encoding="utf-8",
+                )
+                self.write_matrix(
+                    [
+                        "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                        "scenarios/health.json#health-ok | tests/test_rejection_evidence.py::test_controlled_rejection |"
+                    ]
+                )
+
+                result, _, stderr = self.run_checker()
+
+                self.assertEqual(1, result)
+                self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rejects_python_rejection_dead_and_nested_assertions(self) -> None:
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | tests/test_rejection_evidence.py::test_controlled_rejection |"
+            ]
+        )
+
+        # Dead `if False:` branch holds linked & nonzero assertions while executed lines only touch fields.
+        (self.root / "tests" / "test_rejection_evidence.py").write_text(
+            """import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+@pytest.mark.traceability_rejection("scenarios/controlled-invalid.json#health-contract-invalid")
+def test_controlled_rejection(traceability_scenario, traceability_rejection):
+    assert traceability_scenario["acceptance_criteria"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] is not None
+    assert traceability_rejection["expected_exit"] is not None
+    assert traceability_rejection["actual_diagnostic"] is not None
+    assert traceability_rejection["expected_diagnostic"] is not None
+    if False:
+        assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+        assert traceability_rejection["actual_exit"] != 0
+        assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+""",
+            encoding="utf-8",
+        )
+        result, _, stderr = self.run_checker()
+        self.assertEqual(1, result)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+        # Nested def holding assertions must not be collected by _python_assertion_evidence.
+        (self.root / "tests" / "test_rejection_evidence.py").write_text(
+            """import pytest
+
+@pytest.mark.traceability_scenario("scenarios/health.json#health-ok")
+@pytest.mark.traceability_rejection("scenarios/controlled-invalid.json#health-contract-invalid")
+def test_controlled_rejection(traceability_scenario, traceability_rejection):
+    assert traceability_scenario["acceptance_criteria"]
+    assert traceability_scenario["contract_references"]
+    assert traceability_scenario["executable_tests"]
+    assert traceability_scenario["verification"]["mode"] == "acceptance-and-rejection"
+    assert traceability_rejection["actual_exit"] is not None
+    assert traceability_rejection["expected_exit"] is not None
+    assert traceability_rejection["actual_diagnostic"] is not None
+    assert traceability_rejection["expected_diagnostic"] is not None
+    def _never_called():
+        assert traceability_rejection["actual_exit"] == traceability_rejection["expected_exit"]
+        assert traceability_rejection["actual_exit"] != 0
+        assert traceability_rejection["expected_diagnostic"] in traceability_rejection["actual_diagnostic"]
+""",
+            encoding="utf-8",
+        )
+        result, _, stderr = self.run_checker()
+        self.assertEqual(1, result)
+        self.assertIn("does not prove the controlled invalid result", stderr)
+
+    def test_rust_source_views_blanks_hex_and_unicode_char_escapes(self) -> None:
+        source = (
+            "#[test]\n"
+            "fn health_contract() {\n"
+            "    let a = '\\x7d';\n"
+            "    let b = '\\u{007d}';\n"
+            "    assert!(a == b);\n"
+            "}\n"
+        )
+        views = check_traceability._rust_source_views(source)
+        self.assertIsNotNone(views)
+        assert views is not None
+        _, structural = views
+        self.assertNotIn("\\x7d", structural)
+        self.assertNotIn("\\u{007d}", structural)
+        body = check_traceability._rust_selected_test_body(source, "health_contract")
+        self.assertIsNotNone(body)
+        assert body is not None
+        self.assertIn("assert!(a == b);", body)
+
+    def test_typescript_pure_local_callables_and_collection_return(self) -> None:
+        impure_tokens = check_traceability._typescript_tokens(
+            "const f = (x) => x + doSideEffect();"
+        )
+        self.assertIsNotNone(impure_tokens)
+        assert impure_tokens is not None
+        self.assertEqual(
+            set(), check_traceability._typescript_pure_local_callables(impure_tokens)
+        )
+
+        pure_tokens = check_traceability._typescript_tokens(
+            "const f = (x) => (x + 1) * 2;"
+        )
+        self.assertIsNotNone(pure_tokens)
+        assert pure_tokens is not None
+        self.assertEqual(
+            {"f"}, check_traceability._typescript_pure_local_callables(pure_tokens)
+        )
+
+        self.write_typescript_test_target()
+        (self.root / "apps" / "web" / "tests" / "health.test.ts").write_text(
+            """import { describe, test } from "vitest";
+
+describe("suite", () => {
+  return;
+  test("health contract", () => {});
+});
+""",
+            encoding="utf-8",
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | apps/web/tests/health.test.ts::health contract |"
+            ]
+        )
+        result, _, stderr = self.run_checker()
+        self.assertEqual(1, result)
+        self.assertIn("TypeScript collection-time return is unsupported", stderr)
+
+    def test_controlled_runner_environment_strips_node_preload_variables(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"NODE_OPTIONS": "--require=/tmp/hook.js", "NODE_PATH": "/tmp/evil"},
+            clear=False,
+        ):
+            env = check_traceability._controlled_runner_environment(self.root)
+        self.assertNotIn("NODE_OPTIONS", env)
+        self.assertNotIn("NODE_PATH", env)
+
 
 def _all_contract_test_nodes(test_file: Path) -> list[str]:
     nodes: list[str] = []
@@ -6146,6 +6553,10 @@ def _run_pytest_contract_suite(arguments: list[str]) -> int:
         REPOSITORY_ROOT / "contracts" / "contract-matrix.md",
         errors,
     )
+    if errors:
+        for error in errors:
+            sys.stderr.write(f"contract matrix error: {error}\n")
+        return 1
     controlled = check_traceability._prepare_controlled_results(REPOSITORY_ROOT, rows)
     os.environ["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
         controlled, sort_keys=True

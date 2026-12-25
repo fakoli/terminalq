@@ -21,7 +21,6 @@ import yaml
 from _pytest.outcomes import OutcomeException
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
-_REPORT_ENV = "TERMINALQ_PYTEST_COLLECTION_REPORT"
 _CONTROLLED_RESULTS_ENV = "TERMINALQ_PYTEST_CONTROLLED_RESULTS"
 _TARGETS_ENV = "TERMINALQ_PYTEST_TARGET_NODEIDS"
 
@@ -254,9 +253,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 def pytest_collection_finish(session: pytest.Session) -> None:
     # Collection records are computed by the gate-owned out-of-process runner
-    # from the final session items and signed for parent verification.  Keeping
-    # them off ``session.config`` prevents a candidate conftest hook from
-    # overwriting authoritative provenance fields.
+    # from the final session items and written directly to the parent's report
+    # pipe. Keeping them off ``session.config`` prevents a candidate conftest
+    # hook from overwriting authoritative provenance fields.
     return None
 
 

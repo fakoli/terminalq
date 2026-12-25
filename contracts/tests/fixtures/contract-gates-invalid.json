@@ -53,7 +53,7 @@
   },
   {
     "scenario_id": "missing-shipping-requirement",
-    "matrix_row": "| R999 | demo | T001:1 | operation:healthGet | scenarios/health.json#health-ok | tests/test_health.py::test_health_contract |",
+    "matrix_row": "| R001 | terminalq-05-qualification | T518:1; T518:3 | invariant:prds/terminalq-05-qualification.md#t518-author-contract-validation-and-traceability-gate-scripts | scenarios/contract-gates-t518.json#t518-contract-validation | contracts/tests/test_contract_tools.py::test_t518_contract_primary_scenario; contracts/tests/test_contract_tools.py::test_t518_contract_rejection_evidence; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_accepts_valid_contract_and_mapped_example; contracts/tests/test_contract_tools.py::ContractValidatorTests::test_rejects_invalid_openapi_and_names_discrepancy |",
     "expected_exit": 1,
     "expected_diagnostic": "shipping requirement terminalq-05-qualification:R004 is missing from contract-matrix.md",
     "executable_test": "contracts/tests/test_contract_tools.py::test_t518_missing_requirement_rejection_evidence",
