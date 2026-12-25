@@ -1107,31 +1107,25 @@ async fn switch_inspectable_destination(
             }
         };
         if !delete_journal.eq_ignore_ascii_case("delete") {
-            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-            pool.close().await;
-            return Err(BackupError::Verification(
+            let error = BackupError::Verification(
                 "could not enter rollback-journal maintenance mode".to_owned(),
-            ));
+            );
+            return Err(restore_wal_after_failure(&pool, changed_from_wal, error).await);
         }
     }
     if let Err(error) = reject_sqlite_sidecars(destination, "restore destination") {
-        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-        pool.close().await;
-        return Err(error);
+        return Err(restore_wal_after_failure(&pool, changed_from_wal, error).await);
     }
     let transaction = match pool.begin_with("BEGIN EXCLUSIVE").await {
         Ok(transaction) => transaction,
         Err(error) => {
-            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-            pool.close().await;
-            return Err(BackupError::Sqlite(error));
+            let error = BackupError::Sqlite(error);
+            return Err(restore_wal_after_failure(&pool, changed_from_wal, error).await);
         }
     };
     if let Err(error) = opened_destination.require_path_unchanged(destination) {
         let _ = transaction.rollback().await;
-        restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-        pool.close().await;
-        return Err(error);
+        return Err(restore_wal_after_failure(&pool, changed_from_wal, error).await);
     }
 
     // The SQLite write lock is acquired before the recovery bytes are captured
@@ -1149,9 +1143,7 @@ async fn switch_inspectable_destination(
         Ok(recovery) => recovery,
         Err(error) => {
             let _ = transaction.rollback().await;
-            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-            pool.close().await;
-            return Err(error);
+            return Err(restore_wal_after_failure(&pool, changed_from_wal, error).await);
         }
     };
 
@@ -1171,15 +1163,20 @@ async fn switch_inspectable_destination(
             Ok((recovery, warnings))
         }
         Err(failure) => {
-            let cleanup = if failure.original_restored {
+            let original_restored = failure.original_restored;
+            let cleanup = if original_restored {
                 remove_owned_recovery(&recovery.path)
             } else {
                 Ok(())
             };
             let _ = transaction.rollback().await;
-            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
-            pool.close().await;
             let error = failure.with_recovery_context(&recovery.path);
+            let error = if original_restored {
+                restore_wal_after_failure(&pool, changed_from_wal, error).await
+            } else {
+                pool.close().await;
+                error
+            };
             match cleanup {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(BackupError::Verification(format!(
@@ -1763,9 +1760,41 @@ async fn open_read_only_pool(path: &Path) -> Result<SqlitePool, BackupError> {
         .await?)
 }
 
-async fn restore_wal_mode_if_changed(pool: &SqlitePool, changed_from_wal: bool) {
+async fn restore_wal_mode_if_changed(
+    pool: &SqlitePool,
+    changed_from_wal: bool,
+) -> Result<(), sqlx::Error> {
     if changed_from_wal {
-        let _ = sqlx::query("PRAGMA journal_mode = WAL").execute(pool).await;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn restore_wal_after_failure(
+    pool: &SqlitePool,
+    changed_from_wal: bool,
+    error: BackupError,
+) -> BackupError {
+    let revert = restore_wal_mode_if_changed(pool, changed_from_wal).await;
+    pool.close().await;
+    append_wal_revert_failure(error, revert)
+}
+
+fn append_wal_revert_failure(error: BackupError, revert: Result<(), sqlx::Error>) -> BackupError {
+    let Err(revert_error) = revert else {
+        return error;
+    };
+    let context = format!("failed to restore WAL journal mode: {revert_error}");
+    match error {
+        BackupError::Verification(message) => {
+            BackupError::Verification(format!("{message}; {context}"))
+        }
+        BackupError::UnsafePath(message) => {
+            BackupError::UnsafePath(format!("{message}; {context}"))
+        }
+        error => BackupError::Verification(format!("{error}; {context}")),
     }
 }
 

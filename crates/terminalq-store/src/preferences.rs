@@ -3,7 +3,6 @@
 use crate::migrations::{self, MigrationError};
 use chrono::DateTime;
 use serde_json::Value;
-use sqlx::migrate::MigrateError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{SqliteConnection, SqlitePool, Transaction};
 use std::fmt;
@@ -74,7 +73,6 @@ impl Preference {
 #[derive(Debug)]
 pub enum PreferenceError {
     Storage(sqlx::Error),
-    Migration(MigrateError),
     SchemaValidation(String),
     PrivateState(std::io::Error),
     InvalidTimestamp,
@@ -91,7 +89,6 @@ impl fmt::Display for PreferenceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(_) => formatter.write_str("preference storage is unavailable"),
-            Self::Migration(_) => formatter.write_str("preference schema migration failed"),
             Self::SchemaValidation(_) => formatter.write_str("preference schema validation failed"),
             Self::PrivateState(_) => formatter.write_str("private store path is unavailable"),
             Self::InvalidTimestamp => {
@@ -119,7 +116,6 @@ impl std::error::Error for PreferenceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(error) => Some(error),
-            Self::Migration(error) => Some(error),
             Self::PrivateState(error) => Some(error),
             _ => None,
         }
@@ -129,12 +125,6 @@ impl std::error::Error for PreferenceError {
 impl From<sqlx::Error> for PreferenceError {
     fn from(error: sqlx::Error) -> Self {
         Self::Storage(error)
-    }
-}
-
-impl From<MigrateError> for PreferenceError {
-    fn from(error: MigrateError) -> Self {
-        Self::Migration(error)
     }
 }
 

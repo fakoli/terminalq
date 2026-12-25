@@ -1330,6 +1330,203 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn wal_destination_concurrent_replacement_leaves_no_sidecars_and_preserves_concurrent_file() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(64 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    destination.close().await;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
+        assert_eq!(
+            std::fs::symlink_metadata(&sidecar).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "wal destination had an unexpected pre-restore sidecar: {}",
+            sidecar.display()
+        );
+    }
+
+    let concurrent_content = b"concurrent replacement beside wal destination";
+    let parent = directory.path().to_path_buf();
+    let destination_for_race = destination_path.clone();
+    let racer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !restore_workspace_has_file(
+            &parent,
+            &destination_for_race,
+            "displaced-destination.sqlite3",
+        ) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        std::fs::write(&destination_for_race, concurrent_content).unwrap();
+        true
+    });
+
+    let restore = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    assert!(
+        racer.join().unwrap(),
+        "restore never anchored the displaced destination"
+    );
+    assert!(
+        restore.is_err(),
+        "restore must reject a concurrent destination replacement"
+    );
+    assert_eq!(
+        std::fs::read(&destination_path).unwrap(),
+        concurrent_content,
+        "restore overwrote the concurrently created destination"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
+        assert_eq!(
+            std::fs::symlink_metadata(&sidecar).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "failed WAL restore created a sidecar beside the concurrent file: {}",
+            sidecar.display()
+        );
+    }
+    let retained = recovery_artifacts(directory.path(), &destination_path);
+    assert_eq!(
+        retained.len(),
+        1,
+        "a displaced WAL original that cannot be restored must retain durable recovery"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intact_destination_wal_revert_failure_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted restore artifact");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(64 * 1024 * 1024));
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let destination_before = {
+        let state: String = sqlx::query_scalar(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
+        )
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'",
+        )
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+        (state, revision)
+    };
+    destination.close().await;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", destination_path.display()));
+        assert_eq!(
+            std::fs::symlink_metadata(&sidecar).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "wal destination had an unexpected pre-restore sidecar: {}",
+            sidecar.display()
+        );
+    }
+
+    let parent = directory.path().to_path_buf();
+    let destination_for_race = destination_path.clone();
+    let blocker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !restore_workspace_has_file(&parent, &destination_for_race, "recovery.sqlite3") {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        let mut permissions = std::fs::metadata(&parent).unwrap().permissions();
+        permissions.set_mode(0o555);
+        std::fs::set_permissions(&parent, permissions).unwrap();
+        true
+    });
+
+    let restore = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    let mut permissions = std::fs::metadata(directory.path()).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(directory.path(), permissions).unwrap();
+    assert!(
+        blocker.join().unwrap(),
+        "restore never published a recovery snapshot before failing"
+    );
+    let error = restore
+        .expect_err("restore must fail while the destination directory is unwritable")
+        .to_string();
+    assert!(
+        error.contains("failed to restore WAL journal mode"),
+        "revert failure was hidden from the restore error: {error}"
+    );
+    let pool = connect_read_only(&destination_path).await;
+    let state: String = sqlx::query_scalar(
+        "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = 'room_wire'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(
+        (state, revision),
+        destination_before,
+        "destination changed despite an intact pre-switch restore failure"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn damaged_destination_pre_switch_failure_removes_published_recovery() {
     let directory = TestDirectory::new();
     let source_path = directory.path().join("source.sqlite3");
