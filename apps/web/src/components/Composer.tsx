@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent, FormEventHandler, KeyboardEventHandler } from "react";
+import type { FormEvent, FormEventHandler } from "react";
 
 export interface ComposerViewProps {
   readonly disabled: boolean;
@@ -8,7 +8,6 @@ export interface ComposerViewProps {
   readonly onInputElement?: (element: HTMLInputElement | null) => void;
   readonly onValueChange: (nextValue: string) => void;
   readonly onSubmit: FormEventHandler<HTMLElement>;
-  readonly onInputKeyDown?: KeyboardEventHandler<HTMLInputElement>;
 }
 
 export function ComposerView({
@@ -18,11 +17,10 @@ export function ComposerView({
   onInputElement,
   onValueChange,
   onSubmit,
-  onInputKeyDown,
 }: ComposerViewProps) {
   return (
     <div className="nw-ask-dock">
-      <form className="nw-ask-form" onSubmit={onSubmit}>
+      <form className="nw-ask-form" aria-label="Desk composer" onSubmit={onSubmit}>
         <label htmlFor="night-wire-ask-input" className="nw-sr-only">
           Ask the desk
         </label>
@@ -39,14 +37,16 @@ export function ComposerView({
           aria-keyshortcuts="/"
           aria-describedby="night-wire-ask-hint"
           onChange={(event) => onValueChange(event.target.value)}
-          onKeyDown={onInputKeyDown}
         />
         <button type="submit" className="nw-file-button" disabled={disabled}>
           File <span aria-hidden="true">↵</span>
         </button>
       </form>
-      <div id="night-wire-ask-hint" className="nw-ask-hint">
-        <span>↵ files · / focuses input · Esc clears filter</span>
+      <div className="nw-ask-hint">
+        <span id="night-wire-ask-hint">
+          <span aria-hidden="true">↵</span>
+          <span className="nw-sr-only">Enter</span> files · / focuses input · Esc clears filter
+        </span>
         <span>{statusLabel}</span>
       </div>
     </div>

@@ -277,7 +277,12 @@ export function DispatchCard({
   const handleCardBlur = useCallback((event: FocusEvent<HTMLElement>) => {
     const card = cardRef.current;
     const next = event.relatedTarget;
-    if (next instanceof Node && card && !card.contains(next)) {
+    const blurredToWhitespace =
+      next === null &&
+      event.target instanceof Node &&
+      event.target.isConnected &&
+      document.hasFocus();
+    if (blurredToWhitespace || (next instanceof Node && card && !card.contains(next))) {
       focusedChipRef.current = null;
     }
   }, []);

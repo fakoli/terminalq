@@ -442,7 +442,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(document.activeElement?.getAttribute("data-contribution-id")).toBe("ctb_0003");
   });
 
-  it("submits drafts via Composer while preserving focus and accessible names", () => {
+  it("submits drafts via Composer while preserving focus, named form landmark, and scoped shortcut description", () => {
     const onSubmitDraft = vi.fn();
     render(
       <Composer
@@ -453,17 +453,176 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
       />,
     );
 
+    const form = screen.getByRole("form", { name: "Desk composer" });
+    expect(form).toBeTruthy();
     const input = screen.getByLabelText("Ask the desk") as HTMLInputElement;
     const submit = screen.getByRole("button", { name: "File" });
     expect(submit).toBeTruthy();
 
+    const hintId = input.getAttribute("aria-describedby");
+    expect(hintId).toBe("night-wire-ask-hint");
+    const hintNode = document.getElementById(hintId!);
+    expect(hintNode?.textContent).toContain("Enter files · / focuses input · Esc clears filter");
+    expect(hintNode?.textContent).not.toContain("synthetic demo");
+
     input.focus();
     fireEvent.change(input, { target: { value: "Check sector weights" } });
-    fireEvent.submit(input.closest("form")!);
+    fireEvent.submit(form);
 
     expect(onSubmitDraft).toHaveBeenCalledWith("Check sector weights");
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
+  });
+
+  it("does not hijack focus on room switch, non-ready transitions, or after voluntary blur to whitespace (F2-F5, F10)", () => {
+    // 1. Room switch from room_night_wire to room_other must not steal focus to a card in room_other
+    const snapA = cloneSnapshot();
+    const snapB = cloneSnapshot({
+      room: { ...snapA.room, room_id: "room_other", title: "Other Wire" },
+      contributions: snapA.contributions.map((item, idx) => ({
+        ...(item as Record<string, unknown>),
+        room_id: "room_other",
+        contribution_id: `ctb_other_${idx + 1}`,
+      })),
+    });
+
+    const shellRender = render(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{ status: "ready", roomId: "room_night_wire", snapshot: snapA, notice: null }}
+      />,
+    );
+
+    const ctb2 = document.querySelector<HTMLElement>('[data-contribution-id="ctb_0002"]');
+    const chip = within(ctb2!).getByRole("button", { name: "Source · Synthetic filing index" });
+    chip.focus();
+    expect(document.activeElement).toBe(chip);
+
+    shellRender.rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{ status: "ready", roomId: "room_other", snapshot: snapB, notice: null }}
+      />,
+    );
+    expect(document.activeElement?.getAttribute("data-contribution-id")).not.toBe("ctb_other_2");
+
+    // 2. Voluntary blur to whitespace in NightWireShell disarms focus restoration on later removal
+    const otherCtb2 = document.querySelector<HTMLElement>('[data-contribution-id="ctb_other_2"]');
+    const otherChip = within(otherCtb2!).getByRole("button", {
+      name: "Source · Synthetic filing index",
+    });
+    otherChip.focus();
+    otherChip.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    const snapBWithout2 = cloneSnapshot({
+      ...snapB,
+      revision: snapB.revision + 1,
+      contributions: snapB.contributions.filter(
+        (item) => (item as { contribution_id?: string }).contribution_id !== "ctb_other_2",
+      ),
+    });
+    shellRender.rerender(
+      <NightWireShell
+        productName="TerminalQ"
+        state={{ status: "ready", roomId: "room_other", snapshot: snapBWithout2, notice: null }}
+      />,
+    );
+    expect(document.activeElement).toBe(document.body);
+    shellRender.unmount();
+
+    // 3. Voluntary blur to whitespace in Roster disarms focus restoration and empty roster resets cleanly
+    const participants: RosterParticipant[] = [
+      {
+        principal_id: "prn_a",
+        kind: "bot",
+        display_name: "Alpha Desk",
+        role: "bot",
+        status: "active",
+        joined_at: "2026-01-10T09:00:00Z",
+      },
+      {
+        principal_id: "prn_b",
+        kind: "bot",
+        display_name: "Beta Desk",
+        role: "bot",
+        status: "active",
+        joined_at: "2026-01-10T09:01:00Z",
+      },
+    ];
+    const rosterRender = render(
+      <Roster
+        participants={participants}
+        counts={{ participants: 2, contributions: 2 }}
+        selectedPrincipalId={null}
+        onSelectPrincipal={() => {}}
+      />,
+    );
+    const alphaBtn = screen.getByRole("button", { name: /Alpha Desk/i });
+    alphaBtn.focus();
+    alphaBtn.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    rosterRender.rerender(
+      <Roster
+        participants={[participants[1]!]}
+        counts={{ participants: 1, contributions: 2 }}
+        selectedPrincipalId={null}
+        onSelectPrincipal={() => {}}
+      />,
+    );
+    expect(document.activeElement).toBe(document.body);
+
+    // Emptying roster clears stale tracking without stealing focus upon repopulation
+    const betaBtn = screen.getByRole("button", { name: /Beta Desk/i });
+    betaBtn.focus();
+    rosterRender.rerender(
+      <Roster
+        participants={[]}
+        counts={{ participants: 0, contributions: 0 }}
+        selectedPrincipalId={null}
+        onSelectPrincipal={() => {}}
+      />,
+    );
+    rosterRender.rerender(
+      <Roster
+        participants={[participants[0]!]}
+        counts={{ participants: 1, contributions: 1 }}
+        selectedPrincipalId={null}
+        onSelectPrincipal={() => {}}
+      />,
+    );
+    expect(document.activeElement).toBe(document.body);
+    rosterRender.unmount();
+
+    // 4. Voluntary blur to whitespace in DispatchCard disarms focus restoration on later chip removal
+    const contribution: DispatchContribution = {
+      contribution_id: "ctb_blur_01",
+      room_id: "room_night_wire",
+      order: 1,
+      author: { principal_id: "prn_wire", kind: "bot", display_name: "Desk Wire" },
+      kind: "dispatch",
+      title: "Blur chip test",
+      summary: "Summary",
+      body: "Body text.",
+      status: "filed",
+      revision: 1,
+      created_at: "2026-01-15T14:30:00Z",
+      evidence_ids: ["evd_1", "evd_2"],
+    };
+    const cardRender = render(<DispatchCard contribution={contribution} evidenceItems={[]} />);
+    const chip1 = screen.getByRole("button", { name: "Missing source · evd_1" });
+    chip1.focus();
+    chip1.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    cardRender.rerender(
+      <DispatchCard
+        contribution={{ ...contribution, evidence_ids: ["evd_2"] }}
+        evidenceItems={[]}
+      />,
+    );
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("keeps PROFILE and REV revision tokens unbroken on narrow screens and satisfies reduced-motion and reflow CSS rules", () => {
@@ -501,6 +660,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(globalCss).toContain(":focus-visible");
     expect(globalCss).toContain("@media (forced-colors: active)");
     expect(globalCss).toContain("scroll-padding-bottom: 140px;");
+    expect(globalCss).toContain("scroll-padding-bottom: 200px;");
     expect(globalCss).toContain("min-height: 24px;");
     expect(globalCss).toContain("@media (max-width: 880px)");
     expect(globalCss).toContain("@media (max-width: 560px)");

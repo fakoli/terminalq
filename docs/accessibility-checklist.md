@@ -38,7 +38,7 @@ Test without a mouse or trackpad in the target browser:
 
 Verify in **macOS Safari** (and optionally Chromium) with **VoiceOver** enabled (`Cmd + F5`):
 
-- [ ] **Landmarks rotor (`VO + U` -> Landmarks):** Announces banner (`header.nw-masthead`), complementary (`The desk`), main (`The wire`), complementary (`Mandate, book and ledger`), and form (`Ask the desk`).
+- [ ] **Landmarks rotor (`VO + U` -> Landmarks):** Announces banner (`header.nw-masthead`), complementary (`The desk`), main (`The wire`), complementary (`Mandate, book and ledger`), and form (`Desk composer`).
 - [ ] **Headings outline (`VO + U` -> Headings):** Single `<h1>` (`TerminalQ`), logical `<h2>`–`<h4>` hierarchy with no missing section names.
 - [ ] **Roster announcements:** Each button reads participant name, role/specialty, status word (`ready`, `reading`, `removed`), and pressed toggle state (`selected` / `not selected`).
 - [ ] **Polite filter updates:** Toggling a participant filter announces `"Showing contributions from <Participant>."`; clearing back to all participants announces `"Showing contributions from all participants."`.
@@ -50,7 +50,7 @@ Verify in **macOS Safari** (and optionally Chromium) with **VoiceOver** enabled 
 
 Verify in **Linux Firefox** (and optionally Chromium) with **Orca** enabled:
 
-- [ ] **Landmark navigation (`M` / `Shift + M` in browse mode):** Reaches `The desk`, `The wire`, `Mandate, book and ledger`, and `Ask the desk` cleanly.
+- [ ] **Landmark navigation (`M` / `Shift + M` in browse mode):** Reaches `The desk`, `The wire`, `Mandate, book and ledger`, and `Desk composer` cleanly.
 - [ ] **Heading navigation (`H` / `Shift + H`):** Walks `TerminalQ`, `THE DESK`, room title, `Saved briefing`, `Dispatches filed`, `Evidence`, `Mandate`, `The book`, `Watchlist`, and `Ledger`.
 - [ ] **Interactive controls:** Roster toggle buttons (`aria-pressed`), source chips (`aria-expanded` + `aria-controls`), and Evidence provenance toggles announce state changes immediately on `Enter`/`Space`.
 - [ ] **Live region updates:** Polite filter change announcements speak without interrupting current speech abruptly; `ErrorState` and `PartialLoadNotice` status regions read clearly.

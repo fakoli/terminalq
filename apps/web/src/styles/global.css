@@ -1769,23 +1769,6 @@ main#night-wire-main:focus-visible {
     animation: none !important;
     transition: none !important;
   }
-  .nw-dot-reading {
-    animation: none;
-  }
-  .nw-dispatch-card {
-    animation: none;
-  }
-  .nw-agent-row,
-  .nw-dispatch-card,
-  .nw-detent,
-  .nw-file-button,
-  .nw-asset-dismiss,
-  .nw-button-secondary,
-  .nw-button-quiet,
-  .nw-source-chip,
-  .nw-evidence-toggle {
-    transition: none;
-  }
 }
 
 @media (forced-colors: active) {
@@ -1850,13 +1833,6 @@ main#night-wire-main:focus-visible {
     overflow: visible;
   }
 
-  button,
-  a,
-  input,
-  [tabindex] {
-    scroll-margin-bottom: 140px;
-  }
-
   .nw-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
@@ -1911,6 +1887,10 @@ main#night-wire-main:focus-visible {
 
 /* Breakpoint: <= 560px — compact masthead on one line */
 @media (max-width: 560px) {
+  html {
+    scroll-padding-bottom: 200px;
+  }
+
   .nw-masthead {
     height: 40px;
     padding: 0 12px;

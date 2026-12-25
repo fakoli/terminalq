@@ -842,6 +842,60 @@ export function NightWireShellView({
   );
 }
 
+function hasActiveParticipantFilter(
+  state: NightWireShellState,
+  currentRoomId: string | null,
+  selectedFilter: { readonly roomId: string | null; readonly principalId: string | null },
+): boolean {
+  return (
+    selectedFilter.roomId === currentRoomId &&
+    selectedFilter.principalId !== null &&
+    state.status === "ready" &&
+    state.snapshot.participants.some(
+      (participant) => toParticipant(participant)?.principal_id === selectedFilter.principalId,
+    )
+  );
+}
+
+function handleNightWireShortcut(params: {
+  readonly key: string;
+  readonly target: EventTarget | null;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly altKey: boolean;
+  readonly preventDefault: () => void;
+  readonly hasActiveFilter: boolean;
+  readonly onClearFilter: () => void;
+  readonly askInput: HTMLInputElement | null;
+}): void {
+  const element = params.target instanceof HTMLElement ? params.target : null;
+  const tag = element?.tagName ?? "";
+  const isTyping =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    Boolean(element?.isContentEditable);
+
+  if (params.key === "Escape" && params.hasActiveFilter) {
+    params.preventDefault();
+    params.onClearFilter();
+    return;
+  }
+
+  if (
+    params.key === "/" &&
+    !isTyping &&
+    !params.ctrlKey &&
+    !params.metaKey &&
+    !params.altKey &&
+    params.askInput &&
+    !params.askInput.disabled
+  ) {
+    params.preventDefault();
+    params.askInput.focus();
+  }
+}
+
 export interface NightWireShellProps {
   readonly productName: string;
   readonly state: NightWireShellState;
@@ -872,6 +926,7 @@ export function NightWireShell({
   const [hasInteractedWithFilter, setHasInteractedWithFilter] = useState(false);
   const askInputRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement | null>(null);
+  const prevRoomIdRef = useRef<string | null>(currentRoomId);
   const selectedFilterRef = useRef<{ roomId: string | null; principalId: string | null }>({
     roomId: null,
     principalId: null,
@@ -947,18 +1002,32 @@ export function NightWireShell({
   const handleMainBlur = useCallback((event: FocusEvent<HTMLElement>) => {
     const main = mainRef.current;
     const next = event.relatedTarget;
-    if (next instanceof Node && main && !main.contains(next)) {
+    const blurredToWhitespace =
+      next === null &&
+      event.target instanceof Node &&
+      event.target.isConnected &&
+      document.hasFocus();
+    if (blurredToWhitespace || (next instanceof Node && main && !main.contains(next))) {
       focusedContributionRef.current = null;
     }
   }, []);
 
   useLayoutEffect(() => {
     const main = mainRef.current;
-    const currentIds = main
+    const cards = main
       ? Array.from(main.querySelectorAll<HTMLElement>("article[data-contribution-id]"))
-          .map((item) => item.getAttribute("data-contribution-id") ?? "")
-          .filter(Boolean)
       : [];
+    const currentIds = cards
+      .map((item) => item.getAttribute("data-contribution-id") ?? "")
+      .filter(Boolean);
+
+    if (prevRoomIdRef.current !== currentRoomId || state.status !== "ready") {
+      prevRoomIdRef.current = currentRoomId;
+      focusedContributionRef.current = null;
+      prevContributionIdsRef.current = currentIds;
+      return;
+    }
+
     const prevIds = prevContributionIdsRef.current;
     prevContributionIdsRef.current = currentIds;
 
@@ -978,7 +1047,6 @@ export function NightWireShell({
       return;
     }
 
-    const cards = Array.from(main.querySelectorAll<HTMLElement>("article[data-contribution-id]"));
     if (cards.length > 0) {
       const fallbackIndex = Math.min(Math.max(tracked.index, 0), cards.length - 1);
       const fallbackCard = cards[fallbackIndex] ?? cards[0];
@@ -994,39 +1062,23 @@ export function NightWireShell({
 
     focusedContributionRef.current = null;
     main.focus();
-  }, [state]);
+  }, [currentRoomId, state]);
 
   const handleShellKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) {
       return;
     }
-    const target = event.target as HTMLElement | null;
-    const tag = target?.tagName ?? "";
-    const isTyping =
-      tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable);
-
-    const hasActiveFilter =
-      selectedFilterRef.current.roomId === currentRoomId &&
-      selectedFilterRef.current.principalId !== null &&
-      state.status === "ready" &&
-      state.snapshot.participants.some(
-        (participant) =>
-          toParticipant(participant)?.principal_id === selectedFilterRef.current.principalId,
-      );
-
-    if (event.key === "Escape" && hasActiveFilter) {
-      event.preventDefault();
-      handleSelectPrincipal(null);
-      return;
-    }
-
-    if (event.key === "/" && !isTyping && !event.ctrlKey && !event.metaKey && !event.altKey) {
-      const input = askInputRef.current;
-      if (input && !input.disabled) {
-        event.preventDefault();
-        input.focus();
-      }
-    }
+    handleNightWireShortcut({
+      key: event.key,
+      target: event.target,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      preventDefault: () => event.preventDefault(),
+      hasActiveFilter: hasActiveParticipantFilter(state, currentRoomId, selectedFilterRef.current),
+      onClearFilter: () => handleSelectPrincipal(null),
+      askInput: askInputRef.current,
+    });
   };
 
   useEffect(() => {
@@ -1037,31 +1089,17 @@ export function NightWireShell({
       if (event.target !== document.body && event.target !== document.documentElement) {
         return;
       }
-      const hasActiveFilter =
-        selectedFilterRef.current.roomId === currentRoomId &&
-        selectedFilterRef.current.principalId !== null &&
-        state.status === "ready" &&
-        state.snapshot.participants.some(
-          (participant) =>
-            toParticipant(participant)?.principal_id === selectedFilterRef.current.principalId,
-        );
-
-      if (event.key === "Escape" && hasActiveFilter) {
-        event.preventDefault();
-        selectedFilterRef.current = { roomId: currentRoomId, principalId: null };
-        setSelectedPrincipalRoomId(currentRoomId);
-        setSelectedPrincipalId(null);
-        setHasInteractedWithFilter(true);
-        return;
-      }
-
-      if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        const input = askInputRef.current;
-        if (input && !input.disabled) {
-          event.preventDefault();
-          input.focus();
-        }
-      }
+      handleNightWireShortcut({
+        key: event.key,
+        target: event.target,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey,
+        preventDefault: () => event.preventDefault(),
+        hasActiveFilter: hasActiveParticipantFilter(state, currentRoomId, selectedFilterRef.current),
+        onClearFilter: () => handleSelectPrincipal(null),
+        askInput: askInputRef.current,
+      });
     };
     document.addEventListener("keydown", onDocumentKeyDown);
     return () => document.removeEventListener("keydown", onDocumentKeyDown);

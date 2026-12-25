@@ -268,7 +268,12 @@ export function Roster({
   const handleRosterBlur = useCallback((event: FocusEvent<HTMLElement>) => {
     const list = listRef.current;
     const next = event.relatedTarget;
-    if (next instanceof Node && list && !list.contains(next)) {
+    const blurredToWhitespace =
+      next === null &&
+      event.target instanceof Node &&
+      event.target.isConnected &&
+      document.hasFocus();
+    if (blurredToWhitespace || (next instanceof Node && list && !list.contains(next))) {
       focusedTargetRef.current = null;
     }
   }, []);
@@ -295,6 +300,7 @@ export function Roster({
 
     const list = listRef.current;
     if (!list) {
+      focusedTargetRef.current = null;
       return;
     }
 
@@ -327,6 +333,7 @@ export function Roster({
   const handleRosterKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     const list = listRef.current;
     if (!list) {
+      focusedTargetRef.current = null;
       return;
     }
     const buttons = Array.from(list.querySelectorAll<HTMLButtonElement>("button.nw-agent-row"));
