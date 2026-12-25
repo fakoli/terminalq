@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from _pytest.outcomes import OutcomeException
 from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 
 _REPORT_ENV = "TERMINALQ_PYTEST_COLLECTION_REPORT"
@@ -97,7 +98,9 @@ def _item_record(item: pytest.Item) -> dict[str, Any]:
     try:
         skipped = evaluate_skip_marks(item) is not None
         xfailed = evaluate_xfail_marks(item) is not None
-    except BaseException:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except OutcomeException:
         skipped = True
         xfailed = True
     testcase = getattr(item, "_testcase", None)

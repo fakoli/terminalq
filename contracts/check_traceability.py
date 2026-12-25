@@ -62,6 +62,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,7 @@ _ACTIVE_PYTEST_EVIDENCE: ContextVar[dict[str, Any] | None] = ContextVar(
 _CONTROLLED_PROTOCOL_DEPTH: ContextVar[int] = ContextVar(
     "terminalq_controlled_protocol_depth", default=0
 )
-_RUNNER_EXECUTION_CACHE: ContextVar[dict[tuple[str, str], bool] | None] = ContextVar(
+_RUNNER_EXECUTION_CACHE: ContextVar[dict[tuple[str, str], Any] | None] = ContextVar(
     "terminalq_runner_execution_cache", default=None
 )
 
@@ -2985,6 +2986,8 @@ def _cargo_test_source(root: Path, package: str, target: str) -> Path | None:
         for entry in configured_tests:
             if not isinstance(entry, dict) or entry.get("name") != target:
                 continue
+            if entry.get("harness", True) is not True:
+                return None
             configured_path = entry.get("path", f"tests/{target}.rs")
             if isinstance(configured_path, str):
                 source = _safe_file(root, manifest_dir, configured_path)
@@ -3013,8 +3016,10 @@ def _cargo_target_for_source(root: Path, source: Path) -> tuple[str, str] | None
                 if not isinstance(entry, dict):
                     continue
                 target = entry.get("name")
-                configured_path = entry.get("path")
-                if not isinstance(target, str) or not isinstance(configured_path, str):
+                if not isinstance(target, str):
+                    continue
+                configured_path = entry.get("path", f"tests/{target}.rs")
+                if not isinstance(configured_path, str):
                     continue
                 candidate = _safe_file(root, manifest.parent, configured_path)
                 if candidate is not None:
@@ -3023,6 +3028,8 @@ def _cargo_target_for_source(root: Path, source: Path) -> tuple[str, str] | None
                     except OSError:
                         configured_source = None
                     if configured_source == resolved_source:
+                        if entry.get("harness", True) is not True:
+                            return None
                         return package, target
         tests_dir = manifest.parent / "tests"
         try:
@@ -3043,6 +3050,79 @@ def _cargo_listing_timeout_seconds() -> int:
     except ValueError:
         return 120
     return timeout if 1 <= timeout <= 600 else 120
+
+
+@contextlib.contextmanager
+def _isolated_cargo_target(root: Path):
+    """Yield a checker-owned, nofollow-validated Cargo target directory."""
+    root_path = Path(os.path.abspath(root))
+    cache = _RUNNER_EXECUTION_CACHE.get()
+    cache_key = ("cargo-target", str(root_path))
+    state = cache.get(cache_key) if cache is not None else None
+    temporary: tempfile.TemporaryDirectory[str] | None = None
+    target: Path | None = None
+    owned = False
+
+    if (
+        isinstance(state, tuple)
+        and len(state) == 2
+        and isinstance(state[0], tempfile.TemporaryDirectory)
+        and isinstance(state[1], Path)
+    ):
+        temporary, target = state
+    else:
+        try:
+            root_metadata = os.lstat(root_path)
+            if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+                yield None
+                return
+            temporary = tempfile.TemporaryDirectory(
+                prefix=".terminalq-cargo-target-", dir=root_path
+            )
+            target = Path(temporary.name)
+            target_metadata = os.lstat(target)
+            if (
+                stat.S_ISLNK(target_metadata.st_mode)
+                or not stat.S_ISDIR(target_metadata.st_mode)
+                or target.parent != root_path
+            ):
+                temporary.cleanup()
+                yield None
+                return
+        except OSError:
+            if temporary is not None:
+                temporary.cleanup()
+            yield None
+            return
+        if cache is None:
+            owned = True
+        else:
+            cache[cache_key] = (temporary, target)
+
+    try:
+        assert target is not None
+        metadata = os.lstat(target)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            target = None
+    except OSError:
+        target = None
+    try:
+        yield target
+    finally:
+        if owned and temporary is not None:
+            temporary.cleanup()
+
+
+def _cleanup_runner_execution_cache(cache: dict[tuple[str, str], Any]) -> None:
+    for key, state in list(cache.items()):
+        if (
+            key[0] == "cargo-target"
+            and isinstance(state, tuple)
+            and state
+            and isinstance(state[0], tempfile.TemporaryDirectory)
+        ):
+            state[0].cleanup()
+            cache.pop(key, None)
 
 
 def _cargo_listed_tests(
@@ -3067,32 +3147,32 @@ def _cargo_listed_tests(
     ]
     if ignored_only:
         command.append("--ignored")
-    environment = os.environ.copy()
-    environment["CARGO_NET_OFFLINE"] = "true"
-    # A caller-provided shared target directory can reuse a libtest binary from
-    # a different temporary repository with the same package/target names.
-    # Keep compiled collection evidence bound to this exact repository.
-    environment["CARGO_TARGET_DIR"] = str(Path(root_text) / "target")
-    timeout = _cargo_listing_timeout_seconds()
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=root_text,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, (
-            f"cargo test listing timed out after {timeout} seconds for "
-            f"package {package!r} target {target!r}"
-        )
-    except OSError as exc:
-        return None, f"cargo test listing could not start: {exc.__class__.__name__}"
-    except subprocess.SubprocessError as exc:
-        return None, f"cargo test listing failed: {exc.__class__.__name__}"
+    with _isolated_cargo_target(Path(root_text)) as target_directory:
+        if target_directory is None:
+            return None, f"cargo test target directory is unsafe for package {package!r}"
+        environment = os.environ.copy()
+        environment["CARGO_NET_OFFLINE"] = "true"
+        environment["CARGO_TARGET_DIR"] = str(target_directory)
+        timeout = _cargo_listing_timeout_seconds()
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=root_text,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return None, (
+                f"cargo test listing timed out after {timeout} seconds for "
+                f"package {package!r} target {target!r}"
+            )
+        except OSError as exc:
+            return None, f"cargo test listing could not start: {exc.__class__.__name__}"
+        except subprocess.SubprocessError as exc:
+            return None, f"cargo test listing failed: {exc.__class__.__name__}"
     if completed.returncode != 0:
         return None, (
             f"cargo test listing exited {completed.returncode} for "
@@ -3282,29 +3362,34 @@ def _rust_exact_test_passes(root: Path, source: Path, selector: str) -> bool:
 
     def execute() -> bool:
         timeout = _cargo_listing_timeout_seconds()
-        try:
-            completed = subprocess.run(
-                [
-                    "cargo",
-                    "test",
-                    "--locked",
-                    "-p",
-                    package,
-                    "--test",
-                    target_name,
-                    selector,
-                    "--",
-                    "--exact",
-                ],
-                cwd=root,
-                env=_controlled_runner_environment(root),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
+        with _isolated_cargo_target(root) as target_directory:
+            if target_directory is None:
+                return False
+            environment = _controlled_runner_environment(root)
+            environment["CARGO_TARGET_DIR"] = str(target_directory)
+            try:
+                completed = subprocess.run(
+                    [
+                        "cargo",
+                        "test",
+                        "--locked",
+                        "-p",
+                        package,
+                        "--test",
+                        target_name,
+                        selector,
+                        "--",
+                        "--exact",
+                    ],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
         output = completed.stdout + "\n" + completed.stderr
         return completed.returncode == 0 and re.search(
             r"test result: ok\.\s+1 passed;\s+0 failed;\s+0 ignored", output
@@ -4080,7 +4165,8 @@ def check_traceability(
     evidence_token = _ACTIVE_PYTEST_EVIDENCE.set(
         _run_python_evidence(root, python_references, controlled_results)
     )
-    runner_cache_token = _RUNNER_EXECUTION_CACHE.set({})
+    runner_cache: dict[tuple[str, str], Any] = {}
+    runner_cache_token = _RUNNER_EXECUTION_CACHE.set(runner_cache)
 
     for row in rows:
         line = row["_line"]
@@ -4171,6 +4257,7 @@ def check_traceability(
         for reference in test_refs:
             _validate_test(root, reference, errors, row_label)
 
+    _cleanup_runner_execution_cache(runner_cache)
     _RUNNER_EXECUTION_CACHE.reset(runner_cache_token)
     _ACTIVE_PYTEST_EVIDENCE.reset(evidence_token)
     for prd, requirement in sorted(shipping_requirements):

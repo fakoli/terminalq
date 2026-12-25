@@ -657,6 +657,22 @@ class RepositoryTraceabilityTests(unittest.TestCase):
         self.assertIn("requirements=2 criteria=3 rows=5", stdout.getvalue())
 
 
+class PytestTraceabilityPluginTests(unittest.TestCase):
+    def test_item_record_propagates_keyboard_interrupt_from_mark_evaluation(self) -> None:
+        import pytest_traceability_plugin
+
+        item = mock.Mock()
+        with (
+            mock.patch.object(
+                pytest_traceability_plugin,
+                "evaluate_skip_marks",
+                side_effect=KeyboardInterrupt,
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            pytest_traceability_plugin._item_record(item)
+
+
 class TraceabilityGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -829,6 +845,39 @@ def test_controlled_rejection(traceability_scenario, traceability_rejection):
         (crate / "tests" / "health_tdd.rs").write_text(
             "#[test]\nfn health_contract() {\n    assert!(demo::ready());\n}\n", encoding="utf-8"
         )
+
+    def write_rust_fixture_evidence_target(self) -> str:
+        self.write_rust_test_target()
+        reference = "crates/demo/tests/health_tdd.rs::health_contract"
+        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
+            """#[test]
+fn health_contract() {
+    let repository = std::path::PathBuf::from(
+        std::env::var("TERMINALQ_TRACEABILITY_ROOT").unwrap()
+    );
+    let primary_reference = "scenarios/health.json#health-ok";
+    let primary_path = repository.join(primary_reference.split('#').next().unwrap());
+    let primary = std::fs::read_to_string(primary_path).unwrap();
+    assert!(primary.contains("health-ok"));
+    assert!(primary.contains("acceptance_criteria"));
+    assert!(primary.contains("contract_references"));
+    assert!(primary.contains("executable_tests"));
+    assert!(primary.contains("verification"));
+
+    let controlled_reference = "scenarios/controlled-invalid.json#health-contract-invalid";
+    let controlled_path = repository.join(controlled_reference.split('#').next().unwrap());
+    let controlled = std::fs::read_to_string(controlled_path).unwrap();
+    assert!(controlled.contains("health-contract-invalid"));
+    assert!(controlled.contains("expected_exit"));
+    assert!(controlled.contains("expected_diagnostic"));
+    let actual = std::env::var("TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS").unwrap();
+    assert!(actual.contains("actual_exit"));
+    assert!(actual.contains("actual_diagnostic"));
+}
+""",
+            encoding="utf-8",
+        )
+        return reference
 
     def write_typescript_test_target(self) -> None:
         app = self.root / "apps" / "web"
@@ -2116,36 +2165,7 @@ def pytest_collection_modifyitems(items):
         self.assertEqual(0, result, stderr)
 
     def test_accepts_rust_runner_consuming_fixture_evidence(self) -> None:
-        self.write_rust_test_target()
-        reference = "crates/demo/tests/health_tdd.rs::health_contract"
-        (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
-            """#[test]
-fn health_contract() {
-    let repository = std::path::PathBuf::from(
-        std::env::var("TERMINALQ_TRACEABILITY_ROOT").unwrap()
-    );
-    let primary_reference = "scenarios/health.json#health-ok";
-    let primary_path = repository.join(primary_reference.split('#').next().unwrap());
-    let primary = std::fs::read_to_string(primary_path).unwrap();
-    assert!(primary.contains("health-ok"));
-    assert!(primary.contains("acceptance_criteria"));
-    assert!(primary.contains("contract_references"));
-    assert!(primary.contains("executable_tests"));
-    assert!(primary.contains("verification"));
-
-    let controlled_reference = "scenarios/controlled-invalid.json#health-contract-invalid";
-    let controlled_path = repository.join(controlled_reference.split('#').next().unwrap());
-    let controlled = std::fs::read_to_string(controlled_path).unwrap();
-    assert!(controlled.contains("health-contract-invalid"));
-    assert!(controlled.contains("expected_exit"));
-    assert!(controlled.contains("expected_diagnostic"));
-    let actual = std::env::var("TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS").unwrap();
-    assert!(actual.contains("actual_exit"));
-    assert!(actual.contains("actual_diagnostic"));
-}
-""",
-            encoding="utf-8",
-        )
+        reference = self.write_rust_fixture_evidence_target()
         self.write_matrix(
             [
                 "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
@@ -2157,6 +2177,41 @@ fn health_contract() {
         result, _, stderr = self.run_checker()
 
         self.assertEqual(0, result, stderr)
+
+    def test_rust_runner_ignores_symlinked_default_target_directory(self) -> None:
+        reference = self.write_rust_fixture_evidence_target()
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+        with tempfile.TemporaryDirectory() as outside_directory:
+            outside = Path(outside_directory)
+            (self.root / "target").symlink_to(outside, target_is_directory=True)
+
+            result, _, stderr = self.run_checker()
+
+            self.assertEqual(0, result, stderr)
+            self.assertEqual([], list(outside.iterdir()))
+
+    def test_rust_runner_ignores_inherited_external_target_directory(self) -> None:
+        reference = self.write_rust_fixture_evidence_target()
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                f"scenarios/health.json#health-ok | {reference} |"
+            ]
+        )
+        self.use_runner_only_evidence(reference)
+        with tempfile.TemporaryDirectory() as outside_directory:
+            outside = Path(outside_directory)
+            with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(outside)}):
+                result, _, stderr = self.run_checker()
+
+            self.assertEqual(0, result, stderr)
+            self.assertEqual([], list(outside.iterdir()))
 
     def test_rejects_rust_fixture_literals_in_comments_and_panicking_test(self) -> None:
         self.write_rust_test_target()
@@ -2372,6 +2427,55 @@ fn health_contract() {
 
         self.assertEqual(0, result, stderr)
 
+    def test_rejects_custom_harness_rust_target_with_fabricated_output(self) -> None:
+        self.write_rust_test_target()
+        crate = self.root / "crates" / "demo"
+        (crate / "Cargo.toml").write_text(
+            """[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[[test]]
+name = "health_tdd"
+path = "tests/health_tdd.rs"
+harness = false
+""",
+            encoding="utf-8",
+        )
+        (crate / "tests" / "health_tdd.rs").write_text(
+            """fn health_contract() {}
+fn main() {
+    if std::env::args().any(|argument| argument == "--list") {
+        println!("health_contract: test");
+    } else {
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored");
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        command = (
+            "cargo test --locked -p demo --test health_tdd "
+            "health_contract -- --exact"
+        )
+        self.write_matrix(
+            [
+                "| R001 | demo | T001:1; T001:2 | operation:healthGet | "
+                "scenarios/health.json#health-ok | "
+                f"crates/demo/tests/health_tdd.rs::health_contract; {command} |"
+            ]
+        )
+
+        result, _, stderr = self.run_checker()
+
+        self.assertEqual(1, result)
+        self.assertIn(
+            "unresolved executable test crates/demo/tests/health_tdd.rs::health_contract",
+            stderr,
+        )
+        self.assertIn(f"unresolved executable test {command}", stderr)
+
     def test_rejects_ignored_rust_selector_and_exact_cargo_filter(self) -> None:
         self.write_rust_test_target()
         (self.root / "crates" / "demo" / "tests" / "health_tdd.rs").write_text(
@@ -2447,9 +2551,10 @@ fn health_contract() {
 
         self.assertEqual(frozenset({"health_contract"}), tests)
         self.assertIsNone(error)
-        self.assertEqual(
-            str(self.root / "target"), run.call_args.kwargs["env"]["CARGO_TARGET_DIR"]
-        )
+        observed_target = Path(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"])
+        self.assertEqual(self.root, observed_target.parent)
+        self.assertTrue(observed_target.name.startswith(".terminalq-cargo-target-"))
+        self.assertNotEqual(Path("/shared/stale-target"), observed_target)
 
     def test_rejects_zero_test_exact_cargo_filter(self) -> None:
         self.write_rust_test_target()
