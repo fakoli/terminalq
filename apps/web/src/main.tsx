@@ -10,6 +10,6 @@ if (!rootElement) {
 
 createRoot(rootElement).render(
   <StrictMode>
-    <TerminalQApp />
+    <TerminalQApp productName="TerminalQ" />
   </StrictMode>,
 );

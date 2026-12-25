@@ -1,4 +1,5 @@
 import { useLastRoom } from "./hooks/useLastRoom";
+import type { LastRoomState } from "./hooks/useLastRoom";
 
 function text(value: unknown): string | null {
   return typeof value === "string" ? value : null;
@@ -32,13 +33,17 @@ function currentBriefing(artifacts: Array<Record<string, unknown>>) {
     }, undefined);
 }
 
-export function TerminalQApp() {
-  const lastRoom = useLastRoom();
+export interface TerminalQAppViewProps {
+  readonly productName: string;
+  readonly state: LastRoomState;
+}
+
+export function TerminalQAppView({ productName, state: lastRoom }: TerminalQAppViewProps) {
 
   if (lastRoom.status === "loading") {
     return (
       <main data-room-state="loading">
-        <h1>TerminalQ</h1>
+        <h1>{productName}</h1>
         <p>Restoring your saved room…</p>
       </main>
     );
@@ -47,7 +52,7 @@ export function TerminalQApp() {
   if (lastRoom.status === "empty") {
     return (
       <main data-room-state="empty">
-        <h1>TerminalQ</h1>
+        <h1>{productName}</h1>
         <p>No saved room is selected.</p>
       </main>
     );
@@ -56,7 +61,7 @@ export function TerminalQApp() {
   if (lastRoom.status !== "ready") {
     return (
       <main data-room-state={lastRoom.status}>
-        <h1>TerminalQ</h1>
+        <h1>{productName}</h1>
         <p role="status">{lastRoom.notice}</p>
       </main>
     );
@@ -77,7 +82,7 @@ export function TerminalQApp() {
   return (
     <main data-room-state="ready" data-room-id={lastRoom.roomId}>
       <header>
-        <h1>TerminalQ</h1>
+        <h1>{productName}</h1>
         <h2>{snapshot.room.title}</h2>
         <code>{snapshot.room.room_id}</code>
       </header>
@@ -113,4 +118,13 @@ export function TerminalQApp() {
       </section>
     </main>
   );
+}
+
+export interface TerminalQAppProps {
+  readonly productName: string;
+}
+
+export function TerminalQApp({ productName }: TerminalQAppProps) {
+  const state = useLastRoom();
+  return <TerminalQAppView productName={productName} state={state} />;
 }

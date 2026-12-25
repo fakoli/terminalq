@@ -2,7 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import snapshot from "../../../contracts/examples/room-snapshot.json";
-import { TerminalQApp } from "../src/TerminalQApp";
+import { TerminalQApp, TerminalQAppView } from "../src/TerminalQApp";
 import { useLastRoom } from "../src/hooks/useLastRoom";
 
 vi.mock("../src/hooks/useLastRoom", () => ({
@@ -17,6 +17,24 @@ afterEach(() => {
 });
 
 describe("TerminalQApp", () => {
+  it("renders the presentational room view from typed fixture-backed state", () => {
+    render(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot,
+          notice: null,
+        }}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
+    expect(screen.getByText("brief_0001")).toBeTruthy();
+    expect(useLastRoomMock).not.toHaveBeenCalled();
+  });
+
   it("renders the restored room, briefing, evidence and stable identifiers", () => {
     useLastRoomMock.mockReturnValue({
       status: "ready",
@@ -25,7 +43,7 @@ describe("TerminalQApp", () => {
       notice: null,
     });
 
-    render(<TerminalQApp />);
+    render(<TerminalQApp productName="TerminalQ" />);
 
     expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
     expect(screen.getByText("brief_0001")).toBeTruthy();
@@ -66,7 +84,7 @@ describe("TerminalQApp", () => {
       notice: null,
     });
 
-    render(<TerminalQApp />);
+    render(<TerminalQApp productName="TerminalQ" />);
 
     expect(screen.getByText("brief_0001")).toBeTruthy();
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
@@ -88,7 +106,7 @@ describe("TerminalQApp", () => {
       notice,
     });
 
-    render(<TerminalQApp />);
+    render(<TerminalQApp productName="TerminalQ" />);
 
     expect(screen.getByText(notice)).toBeTruthy();
     expect(screen.queryByText("brief_0001")).toBeNull();
