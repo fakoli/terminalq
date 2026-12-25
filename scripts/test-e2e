@@ -137,6 +137,14 @@ if [[ -z "${TERMINALQ_CHROMIUM_EXECUTABLE:-}" ]]; then
       const roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), ".cache", "ms-playwright")].filter(Boolean);
       for (const root of roots) {
         if (!fs.existsSync(root)) continue;
+        const shellDirs = fs.readdirSync(root).filter((n) => /^chromium_headless_shell-\d+$/.test(n))
+          .sort((a, b) => Number(b.slice(24)) - Number(a.slice(24)));
+        for (const d of shellDirs) {
+          for (const rel of ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell"]) {
+            const p = path.join(root, d, rel);
+            if (fs.existsSync(p)) { process.stdout.write(p); process.exit(0); }
+          }
+        }
         const dirs = fs.readdirSync(root).filter((n) => /^chromium-\d+$/.test(n))
           .sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)));
         for (const d of dirs) {
@@ -187,7 +195,13 @@ curl -fsS -b "${seed_cookies}" \
 kill "${seed_pid}" 2>/dev/null || true
 wait "${seed_pid}" 2>/dev/null || true
 
-# 2. Launch both live synthetic backends right before Playwright runs.
+# 2. Launch live synthetic backends right before Playwright runs.
+#    - main: fresh empty home for full lifecycle journeys (unauth -> empty -> seed -> happy -> error)
+#    - restart-reopen: seeded home restarted across SQLite for restart recovery verification
+#    - qualification: isolated copy of the seeded home for accessibility & responsive visual suites
+qual_home="${tmp_root}/home-qualification"
+cp -a "${restart_home}" "${qual_home}"
+
 start_tq "${tmp_root}/home-main" "main"
 export TERMINALQ_E2E_ORIGIN="${LAST_ORIGIN}"
 export TERMINALQ_E2E_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
@@ -196,5 +210,9 @@ export TERMINALQ_E2E_BOOTSTRAP_SECRET="${LAST_SECRET}"
 start_tq "${restart_home}" "restart-reopen"
 export TERMINALQ_E2E_RESTARTED_ORIGIN="${LAST_ORIGIN}"
 export TERMINALQ_E2E_RESTARTED_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
+
+start_tq "${qual_home}" "qualification"
+export TERMINALQ_E2E_QUALIFICATION_ORIGIN="${LAST_ORIGIN}"
+export TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL="file://${LAST_HANDOFF_FILE}"
 
 (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")

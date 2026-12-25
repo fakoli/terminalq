@@ -1,5 +1,5 @@
 import { expect, test as base } from "@playwright/test";
-import type { BrowserContext, Page } from "@playwright/test";
+import type { Browser, BrowserContext, BrowserContextOptions, Page } from "@playwright/test";
 
 export const SEED_ROOM_ID = "room_night_wire";
 export const NIGHT_WIRE_STARTER_PROMPT =
@@ -14,6 +14,11 @@ export interface SyntheticBackendTarget {
 export interface RestartedBackendTarget {
   readonly origin: string;
   readonly handoffUrl: string;
+}
+
+export interface QualificationSession {
+  readonly origin: string;
+  readonly cookies: Awaited<ReturnType<BrowserContext["cookies"]>>;
 }
 
 function requiredEnv(name: string): string {
@@ -156,10 +161,41 @@ export async function seedNightWireRoomAndSelect(
   }
 }
 
-export const test = base.extend<{
-  backend: SyntheticBackendTarget;
-  restartedBackend: RestartedBackendTarget;
-}>({
+export async function openAuthenticatedQualificationPage(
+  browser: Browser,
+  session: QualificationSession,
+  options: BrowserContextOptions = {},
+): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    ...options,
+  });
+  try {
+    await context.addCookies(session.cookies);
+    const page = await context.newPage();
+    await page.goto(`${session.origin}/`, { waitUntil: "networkidle" });
+    const main = page.locator("main#night-wire-main");
+    await expect(main).toHaveAttribute("data-room-state", "ready");
+    await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+    });
+    return { context, page };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+export const test = base.extend<
+  {
+    backend: SyntheticBackendTarget;
+    restartedBackend: RestartedBackendTarget;
+  },
+  {
+    qualificationSession: QualificationSession;
+  }
+>({
   backend: async ({}, use) => {
     await use({
       origin: assertLoopbackOrigin(requiredEnv("TERMINALQ_E2E_ORIGIN"), "TERMINALQ_E2E_ORIGIN"),
@@ -176,6 +212,30 @@ export const test = base.extend<{
       handoffUrl: requiredEnv("TERMINALQ_E2E_RESTARTED_HANDOFF_URL"),
     });
   },
+  qualificationSession: [
+    async ({ browser }, use) => {
+      const origin = assertLoopbackOrigin(
+        requiredEnv("TERMINALQ_E2E_QUALIFICATION_ORIGIN"),
+        "TERMINALQ_E2E_QUALIFICATION_ORIGIN",
+      );
+      const handoffUrl = requiredEnv("TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL");
+      const bootstrapContext = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      try {
+        const appPage = await authenticateViaHandoff(bootstrapContext, { origin, handoffUrl });
+        const main = appPage.locator("main#night-wire-main");
+        await expect(main).toHaveAttribute("data-room-state", "ready");
+        await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);
+        const cookies = await bootstrapContext.cookies();
+        await bootstrapContext.close();
+        await use({ origin, cookies });
+      } finally {
+        await bootstrapContext.close().catch(() => undefined);
+      }
+    },
+    { scope: "worker" },
+  ],
 });
 
 export { expect };

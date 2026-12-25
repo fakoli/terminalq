@@ -20,7 +20,7 @@ const SOURCE_EXTENSION_SET: ReadonlySet<string> = new Set(SOURCE_EXTENSIONS);
 const IGNORED_DIRECTORIES = new Set(["dist", "node_modules"]);
 const SAFE_COMPONENT_EXTERNAL_MODULES = ["react", "react-dom"] as const;
 const SAFE_PRODUCTION_EXTERNAL_MODULES = ["react", "react-dom"] as const;
-const SAFE_END_TO_END_EXTERNAL_MODULES = ["@playwright/test"] as const;
+const SAFE_END_TO_END_EXTERNAL_MODULES = ["@playwright/test", "@axe-core/playwright"] as const;
 const SAFE_VITE_CONFIG_EXTERNAL_MODULES = ["vite", "@vitejs/plugin-react"] as const;
 const SAFE_TEST_EXTERNAL_MODULES = [
   "node:",
