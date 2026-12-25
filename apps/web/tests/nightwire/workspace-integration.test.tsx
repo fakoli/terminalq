@@ -20,6 +20,7 @@ import {
   type MandateUpdateResult,
   type RoomSnapshot,
   type Session,
+  type SubmissionRequest,
   type SubmissionResult,
   type VerdictArtifact,
 } from "../../src/nightwire/api";
@@ -733,6 +734,10 @@ describe("Night Wire workspace integration, version history, and recovery states
           completed_at: "2026-12-22T22:46:00Z",
           scope_explanation: scopeExplanation,
         },
+        dispatches: [],
+        artifact_ids: [],
+        lede: null,
+        generated_at: "2026-12-22T22:46:00Z",
       },
     });
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={scopeDesk} />);
@@ -999,7 +1004,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       ).toBeTruthy();
     });
 
-    // Dismissing ThreadErrorCard when a prior unsupported result existed must NOT bounce back to ScopeSheetCard (F3)
+    // 409 retry must allocate a fresh idempotency_key and submit the refreshed expected_revision (9)
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
     await waitFor(() => expect(receivedRequests).toHaveLength(6));
     expect(receivedRequests[5]?.idempotency_key).not.toBe(receivedRequests[4]?.idempotency_key);
@@ -1120,6 +1125,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     const goldenSession = loadGoldenSession();
     const sse = createControlledSseResponse();
     let patchCount = 0;
+    let resolveNoopPatch!: (response: Response) => void;
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -1132,19 +1138,9 @@ describe("Night Wire workspace integration, version history, and recovery states
       if (url.endsWith("/mandate") && init?.method === "PATCH") {
         patchCount += 1;
         if (patchCount === 1) {
-          const baseResult = loadGoldenMandateUpdate();
-          return jsonResponse(
-            {
-              ...baseResult,
-              mandate: golden.artifacts.find((artifact) => artifact.kind === "mandate")!,
-              room_revision: golden.revision,
-              changed: false,
-              rebrief_status: "unchanged",
-              superseded_artifact_id: null,
-              briefing_artifact_id: null,
-            },
-            200,
-          );
+          return new Promise<Response>((resolve) => {
+            resolveNoopPatch = resolve;
+          });
         }
         return jsonResponse(
           {
@@ -1180,6 +1176,25 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     await waitFor(() => {
       expect(patchCount).toBe(1);
+      expect(horizonSelect.disabled).toBe(true);
+    });
+    const baseResult = loadGoldenMandateUpdate();
+    resolveNoopPatch(
+      jsonResponse(
+        {
+          ...baseResult,
+          mandate: golden.artifacts.find((artifact) => artifact.kind === "mandate")!,
+          room_revision: golden.revision,
+          changed: false,
+          rebrief_status: "unchanged",
+          superseded_artifact_id: null,
+          briefing_artifact_id: null,
+        },
+        200,
+      ),
+    );
+
+    await waitFor(() => {
       expect(horizonSelect.disabled).toBe(false);
     });
     expect(screen.getByRole("main", { name: "The wire" }).getAttribute("data-workspace-state")).toBe(
@@ -1258,5 +1273,416 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(document.querySelector('[data-nightwire-state="error"]')).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry desk" }));
     expect(errorDesk.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears pendingQuestion on submit convergence, announces idle-to-v1 briefing, and allows dismissing idle-room ThreadErrorCard (Round 2 F1/F2/F9)", async () => {
+    const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
+    const idleSnapshot = structuredClone(golden);
+    idleSnapshot.revision = 4;
+    idleSnapshot.room.revision = 4;
+    idleSnapshot.watermark.event_seq = 4;
+    idleSnapshot.contributions = [];
+    idleSnapshot.artifacts = idleSnapshot.artifacts.filter(
+      (artifact) => artifact.kind !== "briefing" && artifact.kind !== "verdict",
+    );
+    idleSnapshot.counts = {
+      ...idleSnapshot.counts,
+      contributions: 0,
+      messages: 0,
+      dispatches: 0,
+      syntheses: 0,
+    };
+    delete idleSnapshot.filing;
+
+    const firstBriefingSnapshot = structuredClone(golden);
+    firstBriefingSnapshot.revision = 5;
+    firstBriefingSnapshot.room.revision = 5;
+    firstBriefingSnapshot.watermark.event_seq = 5;
+    firstBriefingSnapshot.contributions = firstBriefingSnapshot.contributions.map((item) =>
+      item.kind === "message" ? { ...item, body: "Authoritative server question text" } : item,
+    );
+
+    const sse = createControlledSseResponse();
+    let submissionAttempts = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/events")) {
+        return sse.response;
+      }
+      if (url.endsWith("/submissions") && init?.method === "POST") {
+        submissionAttempts += 1;
+        if (submissionAttempts === 1) {
+          return jsonResponse(
+            {
+              type: "https://terminalq.local/problems/unavailable",
+              title: "Service unavailable",
+              status: 503,
+              detail: "The store is temporarily unavailable.",
+              code: "store_unavailable",
+              instance: "/api/v1/rooms/room_night_wire/submissions",
+            },
+            503,
+            "application/problem+json",
+          );
+        }
+        return jsonResponse(
+          makeFiledSubmissionResult("sub_idle_first", firstBriefingSnapshot, 5),
+          200,
+        );
+      }
+      if (url.endsWith("/snapshot")) {
+        return jsonResponse(submissionAttempts >= 2 ? firstBriefingSnapshot : idleSnapshot, 200);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <NightWireWorkspace
+        roomId="room_night_wire"
+        initialSnapshot={idleSnapshot}
+        initialSession={goldenSession}
+      />,
+    );
+
+    expect(screen.getByText("Ask the desk a question, or pick a scenario below.")).toBeTruthy();
+
+    // 1. Idle-room filing failure renders Dismiss button and returns cleanly to IdleDeskState (F9)
+    const askInput = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
+    fireEvent.change(askInput, { target: { value: "First idle prompt" } });
+    fireEvent.submit(askInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByText("The store is temporarily unavailable.")).toBeTruthy();
+    });
+    const dismissButton = screen.getByRole("button", { name: "Dismiss" });
+    fireEvent.click(dismissButton);
+    expect(screen.getByText("Ask the desk a question, or pick a scenario below.")).toBeTruthy();
+
+    // 2. Filing succeeds and refreshes snapshot to revision 5 inside submitPrompt:
+    // pendingQuestion must NOT stay stuck overriding the authoritative server question (F1),
+    // and the idle -> v1 transition must announce the new briefing politely (F2).
+    fireEvent.change(askInput, { target: { value: "Client typed first prompt" } });
+    fireEvent.submit(askInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+      expect(screen.getByText("Authoritative server question text")).toBeTruthy();
+    });
+    expect(screen.queryByText("Client typed first prompt")).toBeNull();
+
+    await waitFor(() => {
+      const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
+      expect(liveRegion?.textContent).toContain("Briefing v1 published: HOLD & TRIM.");
+    });
+
+    sse.close();
+  });
+
+  it("ignores stale overlapping same-room panel retries (F4) and closes BriefingHistoryBar comparison on version/room switch (F5)", async () => {
+    const golden = loadGoldenSnapshot();
+    const rebriefed = createConservativeRebriefSnapshot(golden);
+    const briefings = rebriefed.artifacts.filter(
+      (a): a is BriefingArtifact => a.kind === "briefing",
+    );
+    const currentBriefing = briefings.find((b) => b.status === "current") ?? null;
+
+    let resolveFirstRetry!: () => void;
+    let rejectFirstRetry!: (err: Error) => void;
+    let resolveSecondRetry!: () => void;
+    let retryCall = 0;
+
+    const onRetryPanel = vi.fn(() => {
+      retryCall += 1;
+      if (retryCall === 1) {
+        return new Promise<void>((resolve, reject) => {
+          resolveFirstRetry = resolve;
+          rejectFirstRetry = reject;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveSecondRetry = resolve;
+      });
+    });
+
+    const deskA = makeDeskState({
+      status: "ready",
+      snapshot: rebriefed,
+      revision: rebriefed.revision,
+      currentBriefing,
+      briefingVersions: briefings,
+      currentMandate: null,
+      mandateProblem: {
+        type: "about:blank",
+        title: "Mandate unavailable",
+        status: 503,
+        detail: "Mandate panel failed to load.",
+        code: "mandate_unavailable",
+        instance: "",
+      },
+      currentBook: rebriefed.artifacts.find((a) => a.kind === "book") ?? null,
+      currentLedger: rebriefed.artifacts.find((a) => a.kind === "ledger") ?? null,
+      currentVerdict:
+        rebriefed.artifacts.find(
+          (a): a is VerdictArtifact => a.kind === "verdict" && a.status === "current",
+        ) ?? null,
+    });
+
+    const { rerender } = render(
+      <NightWireWorkspaceView
+        productName="TerminalQ"
+        desk={deskA}
+        onRetryPanel={onRetryPanel}
+      />,
+    );
+
+    // Trigger two overlapping same-room mandate retries via MandatePanel's empty-state Retry button (F4)
+    const mandateRetryBtn = screen.getByRole("button", { name: "Retry" });
+    fireEvent.click(mandateRetryBtn);
+    fireEvent.click(mandateRetryBtn);
+    expect(onRetryPanel).toHaveBeenCalledTimes(2);
+
+    // Reject the FIRST (stale) retry after the second is already in flight: must NOT surface stale error
+    await act(async () => {
+      rejectFirstRetry(new Error("Stale first failure"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(screen.queryByText("Stale first failure")).toBeNull();
+    void resolveFirstRetry;
+
+    // Resolve the SECOND (latest) retry cleanly
+    await act(async () => {
+      resolveSecondRetry();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(screen.queryByText("Stale first failure")).toBeNull();
+
+    // Open BriefingHistoryBar compare drawer, then switch briefing version -> drawer must close (F5)
+    fireEvent.click(screen.getByRole("button", { name: "Compare v1" }));
+    expect(
+      screen.getByRole("region", { name: "Preserved briefing v1 comparison" }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /v1 · prior/ }));
+    expect(screen.queryByRole("region", { name: /comparison/ })).toBeNull();
+
+    // Re-open compare drawer, then switch rooms -> drawer must reset closed on room B (F5)
+    fireEvent.click(screen.getByRole("button", { name: "Compare v2" }));
+    expect(
+      screen.getByRole("region", { name: "Preserved briefing v2 comparison" }),
+    ).toBeTruthy();
+
+    const roomB = structuredClone(rebriefed);
+    roomB.room.room_id = "room_second_wire";
+    roomB.room.title = "Second Wire";
+    const deskB = makeDeskState({
+      ...deskA,
+      snapshot: roomB,
+    });
+
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={deskB} />);
+    expect(screen.queryByRole("region", { name: /comparison/ })).toBeNull();
+  });
+
+  it("awaits in-flight 409 refresh on immediate Retry filing and submits edited draft with fresh key (Round 2 409 race)", async () => {
+    const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
+    const sse = createControlledSseResponse();
+    const receivedRequests: SubmissionRequest[] = [];
+    let attempt = 0;
+    let resolveSlowRefresh!: (response: Response) => void;
+
+    const refreshedSnapshot = structuredClone(golden);
+    refreshedSnapshot.revision = 12;
+    refreshedSnapshot.room.revision = 12;
+    refreshedSnapshot.watermark.event_seq = 52;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/events")) {
+        return sse.response;
+      }
+      if (url.endsWith("/submissions") && init?.method === "POST") {
+        attempt += 1;
+        const body = JSON.parse(String(init.body)) as SubmissionRequest;
+        receivedRequests.push(body);
+        if (attempt === 1) {
+          return jsonResponse(
+            {
+              type: "https://terminalq.local/problems/submission-conflict",
+              title: "Conflict",
+              status: 409,
+              detail: "The submission could not be accepted because of a conflict.",
+              code: "stale_revision",
+              instance: "/api/v1/rooms/room_night_wire/submissions",
+            },
+            409,
+            "application/problem+json",
+          );
+        }
+        return jsonResponse(makeFiledSubmissionResult("sub_after_race", refreshedSnapshot, 13), 200);
+      }
+      if (url.endsWith("/snapshot")) {
+        if (attempt === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveSlowRefresh = resolve;
+          });
+        }
+        return jsonResponse(refreshedSnapshot, 200);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <NightWireWorkspace
+        roomId="room_night_wire"
+        initialSnapshot={golden}
+        initialSession={goldenSession}
+      />,
+    );
+
+    const askInput = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
+    fireEvent.change(askInput, { target: { value: "Original prompt" } });
+    fireEvent.submit(askInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("The submission could not be accepted because of a conflict."),
+      ).toBeTruthy();
+    });
+
+    // Edit draft AND click Retry filing BEFORE the 409 refresh finishes
+    const riskParticipant = golden.participants.find(
+      (p) => p.kind === "bot" && (p.callsign?.toLowerCase() === "vigil" || p.handle === "@risk"),
+    );
+    fireEvent.change(askInput, { target: { value: "@risk Revised prompt after conflict" } });
+    fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
+
+    // Retry must still be waiting for the slow refresh (not sent with stale expected_revision: 8)
+    expect(receivedRequests).toHaveLength(1);
+
+    resolveSlowRefresh(jsonResponse(refreshedSnapshot, 200));
+
+    await waitFor(() => expect(receivedRequests).toHaveLength(2));
+    expect(receivedRequests[1]?.prompt).toBe("@risk Revised prompt after conflict");
+    expect(receivedRequests[1]?.expected_revision).toBe(12);
+    expect(receivedRequests[1]?.idempotency_key).not.toBe(receivedRequests[0]?.idempotency_key);
+    expect(receivedRequests[1]?.addressed_principal_ids).toEqual([riskParticipant!.principal_id]);
+
+    sse.close();
+  });
+
+  it("rejects malformed direct snapshot props in TerminalQAppView and NightWireWorkspace (F6) and maps oversized snapshot bodies consistently in useLastRoom (F7)", async () => {
+    const golden = loadGoldenSnapshot();
+    const goldenSession = loadGoldenSession();
+
+    // 1. TerminalQAppView rejects NaN revision or mismatched synthetic flag (F6)
+    const malformedForApp = structuredClone(golden) as unknown as Record<string, unknown>;
+    malformedForApp.revision = Number.NaN;
+    const { rerender, unmount } = render(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: malformedForApp as unknown as LastRoomState["snapshot"] & object,
+          notice: null,
+        }}
+      />,
+    );
+    expect(document.querySelector(".nightwire-workspace")).toBeNull();
+
+    const mismatchedSynthetic = structuredClone(golden);
+    mismatchedSynthetic.synthetic = false;
+    rerender(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: mismatchedSynthetic as unknown as LastRoomState["snapshot"] & object,
+          notice: null,
+        }}
+      />,
+    );
+    expect(document.querySelector(".nightwire-workspace")).toBeNull();
+    unmount();
+
+    // 2. NightWireWorkspace ignores malformed direct initialSnapshot and fetches authoritative snapshot (F6)
+    const sse = createControlledSseResponse();
+    let fetchedSnapshot = false;
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/events")) {
+        return sse.response;
+      }
+      if (url.endsWith("/snapshot")) {
+        fetchedSnapshot = true;
+        return jsonResponse(golden, 200);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const badSeed = structuredClone(golden);
+    badSeed.revision = -1;
+    render(
+      <NightWireWorkspace
+        roomId="room_night_wire"
+        initialSnapshot={badSeed}
+        initialSession={goldenSession}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(fetchedSnapshot).toBe(true);
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+    });
+    sse.close();
+    cleanup();
+
+    // 3. Oversized snapshot response in useLastRoom maps to unavailable consistently (F7)
+    const oversizedBody = "x".repeat(1_000_005);
+    const oversizedFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/v1/preferences") {
+        return jsonResponse(
+          {
+            principal_id: "prn_owner_human",
+            last_selected_room_id: "room_night_wire",
+            last_selected_status: "available",
+            unavailable_notice: null,
+            revision: 3,
+            updated_at: "2026-12-22T22:41:00Z",
+          },
+          200,
+        );
+      }
+      if (url === "/api/v1/rooms/room_night_wire/snapshot") {
+        return new Response(oversizedBody, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", oversizedFetch);
+
+    render(<TerminalQApp productName="TerminalQ" />);
+    await waitFor(() => {
+      expect(screen.getByText("The saved room is no longer available.")).toBeTruthy();
+    });
   });
 });

@@ -54,10 +54,7 @@ function sortBriefingsNewestFirst(
     if (right.version !== left.version) {
       return right.version - left.version;
     }
-    if (right.revision !== left.revision) {
-      return right.revision - left.revision;
-    }
-    return right.artifact_id.localeCompare(left.artifact_id);
+    return right.revision - left.revision;
   });
 }
 
@@ -256,23 +253,22 @@ export function BriefingHistoryBar({
 
   const sortedBriefings = sortBriefingsNewestFirst(briefings);
   const hasHistory = sortedBriefings.length > 1;
+  const activeBriefing = hasHistory
+    ? ((selectedBriefingId
+        ? sortedBriefings.find((item) => item.artifact_id === selectedBriefingId)
+        : null) ??
+      sortedBriefings.find((item) => item.status === "current") ??
+      sortedBriefings[0]!)
+    : null;
+  const activeBriefingId = activeBriefing?.artifact_id ?? null;
 
   useEffect(() => {
-    if (!hasHistory) {
-      setComparing(false);
-    }
-  }, [hasHistory]);
+    setComparing(false);
+  }, [hasHistory, activeBriefingId]);
 
-  if (!hasHistory) {
+  if (!hasHistory || !activeBriefing) {
     return null;
   }
-
-  const activeBriefing =
-    (selectedBriefingId
-      ? sortedBriefings.find((item) => item.artifact_id === selectedBriefingId)
-      : null) ??
-    sortedBriefings.find((item) => item.status === "current") ??
-    sortedBriefings[0]!;
 
   const compareTarget = selectCompareTarget(activeBriefing, sortedBriefings);
   const compareTargetVerdict = compareTarget

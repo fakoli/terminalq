@@ -90,7 +90,7 @@ function isTimestamp(value: unknown): value is string {
 }
 
 function isInteger(value: unknown, minimum: number): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= minimum;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
 }
 
 function hasPreferenceShape(value: unknown): value is JsonObject {
@@ -127,7 +127,8 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
       return safeState("error", ERROR_NOTICE);
     }
 
-    const preferences: unknown = await preferencesResponse.json();
+    const rawPreferences = await readBoundedResponseText(preferencesResponse);
+    const preferences: unknown = JSON.parse(rawPreferences);
     if (!hasPreferenceShape(preferences)) {
       return safeState("error", ERROR_NOTICE);
     }
@@ -175,9 +176,9 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
       return safeState("error", ERROR_NOTICE);
     }
 
-    const rawSnapshot = await readBoundedResponseText(snapshotResponse);
     let parsedSnapshot: ApiRoomSnapshot;
     try {
+      const rawSnapshot = await readBoundedResponseText(snapshotResponse);
       parsedSnapshot = parseNightWireSnapshotText(rawSnapshot, roomId);
     } catch {
       return safeState("unavailable", UNAVAILABLE_NOTICE);

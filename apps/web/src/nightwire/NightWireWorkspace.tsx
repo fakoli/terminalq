@@ -23,22 +23,25 @@ import {
 } from "./MandatePanel";
 import { Masthead } from "./Masthead";
 import type {
+  MandateUpdateRequest as ApiMandateUpdateRequest,
   RoomSnapshot as ApiRoomSnapshot,
   Session as ApiSession,
   SubmissionRequest as ApiSubmissionRequest,
+  SubmissionResult as ApiSubmissionResult,
 } from "./api";
-import type {
-  AskZoneSubmitPayload,
-  WireBriefingArtifact,
-  WireContribution,
-  WireEvidenceItem,
-  WireFilingProgress,
-  WireParticipant,
-  WireProblem,
-  WireProblemFieldError,
-  WireSnapshotCounts,
-  WireStarterPrompt,
-  WireVerdictArtifact,
+import {
+  buildAskSubmitPayload,
+  type AskZoneSubmitPayload,
+  type WireBriefingArtifact,
+  type WireContribution,
+  type WireEvidenceItem,
+  type WireFilingProgress,
+  type WireParticipant,
+  type WireProblem,
+  type WireProblemFieldError,
+  type WireSnapshotCounts,
+  type WireStarterPrompt,
+  type WireVerdictArtifact,
 } from "./mentions";
 import {
   ConveningState,
@@ -142,6 +145,21 @@ export interface NightWireSubmissionRequestView {
   readonly addressed_principal_ids?: string[];
 }
 
+export interface NightWirePrincipalSummaryView {
+  readonly principal_id: string;
+  readonly kind: "human" | "bot";
+  readonly display_name: string;
+  readonly handle?: string;
+}
+
+export interface NightWireDispatchSummaryView {
+  readonly contribution_id: string;
+  readonly author: NightWirePrincipalSummaryView;
+  readonly title: string;
+  readonly summary: string;
+  readonly stance: "supports" | "challenges" | "neutral";
+}
+
 export interface NightWireSubmissionResultView {
   readonly submission_id: string;
   readonly room_id: string;
@@ -149,6 +167,10 @@ export interface NightWireSubmissionResultView {
   readonly scope_explanation: string | null;
   readonly revision: number;
   readonly filing: WireFilingProgress;
+  readonly dispatches: readonly NightWireDispatchSummaryView[];
+  readonly artifact_ids: readonly string[];
+  readonly lede: string | null;
+  readonly generated_at: string;
 }
 
 export interface NightWireMandateUpdateRequestView {
@@ -199,6 +221,10 @@ export type NightWireDeskViewContractChecks = readonly [
   AssertAssignable<NightWireWorkspaceSession, ApiSession>,
   AssertAssignable<ApiSubmissionRequest, NightWireSubmissionRequestView>,
   AssertAssignable<NightWireSubmissionRequestView, ApiSubmissionRequest>,
+  AssertAssignable<ApiSubmissionResult, NightWireSubmissionResultView>,
+  AssertAssignable<DeepMutable<NightWireSubmissionResultView>, ApiSubmissionResult>,
+  AssertAssignable<ApiMandateUpdateRequest, NightWireMandateUpdateRequestView>,
+  AssertAssignable<NightWireMandateUpdateRequestView, ApiMandateUpdateRequest>,
 ];
 
 export interface NightWireWorkspaceProps {
@@ -291,7 +317,63 @@ const PANEL_LABELS: Readonly<Record<NightWireIsolatedPanelKey, string>> = {
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isValidSeedSnapshot(
+  snapshot: NightWireWorkspaceSnapshot | null | undefined,
+  expectedRoomId: string | null,
+): snapshot is NightWireWorkspaceSnapshot {
+  if (!snapshot || !expectedRoomId || !isRecord(snapshot) || !isRecord(snapshot.room)) {
+    return false;
+  }
+  const room = snapshot.room;
+  if (
+    room.room_id !== expectedRoomId ||
+    !isNonEmptyString(room.title) ||
+    (room.profile !== "night_wire" && room.profile !== "general") ||
+    !isNonEmptyString(room.owner_principal_id) ||
+    !isSafeNonNegativeInteger(room.revision) ||
+    !isNonEmptyString(room.created_at)
+  ) {
+    return false;
+  }
+  if (
+    (snapshot.mode !== "synthetic" && snapshot.mode !== "live") ||
+    typeof snapshot.synthetic !== "boolean" ||
+    snapshot.synthetic !== (snapshot.mode === "synthetic") ||
+    !isSafeNonNegativeInteger(snapshot.revision) ||
+    !isRecord(snapshot.watermark) ||
+    !isSafeNonNegativeInteger(snapshot.watermark.event_seq) ||
+    !isNonEmptyString(snapshot.watermark.captured_at) ||
+    !Array.isArray(snapshot.participants) ||
+    !Array.isArray(snapshot.contributions) ||
+    !Array.isArray(snapshot.artifacts) ||
+    !Array.isArray(snapshot.evidence) ||
+    !isRecord(snapshot.counts) ||
+    !isNonEmptyString(snapshot.generated_at)
+  ) {
+    return false;
+  }
+  return (
+    isSafeNonNegativeInteger(snapshot.counts.participants) &&
+    isSafeNonNegativeInteger(snapshot.counts.human_participants) &&
+    isSafeNonNegativeInteger(snapshot.counts.bot_participants) &&
+    isSafeNonNegativeInteger(snapshot.counts.contributions) &&
+    isSafeNonNegativeInteger(snapshot.counts.messages) &&
+    isSafeNonNegativeInteger(snapshot.counts.dispatches) &&
+    isSafeNonNegativeInteger(snapshot.counts.syntheses) &&
+    isSafeNonNegativeInteger(snapshot.counts.evidence_items) &&
+    isSafeNonNegativeInteger(snapshot.counts.dissent_items)
+  );
 }
 
 function isFieldError(value: unknown): value is WireProblemFieldError {
@@ -522,18 +604,6 @@ function buildRefreshedSubmissionRequest(
     request.addressed_principal_ids = [...prior.addressed_principal_ids];
   }
   return request;
-}
-
-function buildStarterSubmitPayload(starter: WireStarterPrompt): AskZoneSubmitPayload {
-  const payload = {} as {
-    prompt: string;
-    starter_id: string | null;
-    addressed_principal_ids: readonly string[];
-  };
-  payload.prompt = starter.prompt;
-  payload.starter_id = starter.starter_id;
-  payload.addressed_principal_ids = [];
-  return payload;
 }
 
 function buildMandateUpdateRequest(
@@ -922,7 +992,7 @@ export function NightWireWorkspacePresentation({
                   <ThreadErrorCard
                     problem={resolvedThreadError}
                     onRetry={onRetryFailedSubmission}
-                    onDismiss={activeBriefing ? onDismissThreadError : undefined}
+                    onDismiss={snapshot ? onDismissThreadError : undefined}
                     retrying={desk.isSubmitting}
                   />
                 ) : isUnsupportedScope ? (
@@ -946,6 +1016,7 @@ export function NightWireWorkspacePresentation({
                 ) : (
                   <>
                     <BriefingHistoryBar
+                      key={roomId ?? "no-room"}
                       briefings={briefingVersions}
                       selectedBriefingId={activeBriefing?.artifact_id ?? null}
                       onSelectBriefing={onSelectBriefing}
@@ -1095,11 +1166,23 @@ export function NightWireWorkspaceView({
   const mainRef = useRef<HTMLElement | null>(null);
   const askInputRef = useRef<HTMLInputElement | null>(null);
   const idempotencySeqRef = useRef(0);
+  const latestRevisionRef = useRef<number | null>(snapshotRevision);
+  const latestAskDraftRef = useRef("");
   const pendingRetrySubmissionRef = useRef<PendingSubmissionRetry | null>(null);
+  const pendingConflictRefreshRef = useRef<Promise<NightWireWorkspaceSnapshot | null> | null>(
+    null,
+  );
   const pendingQuestionTargetRevisionRef = useRef<number | null>(null);
+  const roomRetrySeqRef = useRef(0);
+  const panelRetrySeqRef = useRef<Record<NightWireIsolatedPanelKey, number>>({
+    mandate: 0,
+    book: 0,
+    ledger: 0,
+  });
   const announcementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAnnouncementRef = useRef<string[]>([]);
   const previousRoomIdRef = useRef<string | null>(roomId);
+  const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
   const previousConveningRef = useRef(false);
   const previousRebriefingRef = useRef(false);
@@ -1178,7 +1261,12 @@ export function NightWireWorkspaceView({
     }
     previousRoomIdRef.current = roomId;
     roomEpochRef.current += 1;
+    roomRetrySeqRef.current += 1;
+    panelRetrySeqRef.current.mandate += 1;
+    panelRetrySeqRef.current.book += 1;
+    panelRetrySeqRef.current.ledger += 1;
     clearPendingAnnouncements();
+    hasHydratedSnapshotRef.current = false;
     previousCurrentBriefingIdRef.current = null;
     previousConveningRef.current = false;
     previousRebriefingRef.current = false;
@@ -1187,7 +1275,9 @@ export function NightWireWorkspaceView({
     pendingMandateLabelRef.current = null;
     activeAgentFilterRef.current = null;
     dismissedUnsupportedIdRef.current = null;
+    latestAskDraftRef.current = "";
     pendingRetrySubmissionRef.current = null;
+    pendingConflictRefreshRef.current = null;
     pendingQuestionTargetRevisionRef.current = null;
     setSelectedAgentId(null);
     setSelectedBriefingId(null);
@@ -1202,8 +1292,9 @@ export function NightWireWorkspaceView({
     setAnnouncement("");
   }, [roomId]);
 
-  // Clear pendingQuestion once the authoritative snapshot converges to the committed revision.
+  // Sync latestRevisionRef and clear pendingQuestion once the authoritative snapshot converges.
   useEffect(() => {
+    latestRevisionRef.current = snapshotRevision;
     const targetRevision = pendingQuestionTargetRevisionRef.current;
     if (
       targetRevision !== null &&
@@ -1215,15 +1306,23 @@ export function NightWireWorkspaceView({
     }
   }, [snapshotRevision]);
 
-  // Follow newly published current briefing versions automatically after re-briefs or filings.
+  // Follow newly published current briefing versions automatically after re-briefs or idle -> v1 filings.
   useEffect(() => {
+    if (!hasHydratedSnapshotRef.current) {
+      if (desk.snapshot !== null) {
+        hasHydratedSnapshotRef.current = true;
+        previousCurrentBriefingIdRef.current = currentBriefingId;
+      }
+      return;
+    }
+
     const previousId = previousCurrentBriefingIdRef.current;
     previousCurrentBriefingIdRef.current = currentBriefingId;
 
     if (currentBriefingId === null) {
       return;
     }
-    if (previousId !== null && previousId !== currentBriefingId) {
+    if (previousId !== currentBriefingId) {
       setSelectedBriefingId(currentBriefingId);
       pendingQuestionTargetRevisionRef.current = null;
       setPendingQuestion(null);
@@ -1378,13 +1477,15 @@ export function NightWireWorkspaceView({
   };
 
   const handleBookSelectSymbol = (prompt: string) => {
+    latestAskDraftRef.current = prompt;
     pendingRetrySubmissionRef.current = null;
+    pendingConflictRefreshRef.current = null;
     setAskDraft(prompt);
     askInputRef.current?.focus();
   };
 
   const handleAskDraftChange = (nextValue: string) => {
-    pendingRetrySubmissionRef.current = null;
+    latestAskDraftRef.current = nextValue;
     setAskDraft(nextValue);
     const problem = extractWireProblem(
       desk.submissionProblem,
@@ -1404,6 +1505,7 @@ export function NightWireWorkspaceView({
     setDismissedThreadError(false);
     setPendingQuestion(request.prompt);
     pendingQuestionTargetRevisionRef.current = null;
+    pendingConflictRefreshRef.current = null;
     if (activeUnsupportedId !== null) {
       dismissedUnsupportedIdRef.current = activeUnsupportedId;
       setDismissedUnsupportedId(activeUnsupportedId);
@@ -1419,9 +1521,10 @@ export function NightWireWorkspaceView({
       if (result.status === "filed") {
         dismissedUnsupportedIdRef.current = null;
         setDismissedUnsupportedId(null);
+        latestAskDraftRef.current = "";
         setAskDraft("");
-        // Keep pendingQuestion visible until the authoritative snapshot converges to result.revision.
-        if (desk.revision !== null && desk.revision >= result.revision) {
+        // Check latestRevisionRef (not closed-over desk.revision) because submitPrompt awaits refresh.
+        if (latestRevisionRef.current !== null && latestRevisionRef.current >= result.revision) {
           pendingQuestionTargetRevisionRef.current = null;
           setPendingQuestion(null);
         } else {
@@ -1449,12 +1552,21 @@ export function NightWireWorkspaceView({
       if (isInlineValidationProblem(problem)) {
         pendingRetrySubmissionRef.current = null;
       } else if (problem?.status === 409) {
-        // On 409 revision conflict, refresh snapshot and regenerate expected_revision/key on retry.
+        // On 409 revision conflict, store the refresh promise so immediate retries await fresh revision.
         pendingRetrySubmissionRef.current = {
           request,
           reuseIdempotencyKey: false,
         };
-        void desk.refresh().catch(() => undefined);
+        const refreshPromise = desk.refresh().catch(() => null);
+        pendingConflictRefreshRef.current = refreshPromise;
+        void refreshPromise.then((refreshed) => {
+          if (pendingConflictRefreshRef.current === refreshPromise) {
+            pendingConflictRefreshRef.current = null;
+          }
+          if (mountedRef.current && roomEpochRef.current === myEpoch && refreshed) {
+            latestRevisionRef.current = refreshed.revision;
+          }
+        });
       } else {
         // Transient 5xx/network failure: preserve exact request and idempotency_key for safe retry.
         pendingRetrySubmissionRef.current = {
@@ -1473,28 +1585,66 @@ export function NightWireWorkspaceView({
     const request = buildSubmissionRequest(
       payload,
       buildIdempotencyKey("sub", idempotencySeqRef.current),
-      desk.revision,
+      latestRevisionRef.current,
     );
     return executeSubmission(request);
   };
 
   const handleScopeStarterSelect = (starter: WireStarterPrompt) => {
-    void handleAskSubmit(buildStarterSubmitPayload(starter));
+    void handleAskSubmit(
+      buildAskSubmitPayload(starter.prompt, starter.starter_id, desk.snapshot?.participants ?? []),
+    );
   };
 
   const handleRetryFailedSubmission = () => {
     const pending = pendingRetrySubmissionRef.current;
     if (pending) {
+      const myEpoch = roomEpochRef.current;
+      const editedDraft = latestAskDraftRef.current.trim();
+      const draftWasEdited = editedDraft.length > 0 && editedDraft !== pending.request.prompt;
+
+      if (draftWasEdited) {
+        void (async () => {
+          const refreshPromise = pendingConflictRefreshRef.current;
+          const refreshed = refreshPromise ? await refreshPromise : null;
+          if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+            return;
+          }
+          const revision = refreshed?.revision ?? latestRevisionRef.current;
+          const editedPayload = buildAskSubmitPayload(
+            editedDraft,
+            null,
+            desk.snapshot?.participants ?? [],
+          );
+          idempotencySeqRef.current += 1;
+          const editedRequest = buildSubmissionRequest(
+            editedPayload,
+            buildIdempotencyKey("sub", idempotencySeqRef.current),
+            revision,
+          );
+          await executeSubmission(editedRequest);
+        })();
+        return;
+      }
+
       if (pending.reuseIdempotencyKey) {
         void executeSubmission(pending.request);
       } else {
-        idempotencySeqRef.current += 1;
-        const refreshedRequest = buildRefreshedSubmissionRequest(
-          pending.request,
-          buildIdempotencyKey("sub", idempotencySeqRef.current),
-          desk.revision,
-        );
-        void executeSubmission(refreshedRequest);
+        void (async () => {
+          const refreshPromise = pendingConflictRefreshRef.current;
+          const refreshed = refreshPromise ? await refreshPromise : null;
+          if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+            return;
+          }
+          const revision = refreshed?.revision ?? latestRevisionRef.current;
+          idempotencySeqRef.current += 1;
+          const refreshedRequest = buildRefreshedSubmissionRequest(
+            pending.request,
+            buildIdempotencyKey("sub", idempotencySeqRef.current),
+            revision,
+          );
+          await executeSubmission(refreshedRequest);
+        })();
       }
       return;
     }
@@ -1508,6 +1658,8 @@ export function NightWireWorkspaceView({
       dismissedUnsupportedIdRef.current = activeUnsupportedId;
       setDismissedUnsupportedId(activeUnsupportedId);
     }
+    pendingRetrySubmissionRef.current = null;
+    pendingConflictRefreshRef.current = null;
     setDismissedThreadError(true);
     desk.clearSubmissionProblem();
   };
@@ -1529,7 +1681,7 @@ export function NightWireWorkspaceView({
         buildMandateUpdateRequest(
           patch,
           buildIdempotencyKey("mnd", idempotencySeqRef.current),
-          desk.revision,
+          latestRevisionRef.current,
         ),
       );
       if (mountedRef.current && roomEpochRef.current === myEpoch && !result.changed) {
@@ -1548,12 +1700,18 @@ export function NightWireWorkspaceView({
 
   const handleRetryRoom = () => {
     const myEpoch = roomEpochRef.current;
+    const mySeq = roomRetrySeqRef.current + 1;
+    roomRetrySeqRef.current = mySeq;
     setRetryingRoom(true);
     void desk
       .refresh()
       .catch(() => undefined)
       .finally(() => {
-        if (mountedRef.current && roomEpochRef.current === myEpoch) {
+        if (
+          mountedRef.current &&
+          roomEpochRef.current === myEpoch &&
+          roomRetrySeqRef.current === mySeq
+        ) {
           setRetryingRoom(false);
         }
       });
@@ -1561,12 +1719,18 @@ export function NightWireWorkspaceView({
 
   const handleRetryPanel = (panel: NightWireIsolatedPanelKey) => {
     const myEpoch = roomEpochRef.current;
+    const mySeq = panelRetrySeqRef.current[panel] + 1;
+    panelRetrySeqRef.current[panel] = mySeq;
     setLocalRetryingPanels((current) => ({ ...current, [panel]: true }));
     const label = PANEL_LABELS[panel];
     const action = onRetryPanel ? onRetryPanel(panel) : desk.refresh();
     void Promise.resolve(action)
       .then(() => {
-        if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+        if (
+          !mountedRef.current ||
+          roomEpochRef.current !== myEpoch ||
+          panelRetrySeqRef.current[panel] !== mySeq
+        ) {
           return;
         }
         setLocalPanelErrors((current) => {
@@ -1580,7 +1744,11 @@ export function NightWireWorkspaceView({
         enqueueAnnouncement(`${label} panel refreshed.`, myEpoch);
       })
       .catch((error: unknown) => {
-        if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+        if (
+          !mountedRef.current ||
+          roomEpochRef.current !== myEpoch ||
+          panelRetrySeqRef.current[panel] !== mySeq
+        ) {
           return;
         }
         const problem = extractWireProblem(
@@ -1595,7 +1763,11 @@ export function NightWireWorkspaceView({
         }
       })
       .finally(() => {
-        if (mountedRef.current && roomEpochRef.current === myEpoch) {
+        if (
+          mountedRef.current &&
+          roomEpochRef.current === myEpoch &&
+          panelRetrySeqRef.current[panel] === mySeq
+        ) {
           setLocalRetryingPanels((current) => ({ ...current, [panel]: false }));
         }
       });
@@ -1661,11 +1833,15 @@ export function NightWireWorkspace({
   threadError = null,
   onRetryPanel,
 }: NightWireWorkspaceProps) {
+  const validatedInitialSnapshot = isValidSeedSnapshot(initialSnapshot, roomId)
+    ? (initialSnapshot as DeepMutable<NightWireWorkspaceSnapshot>)
+    : null;
+
   const desk = useNightWireDesk({
     roomId,
     principalId,
     baseUrl,
-    initialSnapshot: initialSnapshot as DeepMutable<NightWireWorkspaceSnapshot> | null,
+    initialSnapshot: validatedInitialSnapshot,
     initialSession,
     loadSession,
     pollingIntervalMs,

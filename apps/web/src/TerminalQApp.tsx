@@ -36,6 +36,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isSafeNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
 /**
  * Narrow validated `night_wire` room snapshots that carry enriched Night Wire
  * desk profile fields (starters, specialist callsigns/marks, interactive
@@ -47,23 +55,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isNightWireWorkspaceSnapshot(
   snapshot: LastRoomState["snapshot"],
 ): snapshot is NonNullable<LastRoomState["snapshot"]> & NightWireWorkspaceSnapshot {
-  if (!snapshot || snapshot.room.profile !== "night_wire") {
+  if (!snapshot || !isRecord(snapshot.room) || snapshot.room.profile !== "night_wire") {
+    return false;
+  }
+
+  if (
+    !isNonEmptyString(snapshot.room.room_id) ||
+    !isNonEmptyString(snapshot.room.title) ||
+    !isNonEmptyString(snapshot.room.owner_principal_id) ||
+    !isSafeNonNegativeInteger(snapshot.room.revision) ||
+    !isNonEmptyString(snapshot.room.created_at)
+  ) {
     return false;
   }
 
   if (
     (snapshot.mode !== "synthetic" && snapshot.mode !== "live") ||
     typeof snapshot.synthetic !== "boolean" ||
-    typeof snapshot.revision !== "number" ||
+    snapshot.synthetic !== (snapshot.mode === "synthetic") ||
+    !isSafeNonNegativeInteger(snapshot.revision) ||
     !isRecord(snapshot.watermark) ||
-    typeof snapshot.watermark.event_seq !== "number" ||
-    typeof snapshot.watermark.captured_at !== "string" ||
+    !isSafeNonNegativeInteger(snapshot.watermark.event_seq) ||
+    !isNonEmptyString(snapshot.watermark.captured_at) ||
     !Array.isArray(snapshot.participants) ||
     !Array.isArray(snapshot.contributions) ||
     !Array.isArray(snapshot.artifacts) ||
     !Array.isArray(snapshot.evidence) ||
     !isRecord(snapshot.counts) ||
-    typeof snapshot.generated_at !== "string"
+    !isNonEmptyString(snapshot.generated_at)
   ) {
     return false;
   }
