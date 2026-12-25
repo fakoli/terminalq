@@ -25,72 +25,93 @@ _CONTROLLED_RESULTS_ENV = "TERMINALQ_PYTEST_CONTROLLED_RESULTS"
 _TARGETS_ENV = "TERMINALQ_PYTEST_TARGET_NODEIDS"
 
 
-def _flatten_suite(suite: Any) -> set[str]:
-    identifiers: set[str] = set()
-    for test in suite:
-        if isinstance(test, unittest.TestSuite):
-            identifiers.update(_flatten_suite(test))
-            continue
-        identifier = getattr(test, "id", None)
-        if callable(identifier):
-            try:
-                identifiers.add(identifier())
-            except Exception:
+def _build_unittest_load_tests_includes() -> Callable[[pytest.Item], bool]:
+    testcase_type = unittest.TestCase
+    test_suite_type = unittest.TestSuite
+    load_from_module = unittest.defaultTestLoader.loadTestsFromModule
+    modules = sys.modules
+
+    def flatten_bound(suite: Any) -> set[str]:
+        identifiers: set[str] = set()
+        for test in suite:
+            if isinstance(test, test_suite_type):
+                identifiers.update(flatten_bound(test))
                 continue
-    return identifiers
+            identifier = getattr(test, "id", None)
+            if callable(identifier):
+                try:
+                    identifiers.add(identifier())
+                except Exception:
+                    continue
+        return identifiers
+
+    def check(item: pytest.Item) -> bool:
+        testcase = getattr(item, "_testcase", None)
+        if not isinstance(testcase, testcase_type):
+            return True
+        module = modules.get(testcase.__class__.__module__)
+        if module is None or not callable(getattr(module, "load_tests", None)):
+            return True
+        try:
+            identifiers = flatten_bound(load_from_module(module))
+        except Exception:
+            return False
+        return testcase.id() in identifiers
+
+    return check
 
 
 def _unittest_load_tests_includes(item: pytest.Item) -> bool:
-    testcase = getattr(item, "_testcase", None)
-    if not isinstance(testcase, unittest.TestCase):
-        return True
-    module = sys.modules.get(testcase.__class__.__module__)
-    if module is None or not callable(getattr(module, "load_tests", None)):
-        return True
-    try:
-        identifiers = _flatten_suite(unittest.defaultTestLoader.loadTestsFromModule(module))
-    except Exception:
+    return _build_unittest_load_tests_includes()(item)
+
+
+def _build_declared_ignored_by_conftest() -> Callable[[pytest.Config, pytest.Item], bool]:
+    path_cls = Path
+    path_like_cls = os.PathLike
+
+    def check(config: pytest.Config, item: pytest.Item) -> bool:
+        """Respect conftest ignore declarations even for an exact CLI node."""
+        try:
+            item_path = path_cls(str(item.path)).resolve()
+        except (AttributeError, OSError, RuntimeError):
+            return True
+        plugins = getattr(config.pluginmanager, "_conftest_plugins", ())
+        for plugin in plugins:
+            source = getattr(plugin, "__file__", None)
+            if not isinstance(source, str):
+                continue
+            try:
+                base = path_cls(source).resolve().parent
+                relative = item_path.relative_to(base).as_posix()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            ignored = getattr(plugin, "collect_ignore", ())
+            if isinstance(ignored, (list, tuple)):
+                for value in ignored:
+                    if not isinstance(value, (str, path_like_cls)):
+                        continue
+                    try:
+                        ignored_path = (base / value).resolve()
+                        if ignored_path == item_path or ignored_path in item_path.parents:
+                            return True
+                    except (OSError, RuntimeError):
+                        return True
+            ignored_globs = getattr(plugin, "collect_ignore_glob", ())
+            relative_path = path_cls(relative)
+            relative_candidates = [relative_path, *relative_path.parents]
+            if isinstance(ignored_globs, (list, tuple)) and any(
+                isinstance(value, str)
+                and any(candidate.match(value) for candidate in relative_candidates)
+                for value in ignored_globs
+            ):
+                return True
         return False
-    return testcase.id() in identifiers
+
+    return check
 
 
 def _declared_ignored_by_conftest(config: pytest.Config, item: pytest.Item) -> bool:
-    """Respect conftest ignore declarations even for an exact CLI node."""
-    try:
-        item_path = Path(str(item.path)).resolve()
-    except (AttributeError, OSError, RuntimeError):
-        return True
-    plugins = getattr(config.pluginmanager, "_conftest_plugins", ())
-    for plugin in plugins:
-        source = getattr(plugin, "__file__", None)
-        if not isinstance(source, str):
-            continue
-        try:
-            base = Path(source).resolve().parent
-            relative = item_path.relative_to(base).as_posix()
-        except (OSError, RuntimeError, ValueError):
-            continue
-        ignored = getattr(plugin, "collect_ignore", ())
-        if isinstance(ignored, (list, tuple)):
-            for value in ignored:
-                if not isinstance(value, (str, os.PathLike)):
-                    continue
-                try:
-                    ignored_path = (base / value).resolve()
-                    if ignored_path == item_path or ignored_path in item_path.parents:
-                        return True
-                except (OSError, RuntimeError):
-                    return True
-        ignored_globs = getattr(plugin, "collect_ignore_glob", ())
-        relative_path = Path(relative)
-        relative_candidates = [relative_path, *relative_path.parents]
-        if isinstance(ignored_globs, (list, tuple)) and any(
-            isinstance(value, str)
-            and any(candidate.match(value) for candidate in relative_candidates)
-            for value in ignored_globs
-        ):
-            return True
-    return False
+    return _build_declared_ignored_by_conftest()(config, item)
 
 
 def _gate_fixture_provenance_valid(
@@ -146,8 +167,8 @@ def build_item_recorder() -> Callable[[pytest.Item], dict[str, Any]]:
     gate_fixtures = dict(_GATE_FIXTURE_FUNCTIONS)
     skip_marks = evaluate_skip_marks
     xfail_marks = evaluate_xfail_marks
-    declared_ignored = _declared_ignored_by_conftest
-    unittest_loadable = _unittest_load_tests_includes
+    declared_ignored = _build_declared_ignored_by_conftest()
+    unittest_loadable = _build_unittest_load_tests_includes()
     provenance_valid = _gate_fixture_provenance_valid
     outcome_exception = OutcomeException
     testcase_type = unittest.TestCase
@@ -194,55 +215,6 @@ def _item_record(item: pytest.Item) -> dict[str, Any]:
     return build_item_recorder()(item)
 
 
-def _scenario_from_reference(reference: str) -> dict[str, Any]:
-    path_text, separator, scenario_id = reference.partition("#")
-    if not separator or not path_text or not scenario_id:
-        raise pytest.UsageError("traceability scenario marker must use path#scenario-id")
-    root = Path.cwd().resolve()
-    path = (root / path_text.removeprefix("./")).resolve()
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise pytest.UsageError("traceability scenario escapes repository root") from exc
-    try:
-        text = path.read_text(encoding="utf-8")
-        if path.suffix == ".json":
-            document = json.loads(text)
-        elif path.suffix in {".yaml", ".yml"}:
-            document = yaml.safe_load(text)
-        else:
-            raise pytest.UsageError("traceability scenario must be JSON or YAML")
-    except pytest.UsageError:
-        raise
-    except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
-        raise pytest.UsageError("traceability scenario cannot be loaded") from exc
-    if isinstance(document, list):
-        candidates = document
-    elif isinstance(document, dict):
-        listed = document.get("scenarios")
-        candidates = listed if isinstance(listed, list) else [document]
-    else:
-        candidates = []
-    if not isinstance(candidates, list):
-        raise pytest.UsageError("traceability scenario document has no scenarios")
-
-    def identity(value: dict[str, Any]) -> str | None:
-        for key in ("scenario_id", "id", "name"):
-            candidate = value.get(key)
-            if isinstance(candidate, str):
-                return candidate
-        return None
-
-    matches = [
-        value
-        for value in candidates
-        if isinstance(value, dict) and identity(value) == scenario_id
-    ]
-    if len(matches) != 1:
-        raise pytest.UsageError(f"traceability scenario {reference!r} is not unique")
-    return matches[0]
-
-
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers", "traceability_scenario(reference): consume an exact primary scenario"
@@ -274,27 +246,90 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     ]
 
 
-def _gate_traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
-    marker = request.node.get_closest_marker("traceability_scenario")
-    if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
-        raise pytest.UsageError("traceability_scenario fixture requires one marker reference")
-    return _scenario_from_reference(marker.args[0])
+def _build_gate_fixture_functions() -> tuple[
+    Callable[[pytest.FixtureRequest], dict[str, Any]],
+    Callable[[pytest.FixtureRequest], dict[str, Any]],
+]:
+    path_cls = Path
+    json_loads = json.loads
+    yaml_safe_load = yaml.safe_load
+    yaml_error = yaml.YAMLError
+    usage_error = pytest.UsageError
+    environ = os.environ
+    controlled_env = _CONTROLLED_RESULTS_ENV
+
+    def load_scenario(reference: str) -> dict[str, Any]:
+        path_text, separator, scenario_id = reference.partition("#")
+        if not separator or not path_text or not scenario_id:
+            raise usage_error("traceability scenario marker must use path#scenario-id")
+        root = path_cls.cwd().resolve()
+        path = (root / path_text.removeprefix("./")).resolve()
+        try:
+            path.relative_to(root)
+        except ValueError as exc:
+            raise usage_error("traceability scenario escapes repository root") from exc
+        try:
+            text = path.read_text(encoding="utf-8")
+            if path.suffix == ".json":
+                document = json_loads(text)
+            elif path.suffix in {".yaml", ".yml"}:
+                document = yaml_safe_load(text)
+            else:
+                raise usage_error("traceability scenario must be JSON or YAML")
+        except usage_error:
+            raise
+        except (OSError, UnicodeError, ValueError, yaml_error) as exc:
+            raise usage_error("traceability scenario cannot be loaded") from exc
+        if isinstance(document, list):
+            candidates = document
+        elif isinstance(document, dict):
+            listed = document.get("scenarios")
+            candidates = listed if isinstance(listed, list) else [document]
+        else:
+            candidates = []
+        if not isinstance(candidates, list):
+            raise usage_error("traceability scenario document has no scenarios")
+
+        def identity(value: dict[str, Any]) -> str | None:
+            for key in ("scenario_id", "id", "name"):
+                candidate = value.get(key)
+                if isinstance(candidate, str):
+                    return candidate
+            return None
+
+        matches = [
+            value
+            for value in candidates
+            if isinstance(value, dict) and identity(value) == scenario_id
+        ]
+        if len(matches) != 1:
+            raise usage_error(f"traceability scenario {reference!r} is not unique")
+        return matches[0]
+
+    def _gate_traceability_scenario(request: pytest.FixtureRequest) -> dict[str, Any]:
+        marker = request.node.get_closest_marker("traceability_scenario")
+        if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
+            raise usage_error("traceability_scenario fixture requires one marker reference")
+        return load_scenario(marker.args[0])
+
+    def _gate_traceability_rejection(request: pytest.FixtureRequest) -> dict[str, Any]:
+        marker = request.node.get_closest_marker("traceability_rejection")
+        if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
+            raise usage_error("traceability_rejection fixture requires one marker reference")
+        reference = marker.args[0]
+        try:
+            results = json_loads(environ.get(controlled_env, "{}"))
+        except ValueError as exc:
+            raise usage_error("controlled rejection result map is invalid") from exc
+        value = results.get(reference) if isinstance(results, dict) else None
+        if not isinstance(value, dict):
+            raise usage_error(f"no gate-executed result for {reference!r}")
+        return value
+
+    return _gate_traceability_scenario, _gate_traceability_rejection
 
 
-def _gate_traceability_rejection(request: pytest.FixtureRequest) -> dict[str, Any]:
-    marker = request.node.get_closest_marker("traceability_rejection")
-    if marker is None or len(marker.args) != 1 or not isinstance(marker.args[0], str):
-        raise pytest.UsageError("traceability_rejection fixture requires one marker reference")
-    reference = marker.args[0]
-    try:
-        results = json.loads(os.environ.get(_CONTROLLED_RESULTS_ENV, "{}"))
-    except ValueError as exc:
-        raise pytest.UsageError("controlled rejection result map is invalid") from exc
-    value = results.get(reference) if isinstance(results, dict) else None
-    if not isinstance(value, dict):
-        raise pytest.UsageError(f"no gate-executed result for {reference!r}")
-    return value
-
+_gate_traceability_scenario, _gate_traceability_rejection = _build_gate_fixture_functions()
 
 _GATE_FIXTURE_FUNCTIONS: dict[str, Any] = {
     "traceability_scenario": _gate_traceability_scenario,

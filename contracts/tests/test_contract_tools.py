@@ -6756,11 +6756,40 @@ test("health contract", () => {
 
         tamper_test = self.root / "tests" / "test_plugin_import.py"
         tamper_test.parent.mkdir(parents=True, exist_ok=True)
-        tamper_test.write_text(
+        for snippet in (
             "import contracts.pytest_traceability_plugin\n\ndef test_x():\n    assert True\n",
-            encoding="utf-8",
-        )
-        self.assertTrue(check_traceability._python_test_module_forbidden(tamper_test))
+            "import contracts as c\n\ndef test_x():\n    assert c.pytest_traceability_plugin\n",
+            "from .. import pytest_traceability_plugin as p\n\ndef test_x():\n    assert p\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tamper_test.write_text(snippet, encoding="utf-8")
+                self.assertTrue(check_traceability._python_test_module_forbidden(tamper_test))
+
+        tamper_conftest = self.root / "tests" / "conftest.py"
+        for snippet in (
+            "from contracts import pytest_traceability_plugin as p\n",
+            "import contracts as c\n",
+        ):
+            with self.subTest(conftest=snippet):
+                tamper_conftest.write_text(snippet, encoding="utf-8")
+                self.assertTrue(check_traceability._python_conftest_forbidden(tamper_conftest))
+
+        # Gate fixture functions keep snapshotted env/loader bindings even if module globals are mutated.
+        fake_request = mock.Mock()
+        fake_request.node.get_closest_marker.return_value = mock.Mock(args=("ref#one",))
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TERMINALQ_PYTEST_CONTROLLED_RESULTS": json.dumps({"ref#one": {"actual_exit": 1}})},
+            ),
+            mock.patch.object(
+                pytest_traceability_plugin,
+                "_CONTROLLED_RESULTS_ENV",
+                "FORGED_ENV",
+            ),
+        ):
+            loaded = pytest_traceability_plugin._gate_traceability_rejection(fake_request)
+        self.assertEqual({"actual_exit": 1}, loaded)
 
     def test_python_batch_evidence_isolates_collection_error_module(self) -> None:
         tests_dir = self.root / "tests"
@@ -6808,6 +6837,7 @@ test("health contract", () => {
         for snippet in (
             'import { test } from "vitest";\ntest.call(null, "health contract", () => {});\n',
             'import { test } from "vitest";\ntest.apply(null, ["health contract", () => {}]);\n',
+            'import { test } from "vitest";\ntest.skipIf.only("health contract", () => {});\n',
             'import { describe, test } from "vitest";\ndescribe("s", () => {}).evil();\ntest("health contract", () => {});\n',
         ):
             with self.subTest(snippet=snippet):

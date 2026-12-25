@@ -1549,8 +1549,13 @@ def _python_conftest_forbidden(path: Path) -> bool:
             ):
                 return True
         elif isinstance(node, ast.Attribute):
-            if node.attr in _PYTHON_CONFTEST_FORBIDDEN_NAMES or (
-                node.attr.startswith("pytest_") and node.attr != "pytest_collection_modifyitems"
+            if (
+                node.attr in _PYTHON_CONFTEST_FORBIDDEN_NAMES
+                or node.attr == "pytest_traceability_plugin"
+                or (
+                    node.attr.startswith("pytest_")
+                    and node.attr != "pytest_collection_modifyitems"
+                )
             ):
                 return True
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -1561,9 +1566,16 @@ def _python_conftest_forbidden(path: Path) -> bool:
                 return True
             if isinstance(node.module, str) and node.module.endswith("pytest_traceability_plugin"):
                 return True
+            if any(
+                alias.name == "pytest_traceability_plugin"
+                or (node.module == "contracts" and alias.name == "*")
+                for alias in node.names
+            ):
+                return True
         elif isinstance(node, ast.Import):
             if any(
                 alias.name == "__main__"
+                or alias.name == "contracts"
                 or alias.name.endswith("pytest_traceability_plugin")
                 for alias in node.names
             ):
@@ -1617,20 +1629,22 @@ def _python_test_module_forbidden(path: Path) -> bool:
         if isinstance(node, ast.Import):
             if any(
                 alias.name in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS
-                or alias.name == "contracts.pytest_traceability_plugin"
+                or alias.name == "contracts"
+                or alias.name.endswith(".pytest_traceability_plugin")
                 for alias in node.names
             ):
                 return True
         elif isinstance(node, ast.ImportFrom):
             if (
                 node.module in _PYTHON_TEST_MODULE_FORBIDDEN_IMPORTS
-                or node.module == "contracts.pytest_traceability_plugin"
                 or (
-                    node.module == "contracts"
-                    and any(
-                        alias.name == "pytest_traceability_plugin"
-                        for alias in node.names
-                    )
+                    isinstance(node.module, str)
+                    and node.module.endswith("pytest_traceability_plugin")
+                )
+                or any(
+                    alias.name == "pytest_traceability_plugin"
+                    or (node.module == "contracts" and alias.name == "*")
+                    for alias in node.names
                 )
             ):
                 return True
@@ -1640,6 +1654,7 @@ def _python_test_module_forbidden(path: Path) -> bool:
         elif isinstance(node, ast.Attribute):
             if node.attr in _PYTHON_TEST_MODULE_FORBIDDEN_NAMES or node.attr in {
                 "_getframe",
+                "pytest_traceability_plugin",
                 "register_at_fork",
                 "settrace",
             }:
@@ -1947,9 +1962,6 @@ if __name__ == "__main__":
             controlled_results or {}, sort_keys=True
         )
         exact_nodeids = sorted(set(allowed_nodeids.values()))
-        environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
-            exact_nodeids, sort_keys=True
-        )
         environment["PYTHONPATH"] = os.pathsep.join([str(plugin_copy_root)])
 
         def run_probe(
@@ -2060,35 +2072,42 @@ if __name__ == "__main__":
         def run_isolated_batch(
             label: str, allow_conftest: bool, target_nodeids: list[str]
         ) -> dict[str, dict[str, Any]]:
+            if not target_nodeids:
+                return {}
             probe_root = temporary_root / f"{label}-batch"
-            if not _copy_candidate_tree(root, probe_root):
-                return {}
-            baseline = _repository_tree_digest(probe_root, skip_build=False)
-            if baseline is None:
-                return {}
-            payload = run_probe(probe_root, allow_conftest, target_nodeids)
-            if (
-                payload is not None
-                and _repository_tree_digest(probe_root, skip_build=False) == baseline
-            ):
-                return {nodeid: payload for nodeid in target_nodeids}
+            try:
+                if _copy_candidate_tree(root, probe_root):
+                    baseline = _repository_tree_digest(probe_root, skip_build=False)
+                    if baseline is not None:
+                        payload = run_probe(probe_root, allow_conftest, target_nodeids)
+                        if (
+                            payload is not None
+                            and _repository_tree_digest(probe_root, skip_build=False)
+                            == baseline
+                        ):
+                            return {nodeid: payload for nodeid in target_nodeids}
+            finally:
+                shutil.rmtree(probe_root, ignore_errors=True)
             if len(target_nodeids) <= 1:
                 return {}
             isolated: dict[str, dict[str, Any]] = {}
             for index, nodeid in enumerate(target_nodeids):
                 single_root = temporary_root / f"{label}-single-{index}"
-                if not _copy_candidate_tree(root, single_root):
-                    continue
-                single_baseline = _repository_tree_digest(single_root, skip_build=False)
-                if single_baseline is None:
-                    continue
-                single_payload = run_probe(single_root, allow_conftest, [nodeid])
-                if (
-                    single_payload is not None
-                    and _repository_tree_digest(single_root, skip_build=False)
-                    == single_baseline
-                ):
-                    isolated[nodeid] = single_payload
+                try:
+                    if not _copy_candidate_tree(root, single_root):
+                        continue
+                    single_baseline = _repository_tree_digest(single_root, skip_build=False)
+                    if single_baseline is None:
+                        continue
+                    single_payload = run_probe(single_root, allow_conftest, [nodeid])
+                    if (
+                        single_payload is not None
+                        and _repository_tree_digest(single_root, skip_build=False)
+                        == single_baseline
+                    ):
+                        isolated[nodeid] = single_payload
+                finally:
+                    shutil.rmtree(single_root, ignore_errors=True)
             return isolated
 
         authoritative_by_nodeid = run_isolated_batch(
@@ -2098,7 +2117,14 @@ if __name__ == "__main__":
             return evidence
         conftest_by_nodeid: dict[str, dict[str, Any]] = {}
         if conftest_files:
-            conftest_by_nodeid = run_isolated_batch("conftest", True, exact_nodeids)
+            conftest_candidates = sorted(
+                nodeid
+                for nodeid, payload in authoritative_by_nodeid.items()
+                if _pytest_item_is_active(payload, nodeid)
+            )
+            conftest_by_nodeid = run_isolated_batch(
+                "conftest", True, conftest_candidates
+            )
         if _repository_tree_digest(root) != repository_digest:
             return evidence
         merged_lines: dict[str, set[int]] = {}
@@ -3718,11 +3744,10 @@ _TYPESCRIPT_RUNNER_CHAIN_MODIFIERS = {
     "todo",
     "skipIf",
     "runIf",
-    "each",
     "concurrent",
     "sequential",
 }
-_TYPESCRIPT_RUNNER_CALLABLE_MODIFIERS = {"skipIf", "runIf", "each"}
+_TYPESCRIPT_RUNNER_CALLABLE_MODIFIERS = {"skipIf", "runIf"}
 
 
 def _is_typescript_runner_chain(
@@ -3769,7 +3794,10 @@ def _is_typescript_runner_chain(
             cursor == 0 or tokens[cursor - 1] != ("punctuation", ".")
         ):
             return True
-        if segment not in _TYPESCRIPT_RUNNER_CHAIN_MODIFIERS:
+        if (
+            segment not in _TYPESCRIPT_RUNNER_CHAIN_MODIFIERS
+            or segment in _TYPESCRIPT_RUNNER_CALLABLE_MODIFIERS
+        ):
             return False
         cursor -= 1
     return False
@@ -4962,6 +4990,8 @@ test.only.skipIf = (condition) => (condition ? test.skip : test.only);
 test.only.runIf = (condition) => (condition ? test.only : test.skip);
 test.skip.skipIf = () => test.skip;
 test.skip.runIf = () => test.skip;
+test.concurrent = test;
+test.sequential = test;
 
 const suiteIds = (globalThis.__terminalqGateSuiteIds ??= []);
 let nextSuiteId = 1;
@@ -5009,6 +5039,8 @@ describe.only.skipIf = (condition) => (condition ? describe.skip : describe.only
 describe.only.runIf = (condition) => (condition ? describe.only : describe.skip);
 describe.skip.skipIf = () => describe.skip;
 describe.skip.runIf = () => describe.skip;
+describe.concurrent = describe;
+describe.sequential = describe;
 
 function failure(message) {
   throw new Error(message);
