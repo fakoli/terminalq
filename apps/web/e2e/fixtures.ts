@@ -1,3 +1,7 @@
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { expect, test as base } from "@playwright/test";
 import type { Browser, BrowserContext, BrowserContextOptions, Page } from "@playwright/test";
 
@@ -187,6 +191,106 @@ export async function openAuthenticatedQualificationPage(
   }
 }
 
+interface ManagedSyntheticBackend extends SyntheticBackendTarget {
+  readonly stop: () => Promise<void>;
+}
+
+async function startSyntheticTq(homeDir: string, label: string): Promise<ManagedSyntheticBackend> {
+  const tqBin = requiredEnv("TERMINALQ_TQ_BIN");
+  const tmpRoot = requiredEnv("TERMINALQ_E2E_TMP_ROOT");
+  const captureScript = requiredEnv("TERMINALQ_E2E_CAPTURE_SCRIPT");
+  const handoffFile = join(tmpRoot, `${label}-${process.pid}-${Date.now()}-handoff.html`);
+
+  let stdout = "";
+  let stderr = "";
+  const child = spawn(tqBin, ["start", "--home", homeDir, "--mode", "synthetic", "--port", "0"], {
+    env: {
+      ...process.env,
+      TERMINALQ_BROWSER: captureScript,
+      TERMINALQ_CAPTURE_HANDOFF: handoffFile,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let exited = false;
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  const exitPromise = new Promise<void>((resolve) => {
+    child.once("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      resolve();
+    });
+  });
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  const stop = async (): Promise<void> => {
+    if (exited) {
+      return;
+    }
+    child.kill("SIGTERM");
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((resolve) => {
+          killTimer = setTimeout(() => {
+            if (!exited) {
+              child.kill("SIGKILL");
+            }
+            resolve();
+          }, 3_000);
+        }),
+      ]);
+      await exitPromise;
+    } finally {
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+      }
+    }
+  };
+
+  const deadline = Date.now() + 15_000;
+  try {
+    while (Date.now() < deadline) {
+      if (exited) {
+        throw new Error(
+          `tq (${label}) exited prematurely (code=${String(exitCode)}, signal=${String(exitSignal)}).\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+        );
+      }
+      const readyMatch = stdout.match(
+        /TerminalQ ready: (http:\/\/127\.0\.0\.1:\d+) mode=synthetic status=ready/,
+      );
+      if (readyMatch && existsSync(handoffFile)) {
+        const handoffHtml = readFileSync(handoffFile, "utf8");
+        const secretMatch = handoffHtml.match(/bootstrapSecret="([0-9a-f]{64})"/);
+        if (secretMatch) {
+          return {
+            origin: assertLoopbackOrigin(readyMatch[1]!, `tq (${label}) origin`),
+            handoffUrl: `file://${handoffFile}`,
+            bootstrapSecret: secretMatch[1]!,
+            stop,
+          };
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(
+      `Timed out waiting for tq (${label}) readiness.\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+    );
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
 export const test = base.extend<
   {
     backend: SyntheticBackendTarget;
@@ -197,28 +301,63 @@ export const test = base.extend<
   }
 >({
   backend: async ({}, use) => {
-    await use({
-      origin: assertLoopbackOrigin(requiredEnv("TERMINALQ_E2E_ORIGIN"), "TERMINALQ_E2E_ORIGIN"),
-      handoffUrl: requiredEnv("TERMINALQ_E2E_HANDOFF_URL"),
-      bootstrapSecret: requiredEnv("TERMINALQ_E2E_BOOTSTRAP_SECRET"),
-    });
+    if (process.env.TERMINALQ_E2E_ORIGIN) {
+      await use({
+        origin: assertLoopbackOrigin(requiredEnv("TERMINALQ_E2E_ORIGIN"), "TERMINALQ_E2E_ORIGIN"),
+        handoffUrl: requiredEnv("TERMINALQ_E2E_HANDOFF_URL"),
+        bootstrapSecret: requiredEnv("TERMINALQ_E2E_BOOTSTRAP_SECRET"),
+      });
+      return;
+    }
+    const managed = await startSyntheticTq(requiredEnv("TERMINALQ_E2E_MAIN_HOME"), "main");
+    try {
+      await use({
+        origin: managed.origin,
+        handoffUrl: managed.handoffUrl,
+        bootstrapSecret: managed.bootstrapSecret,
+      });
+    } finally {
+      await managed.stop();
+    }
   },
   restartedBackend: async ({}, use) => {
-    await use({
-      origin: assertLoopbackOrigin(
-        requiredEnv("TERMINALQ_E2E_RESTARTED_ORIGIN"),
-        "TERMINALQ_E2E_RESTARTED_ORIGIN",
-      ),
-      handoffUrl: requiredEnv("TERMINALQ_E2E_RESTARTED_HANDOFF_URL"),
-    });
+    if (process.env.TERMINALQ_E2E_RESTARTED_ORIGIN) {
+      await use({
+        origin: assertLoopbackOrigin(
+          requiredEnv("TERMINALQ_E2E_RESTARTED_ORIGIN"),
+          "TERMINALQ_E2E_RESTARTED_ORIGIN",
+        ),
+        handoffUrl: requiredEnv("TERMINALQ_E2E_RESTARTED_HANDOFF_URL"),
+      });
+      return;
+    }
+    const managed = await startSyntheticTq(
+      requiredEnv("TERMINALQ_E2E_RESTART_HOME"),
+      "restart-reopen",
+    );
+    try {
+      await use({
+        origin: managed.origin,
+        handoffUrl: managed.handoffUrl,
+      });
+    } finally {
+      await managed.stop();
+    }
   },
   qualificationSession: [
     async ({ browser }, use) => {
-      const origin = assertLoopbackOrigin(
-        requiredEnv("TERMINALQ_E2E_QUALIFICATION_ORIGIN"),
-        "TERMINALQ_E2E_QUALIFICATION_ORIGIN",
-      );
-      const handoffUrl = requiredEnv("TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL");
+      const managed = process.env.TERMINALQ_E2E_QUALIFICATION_ORIGIN
+        ? null
+        : await startSyntheticTq(requiredEnv("TERMINALQ_E2E_QUALIFICATION_HOME"), "qualification");
+      const origin = managed
+        ? managed.origin
+        : assertLoopbackOrigin(
+            requiredEnv("TERMINALQ_E2E_QUALIFICATION_ORIGIN"),
+            "TERMINALQ_E2E_QUALIFICATION_ORIGIN",
+          );
+      const handoffUrl = managed
+        ? managed.handoffUrl
+        : requiredEnv("TERMINALQ_E2E_QUALIFICATION_HANDOFF_URL");
       const bootstrapContext = await browser.newContext({
         viewport: { width: 1440, height: 900 },
       });
@@ -232,6 +371,9 @@ export const test = base.extend<
         await use({ origin, cookies });
       } finally {
         await bootstrapContext.close().catch(() => undefined);
+        if (managed) {
+          await managed.stop();
+        }
       }
     },
     { scope: "worker" },
