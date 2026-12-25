@@ -306,8 +306,9 @@ describe("terminalq-sse-v1 frame parser and fetch transport", () => {
     const heartbeats = frames.filter((frame) => frame.kind === "heartbeat");
     const resets = frames.filter((frame) => frame.kind === "reset");
 
-    expect(durableEvents.map((frame) => frame.event.room_seq)).toEqual([39, 40, 41, 42]);
+    expect(durableEvents.map((frame) => frame.event.room_seq)).toEqual([38, 39, 40, 41, 42]);
     expect(durableEvents.map((frame) => frame.event.event_type)).toEqual([
+      "mandate.updated",
       "submission.filing",
       "contribution.created",
       "contribution.created",
@@ -361,6 +362,51 @@ describe("terminalq-sse-v1 frame parser and fetch transport", () => {
     [
       "durable frame with mismatched entity_id binding",
       encodeDurableFrame({ ...makeContributionEvent(43), entity_id: "ctb_mismatch" }),
+    ],
+    [
+      "mandate.updated frame with forbidden rebrief_status unchanged",
+      `id: 43\nevent: mandate.updated\ndata: ${JSON.stringify({
+        event_id: "evt_night_wire_0043",
+        room_id: "room_night_wire",
+        room_seq: 43,
+        event_type: "mandate.updated",
+        entity_id: "mandate_0002",
+        entity_revision: 2,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_m_002" },
+        occurred_at: "2026-01-15T14:32:00Z",
+        payload: {
+          artifact_id: "mandate_0002",
+          revision: 2,
+          risk_band: "conservative",
+          horizon: "10y",
+          coverage: "usdm",
+          summary: "Conservative · 10% cap · 10Y · US+DM",
+          rebrief_status: "unchanged",
+        },
+      })}\n\n`,
+    ],
+    [
+      "mandate.updated frame with mismatched entity_revision binding",
+      `id: 43\nevent: mandate.updated\ndata: ${JSON.stringify({
+        event_id: "evt_night_wire_0043",
+        room_id: "room_night_wire",
+        room_seq: 43,
+        event_type: "mandate.updated",
+        entity_id: "mandate_0002",
+        entity_revision: 3,
+        cause: { kind: "mutation", actor_principal_id: "prn_owner_human", request_id: "req_m_002" },
+        occurred_at: "2026-01-15T14:32:00Z",
+        payload: {
+          artifact_id: "mandate_0002",
+          revision: 2,
+          risk_band: "conservative",
+          horizon: "10y",
+          coverage: "usdm",
+          summary: "Conservative · 10% cap · 10Y · US+DM",
+          rebrief_status: "completed",
+          briefing_artifact_id: "brief_0002",
+        },
+      })}\n\n`,
     ],
     [
       "duplicate JSON keys inside frame data",

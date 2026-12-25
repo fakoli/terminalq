@@ -20,6 +20,7 @@ import {
   type EvidenceItem,
   type FetchImplementation,
   type Identifier,
+  type MandateUpdatedEvent,
   type Participant,
   type RoomEvent,
   type RoomEventCause,
@@ -77,6 +78,19 @@ const ARTIFACT_PUBLISHED_REQUIRED_KEYS = [
   "status",
 ] as const;
 const ARTIFACT_PUBLISHED_OPTIONAL_KEYS = ["version"] as const;
+const MANDATE_UPDATED_REQUIRED_KEYS = [
+  "artifact_id",
+  "revision",
+  "risk_band",
+  "horizon",
+  "coverage",
+  "summary",
+  "rebrief_status",
+] as const;
+const MANDATE_UPDATED_OPTIONAL_KEYS = [
+  "superseded_artifact_id",
+  "briefing_artifact_id",
+] as const;
 
 export type ParsedSseFrame =
   | { readonly kind: "event"; readonly event: RoomEvent }
@@ -348,6 +362,58 @@ function parseDurableEventFrame(
         revision: payload.revision,
         ...(payload.version !== undefined ? { version: payload.version } : {}),
         status: payload.status,
+      },
+    };
+    return { kind: "event", event };
+  }
+
+  if (eventName === "mandate.updated") {
+    if (
+      !hasAllowedKeys(
+        payload,
+        MANDATE_UPDATED_REQUIRED_KEYS,
+        MANDATE_UPDATED_OPTIONAL_KEYS,
+      ) ||
+      payload.artifact_id !== parsed.entity_id ||
+      payload.revision !== parsed.entity_revision ||
+      typeof payload.risk_band !== "string" ||
+      payload.risk_band.length < 1 ||
+      payload.risk_band.length > 64 ||
+      typeof payload.horizon !== "string" ||
+      payload.horizon.length < 1 ||
+      payload.horizon.length > 64 ||
+      typeof payload.coverage !== "string" ||
+      payload.coverage.length < 1 ||
+      payload.coverage.length > 64 ||
+      typeof payload.summary !== "string" ||
+      payload.summary.length < 1 ||
+      (payload.rebrief_status !== "queued" && payload.rebrief_status !== "completed") ||
+      (payload.superseded_artifact_id !== undefined &&
+        payload.superseded_artifact_id !== null &&
+        !isIdentifier(payload.superseded_artifact_id)) ||
+      (payload.briefing_artifact_id !== undefined &&
+        payload.briefing_artifact_id !== null &&
+        !isIdentifier(payload.briefing_artifact_id))
+    ) {
+      throw new ApiPayloadError();
+    }
+    const event: MandateUpdatedEvent = {
+      ...envelopeBase,
+      event_type: "mandate.updated",
+      payload: {
+        artifact_id: payload.artifact_id,
+        revision: payload.revision,
+        risk_band: payload.risk_band,
+        horizon: payload.horizon,
+        coverage: payload.coverage,
+        summary: payload.summary,
+        rebrief_status: payload.rebrief_status,
+        ...(payload.superseded_artifact_id !== undefined
+          ? { superseded_artifact_id: payload.superseded_artifact_id }
+          : {}),
+        ...(payload.briefing_artifact_id !== undefined
+          ? { briefing_artifact_id: payload.briefing_artifact_id }
+          : {}),
       },
     };
     return { kind: "event", event };
@@ -640,6 +706,8 @@ function eventEntityKey(event: RoomEvent): string {
       return `contribution.created:${event.payload.contribution_id}`;
     case "artifact.published":
       return `artifact.published:${event.payload.artifact_id}`;
+    case "mandate.updated":
+      return `mandate.updated:${event.payload.artifact_id}`;
   }
 }
 

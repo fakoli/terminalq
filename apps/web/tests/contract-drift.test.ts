@@ -71,7 +71,7 @@ const REQUIRED_CONTRACT_SCRIPTS = [
   "./scripts/test-contract-tools",
 ] as const;
 
-const DURABLE_SSE_EVENT_TYPES: readonly (RoomEventType | "mandate.updated")[] = [
+const DURABLE_SSE_EVENT_TYPES: readonly RoomEventType[] = [
   "submission.filing",
   "contribution.created",
   "artifact.published",

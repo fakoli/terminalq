@@ -1619,7 +1619,6 @@ components:
           properties:
             briefing_artifact_id:
               type: string
-              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
     Position:
       type: object
       required: [position_id, symbol, name, weight_pct, weight_display, 
@@ -1738,16 +1737,10 @@ components:
               minLength: 1
             weight_pct:
               type: number
-              minimum: 0
-              maximum: 100
             cap_pct:
               type: number
-              minimum: 0
-              maximum: 100
             over_pts:
               type: number
-              minimum: -100
-              maximum: 100
     BookArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, as_of, 
