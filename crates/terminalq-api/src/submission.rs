@@ -13,8 +13,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use terminalq_domain::identity::PrincipalId;
-use terminalq_runtime::night_wire_desk::{DeskSubmissionCommand, extract_mentioned_principal_ids};
-use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
+use terminalq_runtime::submission::{RoutedSubmissionCommand, SubmissionError};
 use terminalq_store::preferences::{PreferenceError, PreferenceStore};
 use terminalq_store::startup::SEED_ROOM_ID;
 use terminalq_store::tx::MutationError;
@@ -377,28 +376,6 @@ pub(crate) fn is_contract_identifier(value: &str) -> bool {
     valid_prefix && valid_suffix
 }
 
-fn looks_like_night_wire_desk_prompt(prompt: &str) -> bool {
-    if !extract_mentioned_principal_ids(prompt).is_empty() {
-        return true;
-    }
-    let lowered = prompt.trim().to_ascii_lowercase();
-    if lowered.contains("target mix") {
-        return true;
-    }
-    let mut has_allocation = false;
-    let mut has_mandate = false;
-    for word in lowered.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-        match word {
-            "aapl" | "apple" | "nvda" | "nvidia" | "drift" | "drifted" | "rebalance"
-            | "rebalancing" => return true,
-            "allocation" => has_allocation = true,
-            "mandate" => has_mandate = true,
-            _ => {}
-        }
-    }
-    has_allocation && has_mandate
-}
-
 pub(crate) fn safe_room_instance(room_id: &str, operation: &str) -> String {
     let fallback = format!("/api/v1/rooms/_/{operation}");
     if routes::parse_contract_room_id(room_id).is_err() {
@@ -568,42 +545,7 @@ async fn submit(
         return submission_problem(instance, SubmissionError::SyntheticModeRequired);
     };
 
-    let use_desk_runtime = if room_id != SEED_ROOM_ID {
-        false
-    } else if starter_id_explicit
-        || request.addressed_principal_ids.is_some()
-        || looks_like_night_wire_desk_prompt(&request.prompt)
-    {
-        true
-    } else {
-        match service
-            .room_snapshot(&room_id, session.principal.principal_id)
-            .await
-        {
-            Ok(snapshot) => snapshot.starters.is_some(),
-            Err(error) => return submission_problem(instance, error),
-        }
-    };
-
-    if use_desk_runtime {
-        let command = DeskSubmissionCommand {
-            room_id,
-            actor_principal_id: session.principal.principal_id.to_string(),
-            prompt: request.prompt,
-            idempotency_key: request.idempotency_key,
-            expected_revision: request
-                .expected_revision
-                .map(ExpectedRevision::unmatchable_guard),
-            starter_id: request.starter_id,
-            addressed_principal_ids: request.addressed_principal_ids.unwrap_or_default(),
-        };
-        return match service.submit_desk(command).await {
-            Ok(result) => routes::json_response(StatusCode::OK, result),
-            Err(error) => submission_problem(instance, error),
-        };
-    }
-
-    let command = SubmissionCommand {
+    let command = RoutedSubmissionCommand {
         room_id,
         actor_principal_id: session.principal.principal_id.to_string(),
         prompt: request.prompt,
@@ -611,8 +553,11 @@ async fn submit(
         expected_revision: request
             .expected_revision
             .map(ExpectedRevision::unmatchable_guard),
+        starter_id: request.starter_id,
+        starter_id_explicit,
+        addressed_principal_ids: request.addressed_principal_ids,
     };
-    match service.submit(command).await {
+    match service.submit_routed(command).await {
         Ok(result) => routes::json_response(StatusCode::OK, result),
         Err(error) => submission_problem(instance, error),
     }

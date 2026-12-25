@@ -10,6 +10,7 @@ use terminalq_api::auth::{AuthState, SessionPrincipal};
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
 use terminalq_api::server::{initialize_services, router_with_auth, router_with_auth_and_services};
+use terminalq_api::submission::NIGHT_WIRE_STARTER_PROMPT;
 use terminalq_domain::room::RoomId;
 use terminalq_store::startup::SEED_ROOM_ID;
 use terminalq_store::tx::AtomicMutationStore;
@@ -683,4 +684,155 @@ async fn submission_validates_starter_and_addressed_identifiers_without_echoing_
     assert_eq!(other_status, StatusCode::NOT_FOUND);
     assert_problem_headers(&other_headers);
     assert_eq!(other_body["code"], "room_not_found");
+}
+
+#[tokio::test]
+async fn legacy_starter_replay_and_cross_operation_idempotency_remain_consistent_after_mandate_update()
+ {
+    let test = boot_production_app("legacy-after-mandate").await;
+    let room = RoomId::parse(SEED_ROOM_ID).unwrap();
+
+    // 1. Commit a legacy NIGHT_WIRE_STARTER_PROMPT submission before any desk/mandate writes.
+    let (legacy_status, _, legacy_first) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "legacy-key:0001",
+            "expected_revision": 0
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        legacy_status,
+        StatusCode::OK,
+        "legacy submit failed: {legacy_first}"
+    );
+    assert_eq!(legacy_first["status"], "filed");
+
+    // 2. Activate Night Wire mandate/desk state via PATCH /mandate (`snapshot.starters.is_some()`).
+    let mandate_resp = test
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/rooms/room_night_wire/mandate")
+                .header(HOST, SYNTHETIC_HOST)
+                .header(ORIGIN, SYNTHETIC_ORIGIN)
+                .header(COOKIE, &test.cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "risk_band": "conservative",
+                        "idempotency_key": "mandate-activate:0001"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("mandate PATCH response");
+    assert_eq!(mandate_resp.status(), StatusCode::OK);
+    let rev_after_mandate = test.store.room_revision(&room).await.unwrap().get();
+    let events_after_mandate = test.store.committed_events(&room, 0).await.unwrap().len();
+
+    // 3. Replaying the original legacy (NIGHT_WIRE_STARTER_PROMPT, key) returns the EXACT
+    // original filed result with zero new revisions or events.
+    let (replay_status, _, legacy_replay) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "legacy-key:0001",
+            "expected_revision": 0
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(legacy_replay, legacy_first);
+    assert_eq!(
+        test.store.room_revision(&room).await.unwrap().get(),
+        rev_after_mandate
+    );
+    assert_eq!(
+        test.store.committed_events(&room, 0).await.unwrap().len(),
+        events_after_mandate
+    );
+
+    // 4. Reusing the legacy idempotency key for a desk starter fails closed with 409 conflict.
+    let (cross1_status, cross1_headers, cross1_body) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": "How exposed am I to AAPL into the earnings print?",
+            "idempotency_key": "legacy-key:0001",
+            "starter_id": "str_aapl_earnings"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(cross1_status, StatusCode::CONFLICT);
+    assert_problem_headers(&cross1_headers);
+    assert_eq!(cross1_body["code"], "conflicting_idempotency_key");
+    assert_eq!(
+        test.store.room_revision(&room).await.unwrap().get(),
+        rev_after_mandate
+    );
+
+    // 5. A fresh legacy NIGHT_WIRE_STARTER_PROMPT after mandate activation still files cleanly.
+    let (fresh_legacy_status, _, fresh_legacy) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "legacy-key:0002"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(fresh_legacy_status, StatusCode::OK);
+    assert_eq!(fresh_legacy["status"], "filed");
+
+    // 6. Conversely, committing a desk key and reusing it with a legacy prompt also conflicts (409).
+    let (desk_status, _, desk_res) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": "How exposed am I to AAPL into the earnings print?",
+            "idempotency_key": "desk-cross:0001",
+            "starter_id": "str_aapl_earnings"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(desk_status, StatusCode::OK);
+    assert_eq!(desk_res["status"], "filed");
+    let rev_after_desk = test.store.room_revision(&room).await.unwrap().get();
+
+    let (cross2_status, cross2_headers, cross2_body) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": "desk-cross:0001"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(cross2_status, StatusCode::CONFLICT);
+    assert_problem_headers(&cross2_headers);
+    assert_eq!(cross2_body["code"], "conflicting_idempotency_key");
+    assert_eq!(
+        test.store.room_revision(&room).await.unwrap().get(),
+        rev_after_desk
+    );
 }

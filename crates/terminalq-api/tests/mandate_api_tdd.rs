@@ -108,14 +108,21 @@ async fn boot_app_for_principal(
     .execute(&pool)
     .await
     .expect("seed outsider");
+    sqlx::query(
+        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_owner_human', 'human', 'Demo Owner', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed owner");
+    sqlx::query(
+        "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
+         VALUES ('room_other', 'prn_owner_human', 'Other Room', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed other room");
     if matches!(mode, Mode::Live) {
-        sqlx::query(
-            "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at) \
-             VALUES ('prn_owner_human', 'human', 'Demo Owner', '2026-01-10T09:00:00Z')",
-        )
-        .execute(&pool)
-        .await
-        .expect("seed live owner");
         sqlx::query(
             "INSERT OR IGNORE INTO rooms (id, owner_principal_id, title, created_at) \
              VALUES ('room_night_wire', 'prn_owner_human', 'Night Wire', '2026-01-10T09:00:00Z')",
@@ -493,15 +500,21 @@ async fn effective_mandate_patch_returns_result_streams_ordered_sse_and_preserve
         .filter(|a| a["kind"] == "mandate")
         .collect();
     assert_eq!(mandates.len(), 2, "prior mandate must be preserved");
-    assert!(
-        mandates
-            .iter()
-            .any(|m| m["status"] == "superseded" && m["risk_band"] == "balanced")
+    let superseded_mandate = mandates
+        .iter()
+        .find(|m| m["status"] == "superseded" && m["risk_band"] == "balanced")
+        .expect("superseded balanced mandate");
+    assert_eq!(
+        superseded_mandate["artifact_id"].as_str(),
+        parsed.superseded_artifact_id.as_deref()
     );
-    assert!(
-        mandates
-            .iter()
-            .any(|m| m["status"] == "current" && m["risk_band"] == "conservative")
+    let current_mandate = mandates
+        .iter()
+        .find(|m| m["status"] == "current" && m["risk_band"] == "conservative")
+        .expect("current conservative mandate");
+    assert_eq!(
+        current_mandate["artifact_id"].as_str(),
+        Some(parsed.mandate.artifact_id.as_str())
     );
 
     let current_book = artifacts
@@ -1034,4 +1047,66 @@ async fn portfolio_drift_conservative_rebrief_honors_d001_stance_over_http() {
         .find(|a| a["kind"] == "verdict" && a["status"] == "current")
         .expect("current verdict");
     assert_eq!(current_verdict["stance_label"], "CAP, THEN REBALANCE");
+}
+
+#[tokio::test]
+async fn mandate_patch_scopes_to_night_wire_room_with_authorization_precedence() {
+    // Authorized owner of an existing non-Night-Wire room (`room_other`) gets 404 without writes.
+    let owner = boot_app_for_principal("other-owner", owner_principal(), Mode::Synthetic).await;
+    let room_other = RoomId::parse("room_other").unwrap();
+    let room_night_wire = RoomId::parse(SEED_ROOM_ID).unwrap();
+    let (owner_status, owner_headers, owner_body) = patch_mandate(
+        &owner.app,
+        &owner.cookie,
+        "room_other",
+        json!({ "risk_band": "conservative" }),
+    )
+    .await;
+    assert_eq!(owner_status, StatusCode::NOT_FOUND);
+    assert_problem_headers(&owner_headers);
+    assert_eq!(owner_body["code"], "room_not_found");
+    assert_eq!(
+        owner.store.room_revision(&room_other).await.unwrap().get(),
+        0
+    );
+    assert!(
+        owner
+            .store
+            .committed_events(&room_other, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        owner
+            .store
+            .room_revision(&room_night_wire)
+            .await
+            .unwrap()
+            .get(),
+        0
+    );
+
+    // Unauthorized outsider on existing `room_other` fails closed with 403 forbidden (not 404).
+    let outsider =
+        boot_app_for_principal("other-outsider", outsider_principal(), Mode::Synthetic).await;
+    let (outsider_status, outsider_headers, outsider_body) = patch_mandate(
+        &outsider.app,
+        &outsider.cookie,
+        "room_other",
+        json!({ "risk_band": "conservative" }),
+    )
+    .await;
+    assert_eq!(outsider_status, StatusCode::FORBIDDEN);
+    assert_problem_headers(&outsider_headers);
+    assert_eq!(outsider_body["code"], "forbidden");
+    assert_eq!(
+        outsider
+            .store
+            .room_revision(&room_other)
+            .await
+            .unwrap()
+            .get(),
+        0
+    );
 }

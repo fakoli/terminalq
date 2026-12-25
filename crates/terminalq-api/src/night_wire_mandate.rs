@@ -25,7 +25,8 @@ use serde::{Deserialize, Deserializer};
 use terminalq_runtime::night_wire_mandate::{
     MandateConflictCode, MandateError, MandateUpdateCommand,
 };
-use terminalq_runtime::submission::NightWireSubmissionService;
+use terminalq_runtime::submission::{NightWireSubmissionService, SubmissionError};
+use terminalq_store::startup::SEED_ROOM_ID;
 use terminalq_store::tx::MutationError;
 
 pub use terminalq_runtime::night_wire_mandate::{
@@ -223,6 +224,23 @@ pub(crate) async fn handle_update_mandate(
     let Some(service) = service else {
         return ProblemDetails::unavailable(instance).into_response();
     };
+
+    if room_id != SEED_ROOM_ID {
+        return match service
+            .authorize_room_member(&room_id, session.principal.principal_id)
+            .await
+        {
+            Ok(()) | Err(SubmissionError::RoomNotFound | SubmissionError::RoomMismatch) => {
+                ProblemDetails::not_found(NotFoundCode::RoomNotFound, instance).into_response()
+            }
+            Err(SubmissionError::ActorNotRoomMember) => routes::forbidden("forbidden", instance),
+            Err(
+                SubmissionError::SyntheticModeRequired
+                | SubmissionError::Persistence(MutationError::Storage(_)),
+            ) => ProblemDetails::unavailable(instance).into_response(),
+            Err(_) => routes::internal_problem(instance),
+        };
+    }
 
     let command = MandateUpdateCommand {
         room_id,
