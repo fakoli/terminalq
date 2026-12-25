@@ -101,6 +101,10 @@ and private cache:
 export PATH="$HOME/.cache/terminalq-bin:$PATH"
 export CARGO_HOME="$HOME/.cache/terminalq-cargo-home"
 ```
+For parallel Anvil worktrees, assign each concurrent Rust builder slot its own
+reusable `CARGO_TARGET_DIR="$HOME/.cache/terminalq-targets/slot-N"` (`slot-1`
+through `slot-4`) — or `RUSTC_WRAPPER=sccache` if installed — to avoid cold
+multi-gigabyte rebuilds and Cargo lock contention.
 Delegated `cargo clippy` can fail with `Read-only file system (os error 30)` — an
 environment limit, not a code finding; record it honestly. Offline cargo may
 lack a locked crate; do not mistake that for a test pass. Python contract scripts
@@ -194,8 +198,15 @@ env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY -u OPENROUTER_API_KEY -u GEMINI_API_K
   anvil-review run --repo <worktree> --base "$B" --head HEAD --tier light \
   --timeout 900 --max-workers 1 --out "$OUT" --json
 ```
-Review harness config is `pi` / `anvil/llm.primary`; `claude` is disabled; cost
-cap $0.50 light, timeout 900 allowed for deep/large worktrees.
+Review harness defaults live in `.anvil-review.toml` (read strictly from
+`base_sha`): primary reviewer `agy` / `gemini-helium-high` (`effort = "high"`),
+adjudicator `agy` / `gemini-4-neon-medium` (`effort = "medium"`), fallbacks
+`pi` (`anvil/llm.primary`) and `codex` (`gpt-6.3-astra`), cost cap $0.50
+(`$1.00` deep). Reuse the same `--out` directory across fix rounds for delta
+review, fail fast (do not duplicate `anvil-review` and parallel manual angles
+simultaneously; cancel any superseded review immediately on rejection), and
+keep shared swarm board messages `<= 2 KB` (write long reports to scratch files
+and post summaries + paths).
 
 Delegation rules: all Hermes subagents use `llm.primary` via provider `anvil`
 (never gpt-5.6-sol/openai-codex). `delegation.max_concurrent_children` is 3.
