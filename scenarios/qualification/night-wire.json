@@ -398,14 +398,14 @@
     }
   ],
   "expected_outcome": {
-    "store_schema_version": 3,
+    "store_schema_version": 4,
     "api_snapshots": {
       "health": {
         "application_version": "0.1.0",
         "domain_model_version": 1,
         "mode": "synthetic",
         "remediation": null,
-        "schema_version": 3,
+        "schema_version": 4,
         "status": "ready",
         "store_configured": true,
         "synthetic_isolated": true

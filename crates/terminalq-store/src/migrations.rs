@@ -6,13 +6,15 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Executor, Row, SqliteConnection, SqlitePool};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::LazyLock;
+use tokio::sync::OnceCell;
 
 const INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");
 const PREFERENCES_MIGRATION: &str = include_str!("../migrations/0002_preferences.sql");
 pub(crate) const VERSIONED_MIGRATION: &str =
     include_str!("../schema/0002_versioned_migrations.sql");
-const DISPATCH_MIGRATION: &str =
-    include_str!("../migrations/0003_event_dispatch_cursors.sql");
+const DISPATCH_MIGRATION: &str = include_str!("../migrations/0003_event_dispatch_cursors.sql");
+const ROOMS_MULTI_BOT_MIGRATION: &str = include_str!("../migrations/0004_rooms_multi_bot.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -36,6 +38,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "event_dispatch_cursors",
         sql: DISPATCH_MIGRATION,
+    },
+    Migration {
+        version: 4,
+        name: "rooms_multi_bot",
+        sql: ROOMS_MULTI_BOT_MIGRATION,
     },
 ];
 
@@ -126,6 +133,7 @@ struct ExpectedSchemas {
     version_one_with_dispatch: Vec<SchemaObject>,
     version_two: Vec<SchemaObject>,
     version_three: Vec<SchemaObject>,
+    version_four: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -135,7 +143,7 @@ pub fn inspect(
     Box::pin(async move {
         let expected = expected_schemas().await?;
         let mut transaction = pool.begin().await?;
-        let inspection = match detect_version(&mut transaction, &expected).await {
+        let inspection = match detect_version(&mut transaction, expected).await {
             Ok(version) => validate_integrity(&mut transaction, version)
                 .await
                 .map(|()| SchemaInspection { version }),
@@ -166,7 +174,7 @@ where
     let expected = expected_schemas().await?;
     let mut transaction = pool.begin().await?;
     let inspection = async {
-        let version = detect_version(&mut transaction, &expected).await?;
+        let version = detect_version(&mut transaction, expected).await?;
         interleave().await;
         validate_integrity(&mut transaction, version).await?;
         Ok::<_, MigrationError>(SchemaInspection { version })
@@ -184,6 +192,28 @@ where
     }
 }
 
+static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
+    let mut script = String::with_capacity(
+        INITIAL_MIGRATION.len()
+            + PREFERENCES_MIGRATION.len()
+            + VERSIONED_MIGRATION.len()
+            + DISPATCH_MIGRATION.len()
+            + ROOMS_MULTI_BOT_MIGRATION.len()
+            + 8,
+    );
+    for sql in [
+        INITIAL_MIGRATION,
+        PREFERENCES_MIGRATION,
+        VERSIONED_MIGRATION,
+        DISPATCH_MIGRATION,
+        ROOMS_MULTI_BOT_MIGRATION,
+    ] {
+        script.push_str(sql);
+        script.push('\n');
+    }
+    script
+});
+
 /// Applies every pending migration in one `BEGIN IMMEDIATE` transaction.
 ///
 /// A failed step rolls the entire upgrade back, including the schema version and
@@ -193,60 +223,100 @@ pub fn migrate(
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<MigrationReport, MigrationError>> + Send + '_>> {
     Box::pin(async move {
         let expected = expected_schemas().await?;
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let from_version = detect_version(&mut transaction, &expected).await?;
-        validate_integrity(&mut transaction, from_version).await?;
+        let mut connection = pool.acquire().await?;
+        let mut transaction = sqlx::Transaction::<sqlx::Sqlite>::begin(
+            &mut *connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await?;
+        let outcome = async {
+            let from_version = detect_version(&mut transaction, expected).await?;
+            validate_integrity(&mut transaction, from_version).await?;
 
-        let mut applied_versions = Vec::new();
-        for migration in MIGRATIONS
-            .iter()
-            .copied()
-            .filter(|migration| migration.version > from_version)
-        {
-            if migration.version == 2 && !table_exists(&mut transaction, "user_preferences").await? {
+            let mut applied_versions = Vec::new();
+            if from_version == 0 {
                 (&mut *transaction)
-                    .execute(PREFERENCES_MIGRATION)
+                    .execute(FRESH_SCHEMA_SQL.as_str())
                     .await
                     .map_err(|source| MigrationError::MigrationFailed {
-                        version: migration.version,
+                        version: STORE_SCHEMA_VERSION,
+                        source,
+                    })?;
+                applied_versions.extend(MIGRATIONS.iter().map(|migration| migration.version));
+            } else {
+                for migration in MIGRATIONS
+                    .iter()
+                    .copied()
+                    .filter(|migration| migration.version > from_version)
+                {
+                    if migration.version == 2
+                        && !table_exists(&mut transaction, "user_preferences").await?
+                    {
+                        (&mut *transaction)
+                            .execute(PREFERENCES_MIGRATION)
+                            .await
+                            .map_err(|source| MigrationError::MigrationFailed {
+                                version: migration.version,
+                                source,
+                            })?;
+                    }
+                    let skip_sql = migration.version == 3
+                        && table_exists(&mut transaction, "event_dispatch_cursors").await?;
+                    if !skip_sql {
+                        (&mut *transaction)
+                            .execute(migration.sql)
+                            .await
+                            .map_err(|source| MigrationError::MigrationFailed {
+                                version: migration.version,
+                                source,
+                            })?;
+                    }
+                    applied_versions.push(migration.version);
+                }
+            }
+
+            if from_version < STORE_SCHEMA_VERSION {
+                record_pending_migration_history(&mut transaction).await?;
+                let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
+                sqlx::query(&user_version)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(|source| MigrationError::MigrationFailed {
+                        version: STORE_SCHEMA_VERSION,
                         source,
                     })?;
             }
-            let skip_sql = migration.version == 3
-                && table_exists(&mut transaction, "event_dispatch_cursors").await?;
-            if !skip_sql {
-                (&mut *transaction)
-                    .execute(migration.sql)
-                    .await
-                    .map_err(|source| MigrationError::MigrationFailed {
-                        version: migration.version,
+
+            let final_version = detect_version(&mut transaction, expected).await?;
+            validate_integrity(&mut transaction, final_version).await?;
+            Ok::<_, MigrationError>(MigrationReport {
+                from_version,
+                to_version: final_version,
+                applied_versions,
+            })
+        }
+        .await;
+
+        match outcome {
+            Ok(report) => match transaction.commit().await {
+                Ok(()) => Ok(report),
+                Err(source) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                    let _ = connection.close().await;
+                    Err(MigrationError::MigrationFailed {
+                        version: STORE_SCHEMA_VERSION,
                         source,
-                    })?;
+                    })
+                }
+            },
+            Err(error) => {
+                if transaction.rollback().await.is_err() {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
+                    let _ = connection.close().await;
+                }
+                Err(error)
             }
-            applied_versions.push(migration.version);
         }
-
-        if from_version < STORE_SCHEMA_VERSION {
-            record_pending_migration_history(&mut transaction).await?;
-            let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
-            sqlx::query(&user_version)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|source| MigrationError::MigrationFailed {
-                    version: STORE_SCHEMA_VERSION,
-                    source,
-                })?;
-        }
-
-        let final_version = detect_version(&mut transaction, &expected).await?;
-        validate_integrity(&mut transaction, final_version).await?;
-        transaction.commit().await?;
-
-        Ok(MigrationReport {
-            from_version,
-            to_version: final_version,
-            applied_versions,
-        })
     })
 }
 
@@ -349,10 +419,23 @@ async fn detect_version(
     }
 
     if actual == expected.version_three {
+        if declared != 3 {
+            return Err(incompatible(
+                declared,
+                "version 3 schema must declare user_version 3",
+            ));
+        }
+        validate_migration_history_up_to(connection, 3).await?;
+        return Ok(3);
+    }
+
+    if actual == expected.version_four {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
-                format!("version {STORE_SCHEMA_VERSION} schema must declare user_version {STORE_SCHEMA_VERSION}"),
+                format!(
+                    "version {STORE_SCHEMA_VERSION} schema must declare user_version {STORE_SCHEMA_VERSION}"
+                ),
             ));
         }
         validate_migration_history_up_to(connection, STORE_SCHEMA_VERSION).await?;
@@ -547,7 +630,15 @@ async fn validate_migration_history_up_to(
     Ok(())
 }
 
-async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
+static EXPECTED_SCHEMAS_CACHE: OnceCell<ExpectedSchemas> = OnceCell::const_new();
+
+async fn expected_schemas() -> Result<&'static ExpectedSchemas, MigrationError> {
+    EXPECTED_SCHEMAS_CACHE
+        .get_or_try_init(build_expected_schemas)
+        .await
+}
+
+async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
     let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -561,6 +652,10 @@ async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
     let version_two = schema_objects_from_pool(&pool).await?;
     sqlx::raw_sql(DISPATCH_MIGRATION).execute(&pool).await?;
     let version_three = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(ROOMS_MULTI_BOT_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_four = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -582,6 +677,7 @@ async fn expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_one_with_dispatch,
         version_two,
         version_three,
+        version_four,
     })
 }
 
