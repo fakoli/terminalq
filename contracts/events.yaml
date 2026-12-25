@@ -332,7 +332,7 @@ events:
         minLength: 1
       rebrief_status:
         type: string
-        enum: [queued, completed, unchanged]
+        enum: [queued, completed]
       superseded_artifact_id:
         type: [string, 'null']
         pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'

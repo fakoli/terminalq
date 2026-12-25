@@ -809,7 +809,7 @@ export interface components {
             expected_revision?: number;
             /** @description Optional principal-scoped idempotency key; identical reuse returns the original result. */
             idempotency_key?: string;
-        };
+        } & (unknown | unknown | unknown);
         /** @description Authoritative result of a room mandate update and any linked non-destructive re-briefing. */
         MandateUpdateResult: {
             mandate: components["schemas"]["MandateArtifact"];
@@ -826,7 +826,7 @@ export interface components {
             superseded_artifact_id?: string | null;
             /** @description Artifact identifier of the newly published linked briefing version, if any. */
             briefing_artifact_id?: string | null;
-        };
+        } & (unknown & unknown);
         Position: {
             position_id: components["schemas"]["Identifier"];
             symbol: string;
@@ -869,7 +869,7 @@ export interface components {
             weight_pct?: number | null;
             cap_pct?: number | null;
             over_pts?: number | null;
-        };
+        } & unknown;
         BookArtifact: {
             artifact_id: components["schemas"]["Identifier"];
             room_id: components["schemas"]["Identifier"];

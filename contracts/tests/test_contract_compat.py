@@ -102,22 +102,20 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def test_repository_baseline_is_compatible_and_unchanged() -> None:
+def test_repository_baseline_is_compatible_and_additive() -> None:
     report = check_compat.check_compatibility(REPOSITORY_ROOT)
 
     assert report["compatible"] is True
-    assert report["status"] in {"compatible-unchanged", "compatible-additive"}
+    assert report["status"] == "compatible-additive"
     assert report["baseline_version"] == "1.0.0"
     assert report["candidate_version"] == "1.0.0"
     assert report["baseline_digest"] == validate.BASELINE_DIGEST
     assert report["requires_major_bump"] is False
     assert report["major_version_guidance"] is None
     assert report["breaking_changes"] == []
-    if report["status"] == "compatible-additive":
-        assert len(report["additive_changes"]) > 0
-        targets = {entry["target"] for entry in report["additive_changes"]}
-        assert "roomMandateUpdate" in targets
-        assert "sse:event:mandate.updated" in targets
+    targets = {entry["target"] for entry in report["additive_changes"]}
+    assert "roomMandateUpdate" in targets
+    assert "sse:event:mandate.updated" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -134,7 +132,7 @@ def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> N
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["compatible"] is True
-    assert payload["status"] in {"compatible-unchanged", "compatible-additive"}
+    assert payload["status"] == "compatible-additive"
     assert payload["breaking_changes"] == []
     assert record_file.is_file()
     recorded = json.loads(record_file.read_text(encoding="utf-8"))

@@ -1,5 +1,9 @@
 : TerminalQ golden SSE transcript for room_night_wire (interface terminalq-sse-v1)
-: Subscribed via GET /api/v1/rooms/room_night_wire/events with Last-Event-ID: 38
+: Subscribed via GET /api/v1/rooms/room_night_wire/events with Last-Event-ID: 37
+
+id: 38
+event: mandate.updated
+data: {"event_id":"evt_night_wire_0038","room_id":"room_night_wire","room_seq":38,"event_type":"mandate.updated","entity_id":"mandate_0001","entity_revision":1,"cause":{"kind":"mutation","actor_principal_id":"prn_owner_human","request_id":"req_mandate_001"},"occurred_at":"2026-01-15T14:28:00Z","payload":{"artifact_id":"mandate_0001","revision":1,"risk_band":"balanced","horizon":"10y","coverage":"usdm","summary":"Balanced · 15% cap · 10Y · US+DM","rebrief_status":"completed","superseded_artifact_id":null,"briefing_artifact_id":"brief_0001"}}
 
 id: 39
 event: submission.filing

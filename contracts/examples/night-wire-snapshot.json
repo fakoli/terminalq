@@ -199,7 +199,8 @@
       "revision": 1,
       "created_at": "2026-12-22T22:41:52Z",
       "evidence_ids": [
-        "evd_sec_10k_fy2025"
+        "evd_sec_10k_fy2025",
+        "evd_finnhub_consensus"
       ],
       "linked_contribution_ids": [
         "ctb_nw_0001"
@@ -228,7 +229,8 @@
       "revision": 1,
       "created_at": "2026-12-22T22:42:03Z",
       "evidence_ids": [
-        "evd_finnhub_quote"
+        "evd_finnhub_quote",
+        "evd_finnhub_consensus"
       ],
       "linked_contribution_ids": [
         "ctb_nw_0001"
@@ -604,7 +606,7 @@
           "status": "flag",
           "recorded_at": "2026-12-22T21:59:00Z",
           "evidence_ids": [
-            "evd_finnhub_quote"
+            "evd_finnhub_consensus"
           ]
         },
         {
@@ -710,6 +712,17 @@
       "retrieved_at": "2026-12-22T22:41:01Z"
     },
     {
+      "evidence_id": "evd_finnhub_consensus",
+      "room_id": "room_night_wire",
+      "source_name": "FINNHUB · CONSENSUS",
+      "source_kind": "market_data",
+      "title": "AAPL EPS consensus comparison",
+      "locator": "synthetic://finnhub/consensus/AAPL",
+      "excerpt": "12 analysts; FY2026 Services growth estimate 10.1%; EPS consensus differs by $0.04 across providers.",
+      "observation_time": "2026-12-22T21:59:00Z",
+      "retrieved_at": "2026-12-22T22:41:02Z"
+    },
+    {
       "evidence_id": "evd_fred_dgs10",
       "room_id": "room_night_wire",
       "source_name": "FRED · DGS10",
@@ -740,7 +753,7 @@
     "messages": 1,
     "dispatches": 5,
     "syntheses": 1,
-    "evidence_items": 4,
+    "evidence_items": 5,
     "dissent_items": 1
   },
   "filing": {
@@ -767,7 +780,7 @@
     "completed_at": "2026-12-22T22:42:11Z",
     "scope_explanation": null,
     "starter_id": "str_aapl_earnings",
-    "convened_ms": 900
+    "convened_ms": 69000
   },
   "generated_at": "2026-12-22T22:42:11Z",
   "starters": [

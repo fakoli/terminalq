@@ -61,6 +61,6 @@ All 10 OpenAPI operations and all 6 SSE frame types declared in
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
-| SSE durable event | `mandate.updated` | `contracts/examples/mandate-update.json` |
+| SSE durable event | `mandate.updated` | `contracts/examples/events.stream.txt` (frame `id: 38`) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

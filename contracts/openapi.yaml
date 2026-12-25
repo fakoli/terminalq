@@ -1498,11 +1498,13 @@ components:
         horizon:
           type: string
           minLength: 1
+          maxLength: 64
           description: Server-owned mandate time-horizon code.
           example: 10y
         coverage:
           type: string
           minLength: 1
+          maxLength: 64
           description: Server-owned mandate market-coverage code.
           example: usdm
         summary:
@@ -1543,6 +1545,11 @@ components:
           maxLength: 128
           pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$'
           description: Optional principal-scoped idempotency key; identical reuse returns the original result.
+      allOf:
+      - anyOf:
+        - required: [risk_band]
+        - required: [horizon]
+        - required: [coverage]
     MandateUpdateResult:
       type: object
       additionalProperties: false
@@ -1570,6 +1577,31 @@ components:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
           description: Artifact identifier of the newly published linked briefing version, if any.
+      allOf:
+      - if:
+          properties:
+            changed:
+              const: false
+          required:
+          - changed
+        then:
+          properties:
+            rebrief_status:
+              const: unchanged
+            superseded_artifact_id:
+              type: 'null'
+            briefing_artifact_id:
+              type: 'null'
+      - if:
+          properties:
+            changed:
+              const: true
+          required:
+          - changed
+        then:
+          properties:
+            rebrief_status:
+              enum: [queued, completed]
     Position:
       type: object
       required: [position_id, symbol, name, weight_pct, weight_display, 
@@ -1643,10 +1675,31 @@ components:
           type: [string, 'null']
         weight_pct:
           type: [number, 'null']
+          minimum: 0
+          maximum: 100
         cap_pct:
           type: [number, 'null']
+          minimum: 0
+          maximum: 100
         over_pts:
           type: [number, 'null']
+      allOf:
+      - if:
+          properties:
+            status:
+              const: not_evaluated
+          required:
+          - status
+        then:
+          properties:
+            symbol:
+              type: 'null'
+            weight_pct:
+              type: 'null'
+            cap_pct:
+              type: 'null'
+            over_pts:
+              type: 'null'
     BookArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, as_of, 
