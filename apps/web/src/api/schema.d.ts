@@ -1967,15 +1967,19 @@ export interface components {
             expected_revision: number;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
         };
-        /** @description Authoritative room descriptor, policy, roster, watermark and caller read state. */
+        /**
+         * @description Authoritative detail for one room. `room` carries core identity,
+         *     `revision`, `created_at`, `room_role` and `purpose`; `policy` is the
+         *     single source of truth for room kind, status, reply policy, execution
+         *     limits and retention/expiry state; `unread` is the single source of
+         *     truth for caller read state and unread counters.
+         */
         RoomDetail: {
             room: components["schemas"]["RoomDescriptor"];
             policy: components["schemas"]["RoomPolicy"];
             members: components["schemas"]["RoomMember"][];
-            revision: number;
             watermark: components["schemas"]["Watermark"];
             unread: components["schemas"]["RoomReadState"];
-            created_at: components["schemas"]["Timestamp"];
             updated_at: components["schemas"]["Timestamp"];
         };
         /** @description Result of archiving or transitioning a room, including atomically cancelled work. */
@@ -2074,6 +2078,8 @@ export interface components {
             /** @enum {string} */
             room_role: "member" | "viewer";
             status: components["schemas"]["RoomInvitationStatus"];
+            /** @description Monotonic invitation entity revision matching invitation.updated SSE events. */
+            revision: number;
             history_boundary: components["schemas"]["HistoryBoundary"];
             included_context_summary: string;
             bot_disclosure?: components["schemas"]["BotCapabilityDisclosure"];
@@ -2082,7 +2088,7 @@ export interface components {
             expires_at: components["schemas"]["Timestamp"];
             /** Format: date-time */
             resolved_at?: string | null;
-        };
+        } & unknown;
         RoomInvitationList: {
             room_id: components["schemas"]["Identifier"];
             invitations: components["schemas"]["RoomInvitation"][];
@@ -2104,7 +2110,7 @@ export interface components {
         RoomInvitationRevokeRequest: {
             reason?: string | null;
             expected_roster_revision?: number;
-            idempotency_key?: components["schemas"]["IdempotencyKey"];
+            idempotency_key: components["schemas"]["IdempotencyKey"];
         };
         RoomInvitationPreview: {
             invitation: components["schemas"]["RoomInvitation"];
@@ -2383,6 +2389,8 @@ export interface components {
             target_kind: "contribution" | "artifact";
             target_id: components["schemas"]["Identifier"];
             target_seq: number;
+            /** @description Monotonic pin entity revision matching pin.updated SSE events. */
+            revision: number;
             label?: string | null;
             created_by_principal_id: components["schemas"]["Identifier"];
             created_at: components["schemas"]["Timestamp"];
@@ -2435,8 +2443,8 @@ export interface components {
         RoomDraftResponse: {
             room_id: components["schemas"]["Identifier"];
             principal_id: components["schemas"]["Identifier"];
-            has_draft: boolean;
-            draft?: components["schemas"]["RoomDraft"];
+            /** @description Caller's persisted room draft, or null when no draft is saved. */
+            draft: components["schemas"]["RoomDraft"] | null;
         };
         RoomDraftUpsertRequest: {
             body: string;

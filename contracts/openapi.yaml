@@ -4392,8 +4392,13 @@ components:
     RoomDetail:
       type: object
       additionalProperties: false
-      description: Authoritative room descriptor, policy, roster, watermark and caller read state.
-      required: [room, policy, members, revision, watermark, unread, created_at, updated_at]
+      description: |
+        Authoritative detail for one room. `room` carries core identity,
+        `revision`, `created_at`, `room_role` and `purpose`; `policy` is the
+        single source of truth for room kind, status, reply policy, execution
+        limits and retention/expiry state; `unread` is the single source of
+        truth for caller read state and unread counters.
+      required: [room, policy, members, watermark, unread, updated_at]
       properties:
         room:
           $ref: '#/components/schemas/RoomDescriptor'
@@ -4403,15 +4408,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RoomMember'
-        revision:
-          type: integer
-          minimum: 0
         watermark:
           $ref: '#/components/schemas/Watermark'
         unread:
           $ref: '#/components/schemas/RoomReadState'
-        created_at:
-          $ref: '#/components/schemas/Timestamp'
         updated_at:
           $ref: '#/components/schemas/Timestamp'
     RoomLifecycleResult:
@@ -4660,6 +4660,7 @@ components:
       - invited_by_principal_id
       - room_role
       - status
+      - revision
       - history_boundary
       - included_context_summary
       - owner_confirmed_disclosure
@@ -4692,6 +4693,10 @@ components:
           enum: [member, viewer]
         status:
           $ref: '#/components/schemas/RoomInvitationStatus'
+        revision:
+          type: integer
+          minimum: 1
+          description: Monotonic invitation entity revision matching invitation.updated SSE events.
         history_boundary:
           $ref: '#/components/schemas/HistoryBoundary'
         included_context_summary:
@@ -4710,6 +4715,19 @@ components:
           type: [string, 'null']
           format: date-time
           pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+      allOf:
+      - if:
+          properties:
+            invitee_kind:
+              const: bot
+          required:
+          - invitee_kind
+        then:
+          required:
+          - bot_disclosure
+          properties:
+            owner_confirmed_disclosure:
+              const: true
     RoomInvitationList:
       type: object
       additionalProperties: false
@@ -4790,6 +4808,7 @@ components:
     RoomInvitationRevokeRequest:
       type: object
       additionalProperties: false
+      required: [idempotency_key]
       properties:
         reason:
           type: [string, 'null']
@@ -5606,6 +5625,7 @@ components:
       - target_kind
       - target_id
       - target_seq
+      - revision
       - created_by_principal_id
       - created_at
       properties:
@@ -5623,6 +5643,10 @@ components:
         target_seq:
           type: integer
           minimum: 1
+        revision:
+          type: integer
+          minimum: 1
+          description: Monotonic pin entity revision matching pin.updated SSE events.
         label:
           type: [string, 'null']
           maxLength: 120
@@ -5744,16 +5768,17 @@ components:
     RoomDraftResponse:
       type: object
       additionalProperties: false
-      required: [room_id, principal_id, has_draft]
+      required: [room_id, principal_id, draft]
       properties:
         room_id:
           $ref: '#/components/schemas/Identifier'
         principal_id:
           $ref: '#/components/schemas/Identifier'
-        has_draft:
-          type: boolean
         draft:
-          $ref: '#/components/schemas/RoomDraft'
+          description: Caller's persisted room draft, or null when no draft is saved.
+          oneOf:
+          - $ref: '#/components/schemas/RoomDraft'
+          - type: 'null'
     RoomDraftUpsertRequest:
       type: object
       additionalProperties: false

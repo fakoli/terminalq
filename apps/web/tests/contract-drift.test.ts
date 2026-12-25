@@ -479,15 +479,15 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
 
     const enrichedRoom = {
       ...baseRoom,
-      room_kind: roomDetail.room.room_kind,
-      room_status: roomDetail.room.room_status,
+      room_kind: roomDetail.policy.room_kind,
+      room_status: roomDetail.policy.room_status,
       room_role: roomDetail.room.room_role,
       purpose: roomDetail.room.purpose,
-      reply_policy: roomDetail.room.reply_policy,
-      expires_at: roomDetail.room.expires_at,
-      archived_at: roomDetail.room.archived_at,
-      unread_counts: roomDetail.room.unread_counts,
-      execution_limits: roomDetail.room.execution_limits,
+      reply_policy: roomDetail.policy.reply_policy,
+      expires_at: roomDetail.policy.expires_at,
+      archived_at: roomDetail.policy.archived_at,
+      unread_counts: roomDetail.unread.unread_counts,
+      execution_limits: roomDetail.policy.execution_limits,
     };
 
     const okClient = createApiClient({
@@ -562,7 +562,7 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
             {
               ...enrichedRoom,
               execution_limits: {
-                ...roomDetail.room.execution_limits,
+                ...roomDetail.policy.execution_limits,
                 max_bot_replies_per_message: 9,
               },
             },
@@ -575,10 +575,87 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
           rooms: [
             {
               ...enrichedRoom,
-              reply_policy: { ...roomDetail.room.reply_policy, extra: true },
+              reply_policy: { ...roomDetail.policy.reply_policy, extra: true },
             },
           ],
         }),
+      },
+      {
+        label: "malformed coordinator_principal_id under coordinator_opt_in",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              reply_policy: {
+                mode: "coordinator_opt_in",
+                coordinator_principal_id: "INVALID",
+                allow_broadcast: true,
+                allow_handoffs: true,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "invalid optional expires_at timestamp",
+        body: JSON.stringify({
+          rooms: [{ ...enrichedRoom, expires_at: "2026-01-15T14:30:00+02:00" }],
+        }),
+      },
+      {
+        label: "invalid optional archived_at timestamp",
+        body: JSON.stringify({
+          rooms: [{ ...enrichedRoom, archived_at: "not-a-timestamp" }],
+        }),
+      },
+      {
+        label: "negative unread_counts value",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              unread_counts: {
+                ...roomDetail.unread.unread_counts,
+                unread_replies: -1,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "missing required key in unread_counts",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              unread_counts: {
+                unread_replies: 1,
+                unread_mentions: 0,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "extra key in execution_limits",
+        body: JSON.stringify({
+          rooms: [
+            {
+              ...enrichedRoom,
+              execution_limits: {
+                ...roomDetail.policy.execution_limits,
+                unexpected_limit: 1,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        label: "duplicate nested key in unread_counts",
+        body: JSON.stringify({ rooms: [enrichedRoom] }).replace(
+          '"unread_replies":1',
+          '"unread_replies":1,"unread_replies":1',
+        ),
       },
       {
         label: "float-syntax integer lexeme in unread_counts",
@@ -739,15 +816,13 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(nwVerdict?.kind === "verdict" ? nwVerdict.stance_label : undefined).toBe("HOLD & TRIM");
 
     expect(roomDetail.room.room_id).toBe(snapshot.room.room_id);
-    expect(roomDetail.revision).toBe(roomDetail.room.revision);
-    expect(roomDetail.revision).toBe(snapshot.revision);
+    expect(roomDetail.room.revision).toBe(snapshot.revision);
+    expect(roomDetail.room.created_at).toBe(snapshot.room.created_at);
     expect(roomDetail.watermark.event_seq).toBe(snapshot.watermark.event_seq);
     expect(roomDetail.unread.room_id).toBe(roomDetail.room.room_id);
-    expect(roomDetail.unread.unread_counts).toEqual(roomDetail.room.unread_counts);
-    expect(roomDetail.policy.room_kind).toBe(roomDetail.room.room_kind);
-    expect(roomDetail.policy.room_status).toBe(roomDetail.room.room_status);
-    expect(roomDetail.policy.reply_policy).toEqual(roomDetail.room.reply_policy);
-    expect(roomDetail.policy.execution_limits).toEqual(roomDetail.room.execution_limits);
+    expect(roomDetail.policy.room_kind).toBe("persistent");
+    expect(roomDetail.policy.room_status).toBe("active");
+    expect(roomDetail.policy.reply_policy.mode).toBe("explicit_only");
     expect(roomDetail.members.map((member) => member.principal_id)).toEqual(
       snapshot.participants.map((participant) => participant.principal_id),
     );
@@ -811,6 +886,30 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
         Number(frame.id) > roomDetail.unread.last_read_seq,
     );
     expect(unreadContributionFrames.length).toBe(roomDetail.unread.unread_counts.unread_replies);
+
+    // Cross-fixture timestamp monotonicity: cutoff event <= turn created <= run start <= output <= settled.
+    const cutoffFrame = durableFrames.find(
+      (frame) => frame.id === String(roomTurn.input_cutoff_seq),
+    );
+    expect(cutoffFrame).toBeDefined();
+    const cutoffAt = Date.parse((cutoffFrame!.data as unknown as RoomEvent).occurred_at);
+    const turnCreatedAt = Date.parse(roomTurn.created_at);
+    const turnSettledAt = Date.parse(roomTurn.settled_at ?? "");
+    expect(cutoffAt).toBeLessThanOrEqual(turnCreatedAt);
+    expect(turnSettledAt).toBeGreaterThanOrEqual(turnCreatedAt);
+    expect(turnSettledAt - turnCreatedAt).toBe(roomTurn.budget_usage.elapsed_ms);
+    for (const run of roomTurn.runs) {
+      const startedAt = Date.parse(run.started_at ?? "");
+      const completedAt = Date.parse(run.completed_at ?? "");
+      expect(startedAt).toBeGreaterThanOrEqual(turnCreatedAt);
+      expect(completedAt).toBeGreaterThanOrEqual(startedAt);
+      expect(completedAt).toBeLessThanOrEqual(turnSettledAt);
+      const outputContribution = snapshot.contributions.find(
+        (ctb) => ctb.contribution_id === run.contribution_id,
+      );
+      expect(outputContribution).toBeDefined();
+      expect(completedAt).toBeGreaterThanOrEqual(Date.parse(outputContribution!.created_at));
+    }
 
     for (const frame of controlFrames) {
       expect(frame.id).toBeUndefined();

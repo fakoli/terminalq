@@ -701,18 +701,10 @@ function isRoomSummary(value: unknown): value is RoomSummary {
   if (Object.hasOwn(value, "reply_policy") && !isRoomReplyPolicy(value.reply_policy)) {
     return false;
   }
-  if (
-    Object.hasOwn(value, "expires_at") &&
-    value.expires_at !== null &&
-    (typeof value.expires_at !== "string" || !isUtcTimestamp(value.expires_at))
-  ) {
+  if (Object.hasOwn(value, "expires_at") && !isNullableTimestamp(value.expires_at)) {
     return false;
   }
-  if (
-    Object.hasOwn(value, "archived_at") &&
-    value.archived_at !== null &&
-    (typeof value.archived_at !== "string" || !isUtcTimestamp(value.archived_at))
-  ) {
+  if (Object.hasOwn(value, "archived_at") && !isNullableTimestamp(value.archived_at)) {
     return false;
   }
   if (Object.hasOwn(value, "unread_counts") && !isUnreadCounts(value.unread_counts)) {
@@ -954,11 +946,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       }
       seen.add(field);
       const token = scanner.parseNumberToken();
-      if (
-        token === null ||
-        !/^(?:0|[1-9]\d*)$/u.test(token) ||
-        parseExactNonNegativeIntegerLexeme(token) === null
-      ) {
+      if (token === null || !/^(?:0|[1-9]\d*)$/u.test(token)) {
         return false;
       }
       scanner.skipWhitespace();

@@ -6,32 +6,8 @@
     "owner_principal_id": "prn_owner_human",
     "revision": 7,
     "created_at": "2026-01-10T09:00:00Z",
-    "room_kind": "persistent",
-    "room_status": "active",
     "room_role": "owner",
-    "purpose": "Private research desk comparing attributed specialist dispatches against the active mandate.",
-    "reply_policy": {
-      "mode": "explicit_only",
-      "coordinator_principal_id": null,
-      "allow_broadcast": true,
-      "allow_handoffs": true
-    },
-    "expires_at": null,
-    "archived_at": null,
-    "unread_counts": {
-      "unread_replies": 1,
-      "unread_mentions": 0,
-      "unread_approvals": 0
-    },
-    "execution_limits": {
-      "max_active_turns_per_bot": 1,
-      "max_bot_replies_per_message": 3,
-      "max_handoff_hops": 2,
-      "max_runs_per_turn": 6,
-      "max_tool_calls_per_turn": 16,
-      "token_budget": 32000,
-      "run_timeout_seconds": 60
-    }
+    "purpose": "Private research desk comparing attributed specialist dispatches against the active mandate."
   },
   "policy": {
     "room_kind": "persistent",
@@ -131,7 +107,6 @@
       }
     }
   ],
-  "revision": 7,
   "watermark": {
     "event_seq": 42,
     "captured_at": "2026-01-15T14:30:00Z"
@@ -149,6 +124,5 @@
     "revision": 4,
     "updated_at": "2026-01-15T14:29:45Z"
   },
-  "created_at": "2026-01-10T09:00:00Z",
   "updated_at": "2026-01-15T14:30:00Z"
 }

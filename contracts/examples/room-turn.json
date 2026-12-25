@@ -6,7 +6,7 @@
   "trigger_contribution_id": "ctb_0001",
   "root_contribution_id": "ctb_0001",
   "status": "complete",
-  "input_cutoff_seq": 39,
+  "input_cutoff_seq": 38,
   "policy_revision": 2,
   "roster_revision": 3,
   "mandate_version_id": "mandate_0001",
@@ -27,7 +27,7 @@
       "queue_position": null,
       "parent_run_id": null,
       "hop_depth": 0,
-      "input_cutoff_seq": 39,
+      "input_cutoff_seq": 38,
       "contribution_id": "ctb_0002",
       "failure_reason": null,
       "tool_calls_used": 2,
@@ -47,13 +47,13 @@
       "queue_position": null,
       "parent_run_id": "run_0001",
       "hop_depth": 1,
-      "input_cutoff_seq": 39,
+      "input_cutoff_seq": 38,
       "contribution_id": "ctb_0003",
       "failure_reason": null,
       "tool_calls_used": 1,
       "tokens_used": 1420,
       "started_at": "2026-01-15T14:29:22Z",
-      "completed_at": "2026-01-15T14:29:55Z",
+      "completed_at": "2026-01-15T14:30:00Z",
       "created_at": "2026-01-15T14:29:21Z"
     }
   ],
@@ -87,11 +87,11 @@
     "max_tool_calls": 16,
     "tokens_used": 3260,
     "token_budget": 32000,
-    "elapsed_ms": 85000,
+    "elapsed_ms": 90000,
     "run_timeout_seconds": 60
   },
   "coordinator_synthesis_contribution_id": null,
   "created_at": "2026-01-15T14:28:30Z",
-  "updated_at": "2026-01-15T14:29:55Z",
-  "settled_at": "2026-01-15T14:29:55Z"
+  "updated_at": "2026-01-15T14:30:00Z",
+  "settled_at": "2026-01-15T14:30:00Z"
 }
