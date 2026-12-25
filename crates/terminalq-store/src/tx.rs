@@ -147,6 +147,29 @@ enum ArtifactStatus {
     Superseded,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MandateUpdatedPayload {
+    artifact_id: String,
+    revision: u64,
+    risk_band: String,
+    horizon: String,
+    coverage: String,
+    summary: String,
+    rebrief_status: MandateUpdatedRebriefStatus,
+    #[serde(default)]
+    superseded_artifact_id: Option<String>,
+    #[serde(default)]
+    briefing_artifact_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MandateUpdatedRebriefStatus {
+    Queued,
+    Completed,
+}
+
 impl NewEvent {
     pub fn new(
         event_id: EventId,
@@ -323,6 +346,72 @@ fn parse_event_payload(
                 return Err(MutationError::InvalidMutation(
                     "artifact.published version must be at least one",
                 ));
+            }
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(artifact_id)?,
+                revision,
+            ))
+        }
+        "mandate.updated" => {
+            let payload: MandateUpdatedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "mandate.updated payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = &payload.rebrief_status;
+            let MandateUpdatedPayload {
+                artifact_id,
+                revision,
+                risk_band,
+                horizon,
+                coverage,
+                summary,
+                rebrief_status: _,
+                superseded_artifact_id,
+                briefing_artifact_id,
+            } = payload;
+            let revision = Revision::new(revision).map_err(|_| {
+                MutationError::InvalidMutation(
+                    "mandate.updated revision must be a positive SQLite revision",
+                )
+            })?;
+            if revision == Revision::zero() {
+                return Err(MutationError::InvalidMutation(
+                    "mandate.updated revision must be at least one",
+                ));
+            }
+            if !(1..=64).contains(&risk_band.chars().count()) {
+                return Err(MutationError::InvalidMutation(
+                    "mandate.updated risk_band must be between 1 and 64 characters",
+                ));
+            }
+            if !(1..=64).contains(&horizon.chars().count()) {
+                return Err(MutationError::InvalidMutation(
+                    "mandate.updated horizon must be between 1 and 64 characters",
+                ));
+            }
+            if !(1..=64).contains(&coverage.chars().count()) {
+                return Err(MutationError::InvalidMutation(
+                    "mandate.updated coverage must be between 1 and 64 characters",
+                ));
+            }
+            if summary.is_empty() {
+                return Err(MutationError::InvalidMutation(
+                    "mandate.updated summary must not be empty",
+                ));
+            }
+            if let Some(superseded_id) = superseded_artifact_id.as_deref() {
+                validate_contract_identifier(
+                    superseded_id,
+                    "mandate.updated superseded_artifact_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(briefing_id) = briefing_artifact_id.as_deref() {
+                validate_contract_identifier(
+                    briefing_id,
+                    "mandate.updated briefing_artifact_id must match the contract identifier pattern",
+                )?;
             }
             Ok(EventBinding::EntityRevision(
                 parse_event_resource_id(artifact_id)?,
@@ -891,6 +980,105 @@ impl AtomicMutationStore {
             dispatcher.wake();
         }
         Ok(revision)
+    }
+
+    /// Atomically commits a lead idempotent create, optional updates to
+    /// existing room resources, and trailing idempotent creates inside one
+    /// serialized `BEGIN IMMEDIATE` SQLite transaction.
+    ///
+    /// Execution order ensures primary events on `lead_create` (for example
+    /// `mandate.updated`) precede secondary supersession updates and linked
+    /// artifact creates, while returning `(final_room_revision, replayed)`.
+    /// When `updates` is non-empty, `trailing_creates` must be non-empty so the
+    /// last idempotency receipt captures the batch's exact final room revision.
+    pub async fn commit_creates_and_updates_atomically(
+        &self,
+        lead_create: CreateResourceMutation,
+        updates: Vec<UpdateResourceMutation>,
+        trailing_creates: Vec<CreateResourceMutation>,
+    ) -> Result<(Revision, bool), MutationError> {
+        if !updates.is_empty() && trailing_creates.is_empty() {
+            return Err(MutationError::InvalidMutation(
+                "atomic create-and-update batch with updates must include at least one trailing create",
+            ));
+        }
+        validate_create(&lead_create)?;
+        for create in &trailing_creates {
+            validate_create(create)?;
+            if create.expected_room_revision.is_some()
+                || create.unmatchable_expected_room_revision.is_some()
+            {
+                return Err(MutationError::InvalidMutation(
+                    "expected room revision guard must be placed only on the lead create",
+                ));
+            }
+            if create.room_id != lead_create.room_id
+                || create.actor_principal_id != lead_create.actor_principal_id
+                || create.occurred_at != lead_create.occurred_at
+            {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create-and-update batch must share one room, actor, and capture timestamp",
+                ));
+            }
+        }
+        let mut all_creates = Vec::with_capacity(1 + trailing_creates.len());
+        all_creates.push(lead_create);
+        all_creates.extend(trailing_creates);
+        validate_atomic_create_batch(&all_creates)?;
+
+        let create_resource_ids: BTreeSet<&str> = all_creates
+            .iter()
+            .map(|create| create.resource_id.as_str())
+            .collect();
+        let mut all_event_ids: BTreeSet<&str> = all_creates
+            .iter()
+            .flat_map(|create| create.events.iter().map(|event| event.event_id.as_str()))
+            .collect();
+        let mut update_resource_ids = BTreeSet::new();
+        for update in &updates {
+            validate_update(update)?;
+            if update.expected_room_revision.is_some() {
+                return Err(MutationError::InvalidMutation(
+                    "expected room revision guard must be placed only on the lead create",
+                ));
+            }
+            if update.room_id != all_creates[0].room_id
+                || update.actor_principal_id != all_creates[0].actor_principal_id
+                || update.occurred_at != all_creates[0].occurred_at
+            {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create-and-update batch must share one room, actor, and capture timestamp",
+                ));
+            }
+            if create_resource_ids.contains(update.resource_id.as_str()) {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create-and-update batch cannot both create and update the same resource",
+                ));
+            }
+            if !update_resource_ids.insert(update.resource_id.as_str()) {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create-and-update batch contains a duplicate update resource id",
+                ));
+            }
+            for event in &update.events {
+                if !all_event_ids.insert(event.event_id.as_str()) {
+                    return Err(MutationError::InvalidMutation(
+                        "atomic create-and-update batch contains a duplicate event id",
+                    ));
+                }
+            }
+        }
+
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result =
+            commit_creates_and_updates_in_transaction(&mut transaction, all_creates, updates).await;
+        let (revision, replayed) = finish_transaction(transaction, result).await?;
+        if !replayed {
+            if let Some(dispatcher) = &self.dispatcher {
+                dispatcher.wake();
+            }
+        }
+        Ok((revision, replayed))
     }
 
     pub async fn update_resource(
@@ -1758,6 +1946,152 @@ async fn finalize_staged_resource_in_transaction(
         validate_create_outcome(&outcome, create)?;
     }
     Ok(final_revision)
+}
+
+async fn commit_creates_and_updates_in_transaction(
+    transaction: &mut Transaction<'_, Sqlite>,
+    mut creates: Vec<CreateResourceMutation>,
+    mut updates: Vec<UpdateResourceMutation>,
+) -> Result<(Revision, bool), MutationError> {
+    let room_id = creates[0].room_id.clone();
+    let actor_principal_id = creates[0].actor_principal_id.clone();
+
+    let current_revision = {
+        let connection = &mut **transaction;
+        ensure_room_exists(connection, &room_id).await?;
+        authorize_actor(connection, &room_id, &actor_principal_id).await?;
+
+        let mut replayed = Vec::with_capacity(creates.len());
+        let mut existing_timestamp: Option<String> = None;
+        for create in &creates {
+            let outcome = load_record(
+                connection,
+                &create.actor_principal_id,
+                &create.operation,
+                &create.idempotency_key,
+            )
+            .await?
+            .map(|stored| replayed_create_outcome(stored, create))
+            .transpose()?;
+            if let Some(outcome) = &outcome {
+                validate_create_outcome(outcome, create)?;
+                let timestamp = outcome.receipt().occurred_at();
+                match existing_timestamp.as_deref() {
+                    Some(existing) if existing != timestamp => {
+                        return Err(MutationError::InvalidMutation(
+                            "atomic create-and-update replay receipts disagree on the capture timestamp",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => existing_timestamp = Some(timestamp.to_string()),
+                }
+            }
+            replayed.push(outcome);
+        }
+
+        let replay_count = replayed.iter().filter(|outcome| outcome.is_some()).count();
+        if replay_count == creates.len() {
+            let final_revision = replayed
+                .iter()
+                .filter_map(Option::as_ref)
+                .map(|outcome| outcome.receipt().room_revision())
+                .max()
+                .ok_or(MutationError::CorruptData(
+                    "atomic create-and-update replay has no receipt",
+                ))?;
+            return Ok((final_revision, true));
+        }
+        if replay_count != 0 {
+            return Err(MutationError::CorruptData(
+                "atomic create-and-update batch has a partially committed create batch",
+            ));
+        }
+
+        let (current_revision, _) = load_or_create_room_head(connection, &room_id).await?;
+        if let Some(expected) = creates[0].unmatchable_expected_room_revision {
+            return Err(MutationError::StaleRevisionAboveRange {
+                expected,
+                actual: current_revision,
+            });
+        }
+        ensure_expected_revision(creates[0].expected_room_revision, current_revision)?;
+
+        for create in &creates {
+            let resource_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM resources WHERE id = ?)")
+                    .bind(create.resource_id.as_str())
+                    .fetch_one(&mut *connection)
+                    .await?;
+            if resource_exists {
+                return Err(MutationError::InvalidMutation(
+                    "atomic create-and-update resource id already exists",
+                ));
+            }
+            for event in &create.events {
+                let event_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM durable_events WHERE event_id = ?)",
+                )
+                .bind(event.event_id.as_str())
+                .fetch_one(&mut *connection)
+                .await?;
+                if event_exists {
+                    return Err(MutationError::InvalidMutation(
+                        "atomic create-and-update event id already exists",
+                    ));
+                }
+            }
+        }
+        for update in &updates {
+            for event in &update.events {
+                let event_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM durable_events WHERE event_id = ?)",
+                )
+                .bind(event.event_id.as_str())
+                .fetch_one(&mut *connection)
+                .await?;
+                if event_exists {
+                    return Err(MutationError::InvalidMutation(
+                        "atomic create-and-update event id already exists",
+                    ));
+                }
+            }
+        }
+        current_revision
+    };
+
+    let final_revision = advance_revision(current_revision, creates.len() + updates.len())?;
+    for create in &mut creates {
+        materialize_final_room_revision(
+            &mut create.state_json,
+            &mut create.final_room_revision_json_pointer,
+            final_revision,
+        )?;
+    }
+    for update in &mut updates {
+        materialize_final_room_revision(
+            &mut update.state_json,
+            &mut update.final_room_revision_json_pointer,
+            final_revision,
+        )?;
+    }
+
+    let mut create_iter = creates.into_iter();
+    let lead_create = create_iter
+        .next()
+        .ok_or(MutationError::CorruptData("missing lead create"))?;
+    let lead_outcome = create_resource_in_transaction(transaction, &lead_create).await?;
+    validate_create_outcome(&lead_outcome, &lead_create)?;
+
+    for update in &updates {
+        update_resource_in_transaction(transaction, update).await?;
+    }
+
+    for create in create_iter {
+        let outcome = create_resource_in_transaction(transaction, &create).await?;
+        validate_create_outcome(&outcome, &create)?;
+    }
+
+    Ok((final_revision, false))
 }
 
 async fn update_resource_in_transaction(

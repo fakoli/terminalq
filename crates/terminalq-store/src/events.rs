@@ -155,6 +155,19 @@ impl DurableEvent {
     }
 }
 
+type DurableEventRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+);
+
 /// Controlled event-log read failures. Refusals never carry event content.
 #[derive(Debug)]
 pub enum EventStoreError {
@@ -456,18 +469,7 @@ impl EventStore {
         }
         let page_end = page_end.ok_or(EventStoreError::ReplayEventTooLarge)?;
 
-        let rows: Vec<(
-            String,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            Option<String>,
-            String,
-            String,
-        )> = sqlx::query_as(
+        let rows: Vec<DurableEventRow> = sqlx::query_as(
             "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
              FROM durable_events \
@@ -515,18 +517,7 @@ impl EventStore {
         if first_sequence < 1 || last_sequence < first_sequence {
             return Err(EventStoreError::InvalidCursor);
         }
-        let rows: Vec<(
-            String,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            Option<String>,
-            String,
-            String,
-        )> = sqlx::query_as(
+        let rows: Vec<DurableEventRow> = sqlx::query_as(
             "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
              FROM durable_events \
@@ -560,18 +551,7 @@ impl EventStore {
         if after_sequence < 0 {
             return Err(EventStoreError::InvalidCursor);
         }
-        let rows: Vec<(
-            String,
-            String,
-            i64,
-            String,
-            String,
-            i64,
-            String,
-            Option<String>,
-            String,
-            String,
-        )> = sqlx::query_as(
+        let rows: Vec<DurableEventRow> = sqlx::query_as(
             "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json \
              FROM durable_events \
@@ -586,21 +566,7 @@ impl EventStore {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn decode_event(
-    row: (
-        String,
-        String,
-        i64,
-        String,
-        String,
-        i64,
-        String,
-        Option<String>,
-        String,
-        String,
-    ),
-) -> Result<DurableEvent, EventStoreError> {
+fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
     let (
         event_id,
         room_id,
@@ -637,7 +603,7 @@ fn decode_event(
         .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
     if !matches!(
         event_type.as_str(),
-        "submission.filing" | "contribution.created" | "artifact.published"
+        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
     ) {
         return Err(EventStoreError::CorruptData("undeclared event type"));
     }
