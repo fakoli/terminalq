@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 60 OpenAPI operations and all 22 SSE frame types declared in
+All 79 OpenAPI operations and all 27 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
 Operations and additive SSE events without a dedicated golden payload or
 transcript frame yet are explicitly marked as schema-validated only until their
@@ -110,8 +110,28 @@ route/parser consumer tasks land:
 | OpenAPI operation | `meApprovalsList` (`GET /api/v1/me/approvals`) | `contracts/examples/runtime-approvals.json` (`ApprovalList`) |
 | OpenAPI operation | `meApprovalDecide` (`POST /api/v1/me/approvals/{approval_id}/decision`) | Schema-validated in `contracts/openapi.yaml` (`ApprovalDecisionResult`; no dedicated golden fixture yet) |
 | OpenAPI operation | `auditEventsList` (`GET /api/v1/audit/events`) | Schema-validated in `contracts/openapi.yaml` (`RuntimeAuditEventList`; no dedicated golden fixture yet) |
+| OpenAPI operation | `servicesList` (`GET /api/v1/me/services`) | `contracts/examples/services.json` (`ServiceBindingList`) |
+| OpenAPI operation | `serviceConnect` (`POST /api/v1/me/services`) | Schema-validated in `contracts/openapi.yaml` (`ServiceBinding`; no dedicated connect-response fixture yet) |
+| OpenAPI operation | `serviceGet` (`GET /api/v1/me/services/{binding_id}`) | Schema-validated in `contracts/openapi.yaml` (`ServiceBinding`; no dedicated single-binding fixture yet) |
+| OpenAPI operation | `serviceUpdate` (`PATCH /api/v1/me/services/{binding_id}`) | Schema-validated in `contracts/openapi.yaml` (`ServiceBinding`; no dedicated update-response fixture yet) |
+| OpenAPI operation | `serviceRevoke` (`POST /api/v1/me/services/{binding_id}/revoke`) | Schema-validated in `contracts/openapi.yaml` (`ServiceRevokeResult`; no dedicated revoke-response fixture yet) |
+| OpenAPI operation | `disclosuresList` (`GET /api/v1/me/disclosures`) | Schema-validated in `contracts/openapi.yaml` (`DisclosureList`; API-test validated in `T405`) |
+| OpenAPI operation | `disclosureDecide` (`POST /api/v1/me/disclosures/{disclosure_id}/decide`) | Schema-validated in `contracts/openapi.yaml` (`DisclosureDecisionResult`; API-test validated in `T405`) |
+| OpenAPI operation | `memoriesList` (`GET /api/v1/memories`) | `contracts/examples/memories.json` (`MemoryList`) |
+| OpenAPI operation | `memoryCreate` (`POST /api/v1/memories`) | Schema-validated in `contracts/openapi.yaml` (`MemoryItem`; no dedicated create-response fixture yet) |
+| OpenAPI operation | `memoryGet` (`GET /api/v1/memories/{memory_id}`) | Schema-validated in `contracts/openapi.yaml` (`MemoryItem`; no dedicated single-memory fixture yet) |
+| OpenAPI operation | `memoryUpdate` (`PATCH /api/v1/memories/{memory_id}`) | Schema-validated in `contracts/openapi.yaml` (`MemoryItem`; no dedicated update-response fixture yet) |
+| OpenAPI operation | `memoryCorrect` (`POST /api/v1/memories/{memory_id}/correct`) | Schema-validated in `contracts/openapi.yaml` (`MemoryCorrectionResult`; API-test validated in `T409`) |
+| OpenAPI operation | `memoryForget` (`DELETE /api/v1/memories/{memory_id}`) | Schema-validated in `contracts/openapi.yaml` (`MemoryForgetResult`; API-test validated in `T410`) |
+| OpenAPI operation | `memorySuggestionsList` (`GET /api/v1/memories/suggestions`) | Schema-validated in `contracts/openapi.yaml` (`MemorySuggestionList`; API-test validated in `T408`) |
+| OpenAPI operation | `memorySuggestionDecide` (`POST /api/v1/memories/suggestions/{suggestion_id}/decide`) | Schema-validated in `contracts/openapi.yaml` (`MemorySuggestionDecisionResult`; API-test validated in `T408`) |
+| OpenAPI operation | `privacyExportCreate` (`POST /api/v1/me/exports`) | Schema-validated in `contracts/openapi.yaml` (`PrivacyExport`; API-test validated in `T409`) |
+| OpenAPI operation | `deletionsList` (`GET /api/v1/me/deletions`) | Schema-validated in `contracts/openapi.yaml` (`DeletionStatusList`; API-test validated in `T410`) |
+| OpenAPI operation | `roomPrivacyPolicyGet` (`GET /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
+| OpenAPI operation | `roomPrivacyPolicyUpdate` (`PUT /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
+| OpenAPI problem response | `PrivacyConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
@@ -132,5 +152,10 @@ route/parser consumer tasks land:
 | SSE durable event | `toolcall.status` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `approval.requested` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `approval.resolved` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `service.revoked` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `disclosure.requested` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `disclosure.resolved` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `memory.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `deletion.progressed` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

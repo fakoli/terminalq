@@ -69,6 +69,14 @@ tags:
   description: Personal invocation-bound tool-execution approvals distinct from disclosure approvals.
 - name: audit
   description: Redacted runtime decision, authorization and execution audit history.
+- name: services
+  description: Personal read-only service bindings, vault status and immediate revocation.
+- name: disclosures
+  description: Explicit owner disclosure authorization distinct from runtime tool-execution approvals.
+- name: memories
+  description: Four-scope saved memory, explicit suggestions, versioned corrections and forgetting.
+- name: privacy
+  description: Room privacy policies, portable memory exports and tracked cross-surface deletion status.
 paths:
   /api/v1/health:
     get:
@@ -2780,6 +2788,972 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/me/services:
+    get:
+      operationId: servicesList
+      tags: [services]
+      summary: List personal read-only service bindings owned by the authenticated principal.
+      description: |
+        Returns owner-scoped read-only personal service bindings (`portfolio`,
+        `watchlist`, `market_data`) with opaque `vault_ref` handles,
+        `vault_status`, permitted bots and rooms, local-only processing
+        destination policy and recent sanitized activity. Raw credentials are
+        never stored in SQLite or returned on the wire.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: provider
+        in: query
+        required: false
+        description: Optional read-only service provider category filter.
+        schema:
+          $ref: '#/components/schemas/ServiceProviderKind'
+      - name: status
+        in: query
+        required: false
+        description: Optional service binding lifecycle status filter.
+        schema:
+          $ref: '#/components/schemas/ServiceConnectionStatus'
+      - name: vault_status
+        in: query
+        required: false
+        description: Optional backing vault availability status filter.
+        schema:
+          $ref: '#/components/schemas/VaultStatus'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of service bindings to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `servicesList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Personal service bindings owned by the authenticated principal.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceBindingList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: serviceConnect
+      tags: [services]
+      summary: Connect a read-only personal service binding with zero automatic bot or room grants.
+      description: |
+        Registers a read-only `portfolio`, `watchlist` or `market_data` service
+        binding referenced by an opaque broker `vault_ref` (`vlt_*`). Connecting
+        a service grants no bot or room access automatically; trading and write
+        scopes fail closed with HTTP `400`.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServiceConnectRequest'
+      responses:
+        '201':
+          description: Created personal read-only service binding.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceBinding'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/services/{binding_id}:
+    get:
+      operationId: serviceGet
+      tags: [services]
+      summary: Inspect a single personal read-only service binding and recent sanitized activity.
+      description: |
+        Returns one owner-scoped `ServiceBinding` with safe account metadata,
+        granted read-only scopes, `vault_status`, permitted bots and rooms,
+        local processing policy and recent sanitized activity. Cross-principal
+        reads fail closed without revealing identifying previews.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: binding_id
+        in: path
+        required: true
+        description: Stable personal service binding identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Personal service binding detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceBinding'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      operationId: serviceUpdate
+      tags: [services]
+      summary: Restrict, grant or renew an owned personal service binding.
+      description: |
+        Updates read-only scopes, explicitly permitted bots or rooms, expiry or
+        safe display label for an owned service binding. Stale
+        `expected_revision` or concurrent policy changes fail closed with HTTP
+        `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: binding_id
+        in: path
+        required: true
+        description: Stable personal service binding identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServiceUpdateRequest'
+      responses:
+        '200':
+          description: Updated personal service binding.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceBinding'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/services/{binding_id}/revoke:
+    post:
+      operationId: serviceRevoke
+      tags: [services]
+      summary: Immediately revoke and disconnect a personal service binding.
+      description: |
+        Revokes the service binding, advances the revocation epoch within `<=1s`,
+        invalidates dependent bot grants, pending disclosures and partitioned
+        cache entries, and emits `service.revoked` to authorized streams.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: binding_id
+        in: path
+        required: true
+        description: Stable personal service binding identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServiceRevokeRequest'
+      responses:
+        '200':
+          description: Revocation result and updated service binding state.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceRevokeResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/disclosures:
+    get:
+      operationId: disclosuresList
+      tags: [disclosures]
+      summary: List personal disclosure authorization proposals owned by the authenticated principal.
+      description: |
+        Returns explicit read-versus-disclosure proposals requesting owner
+        permission to publish derived private analysis into a room (distinct
+        from runtime tool-execution approvals under `/api/v1/me/approvals`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: Optional disclosure proposal status filter.
+        schema:
+          $ref: '#/components/schemas/DisclosureStatus'
+      - name: room_id
+        in: query
+        required: false
+        description: Optional destination room identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of disclosure proposals to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `disclosuresList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Owner-scoped disclosure authorization proposals.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DisclosureList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/disclosures/{disclosure_id}/decide:
+    post:
+      operationId: disclosureDecide
+      tags: [disclosures]
+      summary: Explicitly approve once or deny a pending private disclosure proposal.
+      description: |
+        Records the human owner's explicit `approve_once` or `deny` decision
+        bound to exact `content_sha256`, destination room, audience scope,
+        revision and policy version. Bot self-approval fails closed with HTTP
+        `403`; changed content, changed audience, expiry or policy changes fail
+        closed with HTTP `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: disclosure_id
+        in: path
+        required: true
+        description: Stable disclosure proposal identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DisclosureDecisionRequest'
+      responses:
+        '200':
+          description: Recorded disclosure decision and publication reference if approved.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DisclosureDecisionResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/memories:
+    get:
+      operationId: memoriesList
+      tags: [memories]
+      summary: List or FTS5-search authorized four-scope memories for the authenticated principal.
+      description: |
+        Returns authorized saved memories across `user_private`, `user_bot`,
+        `room_shared` and `room_bot` scopes. Candidate rows are authorized by
+        `PolicyService` strictly before SQLite FTS5 BM25 ranking so unauthorized,
+        excluded, superseded or forgotten memories neither surface nor influence
+        ranking.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: scope
+        in: query
+        required: false
+        description: Optional four-scope memory filter.
+        schema:
+          $ref: '#/components/schemas/MemoryScope'
+      - name: room_id
+        in: query
+        required: false
+        description: Optional authorized room identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: bot_id
+        in: query
+        required: false
+        description: Optional bot identifier filter for `user_bot` or `room_bot` memories.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: confirmation_status
+        in: query
+        required: false
+        description: Optional confirmation status filter (`confirmed` or `inferred`).
+        schema:
+          $ref: '#/components/schemas/MemoryConfirmationStatus'
+      - name: include_excluded
+        in: query
+        required: false
+        description: When true, include owner-excluded memories for inspection (never used in recall).
+        schema:
+          type: boolean
+      - name: include_superseded
+        in: query
+        required: false
+        description: When true, include historical superseded memory versions for lineage inspection.
+        schema:
+          type: boolean
+      - name: q
+        in: query
+        required: false
+        description: Optional FTS5 search query applied strictly after authorization filtering.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 200
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of memories to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `memoriesList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Authorized saved memories for the authenticated principal.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: memoryCreate
+      tags: [memories]
+      summary: Explicitly save a persistent four-scope memory item.
+      description: |
+        Creates a version-1 persistent memory distinct from conversation history
+        and transient `run_local` execution context. Creating a `confirmed`
+        memory requires explicit owner action; bots cannot upgrade `inferred`
+        items to `confirmed` or promote private scopes into shared rooms.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryCreateRequest'
+      responses:
+        '201':
+          description: Created persistent memory item.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryItem'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/memories/suggestions:
+    get:
+      operationId: memorySuggestionsList
+      tags: [memories]
+      summary: List pending and resolved bot memory suggestions ("Remember this?").
+      description: |
+        Returns owner-scoped memory suggestions proposed by specialist bots for
+        explicit user acceptance or dismissal.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: Optional memory suggestion lifecycle status filter.
+        schema:
+          $ref: '#/components/schemas/MemorySuggestionStatus'
+      - name: room_id
+        in: query
+        required: false
+        description: Optional originating room identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: bot_id
+        in: query
+        required: false
+        description: Optional proposing bot identifier filter.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of suggestions to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `memorySuggestionsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Owner-scoped bot memory suggestions.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemorySuggestionList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/memories/suggestions/{suggestion_id}/decide:
+    post:
+      operationId: memorySuggestionDecide
+      tags: [memories]
+      summary: Accept or dismiss a bot memory suggestion.
+      description: |
+        Records explicit owner acceptance (creating a `confirmed` persistent
+        memory) or dismissal of a bot suggestion. Stale revisions or duplicate
+        decisions fail closed with HTTP `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: suggestion_id
+        in: path
+        required: true
+        description: Stable memory suggestion identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemorySuggestionDecisionRequest'
+      responses:
+        '200':
+          description: Recorded suggestion decision and optional created memory item.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemorySuggestionDecisionResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/memories/{memory_id}:
+    get:
+      operationId: memoryGet
+      tags: [memories]
+      summary: Inspect one authorized saved memory item, its provenance and supersession links.
+      description: |
+        Returns one authorized memory item including origin evidence, version
+        and supersession references. Unauthorized or forgotten items fail closed
+        with HTTP `403` or `404` without identifying previews.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        description: Stable memory item identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Authorized memory item detail.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryItem'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    patch:
+      operationId: memoryUpdate
+      tags: [memories]
+      summary: Exclude from recall, adjust expiry or perform owner-confirmed memory metadata updates.
+      description: |
+        Updates recall exclusion, expiry or owner-approved confirmation and
+        scope settings without silently rewriting historical content (use
+        `memoryCorrect` to supersede content). Bots attempting inference upgrade
+        or scope promotion fail closed with HTTP `403`; stale revisions fail
+        closed with HTTP `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        description: Stable memory item identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryUpdateRequest'
+      responses:
+        '200':
+          description: Updated memory item.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryItem'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: memoryForget
+      tags: [memories]
+      summary: Immediately remove a memory from retrieval and initiate tracked cross-surface deletion.
+      description: |
+        Makes the memory immediately unavailable for retrieval, records a
+        content-free tombstone in `privacy-journal.sqlite3`, and queues tracked
+        purge work across primary storage, FTS5 index, optional embeddings,
+        summaries, caches, derived artifacts and replay payloads (`<=1h` purge
+        target). Saved-memory deletion is distinct from independently retained
+        conversation history.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        description: Stable memory item identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: expected_revision
+        in: query
+        required: false
+        description: Optional optimistic-concurrency revision guard for forgetting.
+        schema:
+          type: integer
+          minimum: 1
+      responses:
+        '200':
+          description: Immediate forgetting receipt and tracked deletion progress.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryForgetResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/memories/{memory_id}/correct:
+    post:
+      operationId: memoryCorrect
+      tags: [memories]
+      summary: Create a superseding corrected version of an existing memory item.
+      description: |
+        Creates `version + 1` linked via `supersedes_memory_id` so future
+        authorized retrieval cites the correction while preserving historical
+        conclusions and supersession lineage. Conflicting concurrent corrections
+        fail closed with HTTP `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: memory_id
+        in: path
+        required: true
+        description: Stable identifier of the memory item being corrected.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryCorrectRequest'
+      responses:
+        '201':
+          description: Superseded memory version and active corrected memory version.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryCorrectionResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/exports:
+    post:
+      operationId: privacyExportCreate
+      tags: [privacy]
+      summary: Generate a portable versioned JSON (and optional Markdown) export of owned memories.
+      description: |
+        Exports the authenticated owner's authorized, non-forgotten memories and
+        supersession lineage in canonical versioned JSON with an optional
+        human-readable Markdown companion. Credentials and other principals'
+        records are strictly excluded.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PrivacyExportRequest'
+      responses:
+        '200':
+          description: Portable owner memory export bundle.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PrivacyExport'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/me/deletions:
+    get:
+      operationId: deletionsList
+      tags: [privacy]
+      summary: List tracked deletion and cross-surface purge status for the authenticated principal.
+      description: |
+        Reports outstanding and completed content-free deletion records across
+        storage surfaces, clearly distinguishing saved-memory deletion from
+        independently retained conversation history and surfacing the 14-day
+        encrypted-backup retention exception.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: status
+        in: query
+        required: false
+        description: Optional deletion job status filter.
+        schema:
+          $ref: '#/components/schemas/DeletionJobStatus'
+      - name: target_kind
+        in: query
+        required: false
+        description: Optional deleted resource category filter.
+        schema:
+          $ref: '#/components/schemas/DeletionTargetKind'
+      - name: limit
+        in: query
+        required: false
+        description: Maximum number of deletion status records to return (1..100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+      - name: cursor
+        in: query
+        required: false
+        description: Opaque pagination cursor from a previous `deletionsList` response.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+      responses:
+        '200':
+          description: Tracked cross-surface deletion status list.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeletionStatusList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/privacy-policy:
+    get:
+      operationId: roomPrivacyPolicyGet
+      tags: [privacy]
+      summary: Inspect the active memory capture, recall, service and temporary-room privacy policy.
+      description: |
+        Returns the room's active privacy policy so participants can see memory
+        capture/recall rules, allowed read-only service categories, local-only
+        processing posture and temporary-room expiry/survival rules before
+        contributing.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Active room privacy policy.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPrivacyPolicy'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: roomPrivacyPolicyUpdate
+      tags: [privacy]
+      summary: Update owner-governed room privacy, memory capture/recall and service boundaries.
+      description: |
+        Replaces the room's privacy policy under optimistic concurrency
+        (`expected_policy_version`). Updating policy advances `policy_version`,
+        invalidating dependent caches and pending disclosures; stale versions
+        fail closed with HTTP `409` (`PrivacyConflictProblem`).
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomPrivacyPolicyUpdateRequest'
+      responses:
+        '200':
+          description: Updated room privacy policy.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomPrivacyPolicy'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/PrivacyConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     cookieAuth:
@@ -2865,6 +3839,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/RuntimeConflictProblem'
+    PrivacyConflict:
+      description: Privacy, disclosure, service or memory optimistic-concurrency or policy conflict (HTTP 409).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/PrivacyConflictProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -3209,6 +4192,29 @@ components:
             const: Conflict
           type:
             const: https://terminalq.local/problems/runtime-conflict
+        not:
+          required:
+          - errors
+    PrivacyConflictProblem:
+      description: RFC 9457 optimistic-concurrency, invalidated disclosure approval, idempotency or policy conflict (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum:
+            - stale_revision
+            - approval_invalidated
+            - conflicting_idempotency_key
+            - policy_changed
+          detail:
+            const: The privacy operation could not be completed because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/privacy-conflict
         not:
           required:
           - errors
@@ -3634,6 +4640,17 @@ components:
         calculation_lineage:
           $ref: '#/components/schemas/CalculationLineage'
           description: Optional additive derived server calculation lineage referencing inputs and calculation version.
+        visibility:
+          $ref: '#/components/schemas/ResourceVisibility'
+          description: Optional additive visibility classification for private, shared, restricted or deleted evidence.
+        memory_citation:
+          $ref: '#/components/schemas/MemoryCitation'
+          description: Optional additive visibility-safe memory recall citation backing this evidence item.
+        redacted_reason:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 160
+          description: Optional safe redaction reason when private or removed evidence details are withheld from restricted readers.
       additionalProperties: false
     FilingStep:
       type: object
@@ -3826,6 +4843,11 @@ components:
         pinned_in_room:
           type: boolean
           description: True when curated as a shared room pin by the room owner.
+        memory_citations:
+          type: array
+          description: Optional additive visibility-safe memory recall citations referenced by this contribution.
+          items:
+            $ref: '#/components/schemas/MemoryCitation'
       additionalProperties: false
     BriefingArtifact:
       type: object
@@ -5185,6 +6207,21 @@ components:
           minimum: 0
         idempotency_key:
           $ref: '#/components/schemas/IdempotencyKey'
+        retained_content_ids:
+          type: array
+          uniqueItems: true
+          description: Optional explicit identifiers of temporary-room contributions or artifacts confirmed for retention upon promotion.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        retained_memory_scope:
+          $ref: '#/components/schemas/MemoryScope'
+          description: Optional memory scope confirmed for durable memories retained during temporary-room promotion.
+        audience_scope:
+          $ref: '#/components/schemas/DisclosureAudienceScope'
+          description: Optional confirmed audience boundary for promoted temporary-room content.
+        retention_policy:
+          $ref: '#/components/schemas/PromotionRetentionPolicy'
+          description: Optional confirmed retention policy applied to promoted temporary-room content.
     RoomCoreDescriptor:
       type: object
       additionalProperties: false
@@ -8365,3 +9402,1522 @@ components:
         total:
           type: integer
           minimum: 0
+    VaultRef:
+      type: string
+      pattern: '^vlt_[a-z0-9][a-z0-9_.-]*$'
+      description: Opaque credential-broker vault handle referencing an OS keystore or synthetic vault item; never a raw key or secret.
+      example: vlt_demo_portfolio_001
+    VaultStatus:
+      type: string
+      enum: [available, unavailable, revoked]
+      description: Availability status of the backing OS credential store or synthetic vault entry.
+    ServiceProviderKind:
+      type: string
+      enum: [portfolio, watchlist, market_data]
+      description: Supported read-only personal service categories in v1 (no trading or order execution).
+    ServiceScope:
+      type: string
+      enum:
+      - portfolio:read
+      - portfolio:positions:read
+      - portfolio:balances:read
+      - watchlist:read
+      - market_data:read
+      description: Explicitly read-only personal service scopes; trading and write scopes are prohibited in v1.
+    ServiceConnectionStatus:
+      type: string
+      enum: [connected, expired, revoked, unavailable]
+      description: Lifecycle status of a personal read-only service binding.
+    ServiceActivityOutcome:
+      type: string
+      enum: [allowed, denied, revoked, unavailable]
+      description: Sanitized policy outcome for a recorded personal service activity entry.
+    ServiceActivityEntry:
+      type: object
+      additionalProperties: false
+      description: Recent sanitized service binding invocation or policy event free of holdings and raw payloads.
+      required: [activity_id, binding_id, outcome, summary, policy_version, occurred_at]
+      properties:
+        activity_id:
+          $ref: '#/components/schemas/Identifier'
+        binding_id:
+          $ref: '#/components/schemas/Identifier'
+        actor_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        outcome:
+          $ref: '#/components/schemas/ServiceActivityOutcome'
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 240
+        policy_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+    ServiceBinding:
+      type: object
+      additionalProperties: false
+      description: Owner-scoped read-only personal service binding referencing an opaque broker vault_ref with zero automatic grants.
+      required:
+      - binding_id
+      - owner_principal_id
+      - provider
+      - account_ref
+      - account_label
+      - granted_scopes
+      - read_only
+      - status
+      - vault_ref
+      - vault_status
+      - permitted_bot_ids
+      - permitted_room_ids
+      - processing_policy
+      - policy_version
+      - revision
+      - created_at
+      - updated_at
+      properties:
+        binding_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        provider:
+          $ref: '#/components/schemas/ServiceProviderKind'
+        account_ref:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-z0-9][a-z0-9_.:-]{0,127}$'
+          description: Safe opaque account reference (never a raw account number or secret).
+        account_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Human-readable safe display label for the connected account.
+        granted_scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ServiceScope'
+        read_only:
+          type: boolean
+          const: true
+        status:
+          $ref: '#/components/schemas/ServiceConnectionStatus'
+        vault_ref:
+          $ref: '#/components/schemas/VaultRef'
+        vault_status:
+          $ref: '#/components/schemas/VaultStatus'
+        permitted_bot_ids:
+          type: array
+          uniqueItems: true
+          description: Explicitly permitted bot identifiers; empty by default on connection.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        permitted_room_ids:
+          type: array
+          uniqueItems: true
+          description: Explicitly permitted room identifiers; empty by default on connection.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        policy_version:
+          type: integer
+          minimum: 1
+        revision:
+          type: integer
+          minimum: 1
+        recent_activity:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/ServiceActivityEntry'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+      allOf:
+      - if:
+          properties:
+            provider:
+              const: portfolio
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum:
+                - portfolio:read
+                - portfolio:positions:read
+                - portfolio:balances:read
+      - if:
+          properties:
+            provider:
+              const: watchlist
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum: [watchlist:read]
+      - if:
+          properties:
+            provider:
+              const: market_data
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum: [market_data:read]
+      - if:
+          properties:
+            status:
+              const: connected
+          required: [status]
+        then:
+          properties:
+            vault_status:
+              const: available
+            revoked_at:
+              type: 'null'
+      - if:
+          properties:
+            status:
+              const: revoked
+          required: [status]
+        then:
+          properties:
+            vault_status:
+              const: revoked
+            revoked_at:
+              type: string
+              format: date-time
+              pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    ServiceBindingList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of personal read-only service bindings owned by the authenticated principal.
+      required: [principal_id, items, next_cursor, total]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceBinding'
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    ServiceConnectRequest:
+      type: object
+      additionalProperties: false
+      description: Connect a read-only personal service binding; starts with zero bot or room grants.
+      required: [provider, account_ref, account_label, granted_scopes, vault_ref]
+      properties:
+        provider:
+          $ref: '#/components/schemas/ServiceProviderKind'
+        account_ref:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-z0-9][a-z0-9_.:-]{0,127}$'
+        account_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        granted_scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ServiceScope'
+        vault_ref:
+          $ref: '#/components/schemas/VaultRef'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            provider:
+              const: portfolio
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum:
+                - portfolio:read
+                - portfolio:positions:read
+                - portfolio:balances:read
+      - if:
+          properties:
+            provider:
+              const: watchlist
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum: [watchlist:read]
+      - if:
+          properties:
+            provider:
+              const: market_data
+          required: [provider]
+        then:
+          properties:
+            granted_scopes:
+              items:
+                enum: [market_data:read]
+    ServiceUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only update to scopes, permitted bots/rooms, expiry or safe label of a service binding.
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+        account_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        granted_scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ServiceScope'
+        permitted_bot_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        permitted_room_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+        processing_policy:
+          $ref: '#/components/schemas/ProcessingPolicy'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        renew_binding:
+          type: boolean
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      anyOf:
+      - required: [account_label]
+      - required: [granted_scopes]
+      - required: [permitted_bot_ids]
+      - required: [permitted_room_ids]
+      - required: [processing_policy]
+      - required: [expires_at]
+      - required: [renew_binding]
+    ServiceRevokeRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only immediate revocation and disconnection of a personal service binding.
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ServiceRevokeResult:
+      type: object
+      additionalProperties: false
+      description: Immediate revocation receipt including updated revocation epoch and invalidated dependents.
+      required:
+      - binding
+      - revocation_epoch
+      - policy_version
+      - invalidated_disclosure_count
+      - invalidated_cache_entries
+      - revoked_at
+      properties:
+        binding:
+          $ref: '#/components/schemas/ServiceBinding'
+        revocation_epoch:
+          type: integer
+          minimum: 1
+        policy_version:
+          type: integer
+          minimum: 1
+        invalidated_disclosure_count:
+          type: integer
+          minimum: 0
+        invalidated_cache_entries:
+          type: integer
+          minimum: 0
+        revoked_at:
+          $ref: '#/components/schemas/Timestamp'
+    DisclosureStatus:
+      type: string
+      enum: [pending, approved, denied, expired, invalidated]
+      description: Lifecycle state of an explicit private-to-room disclosure proposal.
+    DisclosureAudienceScope:
+      type: string
+      enum: [owner_only, room_members, room_all_participants]
+      description: Confirmed audience scope for a disclosure proposal or temporary-room promotion.
+    DisclosureDecisionKind:
+      type: string
+      enum: [approve_once, deny]
+      description: Explicit owner decision on a pending disclosure proposal.
+    DisclosureDecisionRecord:
+      type: object
+      additionalProperties: false
+      description: Recorded human owner decision for a disclosure proposal.
+      required: [decider_principal_id, decision, policy_version, non_recallable_acknowledged, decided_at]
+      properties:
+        decider_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        decision:
+          $ref: '#/components/schemas/DisclosureDecisionKind'
+        policy_version:
+          type: integer
+          minimum: 1
+        non_recallable_acknowledged:
+          type: boolean
+        note:
+          type: [string, 'null']
+          maxLength: 240
+        decided_at:
+          $ref: '#/components/schemas/Timestamp'
+    DisclosureProposal:
+      type: object
+      additionalProperties: false
+      description: Content- and audience-bound proposal requesting owner permission to publish derived private analysis.
+      required:
+      - disclosure_id
+      - owner_principal_id
+      - requester_bot_id
+      - requester_display_name
+      - initiating_principal_id
+      - source_run_id
+      - destination_room_id
+      - audience_scope
+      - proposed_summary
+      - content_sha256
+      - non_recallable_notice
+      - processing_destination
+      - policy_version
+      - status
+      - revision
+      - expires_at
+      - created_at
+      - updated_at
+      properties:
+        disclosure_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        requester_bot_id:
+          $ref: '#/components/schemas/Identifier'
+        requester_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        initiating_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        source_binding_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        source_run_id:
+          $ref: '#/components/schemas/Identifier'
+        destination_room_id:
+          $ref: '#/components/schemas/Identifier'
+        audience_scope:
+          $ref: '#/components/schemas/DisclosureAudienceScope'
+        proposed_summary:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        content_sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        non_recallable_notice:
+          type: string
+          minLength: 1
+          maxLength: 300
+        processing_destination:
+          $ref: '#/components/schemas/ProcessingDestination'
+        policy_version:
+          type: integer
+          minimum: 1
+        status:
+          $ref: '#/components/schemas/DisclosureStatus'
+        revision:
+          type: integer
+          minimum: 1
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        decision:
+          $ref: '#/components/schemas/DisclosureDecisionRecord'
+        published_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        invalidation_reason:
+          type: [string, 'null']
+          maxLength: 200
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    DisclosureList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of owner-scoped disclosure proposals.
+      required: [principal_id, items, pending_count, next_cursor, total]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DisclosureProposal'
+        pending_count:
+          type: integer
+          minimum: 0
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    DisclosureDecisionRequest:
+      type: object
+      additionalProperties: false
+      description: Owner decision bound to exact proposed summary digest, destination room, audience scope and policy version.
+      required:
+      - decision
+      - expected_revision
+      - expected_content_sha256
+      - expected_destination_room_id
+      - expected_audience_scope
+      - expected_policy_version
+      properties:
+        decision:
+          $ref: '#/components/schemas/DisclosureDecisionKind'
+        expected_revision:
+          type: integer
+          minimum: 1
+        expected_content_sha256:
+          $ref: '#/components/schemas/Sha256Hex'
+        expected_destination_room_id:
+          $ref: '#/components/schemas/Identifier'
+        expected_audience_scope:
+          $ref: '#/components/schemas/DisclosureAudienceScope'
+        expected_policy_version:
+          type: integer
+          minimum: 1
+        acknowledge_non_recallable:
+          type: boolean
+        note:
+          type: [string, 'null']
+          maxLength: 240
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            decision:
+              const: approve_once
+          required: [decision]
+        then:
+          required: [acknowledge_non_recallable]
+          properties:
+            acknowledge_non_recallable:
+              const: true
+    DisclosureDecisionResult:
+      type: object
+      additionalProperties: false
+      description: Result of deciding a disclosure proposal.
+      required: [disclosure, published_contribution_id, decided_at]
+      properties:
+        disclosure:
+          $ref: '#/components/schemas/DisclosureProposal'
+        published_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        decided_at:
+          $ref: '#/components/schemas/Timestamp'
+    MemoryScope:
+      type: string
+      enum: [user_private, user_bot, room_shared, room_bot]
+      description: Four-scope persistent memory boundary distinct from conversation history and transient run_local context.
+    ResourceVisibility:
+      type: string
+      enum: [owner_private, room_shared, restricted, deleted]
+      description: Visibility classification for memory items, citations and evidence projections.
+    MemoryCaptureMethod:
+      type: string
+      enum: [explicit_user_save, accepted_bot_suggestion, user_correction, bot_inferred]
+      description: Provenance capture mechanism distinguishing explicit user saves and corrections from bot inferences.
+    MemoryConfirmationStatus:
+      type: string
+      enum: [confirmed, inferred]
+      description: Distinguishes owner-confirmed facts from bot-inferred items; bots cannot upgrade inferred to confirmed.
+    MemoryLifecycleStatus:
+      type: string
+      enum: [active, superseded, excluded, forgetting, forgotten]
+      description: Authoritative lifecycle state of a saved memory item.
+    MemoryCitation:
+      type: object
+      additionalProperties: false
+      description: Visibility-safe memory recall citation attached to contributions or evidence items.
+      required: [citation_id, memory_id, visibility, version, display_label, recalled_at]
+      properties:
+        citation_id:
+          $ref: '#/components/schemas/Identifier'
+        memory_id:
+          $ref: '#/components/schemas/Identifier'
+        visibility:
+          $ref: '#/components/schemas/ResourceVisibility'
+        version:
+          type: integer
+          minimum: 1
+        scope:
+          $ref: '#/components/schemas/MemoryScope'
+        owner_principal_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        subject:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 200
+        excerpt:
+          type: [string, 'null']
+          maxLength: 500
+        origin_evidence_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        confirmation_status:
+          $ref: '#/components/schemas/MemoryConfirmationStatus'
+        display_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        redacted_reason:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 160
+        recorded_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        recalled_at:
+          $ref: '#/components/schemas/Timestamp'
+    MemoryItem:
+      type: object
+      additionalProperties: false
+      description: Saved persistent four-scope memory item with provenance, confirmation status and supersession lineage.
+      required:
+      - memory_id
+      - owner_principal_id
+      - subject
+      - content
+      - scope
+      - visibility
+      - author_principal_id
+      - origin_evidence_ref
+      - capture_method
+      - confidence
+      - confirmation_status
+      - status
+      - excluded_from_recall
+      - version
+      - revision
+      - policy_version
+      - supersedes_memory_id
+      - superseded_by_memory_id
+      - room_id
+      - bot_id
+      - expires_at
+      - created_at
+      - updated_at
+      properties:
+        memory_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        scope:
+          $ref: '#/components/schemas/MemoryScope'
+        visibility:
+          $ref: '#/components/schemas/ResourceVisibility'
+        author_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        origin_evidence_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        capture_method:
+          $ref: '#/components/schemas/MemoryCaptureMethod'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        confirmation_status:
+          $ref: '#/components/schemas/MemoryConfirmationStatus'
+        status:
+          $ref: '#/components/schemas/MemoryLifecycleStatus'
+        excluded_from_recall:
+          type: boolean
+        version:
+          type: integer
+          minimum: 1
+        revision:
+          type: integer
+          minimum: 1
+        policy_version:
+          type: integer
+          minimum: 1
+        supersedes_memory_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        superseded_by_memory_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        recall_count:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+      allOf:
+      - if:
+          properties:
+            scope:
+              const: user_private
+          required: [scope]
+        then:
+          properties:
+            room_id:
+              type: 'null'
+            bot_id:
+              type: 'null'
+      - if:
+          properties:
+            scope:
+              const: user_bot
+          required: [scope]
+        then:
+          properties:
+            room_id:
+              type: 'null'
+            bot_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      - if:
+          properties:
+            scope:
+              const: room_shared
+          required: [scope]
+        then:
+          properties:
+            room_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            bot_id:
+              type: 'null'
+      - if:
+          properties:
+            scope:
+              const: room_bot
+          required: [scope]
+        then:
+          properties:
+            room_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            bot_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    MemoryList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of authorized four-scope memories for the authenticated principal.
+      required: [principal_id, items, policy_version, next_cursor, total]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemoryItem'
+        policy_version:
+          type: integer
+          minimum: 1
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    MemoryCreateRequest:
+      type: object
+      additionalProperties: false
+      description: Explicitly save a persistent four-scope memory item.
+      required: [subject, content, scope]
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        scope:
+          $ref: '#/components/schemas/MemoryScope'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        visibility:
+          $ref: '#/components/schemas/ResourceVisibility'
+        origin_evidence_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        capture_method:
+          $ref: '#/components/schemas/MemoryCaptureMethod'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      allOf:
+      - if:
+          properties:
+            scope:
+              const: user_private
+          required: [scope]
+        then:
+          properties:
+            room_id:
+              type: 'null'
+            bot_id:
+              type: 'null'
+      - if:
+          properties:
+            scope:
+              const: user_bot
+          required: [scope]
+        then:
+          required: [bot_id]
+          properties:
+            room_id:
+              type: 'null'
+            bot_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+      - if:
+          properties:
+            scope:
+              const: room_shared
+          required: [scope]
+        then:
+          required: [room_id]
+          properties:
+            room_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            bot_id:
+              type: 'null'
+      - if:
+          properties:
+            scope:
+              const: room_bot
+          required: [scope]
+        then:
+          required: [room_id, bot_id]
+          properties:
+            room_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+            bot_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    MemoryUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Update recall exclusion, expiry or owner-approved confirmation and scope settings on a saved memory.
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+        excluded_from_recall:
+          type: boolean
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        scope:
+          $ref: '#/components/schemas/MemoryScope'
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        bot_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        visibility:
+          $ref: '#/components/schemas/ResourceVisibility'
+        confirmation_status:
+          $ref: '#/components/schemas/MemoryConfirmationStatus'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+      anyOf:
+      - required: [excluded_from_recall]
+      - required: [expires_at]
+      - required: [scope]
+      - required: [room_id]
+      - required: [bot_id]
+      - required: [visibility]
+      - required: [confirmation_status]
+    MemoryCorrectRequest:
+      type: object
+      additionalProperties: false
+      description: Create a new superseding corrected memory version while preserving historical lineage.
+      required: [expected_revision, corrected_content]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+        corrected_subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        corrected_content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        reason:
+          type: [string, 'null']
+          maxLength: 240
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    MemoryCorrectionResult:
+      type: object
+      additionalProperties: false
+      description: Non-destructive correction result pairing the superseded memory with the newly active version.
+      required: [superseded_memory, current_memory, corrected_at]
+      properties:
+        superseded_memory:
+          $ref: '#/components/schemas/MemoryItem'
+        current_memory:
+          $ref: '#/components/schemas/MemoryItem'
+        corrected_at:
+          $ref: '#/components/schemas/Timestamp'
+    MemorySuggestionStatus:
+      type: string
+      enum: [pending, accepted, dismissed, expired]
+      description: Lifecycle status of a bot memory suggestion.
+    MemorySuggestionDecisionKind:
+      type: string
+      enum: [accept, dismiss]
+      description: Explicit owner decision on a bot memory suggestion.
+    MemorySuggestion:
+      type: object
+      additionalProperties: false
+      description: Bot-proposed "Remember this?" memory suggestion awaiting explicit owner acceptance or dismissal.
+      required:
+      - suggestion_id
+      - owner_principal_id
+      - proposing_bot_id
+      - proposing_bot_display_name
+      - room_id
+      - source_run_id
+      - origin_evidence_ref
+      - proposed_subject
+      - proposed_content
+      - proposed_scope
+      - confidence
+      - status
+      - revision
+      - created_at
+      - updated_at
+      properties:
+        suggestion_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        proposing_bot_id:
+          $ref: '#/components/schemas/Identifier'
+        proposing_bot_display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        room_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        source_run_id:
+          $ref: '#/components/schemas/Identifier'
+        origin_evidence_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        proposed_subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        proposed_content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        proposed_scope:
+          $ref: '#/components/schemas/MemoryScope'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        status:
+          $ref: '#/components/schemas/MemorySuggestionStatus'
+        revision:
+          type: integer
+          minimum: 1
+        created_memory_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    MemorySuggestionList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of owner-scoped bot memory suggestions.
+      required: [principal_id, items, pending_count, next_cursor, total]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemorySuggestion'
+        pending_count:
+          type: integer
+          minimum: 0
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    MemorySuggestionDecisionRequest:
+      type: object
+      additionalProperties: false
+      description: Owner decision to accept (with optional overrides) or dismiss a bot memory suggestion.
+      required: [decision, expected_revision]
+      properties:
+        decision:
+          $ref: '#/components/schemas/MemorySuggestionDecisionKind'
+        expected_revision:
+          type: integer
+          minimum: 1
+        override_scope:
+          $ref: '#/components/schemas/MemoryScope'
+        override_subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        override_content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    MemorySuggestionDecisionResult:
+      type: object
+      additionalProperties: false
+      description: Result of accepting or dismissing a bot memory suggestion.
+      required: [suggestion, decided_at]
+      properties:
+        suggestion:
+          $ref: '#/components/schemas/MemorySuggestion'
+        created_memory:
+          $ref: '#/components/schemas/MemoryItem'
+        decided_at:
+          $ref: '#/components/schemas/Timestamp'
+    DeletionTargetKind:
+      type: string
+      enum: [saved_memory, temporary_room, service_binding, derived_artifact]
+      description: Category of deleted or expired resource tracked in the content-free deletion journal.
+    DeletionJobStatus:
+      type: string
+      enum: [queued, in_progress, completed, failed]
+      description: Overall status of a tracked cross-surface deletion job.
+    DeletionSurfaceKind:
+      type: string
+      enum:
+      - primary_store
+      - fts5_index
+      - embeddings
+      - summaries
+      - caches
+      - derived_artifacts
+      - replay_payloads
+      description: Storage or derivative surface covered by tracked deletion purge.
+    DeletionSurfaceStatus:
+      type: string
+      enum: [pending, purged, not_applicable, failed]
+      description: Per-surface purge completion state.
+    DeletionSurfaceProgress:
+      type: object
+      additionalProperties: false
+      description: Tracked purge state for one storage or derivative surface.
+      required: [surface, status, updated_at]
+      properties:
+        surface:
+          $ref: '#/components/schemas/DeletionSurfaceKind'
+        status:
+          $ref: '#/components/schemas/DeletionSurfaceStatus'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    MemoryForgetResult:
+      type: object
+      additionalProperties: false
+      description: Immediate forgetting receipt paired with tracked cross-surface deletion progress.
+      required:
+      - memory_id
+      - deletion_id
+      - status
+      - immediately_unavailable
+      - conversation_history_unaffected
+      - backup_retention_days
+      - backup_retention_notice
+      - surfaces
+      - requested_at
+      properties:
+        memory_id:
+          $ref: '#/components/schemas/Identifier'
+        deletion_id:
+          $ref: '#/components/schemas/Identifier'
+        status:
+          $ref: '#/components/schemas/DeletionJobStatus'
+        immediately_unavailable:
+          type: boolean
+          const: true
+        conversation_history_unaffected:
+          type: boolean
+          const: true
+        backup_retention_days:
+          type: integer
+          minimum: 1
+        backup_retention_notice:
+          type: string
+          minLength: 1
+          maxLength: 300
+        surfaces:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/DeletionSurfaceProgress'
+        requested_at:
+          $ref: '#/components/schemas/Timestamp'
+    DeletionStatusRecord:
+      type: object
+      additionalProperties: false
+      description: Content-free tracked deletion record keyed by hashed target digest with per-surface progress.
+      required:
+      - deletion_id
+      - owner_principal_id
+      - target_kind
+      - target_id_digest
+      - status
+      - immediately_unavailable
+      - conversation_history_unaffected
+      - surfaces
+      - purge_target_seconds
+      - backup_retention_days
+      - backup_retention_notice
+      - revision
+      - requested_at
+      - completed_at
+      properties:
+        deletion_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        target_kind:
+          $ref: '#/components/schemas/DeletionTargetKind'
+        target_id_digest:
+          $ref: '#/components/schemas/Sha256Hex'
+        status:
+          $ref: '#/components/schemas/DeletionJobStatus'
+        immediately_unavailable:
+          type: boolean
+          const: true
+        conversation_history_unaffected:
+          type: boolean
+        surfaces:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/DeletionSurfaceProgress'
+        purge_target_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+        backup_retention_days:
+          type: integer
+          minimum: 1
+        backup_retention_notice:
+          type: string
+          minLength: 1
+          maxLength: 300
+        revision:
+          type: integer
+          minimum: 1
+        requested_at:
+          $ref: '#/components/schemas/Timestamp'
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    DeletionStatusList:
+      type: object
+      additionalProperties: false
+      description: Paginated list of tracked cross-surface deletion status records for the authenticated principal.
+      required:
+      - principal_id
+      - items
+      - outstanding_count
+      - completed_count
+      - backup_retention_days
+      - backup_retention_notice
+      - next_cursor
+      - total
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeletionStatusRecord'
+        outstanding_count:
+          type: integer
+          minimum: 0
+        completed_count:
+          type: integer
+          minimum: 0
+        backup_retention_days:
+          type: integer
+          minimum: 1
+        backup_retention_notice:
+          type: string
+          minLength: 1
+          maxLength: 300
+        next_cursor:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9_.:=-]{1,128}$'
+        total:
+          type: integer
+          minimum: 0
+    PrivacyExportFormat:
+      type: string
+      enum: [json, json_with_markdown]
+      description: Canonical versioned JSON export format with optional Markdown companion.
+    PrivacyExportRequest:
+      type: object
+      additionalProperties: false
+      description: Owner request to export authorized, non-forgotten memories and lineage.
+      required: [format]
+      properties:
+        format:
+          $ref: '#/components/schemas/PrivacyExportFormat'
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MemoryScope'
+        include_superseded:
+          type: boolean
+        include_excluded:
+          type: boolean
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    MemoryLineageEdge:
+      type: object
+      additionalProperties: false
+      description: Non-destructive supersession and provenance lineage edge included in portable memory exports.
+      required: [memory_id, version, supersedes_memory_id, origin_evidence_ref, recorded_at]
+      properties:
+        memory_id:
+          $ref: '#/components/schemas/Identifier'
+        version:
+          type: integer
+          minimum: 1
+        supersedes_memory_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        origin_evidence_ref:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+    PrivacyExport:
+      type: object
+      additionalProperties: false
+      description: Canonical versioned JSON memory export with optional Markdown companion; strictly excludes vault values and forgotten items.
+      required:
+      - export_id
+      - schema_version
+      - owner_principal_id
+      - format
+      - exported_at
+      - memory_count
+      - items
+      - lineage
+      - markdown_companion
+      - excluded_forgotten_count
+      - vault_values_excluded
+      properties:
+        export_id:
+          $ref: '#/components/schemas/Identifier'
+        schema_version:
+          type: string
+          const: '1.0'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        format:
+          $ref: '#/components/schemas/PrivacyExportFormat'
+        exported_at:
+          $ref: '#/components/schemas/Timestamp'
+        memory_count:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemoryItem'
+        lineage:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemoryLineageEdge'
+        markdown_companion:
+          type: [string, 'null']
+        excluded_forgotten_count:
+          type: integer
+          minimum: 0
+        vault_values_excluded:
+          type: boolean
+          const: true
+      allOf:
+      - if:
+          properties:
+            format:
+              const: json
+          required: [format]
+        then:
+          properties:
+            markdown_companion:
+              type: 'null'
+      - if:
+          properties:
+            format:
+              const: json_with_markdown
+          required: [format]
+        then:
+          properties:
+            markdown_companion:
+              type: string
+              minLength: 1
+    MemoryCaptureMode:
+      type: string
+      enum: [disabled, explicit_only, suggest_only]
+      description: Active room policy governing durable memory capture (temporary rooms default to disabled).
+    PromotionRetentionPolicy:
+      type: string
+      enum: [room_lifetime, memory_until_forgotten, days_90, custom_expiry]
+      description: Retention policy explicitly confirmed during temporary-room promotion.
+    TemporaryRoomPrivacyRules:
+      type: object
+      additionalProperties: false
+      description: Expiry, backup-exclusion and purge rules surfaced before creating or contributing to a temporary room.
+      required:
+      - default_ttl_hours
+      - renewable
+      - excluded_from_backups
+      - purge_target_minutes
+      - tombstone_retained
+      - survival_notice
+      properties:
+        default_ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 24
+        renewable:
+          type: boolean
+        excluded_from_backups:
+          type: boolean
+          const: true
+        purge_target_minutes:
+          type: integer
+          minimum: 1
+          maximum: 60
+        tombstone_retained:
+          type: boolean
+          const: true
+        survival_notice:
+          type: string
+          minLength: 1
+          maxLength: 300
+    RoomPrivacyPolicy:
+      type: object
+      additionalProperties: false
+      description: Active room privacy policy covering memory capture, recall, read-only services, local processing and temporary-room rules.
+      required:
+      - room_id
+      - room_kind
+      - policy_version
+      - memory_capture_mode
+      - memory_recall_enabled
+      - allow_service_invocations
+      - allowed_service_providers
+      - default_disclosure_requires_approval
+      - local_only_processing
+      - paid_ai_disabled_in_v1
+      - updated_by_principal_id
+      - updated_at
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        room_kind:
+          $ref: '#/components/schemas/RoomKind'
+        policy_version:
+          type: integer
+          minimum: 1
+        memory_capture_mode:
+          $ref: '#/components/schemas/MemoryCaptureMode'
+        memory_recall_enabled:
+          type: boolean
+        allow_service_invocations:
+          type: boolean
+        allowed_service_providers:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ServiceProviderKind'
+        default_disclosure_requires_approval:
+          type: boolean
+          const: true
+        local_only_processing:
+          type: boolean
+        paid_ai_disabled_in_v1:
+          type: boolean
+          const: true
+        temporary_room_rules:
+          $ref: '#/components/schemas/TemporaryRoomPrivacyRules'
+        updated_by_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+      allOf:
+      - if:
+          properties:
+            room_kind:
+              const: temporary
+          required: [room_kind]
+        then:
+          required: [temporary_room_rules]
+    RoomPrivacyPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Owner-only optimistic-concurrency update to a room's privacy policy.
+      required:
+      - expected_policy_version
+      - memory_capture_mode
+      - memory_recall_enabled
+      - allow_service_invocations
+      - allowed_service_providers
+      properties:
+        expected_policy_version:
+          type: integer
+          minimum: 1
+        memory_capture_mode:
+          $ref: '#/components/schemas/MemoryCaptureMode'
+        memory_recall_enabled:
+          type: boolean
+        allow_service_invocations:
+          type: boolean
+        allowed_service_providers:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ServiceProviderKind'
+        local_only_processing:
+          type: boolean
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'

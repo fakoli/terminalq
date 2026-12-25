@@ -102,7 +102,7 @@ def _migrate_to_v2(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_REPO_ADDITIVE_COUNT = 280
+EXPECTED_REPO_ADDITIVE_COUNT = 366
 
 
 def test_repository_baseline_is_compatible_and_additive() -> None:
@@ -137,6 +137,26 @@ def test_repository_baseline_is_compatible_and_additive() -> None:
     assert "sse:event:toolcall.status" in targets
     assert "sse:event:approval.requested" in targets
     assert "sse:event:approval.resolved" in targets
+    assert "servicesList" in targets
+    assert "serviceConnect" in targets
+    assert "serviceRevoke" in targets
+    assert "disclosuresList" in targets
+    assert "disclosureDecide" in targets
+    assert "memoriesList" in targets
+    assert "memoryCreate" in targets
+    assert "memoryCorrect" in targets
+    assert "memoryForget" in targets
+    assert "memorySuggestionsList" in targets
+    assert "memorySuggestionDecide" in targets
+    assert "privacyExportCreate" in targets
+    assert "deletionsList" in targets
+    assert "roomPrivacyPolicyGet" in targets
+    assert "roomPrivacyPolicyUpdate" in targets
+    assert "sse:event:service.revoked" in targets
+    assert "sse:event:disclosure.requested" in targets
+    assert "sse:event:disclosure.resolved" in targets
+    assert "sse:event:memory.updated" in targets
+    assert "sse:event:deletion.progressed" in targets
 
 
 def test_shell_script_executes_and_supports_json_and_record(tmp_path: Path) -> None:
@@ -1148,6 +1168,73 @@ def test_runtime_contract_guardrails_fail_closed(tmp_path: Path) -> None:
     _save_openapi(root_enum, openapi_doc)
     errors, _ = validate.validate_contracts(root_enum)
     assert any("EvidenceItem" in err and "source_kind" in err for err in errors), errors
+
+
+def test_privacy_contract_guardrails_fail_closed(tmp_path: Path) -> None:
+    # 1. Missing additionalProperties: false on an additive privacy schema fails closed.
+    root_open = _make_fixture_repo(tmp_path / "privacy-open")
+    openapi_doc = _load_openapi(root_open)
+    openapi_doc["components"]["schemas"]["ServiceBinding"].pop("additionalProperties")
+    _save_openapi(root_open, openapi_doc)
+    errors, _ = validate.validate_contracts(root_open)
+    assert any(
+        "ServiceBinding" in err and "additionalProperties: false" in err for err in errors
+    ), errors
+
+    # 2. Credential-like field name on ServiceBinding (instead of vault_ref) fails closed.
+    root_cred = _make_fixture_repo(tmp_path / "privacy-cred")
+    openapi_doc = _load_openapi(root_cred)
+    openapi_doc["components"]["schemas"]["ServiceBinding"]["properties"]["credential_ref"] = {
+        "type": "string"
+    }
+    _save_openapi(root_cred, openapi_doc)
+    errors, _ = validate.validate_contracts(root_cred)
+    assert any(
+        "ServiceBinding" in err and "credential_ref" in err for err in errors
+    ), errors
+
+    # 3. Underscore SSE event name for privacy events fails closed.
+    root_event = _make_fixture_repo(tmp_path / "privacy-event")
+    events_doc = _load_events(root_event)
+    events_doc["events"].append(
+        {
+            "name": "service_revoked.event",
+            "durable": True,
+            "description": "Invalid underscore event name.",
+            "payload_schema": {
+                "type": "object",
+                "required": ["binding_id"],
+                "properties": {
+                    "binding_id": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+                    }
+                },
+                "additionalProperties": False,
+            },
+        }
+    )
+    _save_events(root_event, events_doc)
+    errors, _ = validate.validate_contracts(root_event)
+    assert any("invalid event name 'service_revoked.event'" in err for err in errors), errors
+
+    # 4. Non-RE2 lookahead pattern on VaultRef fails closed.
+    root_re2 = _make_fixture_repo(tmp_path / "privacy-re2")
+    openapi_doc = _load_openapi(root_re2)
+    openapi_doc["components"]["schemas"]["VaultRef"]["pattern"] = "^(?!bad)vlt_[a-z0-9]+$"
+    _save_openapi(root_re2, openapi_doc)
+    errors, _ = validate.validate_contracts(root_re2)
+    assert any("VaultRef" in err and "non-RE2" in err for err in errors), errors
+
+    # 5. Widening frozen Contribution.kind enum fails closed.
+    root_enum = _make_fixture_repo(tmp_path / "privacy-enum")
+    openapi_doc = _load_openapi(root_enum)
+    openapi_doc["components"]["schemas"]["Contribution"]["properties"]["kind"]["enum"].append(
+        "disclosure"
+    )
+    _save_openapi(root_enum, openapi_doc)
+    errors, _ = validate.validate_contracts(root_enum)
+    assert any("Contribution" in err and "kind" in err for err in errors), errors
 
 
 if __name__ == "__main__":
