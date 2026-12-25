@@ -47,8 +47,10 @@ use crate::night_wire_mandate::{
 };
 use crate::submission::SubmissionError;
 
-/// Durable idempotency operation identifier for Night Wire 5-agent synthetic desk submissions.
-pub const DESK_SUBMIT_OPERATION: &str = "night_wire.desk_submit";
+/// Durable idempotency operation identifier shared with Night Wire submissions
+/// so SQLite's `BEGIN IMMEDIATE` writer transaction atomically prevents concurrent
+/// cross-path idempotency key dual commits.
+pub const DESK_SUBMIT_OPERATION: &str = "night_wire.submit";
 
 const MAX_UNGUARDED_CAS_RETRIES: usize = 8;
 const PROBE_RESOURCE_ID: &str = "sub_nw_desk_preflight";
@@ -834,6 +836,22 @@ impl NightWireDeskRuntime {
             .await
             .map_err(map_mutation_error)?;
         build_enriched_desk_snapshot(&stored)
+    }
+
+    /// Reads the room's active persisted [`MandateConfig`] (defaulting to
+    /// [`MandateConfig::default`] when no Night Wire mandate has been committed yet).
+    pub(crate) async fn active_mandate_config(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+    ) -> Result<MandateConfig, SubmissionError> {
+        let stored = self
+            .store
+            .authorized_room_snapshot(room_id, actor_principal_id)
+            .await
+            .map_err(map_mutation_error)?;
+        let parsed = parse_desk_resources(stored.resources())?;
+        parsed.active_mandate_config()
     }
 
     /// Returns all durable Night Wire desk submission records in revision order.
