@@ -72,48 +72,6 @@ pub struct SubmissionRequest {
     pub addressed_principal_ids: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum PresentNullableString {
-    #[default]
-    Omitted,
-    Present(Option<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SubmissionRequestWire {
-    prompt: String,
-    idempotency_key: String,
-    #[serde(default, deserialize_with = "deserialize_non_null_revision")]
-    expected_revision: Option<ExpectedRevision>,
-    #[serde(default, deserialize_with = "deserialize_present_nullable_starter_id")]
-    starter_id: PresentNullableString,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_non_null_addressed_principals"
-    )]
-    addressed_principal_ids: Option<Vec<String>>,
-}
-
-impl SubmissionRequestWire {
-    fn into_request(self) -> (SubmissionRequest, bool) {
-        let (starter_id, starter_id_explicit) = match self.starter_id {
-            PresentNullableString::Omitted => (None, false),
-            PresentNullableString::Present(value) => (value, true),
-        };
-        (
-            SubmissionRequest {
-                prompt: self.prompt,
-                idempotency_key: self.idempotency_key,
-                expected_revision: self.expected_revision,
-                starter_id,
-                addressed_principal_ids: self.addressed_principal_ids,
-            },
-            starter_id_explicit,
-        )
-    }
-}
-
 pub(crate) fn deserialize_non_null_revision<'de, D>(
     deserializer: D,
 ) -> Result<Option<ExpectedRevision>, D::Error>
@@ -132,15 +90,6 @@ where
 {
     Option::<String>::deserialize(deserializer)
         .map_err(|_| serde::de::Error::custom(INVALID_STARTER_ID_TYPE_MARKER))
-}
-
-fn deserialize_present_nullable_starter_id<'de, D>(
-    deserializer: D,
-) -> Result<PresentNullableString, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_nullable_starter_id(deserializer).map(PresentNullableString::Present)
 }
 
 fn deserialize_non_null_addressed_principals<'de, D>(
@@ -502,7 +451,7 @@ async fn submit(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<SubmissionRequestWire>, JsonRejection>,
+    payload: Result<Json<SubmissionRequest>, JsonRejection>,
 ) -> Response {
     const FALLBACK_INSTANCE: &str = "/api/v1/rooms/_/submissions";
     let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
@@ -533,8 +482,8 @@ async fn submit(
             "A valid JSON request body is required.",
         );
     }
-    let (request, starter_id_explicit) = match payload {
-        Ok(Json(wire)) => wire.into_request(),
+    let request = match payload {
+        Ok(Json(request)) => request,
         Err(rejection) => return submission_json_rejection_problem(instance, &rejection),
     };
     if let Err(error) = request.validate() {
@@ -554,7 +503,6 @@ async fn submit(
             .expected_revision
             .map(ExpectedRevision::unmatchable_guard),
         starter_id: request.starter_id,
-        starter_id_explicit,
         addressed_principal_ids: request.addressed_principal_ids,
     };
     match service.submit_routed(command).await {

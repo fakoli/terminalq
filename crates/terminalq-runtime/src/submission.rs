@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ use crate::night_wire::{
     SubmissionResult, SubmissionStatus,
 };
 use crate::night_wire_desk::{
-    DESK_SUBMIT_OPERATION, DeskSubmissionCommand, DeskSubmissionRecord, NightWireDeskRuntime,
+    DeskSubmissionCommand, DeskSubmissionRecord, NightWireDeskRuntime,
     build_enriched_desk_snapshot, extract_mentioned_principal_ids,
     has_night_wire_desk_or_mandate_resources,
 };
@@ -34,8 +35,6 @@ pub const NIGHT_WIRE_STARTER_PROMPT: &str =
     "Review the synthetic book against the mandate and highlight dissent.";
 pub const UNSUPPORTED_SCOPE_EXPLANATION: &str = "The synthetic mode supports only the deterministic Night Wire demonstration prompt. It does not provide live market or trading analysis.";
 const SUBMIT_OPERATION: &str = "night_wire.submit";
-const CROSS_OP_PROBE_RESOURCE_ID: &str = "sub_nw_cross_op_probe";
-const CROSS_OP_PROBE_EVENT_ID: &str = "evt_nw_cross_op_probe.0001";
 /// Schedules the gap between durable staged progress and finalization.
 ///
 /// Production uses a bounded observation window so readers can see pending and
@@ -76,7 +75,6 @@ pub struct RoutedSubmissionCommand {
     pub idempotency_key: String,
     pub expected_revision: Option<u64>,
     pub starter_id: Option<String>,
-    pub starter_id_explicit: bool,
     pub addressed_principal_ids: Option<Vec<String>>,
 }
 
@@ -365,48 +363,56 @@ impl NightWireSubmissionService {
 
     /// Routes a Night Wire submission deterministically between the 5-agent synthetic
     /// desk runtime (`terminalq_finance::match_synthetic_prompt` + explicit starter/addressing)
-    /// and the legacy foundation submission path, enforcing cross-operation idempotency
-    /// conflict detection without reading a non-atomic room snapshot.
+    /// and the legacy foundation submission path. Both paths share `SUBMIT_OPERATION`
+    /// (`"night_wire.submit"`) with structurally disjoint request fingerprints so SQLite's
+    /// `BEGIN IMMEDIATE` transaction enforces atomic cross-branch idempotency.
     pub async fn submit_routed(
         &self,
         command: RoutedSubmissionCommand,
     ) -> Result<SubmissionResult, SubmissionError> {
-        let fixture = night_wire_submission_fixture()?;
+        // Validate command inputs before any authorization or idempotency lookup.
         let room_id =
             RoomId::parse(&command.room_id).map_err(|_| SubmissionError::InvalidRequest)?;
         let actor_principal_id = PrincipalId::parse(&command.actor_principal_id)
             .map_err(|_| SubmissionError::InvalidRequest)?;
-        let idempotency_key = IdempotencyKey::parse(&command.idempotency_key)
+        let _idempotency_key = IdempotencyKey::parse(&command.idempotency_key)
             .map_err(|_| SubmissionError::InvalidRequest)?;
-        let _actual_revision = self
-            .store
-            .authorized_room_revision(&room_id, &actor_principal_id)
-            .await
-            .map_err(map_mutation_error)?;
-        if command.room_id != fixture.room_id {
-            return Err(SubmissionError::RoomMismatch);
+        let prompt_len = command.prompt.chars().count();
+        if prompt_len == 0 || prompt_len > 4000 {
+            return Err(SubmissionError::InvalidRequest);
+        }
+        if let Some(starter_id) = command.starter_id.as_deref() {
+            terminalq_finance::ScenarioId::from_str(starter_id)
+                .map_err(|_| SubmissionError::InvalidRequest)?;
+        }
+        if let Some(addressed) = command.addressed_principal_ids.as_deref() {
+            let mut seen = BTreeSet::new();
+            for principal_id in addressed {
+                if !seen.insert(principal_id.as_str())
+                    || !terminalq_finance::NightWireAgent::ALL
+                        .iter()
+                        .any(|agent| agent.principal_id() == principal_id)
+                {
+                    return Err(SubmissionError::InvalidRequest);
+                }
+            }
         }
 
-        let is_desk_request = command.starter_id_explicit
+        let is_desk_request = command.starter_id.is_some()
             || command.addressed_principal_ids.is_some()
             || terminalq_finance::match_synthetic_prompt(&command.prompt).is_some()
             || !extract_mentioned_principal_ids(&command.prompt).is_empty();
 
-        let other_operation = if is_desk_request {
-            SUBMIT_OPERATION
-        } else {
-            DESK_SUBMIT_OPERATION
-        };
-        self.ensure_idempotency_key_absent_for_operation(
-            &room_id,
-            &actor_principal_id,
-            other_operation,
-            &idempotency_key,
-            &fixture.capture_timestamp,
-        )
-        .await?;
-
         if is_desk_request {
+            let fixture = night_wire_submission_fixture()?;
+            let _actual_revision = self
+                .store
+                .authorized_room_revision(&room_id, &actor_principal_id)
+                .await
+                .map_err(map_mutation_error)?;
+            if command.room_id != fixture.room_id {
+                return Err(SubmissionError::RoomMismatch);
+            }
             self.submit_desk(DeskSubmissionCommand {
                 room_id: command.room_id,
                 actor_principal_id: command.actor_principal_id,
@@ -418,63 +424,22 @@ impl NightWireSubmissionService {
             })
             .await
         } else {
-            self.submit(SubmissionCommand {
-                room_id: command.room_id,
-                actor_principal_id: command.actor_principal_id,
-                prompt: command.prompt,
-                idempotency_key: command.idempotency_key,
-                expected_revision: command.expected_revision,
-            })
+            let fallback = terminalq_finance::build_scope_fallback(
+                &command.prompt,
+                terminalq_finance::MandateConfig::default(),
+            )
+            .scope_explanation;
+            self.submit_inner(
+                SubmissionCommand {
+                    room_id: command.room_id,
+                    actor_principal_id: command.actor_principal_id,
+                    prompt: command.prompt,
+                    idempotency_key: command.idempotency_key,
+                    expected_revision: command.expected_revision,
+                },
+                Some(fallback),
+            )
             .await
-        }
-    }
-
-    async fn ensure_idempotency_key_absent_for_operation(
-        &self,
-        room_id: &RoomId,
-        actor_principal_id: &PrincipalId,
-        operation: &str,
-        idempotency_key: &IdempotencyKey,
-        occurred_at: &str,
-    ) -> Result<(), SubmissionError> {
-        let probe = CreateResourceMutation {
-            actor_principal_id: actor_principal_id.clone(),
-            operation: operation.to_string(),
-            idempotency_key: idempotency_key.clone(),
-            request_fingerprint: RequestFingerprint::from_bytes(
-                b"night_wire_cross_operation_probe",
-            ),
-            room_id: room_id.clone(),
-            resource_id: ResourceId::parse(CROSS_OP_PROBE_RESOURCE_ID)
-                .map_err(|_| SubmissionError::InvalidRequest)?,
-            expected_room_revision: None,
-            unmatchable_expected_room_revision: None,
-            final_room_revision_json_pointer: None,
-            state_json: "{}".to_string(),
-            occurred_at: occurred_at.to_string(),
-            events: vec![
-                NewEvent::new(
-                    EventId::parse(CROSS_OP_PROBE_EVENT_ID)
-                        .map_err(|_| SubmissionError::InvalidRequest)?,
-                    "submission.filing",
-                    json!({
-                        "submission_id": CROSS_OP_PROBE_RESOURCE_ID,
-                        "step_id": "step_nw_cross_op_probe",
-                        "label": "Cross-operation idempotency probe",
-                        "status": "complete",
-                    })
-                    .to_string(),
-                    occurred_at,
-                )
-                .map_err(map_mutation_error)?,
-            ],
-        };
-        match self.store.preflight_create_resource(&probe).await {
-            Ok(None) => Ok(()),
-            Ok(Some(_)) | Err(MutationError::IdempotencyConflict) => {
-                Err(SubmissionError::IdempotencyConflict)
-            }
-            Err(error) => Err(map_mutation_error(error)),
         }
     }
 
@@ -512,6 +477,14 @@ impl NightWireSubmissionService {
     pub async fn submit(
         &self,
         command: SubmissionCommand,
+    ) -> Result<SubmissionResult, SubmissionError> {
+        self.submit_inner(command, None).await
+    }
+
+    async fn submit_inner(
+        &self,
+        command: SubmissionCommand,
+        unsupported_explanation: Option<String>,
     ) -> Result<SubmissionResult, SubmissionError> {
         let fixture = night_wire_submission_fixture()?;
         let room_id =
@@ -609,6 +582,7 @@ impl NightWireSubmissionService {
                 &idempotency_key,
                 &fingerprint,
                 expected_revision,
+                unsupported_explanation.as_deref(),
             )?;
             unsupported.unmatchable_expected_room_revision = unmatchable_expected_revision;
             self.store
@@ -1351,8 +1325,9 @@ fn unsupported_request(
     idempotency_key: &IdempotencyKey,
     fingerprint: &RequestFingerprint,
     expected_revision: Option<Revision>,
+    explanation_override: Option<&str>,
 ) -> Result<CreateResourceMutation, SubmissionError> {
-    let result = unsupported_result(fixture, identifiers, Revision::zero());
+    let result = unsupported_result(fixture, identifiers, Revision::zero(), explanation_override);
     let state = json!({"kind": "submission", "result": result});
     let event = NewEvent::new(
         EventId::parse(identifiers.event_id(1)).map_err(|_| SubmissionError::InvalidRequest)?,
@@ -1427,8 +1402,11 @@ fn unsupported_result(
     fixture: &NightWireSubmissionFixture,
     identifiers: &SubmissionIdentifiers,
     revision: Revision,
+    explanation_override: Option<&str>,
 ) -> SubmissionResult {
-    let explanation = UNSUPPORTED_SCOPE_EXPLANATION.to_string();
+    let explanation = explanation_override
+        .unwrap_or(UNSUPPORTED_SCOPE_EXPLANATION)
+        .to_string();
     SubmissionResult {
         submission_id: identifiers.submission_id.clone(),
         room_id: fixture.room_id.clone(),

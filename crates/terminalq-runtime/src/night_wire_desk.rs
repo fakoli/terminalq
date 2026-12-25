@@ -47,8 +47,10 @@ use crate::night_wire_mandate::{
 };
 use crate::submission::SubmissionError;
 
-/// Durable idempotency operation identifier for Night Wire 5-agent synthetic desk submissions.
-pub const DESK_SUBMIT_OPERATION: &str = "night_wire.desk_submit";
+/// Durable idempotency operation identifier shared with Night Wire submissions
+/// so SQLite's `BEGIN IMMEDIATE` writer transaction atomically prevents concurrent
+/// cross-path idempotency key dual commits.
+pub const DESK_SUBMIT_OPERATION: &str = "night_wire.submit";
 
 const MAX_UNGUARDED_CAS_RETRIES: usize = 8;
 const PROBE_RESOURCE_ID: &str = "sub_nw_desk_preflight";

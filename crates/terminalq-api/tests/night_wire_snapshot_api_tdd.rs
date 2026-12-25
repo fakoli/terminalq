@@ -533,15 +533,16 @@ async fn addressed_principal_ids_scopes_execution_and_unsupported_prompt_names_s
         .unwrap();
     assert_ne!(vigil["activity_status"], "watching");
 
-    // 2. Unmatched free-form synthetic prompt returns honest unsupported scope response.
+    // 2. Unmatched free-form synthetic prompt with OMITTED starter_id returns honest
+    // unsupported scope explanation naming all 3 scenarios and 5 specialist remits;
+    // replaying with explicit `"starter_id": null` is 100% equivalent.
     let (unsup_status, unsup_headers, unsup) = post_submission(
         &test.app,
         &test.cookie,
         SEED_ROOM_ID,
         json!({
             "prompt": "Should I buy TSLA calls tomorrow morning?",
-            "idempotency_key": "nw-unsup:0001",
-            "starter_id": null
+            "idempotency_key": "nw-unsup:0001"
         })
         .to_string(),
     )
@@ -575,6 +576,24 @@ async fn addressed_principal_ids_scopes_execution_and_unsupported_prompt_names_s
             "scope_explanation missing {required_token}: {explanation}"
         );
     }
+
+    let (unsup_null_status, _, unsup_null_replay) = post_submission(
+        &test.app,
+        &test.cookie,
+        SEED_ROOM_ID,
+        json!({
+            "prompt": "Should I buy TSLA calls tomorrow morning?",
+            "idempotency_key": "nw-unsup:0001",
+            "starter_id": null
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(unsup_null_status, StatusCode::OK);
+    assert_eq!(
+        unsup_null_replay, unsup,
+        "omitted starter_id and explicit starter_id: null must be equivalent"
+    );
 }
 
 #[tokio::test]
@@ -785,14 +804,16 @@ async fn legacy_starter_replay_and_cross_operation_idempotency_remain_consistent
         rev_after_mandate
     );
 
-    // 5. A fresh legacy NIGHT_WIRE_STARTER_PROMPT after mandate activation still files cleanly.
+    // 5. A fresh legacy NIGHT_WIRE_STARTER_PROMPT with explicit `"starter_id": null`
+    // after mandate activation behaves identically to omitting starter_id and still files.
     let (fresh_legacy_status, _, fresh_legacy) = post_submission(
         &test.app,
         &test.cookie,
         SEED_ROOM_ID,
         json!({
             "prompt": NIGHT_WIRE_STARTER_PROMPT,
-            "idempotency_key": "legacy-key:0002"
+            "idempotency_key": "legacy-key:0002",
+            "starter_id": null
         })
         .to_string(),
     )
@@ -835,4 +856,61 @@ async fn legacy_starter_replay_and_cross_operation_idempotency_remain_consistent
         test.store.room_revision(&room).await.unwrap().get(),
         rev_after_desk
     );
+}
+
+#[tokio::test]
+async fn concurrent_desk_and_legacy_submissions_sharing_idempotency_key_commit_atomically_once() {
+    let test = boot_production_app("concurrent-cross-op").await;
+
+    for round in 0..8 {
+        let key = format!("race-key:{round:04}");
+        let desk_body = json!({
+            "prompt": "How exposed am I to AAPL into the earnings print?",
+            "idempotency_key": key,
+            "starter_id": "str_aapl_earnings"
+        })
+        .to_string();
+        let legacy_body = json!({
+            "prompt": NIGHT_WIRE_STARTER_PROMPT,
+            "idempotency_key": key
+        })
+        .to_string();
+
+        let (desk_res, legacy_res) = tokio::join!(
+            post_submission(&test.app, &test.cookie, SEED_ROOM_ID, desk_body.clone()),
+            post_submission(&test.app, &test.cookie, SEED_ROOM_ID, legacy_body.clone()),
+        );
+
+        let statuses = [desk_res.0, legacy_res.0];
+        assert_eq!(
+            statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
+            1,
+            "round {round}: exactly one concurrent request must succeed, got desk={:?} legacy={:?}",
+            desk_res,
+            legacy_res
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|&&s| s == StatusCode::CONFLICT)
+                .count(),
+            1,
+            "round {round}: the losing concurrent request must fail with 409 conflict"
+        );
+
+        let (winner_body, winner_payload, loser_headers, loser_payload) =
+            if desk_res.0 == StatusCode::OK {
+                (desk_body, desk_res.2, legacy_res.1, legacy_res.2)
+            } else {
+                (legacy_body, legacy_res.2, desk_res.1, desk_res.2)
+            };
+        assert_problem_headers(&loser_headers);
+        assert_eq!(loser_payload["code"], "conflicting_idempotency_key");
+
+        // Winning request remains cleanly replayable without poisoned idempotency state.
+        let (replay_status, _, replay_payload) =
+            post_submission(&test.app, &test.cookie, SEED_ROOM_ID, winner_body).await;
+        assert_eq!(replay_status, StatusCode::OK);
+        assert_eq!(replay_payload, winner_payload);
+    }
 }
