@@ -306,7 +306,7 @@ impl NightWireDeskRuntime {
             .await
             .map_err(map_mutation_error)?;
         let parsed = parse_desk_resources(stored.resources())?;
-        if parsed.current_briefing().is_some() {
+        if parsed.has_current_desk_briefing() {
             return build_enriched_desk_snapshot(&stored);
         }
 
@@ -332,7 +332,7 @@ impl NightWireDeskRuntime {
                     .await
                     .map_err(map_mutation_error)?;
                 let refreshed_parsed = parse_desk_resources(refreshed.resources())?;
-                if refreshed_parsed.current_briefing().is_some() {
+                if refreshed_parsed.has_current_desk_briefing() {
                     build_enriched_desk_snapshot(&refreshed)
                 } else {
                     Err(SubmissionError::StaleRevision {
@@ -1102,7 +1102,7 @@ pub(crate) fn build_enriched_desk_snapshot(
 
     let active_mandate_config = parsed.active_mandate_config()?;
     let active_scenario = parsed.active_scenario();
-    let current_briefing_version = parsed.current_briefing().map(|b| b.version);
+    let current_desk_briefing_version = parsed.current_desk_briefing().map(|b| b.version);
 
     // Select the latest filing across both desk submissions and legacy submissions/progress.
     let latest_filing = parsed
@@ -1135,7 +1135,7 @@ pub(crate) fn build_enriched_desk_snapshot(
         &parsed,
         active_scenario,
         active_mandate_config,
-        current_briefing_version,
+        current_desk_briefing_version,
     )?;
     if let Some(activities) = live_activities {
         for update in activities {
@@ -1567,18 +1567,26 @@ impl ParsedDeskResources {
             .find(|entry| entry.mandate.status == "current")
     }
 
-    fn current_briefing(&self) -> Option<&BriefingArtifact> {
+    fn current_desk_briefing(&self) -> Option<&BriefingArtifact> {
         self.briefings
             .iter()
             .rev()
             .find(|(briefing, _, _)| briefing.status == "current")
-            .or_else(|| {
-                self.legacy_briefings
-                    .iter()
-                    .rev()
-                    .find(|(briefing, _, _)| briefing.status == "current")
-            })
             .map(|(briefing, _, _)| briefing)
+    }
+
+    fn has_current_desk_briefing(&self) -> bool {
+        self.current_desk_briefing().is_some()
+    }
+
+    fn current_briefing(&self) -> Option<&BriefingArtifact> {
+        self.current_desk_briefing().or_else(|| {
+            self.legacy_briefings
+                .iter()
+                .rev()
+                .find(|(briefing, _, _)| briefing.status == "current")
+                .map(|(briefing, _, _)| briefing)
+        })
     }
 
     fn current_book(&self) -> Option<&(BookArtifact, u64, Option<String>, Revision)> {
@@ -2736,7 +2744,10 @@ fn build_mandate_atomic_batch(
         &mut sub_event_id,
         &mut updates,
     )
-    .map_err(|error| MandateError::CorruptState(error.to_string()))?;
+    .map_err(|error| match error {
+        SubmissionError::Persistence(err) => MandateError::Persistence(err),
+        other => MandateError::CorruptState(other.to_string()),
+    })?;
     if let Some((prior_ledger, prior_version, prior_supersedes, prior_entity_rev)) =
         parsed.current_ledger()
     {

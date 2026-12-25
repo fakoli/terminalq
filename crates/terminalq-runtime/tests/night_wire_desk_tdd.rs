@@ -1586,13 +1586,7 @@ async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_ro
     )));
     assert!(merged.starters.is_some());
 
-    // Calling open_room on a room with an existing current legacy briefing does NOT seed a duplicate.
-    let opened_on_legacy = service
-        .open_night_wire_desk("room_night_wire", "prn_owner_human")
-        .await
-        .expect("open_room on legacy room returns enriched snapshot without duplicating briefing");
-    assert_eq!(opened_on_legacy.revision, unsupported.revision);
-    let legacy_briefing_id = opened_on_legacy
+    let legacy_briefing_id = merged
         .artifacts
         .iter()
         .find_map(|a| match a {
@@ -1600,6 +1594,14 @@ async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_ro
             _ => None,
         })
         .expect("single current legacy briefing");
+    // Before any desk briefing has been filed, preset bots keep honest idle "ready" activities
+    // rather than fabricating AAPL/Balanced VIGIL dissent.
+    let vigil_before = merged
+        .participants
+        .iter()
+        .find(|p| p["principal_id"] == "prn_vigil_bot")
+        .expect("VIGIL preset participant");
+    assert_eq!(vigil_before["activity_status"], "ready");
 
     // Now file a full 5-agent desk scenario: contribution orders stay strictly ascending,
     // legacy briefing & verdict become superseded, and v2 briefing links via supersedes.
@@ -1674,6 +1676,125 @@ async fn legacy_submission_history_is_preserved_after_desk_submission_in_same_ro
         verdicts.iter().filter(|v| v.status == "superseded").count(),
         1
     );
+}
+
+#[tokio::test]
+async fn open_room_on_pure_legacy_room_seeds_desk_supersedes_legacy_and_matches_room_snapshot() {
+    // Regression for R3 F1: calling open_room directly on a pure legacy room (without any
+    // prior desk submission) must seed the 5-agent desk, supersede the legacy briefing &
+    // verdict cleanly with intact supersedes linkage, persist Mandate/Book/Ledger artifacts,
+    // and match NightWireSubmissionService::room_snapshot verbatim.
+    let harness = setup_harness("f1-r3-open-pure-legacy").await;
+    let service = harness.submission_service();
+
+    let legacy = service
+        .submit(SubmissionCommand {
+            room_id: "room_night_wire".to_string(),
+            actor_principal_id: "prn_owner_human".to_string(),
+            prompt: NIGHT_WIRE_STARTER_PROMPT.to_string(),
+            idempotency_key: "f1-r3-legacy-0001".to_string(),
+            expected_revision: Some(0),
+        })
+        .await
+        .expect("legacy submission succeeds");
+    let legacy_snap = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("pure legacy snapshot");
+    let legacy_briefing_id = legacy_snap
+        .artifacts
+        .iter()
+        .find_map(|a| match a {
+            SnapshotArtifact::Briefing(b) => Some(b.artifact_id.clone()),
+            _ => None,
+        })
+        .expect("legacy briefing id");
+
+    let opened = service
+        .open_night_wire_desk("room_night_wire", "prn_owner_human")
+        .await
+        .expect("open_room on pure legacy room seeds desk cleanly");
+    assert!(opened.revision > legacy.revision);
+
+    let via_snapshot = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("room_snapshot after open_room");
+    assert_eq!(
+        opened, via_snapshot,
+        "open_room and service.room_snapshot must agree verbatim"
+    );
+
+    // Backing Mandate, Book, and Ledger artifacts must exist alongside v2 Briefing & Verdict.
+    assert!(
+        opened
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, SnapshotArtifact::Mandate(m) if m.status == "current"))
+    );
+    assert!(
+        opened
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, SnapshotArtifact::Book(b) if b.status == "current"))
+    );
+    assert!(
+        opened
+            .artifacts
+            .iter()
+            .any(|a| matches!(a, SnapshotArtifact::Ledger(l) if l.status == "current"))
+    );
+
+    let briefings: Vec<_> = opened
+        .artifacts
+        .iter()
+        .filter_map(|a| match a {
+            SnapshotArtifact::Briefing(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(briefings.len(), 2);
+    assert_eq!(
+        briefings.iter().filter(|b| b.status == "current").count(),
+        1
+    );
+    let current_brief = briefings
+        .iter()
+        .find(|b| b.status == "current")
+        .expect("current v2 briefing");
+    assert_eq!(current_brief.version, 2);
+    assert_eq!(
+        current_brief.supersedes.as_deref(),
+        Some(legacy_briefing_id.as_str())
+    );
+    let legacy_brief = briefings
+        .iter()
+        .find(|b| b.artifact_id == legacy_briefing_id)
+        .expect("preserved legacy briefing");
+    assert_eq!(legacy_brief.status, "superseded");
+    assert_eq!(legacy_brief.revision, 2);
+
+    let verdicts: Vec<_> = opened
+        .artifacts
+        .iter()
+        .filter_map(|a| match a {
+            SnapshotArtifact::Verdict(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts.iter().filter(|v| v.status == "current").count(), 1);
+    assert_eq!(
+        verdicts.iter().filter(|v| v.status == "superseded").count(),
+        1
+    );
+
+    // Second open_room is an exact idempotent no-op.
+    let opened_again = service
+        .open_night_wire_desk("room_night_wire", "prn_owner_human")
+        .await
+        .expect("second open_room is idempotent");
+    assert_eq!(opened_again, opened);
 }
 
 #[tokio::test]
