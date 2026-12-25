@@ -266,12 +266,25 @@ fn copy_single_link_private(
     label: &str,
     optional: bool,
 ) -> Result<bool, LivePortfolioStoreError> {
+    // Pre-check metadata without following symlinks so FIFOs/symlinks/dirs are
+    // rejected before open(); also pass O_NONBLOCK on Unix so a TOCTOU FIFO swap
+    // cannot block while holding OPEN_GATE.
+    match std::fs::symlink_metadata(src) {
+        Ok(pre_meta) => {
+            if !validate_opened_single_link(&pre_meta, label, optional)? {
+                return Ok(false);
+            }
+        }
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
+    }
+
     let mut src_opts = std::fs::OpenOptions::new();
     src_opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
 
     let mut src_file = match src_opts.open(src) {
@@ -375,20 +388,23 @@ async fn reject_existing_synthetic_store_readonly(
         Err(error) => return Err(LivePortfolioStoreError::Storage(sqlx::Error::Io(error))),
     };
     validate_opened_single_link(&meta, "live store path", false)?;
-    if meta.len() == 0 {
-        return Ok(());
-    }
-
     let inspect_dir = DisposableDir::create_private()?;
     let copy_db = inspect_dir.0.join("inspect.sqlite3");
     copy_single_link_private(path, &copy_db, "live store path", false)?;
 
+    let mut any_sidecar_copied = false;
     for suffix in ["-wal", "-journal", "-shm"] {
         let mut src = path.as_os_str().to_os_string();
         src.push(suffix);
         let mut dst = copy_db.as_os_str().to_os_string();
         dst.push(suffix);
-        copy_single_link_private(Path::new(&src), Path::new(&dst), "live store sidecar", true)?;
+        if copy_single_link_private(Path::new(&src), Path::new(&dst), "live store sidecar", true)? {
+            any_sidecar_copied = true;
+        }
+    }
+
+    if meta.len() == 0 && !any_sidecar_copied {
+        return Ok(());
     }
 
     // Open the disposable copy read-write so SQLite can recover any uncheckpointed

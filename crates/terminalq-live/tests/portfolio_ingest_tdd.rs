@@ -906,6 +906,23 @@ async fn live_store_before_import_returns_unconfigured_and_never_reads_synthetic
             LivePortfolioStore::open(&sidecar_db).await,
             Err(LivePortfolioStoreError::Storage(_))
         ));
+
+        // Hard-linked DB fails closed before SQLite opens it (F-005).
+        let hardlink_db = tmp.path().join("hardlink-live.sqlite3");
+        fs::hard_link(&live_db, &hardlink_db).expect("hardlink db");
+        assert!(matches!(
+            LivePortfolioStore::open(&hardlink_db).await,
+            Err(LivePortfolioStoreError::Storage(_))
+        ));
+
+        // 0-byte DB with an unsafe symlinked -wal sidecar fails closed before open_local (F-002).
+        let zero_db = tmp.path().join("zero-with-wal.sqlite3");
+        fs::write(&zero_db, b"").expect("write 0-byte db");
+        symlink(&wal_target, zero_db.with_extension("sqlite3-wal")).expect("symlink zero wal");
+        assert!(matches!(
+            LivePortfolioStore::open(&zero_db).await,
+            Err(LivePortfolioStoreError::Storage(_))
+        ));
     }
 
     // Uncheckpointed WAL-mode synthetic DB is still detected and rejected on the
