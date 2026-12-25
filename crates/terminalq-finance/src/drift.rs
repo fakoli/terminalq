@@ -242,10 +242,27 @@ impl MandateConfig {
 
 /// Target asset-class allocation percentages (`equity + fixed_income + cash == 100`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "TargetMixRaw")]
 pub struct TargetMix {
     pub equity_pct: u8,
     pub fixed_income_pct: u8,
     pub cash_pct: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetMixRaw {
+    equity_pct: u8,
+    fixed_income_pct: u8,
+    cash_pct: u8,
+}
+
+impl TryFrom<TargetMixRaw> for TargetMix {
+    type Error = FinanceError;
+
+    fn try_from(raw: TargetMixRaw) -> Result<Self, Self::Error> {
+        Self::new(raw.equity_pct, raw.fixed_income_pct, raw.cash_pct)
+    }
 }
 
 impl TargetMix {
@@ -335,6 +352,12 @@ pub fn compute_portfolio_drift(
     portfolio: &ValuedPortfolio,
     target_mix: TargetMix,
 ) -> Result<PortfolioDrift, FinanceError> {
+    TargetMix::new(
+        target_mix.equity_pct,
+        target_mix.fixed_income_pct,
+        target_mix.cash_pct,
+    )?;
+
     let mut equity_value_cents: i64 = 0;
     let mut fixed_income_value_cents: i64 = 0;
     let mut cash_value_cents: i64 = 0;
@@ -403,6 +426,9 @@ pub fn compute_megacap_cluster(portfolio: &ValuedPortfolio, symbols: &[&str]) ->
 
     for &symbol in symbols {
         if let Some(holding) = portfolio.holding(symbol) {
+            if matched_symbols.iter().any(|s| s == &holding.symbol) {
+                continue;
+            }
             matched_symbols.push(holding.symbol.clone());
             component_weights_pct.push((holding.symbol.clone(), holding.weight_pct));
             parts.push(format!(
@@ -410,7 +436,8 @@ pub fn compute_megacap_cluster(portfolio: &ValuedPortfolio, symbols: &[&str]) ->
                 holding.symbol,
                 format_tenths_pct(holding.weight_tenths_pct)
             ));
-            total_weight_tenths_pct += holding.weight_tenths_pct;
+            total_weight_tenths_pct =
+                total_weight_tenths_pct.saturating_add(holding.weight_tenths_pct);
         }
     }
 

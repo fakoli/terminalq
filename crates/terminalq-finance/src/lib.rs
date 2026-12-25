@@ -43,6 +43,9 @@ pub enum FinanceError {
     #[error("holding {symbol} has negative last price ({price_cents} cents)")]
     NegativePrice { symbol: String, price_cents: i64 },
 
+    #[error("duplicate holding symbol in portfolio book: {symbol}")]
+    DuplicateSymbol { symbol: String },
+
     #[error("arithmetic overflow while computing {context}")]
     ArithmeticOverflow { context: &'static str },
 

@@ -4,6 +4,8 @@
 //! are computed in integer tenths of a percent (`i64`, e.g. `221` = `22.1%`)
 //! using `i128`/`u128` intermediates to eliminate floating-point drift.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{EM_DASH, FinanceError, MINUS_SIGN, NBSP};
@@ -80,11 +82,12 @@ impl HoldingInput {
         let shares_i64 = i64::try_from(shares).map_err(|_| FinanceError::ArithmeticOverflow {
             context: "share count conversion",
         })?;
-        let market_value_cents = shares_i64
-            .checked_mul(last_price_cents)
-            .ok_or(FinanceError::ArithmeticOverflow {
-                context: "position market value",
-            })?;
+        let market_value_cents =
+            shares_i64
+                .checked_mul(last_price_cents)
+                .ok_or(FinanceError::ArithmeticOverflow {
+                    context: "position market value",
+                })?;
         Ok(Self {
             symbol,
             name: name.into(),
@@ -201,9 +204,7 @@ pub fn round_move_dollars_50(pts_tenths: i64, total_cents: i64) -> Result<u64, F
         return Err(FinanceError::NonPositiveTotalValue { total_cents });
     }
     let abs_pts = u128::from(pts_tenths.unsigned_abs());
-    let total = u128::try_from(total_cents).map_err(|_| FinanceError::NonPositiveTotalValue {
-        total_cents,
-    })?;
+    let total = u128::from(total_cents.unsigned_abs());
     // Move in milli-cents = abs_pts * total_cents; $50 = 5_000 cents = 5_000_000 milli-cents.
     const FIFTY_DOLLARS_MILLI_CENTS: u128 = 5_000_000;
     let numerator = abs_pts
@@ -331,26 +332,32 @@ pub fn value_portfolio(
     }
 
     let mut total_cents: i64 = 0;
+    let mut seen_symbols: HashSet<&str> = HashSet::with_capacity(inputs.len());
     for item in inputs {
+        if !seen_symbols.insert(item.symbol.as_str()) {
+            return Err(FinanceError::DuplicateSymbol {
+                symbol: item.symbol.clone(),
+            });
+        }
         if item.market_value_cents < 0 {
             return Err(FinanceError::NegativePositionValue {
                 symbol: item.symbol.clone(),
                 market_value_cents: item.market_value_cents,
             });
         }
-        if let Some(price) = item.last_price_cents
-            && price < 0
-        {
-            return Err(FinanceError::NegativePrice {
-                symbol: item.symbol.clone(),
-                price_cents: price,
-            });
+        if let Some(price) = item.last_price_cents {
+            if price < 0 {
+                return Err(FinanceError::NegativePrice {
+                    symbol: item.symbol.clone(),
+                    price_cents: price,
+                });
+            }
         }
-        total_cents = total_cents
-            .checked_add(item.market_value_cents)
-            .ok_or(FinanceError::ArithmeticOverflow {
+        total_cents = total_cents.checked_add(item.market_value_cents).ok_or(
+            FinanceError::ArithmeticOverflow {
                 context: "portfolio total market value",
-            })?;
+            },
+        )?;
     }
 
     if total_cents <= 0 {
@@ -362,11 +369,11 @@ pub fn value_portfolio(
 
     for item in inputs {
         let weight_tenths_pct = round_weight_tenths_pct(item.market_value_cents, total_cents)?;
-        weight_sum_tenths_pct = weight_sum_tenths_pct
-            .checked_add(weight_tenths_pct)
-            .ok_or(FinanceError::ArithmeticOverflow {
+        weight_sum_tenths_pct = weight_sum_tenths_pct.checked_add(weight_tenths_pct).ok_or(
+            FinanceError::ArithmeticOverflow {
                 context: "portfolio weight sum",
-            })?;
+            },
+        )?;
 
         holdings.push(ValuedHolding {
             symbol: item.symbol.clone(),

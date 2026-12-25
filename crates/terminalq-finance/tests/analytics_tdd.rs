@@ -5,8 +5,8 @@ use std::str::FromStr;
 use terminalq_finance::{
     AssetClass, CapStatusKind, Coverage, EM_DASH, FinanceError, HoldingInput, Horizon,
     MandateConfig, NBSP, RiskBand, TargetMix, apply_cap_policy, compute_demo_megacap_cluster,
-    compute_portfolio_drift, evaluate_cap_policy, format_approx_usd_50, format_change_bps,
-    format_price_cents, format_usd_cents, value_demo_book, value_portfolio,
+    compute_megacap_cluster, compute_portfolio_drift, evaluate_cap_policy, format_approx_usd_50,
+    format_change_bps, format_price_cents, format_usd_cents, value_demo_book, value_portfolio,
 };
 
 #[test]
@@ -164,9 +164,23 @@ fn single_name_cap_eligibility_across_all_three_risk_bands() {
         status_act.text,
         "AAPL 22.1% — 0.1 pts over the 22% single-name cap"
     );
+    assert_eq!(active_book.holding("AAPL").unwrap().flags, vec!["cap"]);
+    assert!(active_book.holding("MSFT").unwrap().flags.is_empty());
 
-    // 4. Re-applying a relaxed cap clears stale flags cleanly.
-    let inside_book = value_portfolio(
+    // 4. Re-applying a relaxed cap clears stale "cap" flags cleanly in place.
+    let relaxed = apply_cap_policy(&mut conservative_book, RiskBand::Balanced).unwrap();
+    assert_eq!(relaxed.breaching_symbols, vec!["AAPL"]);
+    assert_eq!(
+        conservative_book.holding("AAPL").unwrap().flags,
+        vec!["cap"]
+    );
+    assert!(
+        conservative_book.holding("MSFT").unwrap().flags.is_empty(),
+        "stale cap flag on MSFT must be cleared when relaxing from Conservative to Balanced"
+    );
+
+    // 5. Inside-cap book clears all "cap" flags when relaxed from breaching to inside.
+    let mut inside_book = value_portfolio(
         "2026-12-22T21:00:00Z",
         "USD",
         &[
@@ -174,7 +188,7 @@ fn single_name_cap_eligibility_across_all_three_risk_bands() {
                 "AAPL",
                 "Apple Inc.",
                 AssetClass::SingleNameEquity,
-                10,
+                12,
                 10_000,
                 Some(50),
             )
@@ -183,7 +197,7 @@ fn single_name_cap_eligibility_across_all_three_risk_bands() {
                 "VTI",
                 "Vanguard Total Stock Market ETF",
                 AssetClass::BroadMarketEtf,
-                90,
+                88,
                 10_000,
                 Some(20),
             )
@@ -191,15 +205,23 @@ fn single_name_cap_eligibility_across_all_three_risk_bands() {
         ],
     )
     .unwrap();
-    let inside_eval = evaluate_cap_policy(&inside_book, RiskBand::Balanced).unwrap();
+    apply_cap_policy(&mut inside_book, RiskBand::Conservative).unwrap();
+    assert_eq!(inside_book.holding("AAPL").unwrap().flags, vec!["cap"]);
+
+    let inside_eval = apply_cap_policy(&mut inside_book, RiskBand::Balanced).unwrap();
     assert!(inside_eval.primary_breach.is_none());
     assert!(inside_eval.breaching_symbols.is_empty());
-    let inside_status = inside_eval.book_cap_status.unwrap();
+    assert!(inside_book.holding("AAPL").unwrap().flags.is_empty());
+    let inside_status = inside_eval.book_cap_status.as_ref().unwrap();
     assert_eq!(inside_status.status, CapStatusKind::Inside);
     assert_eq!(inside_status.status.mandate_cap_status(), "within_cap");
     assert_eq!(
         inside_status.text,
-        "AAPL 10.0% — inside the 15% single-name cap"
+        "AAPL 12.0% — inside the 15% single-name cap"
+    );
+    assert_eq!(
+        evaluate_cap_policy(&inside_book, RiskBand::Balanced).unwrap(),
+        inside_eval
     );
 }
 
@@ -232,6 +254,10 @@ fn portfolio_drift_megacap_cluster_and_mandate_vocabulary() {
         cluster.breakdown_display,
         "AAPL 22.1% + MSFT 14.9% + NVDA 8.0% = 45.0%"
     );
+
+    // Duplicate symbols in megacap cluster input are deduplicated rather than double-counted.
+    let dedup_cluster = compute_megacap_cluster(&book, &["AAPL", "AAPL", "MSFT", "NVDA", "MSFT"]);
+    assert_eq!(dedup_cluster, cluster);
 
     // Server-owned mandate vocabulary and verbatim summaries.
     let balanced = MandateConfig::default();
@@ -309,6 +335,65 @@ fn validation_and_formatting_edge_cases() {
             equity_pct: 80,
             fixed_income_pct: 15,
             cash_pct: 1,
+        })
+    );
+    // Deserializing an invalid TargetMix or unknown field must fail closed.
+    assert!(
+        serde_json::from_str::<TargetMix>(
+            r#"{"equity_pct":80,"fixed_income_pct":15,"cash_pct":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<TargetMix>(
+            r#"{"equity_pct":84,"fixed_income_pct":15,"cash_pct":1,"extra":true}"#
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::from_str::<TargetMix>(
+            r#"{"equity_pct":84,"fixed_income_pct":15,"cash_pct":1}"#
+        )
+        .unwrap(),
+        TargetMix::demo_default()
+    );
+    // compute_portfolio_drift also re-validates TargetMix even if constructed via struct literal.
+    let book = value_demo_book();
+    let invalid_literal = TargetMix {
+        equity_pct: 80,
+        fixed_income_pct: 15,
+        cash_pct: 1,
+    };
+    assert_eq!(
+        compute_portfolio_drift(&book, invalid_literal),
+        Err(FinanceError::InvalidTargetMix {
+            equity_pct: 80,
+            fixed_income_pct: 15,
+            cash_pct: 1,
+        })
+    );
+    // Duplicate holding symbols must fail closed in value_portfolio.
+    assert_eq!(
+        value_portfolio(
+            "2026-12-22",
+            "USD",
+            &[
+                HoldingInput::with_missing_quote(
+                    "AAPL",
+                    "Apple Inc. Lot 1",
+                    AssetClass::SingleNameEquity,
+                    120_000,
+                ),
+                HoldingInput::with_missing_quote(
+                    "AAPL",
+                    "Apple Inc. Lot 2",
+                    AssetClass::SingleNameEquity,
+                    120_000,
+                ),
+            ],
+        ),
+        Err(FinanceError::DuplicateSymbol {
+            symbol: "AAPL".to_string(),
         })
     );
     assert!(RiskBand::from_str("balanced").is_ok());

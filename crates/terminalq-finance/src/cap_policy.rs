@@ -11,11 +11,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::FinanceError;
+use crate::MINUS_SIGN;
 use crate::valuation::{
     ValuedHolding, ValuedPortfolio, format_approx_usd_50, format_signed_pts, format_tenths_pct,
     format_unsigned_pts, round_move_dollars_50, tenths_to_f64,
 };
-use crate::MINUS_SIGN;
 
 /// Forced-trim tolerance band in tenths of a percent (`5` = `0.5 pts`, PRD D008).
 ///
