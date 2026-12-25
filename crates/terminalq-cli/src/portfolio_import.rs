@@ -7,23 +7,25 @@
 //! monetary values.
 
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use terminalq_api::config::{AppConfig, Mode, env_home};
-use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::IdempotencyKey;
 use terminalq_live::{
     BindingAccessMode, ImportPortfolioRequest, IngestError, LIVE_PORTFOLIO_ROOM_ID,
     LivePortfolioStore, LivePortfolioStoreError, PortfolioImportReceipt, PortfolioIngestFormat,
     PortfolioIngestOptions, ValidationIssue, ingest_portfolio_file, ingest_target_mix_file,
-    ingest_watchlist_file,
+    ingest_watchlist_file, validate_vault_ref,
 };
-use terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID;
+use terminalq_store::provision::lock_store_path;
+use terminalq_store::startup::{StoreOwnershipError, acquire_local_ownership};
+
+use crate::setup;
 
 /// Usage banner for `tq portfolio`.
 pub const USAGE: &str = "\
@@ -122,6 +124,7 @@ impl PortfolioImportError {
             issues: issues
                 .into_iter()
                 .map(|mut issue| {
+                    issue.field = redact_credentials(&issue.field);
                     issue.message = redact_credentials(&issue.message);
                     issue
                 })
@@ -377,7 +380,12 @@ pub async fn execute_import(
     };
 
     if let Some(vault_ref) = args.vault_ref.as_deref() {
-        validate_vault_ref_cli(vault_ref)?;
+        validate_vault_ref(vault_ref).map_err(|_| {
+            PortfolioImportError::usage(
+                "invalid_vault_ref",
+                "invalid --vault-ref: must match OpenAPI VaultRef pattern '^vlt_[a-z0-9][a-z0-9_.-]*$' (max 128 ASCII chars, no credentials)",
+            )
+        })?;
     }
 
     // 3. Parse and validate all local input files before touching the live store.
@@ -422,17 +430,34 @@ pub async fn execute_import(
     })?;
 
     let store_path = app_config.store_path();
+    // Acquire the cross-process provision lock first, then local ownership lock,
+    // matching `provision_night_wire_store` lock ordering so concurrent CLI or
+    // live-server operations fail closed instead of racing on SQLite/WAL state.
+    let _provision_lock = lock_store_path(&store_path).map_err(|err| {
+        PortfolioImportError::runtime(
+            "store_lock_error",
+            format!("cannot acquire live portfolio store lock: {err}"),
+            Vec::new(),
+        )
+    })?;
+    let _ownership_lock = acquire_local_ownership(&store_path).map_err(|err| match err {
+        StoreOwnershipError::AlreadyOwned => PortfolioImportError::runtime(
+            "store_locked",
+            "live portfolio store is currently owned by another running TerminalQ process",
+            Vec::new(),
+        ),
+        StoreOwnershipError::Io(io_err) => PortfolioImportError::runtime(
+            "store_lock_error",
+            format!("cannot acquire live portfolio store ownership: {io_err}"),
+            Vec::new(),
+        ),
+    })?;
+
     let store = LivePortfolioStore::open(&store_path)
         .await
         .map_err(map_store_error)?;
 
-    let owner_principal_id = PrincipalId::parse(SEED_OWNER_PRINCIPAL_ID).map_err(|err| {
-        PortfolioImportError::runtime(
-            "invalid_owner_principal",
-            format!("invalid owner principal id: {err}"),
-            Vec::new(),
-        )
-    })?;
+    let owner_principal_id = store.owner_principal_id().clone();
 
     let request = ImportPortfolioRequest {
         owner_principal_id,
@@ -445,6 +470,8 @@ pub async fn execute_import(
 
     let receipt_result = store.import_book(request).await;
     store.close().await;
+    drop(_ownership_lock);
+    drop(_provision_lock);
     let receipt = receipt_result.map_err(map_store_error)?;
 
     Ok(summarize_receipt(&receipt))
@@ -549,7 +576,7 @@ fn resolve_live_mode(explicit_mode: Option<&str>) -> Result<(), PortfolioImportE
     }
 
     match std::env::var("TERMINALQ_MODE") {
-        Ok(raw) if !raw.trim().is_empty() => match Mode::parse(&raw) {
+        Ok(raw) => match Mode::parse(&raw) {
             Ok(Mode::Live) => Ok(()),
             Ok(Mode::Synthetic) => Err(PortfolioImportError::usage(
                 "synthetic_mode_forbidden",
@@ -560,46 +587,12 @@ fn resolve_live_mode(explicit_mode: Option<&str>) -> Result<(), PortfolioImportE
                 error.to_string(),
             )),
         },
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(()),
+        Err(std::env::VarError::NotPresent) => Ok(()),
         Err(std::env::VarError::NotUnicode(_)) => Err(PortfolioImportError::usage(
             "invalid_mode",
             "TERMINALQ_MODE is not valid UTF-8; use live",
         )),
     }
-}
-
-fn validate_vault_ref_cli(raw: &str) -> Result<(), PortfolioImportError> {
-    let invalid = || {
-        PortfolioImportError::usage(
-            "invalid_vault_ref",
-            "invalid --vault-ref: must use opaque 'vault://<segment>/<segment>' format (1-128 ASCII chars, alphanumeric and ._-, no credentials)",
-        )
-    };
-    if raw.is_empty() || raw.len() > 128 {
-        return Err(invalid());
-    }
-    let Some(rest) = raw.strip_prefix("vault://") else {
-        return Err(invalid());
-    };
-    if rest.is_empty() {
-        return Err(invalid());
-    }
-    for segment in rest.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(invalid());
-        }
-        let first_ok = segment
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-        let rest_ok = segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !first_ok || !rest_ok {
-            return Err(invalid());
-        }
-    }
-    Ok(())
 }
 
 fn derive_cli_idempotency_key(
@@ -634,56 +627,11 @@ fn derive_cli_idempotency_key(
     })
 }
 
-fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "live state directory must be a real directory, not a symlink or file",
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    Ok(())
-}
-
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    reject_unsafe_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path)?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(path)?;
-    }
-    reject_unsafe_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let dir_fd = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY)
-            .open(path)?;
-        if !dir_fd.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "live state directory must be a real directory",
-            ));
-        }
-        dir_fd.set_permissions(fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 /// Ensures ONLY `home` and `home/live` exist as private real directories
 /// isolated from `home/synthetic` without creating or modifying synthetic state.
+///
+/// Pre-validates `home`, `home/live`, and `home/synthetic` (including dangling
+/// symlinks) BEFORE creating or chmodding any directory.
 fn prepare_live_root_only(config: &AppConfig) -> io::Result<()> {
     if !config.modes_are_isolated() {
         return Err(io::Error::new(
@@ -691,8 +639,17 @@ fn prepare_live_root_only(config: &AppConfig) -> io::Result<()> {
             "live and synthetic state roots are not isolated",
         ));
     }
-    create_private_dir(&config.home)?;
-    create_private_dir(&config.live_root)?;
+
+    // Fail closed BEFORE any filesystem mutation if home, live_root, or
+    // synthetic_root is a symlink (including a dangling symlink) or non-dir.
+    setup::reject_unsafe_dir(&config.home)?;
+    setup::reject_unsafe_dir(&config.live_root)?;
+    setup::reject_unsafe_dir(&config.synthetic_root)?;
+
+    setup::create_private_dir(&config.home)?;
+    setup::tighten_dir_permissions(&config.home)?;
+    setup::create_private_dir(&config.live_root)?;
+    setup::tighten_dir_permissions(&config.live_root)?;
 
     let canonical_home = fs::canonicalize(&config.home)?;
     let canonical_live = fs::canonicalize(&config.live_root)?;
@@ -702,17 +659,27 @@ fn prepare_live_root_only(config: &AppConfig) -> io::Result<()> {
             "live state root must remain directly inside home",
         ));
     }
-    if config.synthetic_root.exists() {
-        let canonical_synthetic = fs::canonicalize(&config.synthetic_root)?;
-        if canonical_synthetic == canonical_live
-            || canonical_synthetic.starts_with(&canonical_live)
-            || canonical_live.starts_with(&canonical_synthetic)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "live and synthetic state roots must be physically isolated directories",
-            ));
+    match fs::symlink_metadata(&config.synthetic_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "synthetic state root must be a real directory, not a symlink or file",
+                ));
+            }
+            let canonical_synthetic = fs::canonicalize(&config.synthetic_root)?;
+            if canonical_synthetic == canonical_live
+                || canonical_synthetic.starts_with(&canonical_live)
+                || canonical_live.starts_with(&canonical_synthetic)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "live and synthetic state roots must be physically isolated directories",
+                ));
+            }
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -841,31 +808,64 @@ fn map_store_error(error: LivePortfolioStoreError) -> PortfolioImportError {
 /// never leak secrets accidentally present in malformed inputs.
 pub fn redact_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut redact_next = false;
+
     for (idx, token) in input.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
+
+        if redact_next {
+            let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if clean.eq_ignore_ascii_case("bearer") || clean.eq_ignore_ascii_case("basic") {
+                out.push_str(token);
+                // Keep `redact_next = true` so the token following `Bearer` is scrubbed.
+                continue;
+            }
+            out.push_str("[REDACTED]");
+            redact_next = false;
+            continue;
+        }
+
         if is_secret_like_token(token) {
             out.push_str("[REDACTED]");
         } else if let Some((k, v)) = token.split_once('=') {
-            if is_secret_key_name(k) && !v.is_empty() {
+            if is_secret_like_token(v) || (is_secret_key_name(k) && !v.is_empty()) {
                 out.push_str(k);
                 out.push_str("=[REDACTED]");
+            } else if is_secret_key_name(k) && v.is_empty() {
+                out.push_str(token);
+                redact_next = true;
             } else {
                 out.push_str(token);
             }
         } else if let Some((k, v)) = token.split_once(':') {
-            if is_secret_key_name(k) && !v.is_empty() && !v.starts_with("//") {
+            if is_secret_like_token(v)
+                || (is_secret_key_name(k) && !v.is_empty() && !v.starts_with("//"))
+            {
                 out.push_str(k);
                 out.push_str(":[REDACTED]");
+            } else if is_secret_key_name(k) && v.is_empty() {
+                out.push_str(token);
+                redact_next = true;
             } else {
                 out.push_str(token);
             }
+        } else if is_bare_secret_prefix(token) {
+            out.push_str(token);
+            redact_next = true;
         } else {
             out.push_str(token);
         }
     }
     out
+}
+
+fn is_bare_secret_prefix(raw: &str) -> bool {
+    let lower = raw
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    matches!(lower.as_str(), "bearer" | "basic")
 }
 
 fn is_secret_key_name(raw: &str) -> bool {

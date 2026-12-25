@@ -180,43 +180,33 @@ fn validate_contract_principal_id(principal: &PrincipalId) -> Result<(), LivePor
     }
 }
 
-/// Validates an opaque `vault_ref` handle (`vault://<seg>/<seg>...`, 1..=128
-/// ASCII chars, non-empty path segments, no `.`/`..` segments, no whitespace or
-/// credential-shaped delimiters).
-fn validate_vault_ref(raw: &str) -> Result<(), LivePortfolioStoreError> {
+/// Validates an opaque `vault_ref` handle matching the OpenAPI `VaultRef`
+/// contract (`^vlt_[a-z0-9][a-z0-9_.-]*$`, 5..=128 ASCII chars, never echoing
+/// raw input on failure).
+pub fn validate_vault_ref(raw: &str) -> Result<(), LivePortfolioStoreError> {
     if raw.is_empty() || raw.len() > 128 {
         return Err(LivePortfolioStoreError::InvalidIdentifier(
-            "vault_ref must be 1..=128 ASCII characters".to_string(),
+            "vault_ref must match OpenAPI VaultRef pattern '^vlt_[a-z0-9][a-z0-9_.-]*$' (max 128 ASCII chars)"
+                .to_string(),
         ));
     }
-    let Some(rest) = raw.strip_prefix("vault://") else {
+    let Some(rest) = raw.strip_prefix("vlt_") else {
         return Err(LivePortfolioStoreError::InvalidIdentifier(
-            "vault_ref must start with 'vault://'".to_string(),
+            "vault_ref must match OpenAPI VaultRef pattern '^vlt_[a-z0-9][a-z0-9_.-]*$'"
+                .to_string(),
         ));
     };
-    if rest.is_empty() {
+    let mut chars = rest.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if !first_ok || !rest_ok {
         return Err(LivePortfolioStoreError::InvalidIdentifier(
-            "vault_ref must include at least one non-empty path segment".to_string(),
+            "vault_ref must match OpenAPI VaultRef pattern '^vlt_[a-z0-9][a-z0-9_.-]*$'"
+                .to_string(),
         ));
-    }
-    for segment in rest.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(LivePortfolioStoreError::InvalidIdentifier(
-                "vault_ref segments must be non-empty and must not be '.' or '..'".to_string(),
-            ));
-        }
-        let first_ok = segment
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-        let rest_ok = segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if !first_ok || !rest_ok {
-            return Err(LivePortfolioStoreError::InvalidIdentifier(
-                "vault_ref segments must match [A-Za-z0-9][A-Za-z0-9._-]*".to_string(),
-            ));
-        }
     }
     Ok(())
 }

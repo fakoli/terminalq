@@ -197,7 +197,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: book.clone(),
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap(),
-            vault_ref: Some("vault://local-owner/live-book".to_string()),
+            vault_ref: Some("vlt_live_portfolio_001".to_string()),
         })
         .await
         .expect("atomic live store import");
@@ -214,7 +214,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
     assert!(!receipt.record.service_binding.automatic_room_access);
     assert_eq!(
         receipt.record.service_binding.vault_ref.as_deref(),
-        Some("vault://local-owner/live-book")
+        Some("vlt_live_portfolio_001")
     );
 
     // Read back from store and verify exact persistence.
@@ -241,7 +241,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: book.clone(),
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 5, 0).unwrap(),
-            vault_ref: Some("vault://local-owner/live-book".to_string()),
+            vault_ref: Some("vlt_live_portfolio_001".to_string()),
         })
         .await
         .expect("idempotent replay");
@@ -268,7 +268,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: reclassified_book,
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 6, 0).unwrap(),
-            vault_ref: Some("vault://local-owner/live-book".to_string()),
+            vault_ref: Some("vlt_live_portfolio_001".to_string()),
         })
         .await
         .expect_err("reclassifying asset_class under same idempotency key must conflict");
@@ -292,7 +292,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: edited_wl_book,
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 7, 0).unwrap(),
-            vault_ref: Some("vault://local-owner/live-book".to_string()),
+            vault_ref: Some("vlt_live_portfolio_001".to_string()),
         })
         .await
         .expect_err("mutating watchlist priority under same idempotency key must conflict");
@@ -325,7 +325,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: refreshed_wl_book,
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 8, 0).unwrap(),
-            vault_ref: Some("vault://local-owner/live-book".to_string()),
+            vault_ref: Some("vlt_live_portfolio_001".to_string()),
         })
         .await
         .expect("import with updated watchlist under fresh key");
@@ -345,17 +345,17 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
     );
 
     // Invalid vault_ref values must fail closed with InvalidIdentifier (F-004 / F-005).
-    let oversized_vault_ref = format!("vault://{}", "a".repeat(125));
+    let oversized_vault_ref = format!("vlt_{}", "a".repeat(125));
     for bad_vault_ref in [
         "",
         "   ",
         "not-a-vault-uri",
-        "vault://owner/../escape",
-        "vault://owner/./dot",
-        "vault://owner//empty",
-        "vault:///leading-slash",
-        "vault://owner/trailing/",
-        "vault://owner/book?token=secret",
+        "vlt_",
+        "vlt_-leading-dash",
+        "vlt_UPPERCASE",
+        "vault://local-owner/live-book",
+        "vlt_owner/slash",
+        "vlt_owner?token=secret",
         oversized_vault_ref.as_str(),
     ] {
         let err = store
@@ -375,7 +375,7 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
         );
     }
 
-    // Benign filename with consecutive dots (`a..b`) is allowed by segment-based vault_ref validation.
+    // Benign handle with dots/dashes/underscores is allowed by OpenAPI VaultRef validation.
     let benign_vault_receipt = store
         .import_book(ImportPortfolioRequest {
             owner_principal_id: owner.clone(),
@@ -383,17 +383,17 @@ async fn valid_csv_target_mix_and_watchlist_ingest_finance_and_atomic_store_pers
             source_format: PortfolioIngestFormat::Csv,
             book: book.clone(),
             imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 9, 30).unwrap(),
-            vault_ref: Some("vault://local-owner/a..b".to_string()),
+            vault_ref: Some("vlt_local_owner.a..b".to_string()),
         })
         .await
-        .expect("benign a..b segment must be accepted");
+        .expect("benign VaultRef handle must be accepted");
     assert_eq!(
         benign_vault_receipt
             .record
             .service_binding
             .vault_ref
             .as_deref(),
-        Some("vault://local-owner/a..b")
+        Some("vlt_local_owner.a..b")
     );
 
     // Commit-order test (F-001): a second import in the SAME second AND a third

@@ -249,7 +249,7 @@ fn json_import_with_json_output_vault_ref_and_default_live_mode() {
             "--home",
             home.to_str().unwrap(),
             "--vault-ref",
-            "vault://local/broker-readonly",
+            "vlt_live_portfolio_001",
             "--json",
         ],
         &[],
@@ -279,7 +279,7 @@ fn json_import_with_json_output_vault_ref_and_default_live_mode() {
     assert_eq!(parsed["service_binding"]["automatic_room_access"], false);
     assert_eq!(
         parsed["service_binding"]["vault_ref"],
-        "vault://local/broker-readonly"
+        "vlt_live_portfolio_001"
     );
 
     // Raw holdings details must never appear in JSON summary.
@@ -475,6 +475,7 @@ fn refuses_synthetic_mode_and_synthetic_store_with_zero_writes() {
             .expect("seed synthetic store");
     });
 
+    let before_bytes = fs::read(&poisoned_db).expect("read poisoned db before");
     let poisoned_out = run_tq(
         &[
             "portfolio",
@@ -493,6 +494,60 @@ fn refuses_synthetic_mode_and_synthetic_store_with_zero_writes() {
     let err_json: serde_json::Value =
         serde_json::from_slice(&poisoned_out.stderr).expect("error json");
     assert_eq!(err_json["error"]["code"], "synthetic_store_forbidden");
+    let after_bytes = fs::read(&poisoned_db).expect("read poisoned db after");
+    assert_eq!(
+        before_bytes, after_bytes,
+        "refused import must perform zero writes to synthetic store"
+    );
+
+    // Empty/whitespace TERMINALQ_MODE fails closed like AppConfig::from_env (F8).
+    let empty_env_home = root.join("home_empty_env");
+    let empty_env_out = run_tq(
+        &[
+            "portfolio",
+            "import",
+            "--file",
+            holdings.to_str().unwrap(),
+            "--home",
+            empty_env_home.to_str().unwrap(),
+        ],
+        &[("TERMINALQ_MODE", "   ")],
+    );
+    assert_eq!(empty_env_out.status.code(), Some(2));
+    assert!(
+        !empty_env_home.exists(),
+        "empty TERMINALQ_MODE must fail closed with zero writes"
+    );
+
+    // Dangling symlink at home/synthetic is rejected BEFORE creating home/live (F3).
+    #[cfg(unix)]
+    {
+        let symlink_home = root.join("home_dangling_synthetic");
+        fs::create_dir_all(&symlink_home).expect("create symlink home");
+        std::os::unix::fs::symlink(
+            symlink_home.join("nonexistent_target"),
+            symlink_home.join("synthetic"),
+        )
+        .expect("create dangling synthetic symlink");
+        let symlink_out = run_tq(
+            &[
+                "portfolio",
+                "import",
+                "--file",
+                holdings.to_str().unwrap(),
+                "--home",
+                symlink_home.to_str().unwrap(),
+                "--mode",
+                "live",
+            ],
+            &[],
+        );
+        assert!(!symlink_out.status.success());
+        assert!(
+            !symlink_home.join("live").exists(),
+            "dangling home/synthetic symlink must fail closed BEFORE creating home/live"
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -607,33 +662,74 @@ NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2099-12-31
         "invalid target_mix must perform zero writes"
     );
 
-    // 5. Credential-free diagnostics when someone accidentally passes a secret in --vault-ref
+    // 5. Credential-free diagnostics when someone accidentally passes a secret or
+    // non-OpenAPI vault_ref, AND when unknown CSV headers contain credential patterns (F1/F2/F5/F9).
     let secret_like = "sk-live-supersecret-token-9876543210";
-    let out = run_tq(
-        &[
+    for bad_vref in [secret_like, "vault://local/broker-readonly"] {
+        let out = run_tq(
+            &[
+                "portfolio",
+                "import",
+                "--file",
+                valid_csv.to_str().unwrap(),
+                "--home",
+                home.to_str().unwrap(),
+                "--mode",
+                "live",
+                "--vault-ref",
+                bad_vref,
+            ],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(bad_vref),
+            "rejected --vault-ref {bad_vref:?} must never be echoed in stderr:\n{stderr}"
+        );
+        assert!(
+            !home.exists(),
+            "invalid --vault-ref must perform zero writes"
+        );
+    }
+
+    // Unknown CSV headers with secret patterns must be redacted in BOTH field and message
+    // for both human and --json stderr output.
+    let secret_header_csv = root.join("secret_headers.csv");
+    write_file(
+        &secret_header_csv,
+        "symbol,name,asset_class,quantity,market_value,currency,as_of,foo=sk-live-hdr-999,Authorization: Bearer opaque_tok_888,api_key: raw_key_777\n\
+         NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2026-01-10,x,y,z\n",
+    );
+    for use_json in [false, true] {
+        let mut args = vec![
             "portfolio",
             "import",
             "--file",
-            valid_csv.to_str().unwrap(),
+            secret_header_csv.to_str().unwrap(),
             "--home",
             home.to_str().unwrap(),
             "--mode",
             "live",
-            "--vault-ref",
-            secret_like,
-        ],
-        &[],
-    );
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains(secret_like),
-        "secret-like --vault-ref must never be echoed in stderr:\n{stderr}"
-    );
-    assert!(
-        !home.exists(),
-        "invalid --vault-ref must perform zero writes"
-    );
+        ];
+        if use_json {
+            args.push("--json");
+        }
+        let out = run_tq(&args, &[]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for leaked in ["sk-live-hdr-999", "opaque_tok_888", "raw_key_777"] {
+            assert!(
+                !stderr.contains(leaked),
+                "secret {leaked:?} leaked in stderr (json={use_json}):\n{stderr}"
+            );
+        }
+        assert!(
+            stderr.contains("[REDACTED]"),
+            "expected [REDACTED] marker in stderr (json={use_json}):\n{stderr}"
+        );
+        assert!(!home.exists(), "secret-header CSV must perform zero writes");
+    }
 
     // 6. Symlink input rejected with zero writes (Unix)
     #[cfg(unix)]
