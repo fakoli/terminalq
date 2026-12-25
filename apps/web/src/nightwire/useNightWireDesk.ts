@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ApiResponseError } from "../api/client";
+import { ApiResponseError, createApiClient } from "../api/client";
 import { createFetchRoomStreamTransport } from "../api/sse";
 import {
   DEFAULT_NIGHT_WIRE_API_BASE_URL,
@@ -16,7 +16,6 @@ import {
   convergeNightWireSnapshot,
   deduplicateRoomSnapshot,
   isMandateConflictProblemError,
-  isNightWireProblemError,
   mergeRoomEvent,
   parseNightWireMandateUpdateResultText,
   parseNightWireProblemResponse,
@@ -38,6 +37,7 @@ import {
   type NightWireProblemError,
   type Participant,
   type RoomEvent,
+  type RoomList,
   type RoomSnapshot,
   type RoomStreamResetReason,
   type RoomStreamSubscription,
@@ -85,6 +85,7 @@ export interface UseNightWireDeskOptions {
   readonly loadSession?: boolean;
   readonly pollingIntervalMs?: number;
   readonly reconnectDelaysMs?: readonly number[];
+  readonly onRoomsRefreshed?: (rooms: RoomList) => void;
   readonly onAuthorizationLost?: (reason: NightWireAuthorizationLossReason) => void;
 }
 
@@ -107,12 +108,14 @@ export interface NightWireDeskState {
   readonly lastHeartbeatAt: Timestamp | null;
   readonly lastResetReason: RoomStreamResetReason | null;
   readonly authorizationLost: boolean;
+  readonly availableRooms: RoomList | null;
   readonly isSubmitting: boolean;
   readonly isUpdatingMandate: boolean;
   readonly isRebriefing: boolean;
   readonly lastSubmissionResult: SubmissionResult | null;
   readonly lastMandateResult: MandateUpdateResult | null;
   readonly error: string | null;
+  readonly sessionError: NightWireProblemError | ApiResponseError | Error | null;
   readonly submissionProblem: NightWireProblemError | ApiResponseError | Error | null;
   readonly mandateProblem: NightWireProblemError | ApiResponseError | Error | null;
   readonly refresh: () => Promise<RoomSnapshot | null>;
@@ -140,14 +143,26 @@ interface InternalNightWireState {
   readonly lastHeartbeatAt: Timestamp | null;
   readonly lastResetReason: RoomStreamResetReason | null;
   readonly authorizationLost: boolean;
+  readonly availableRooms: RoomList | null;
   readonly isSubmitting: boolean;
   readonly isUpdatingMandate: boolean;
   readonly isRebriefing: boolean;
   readonly lastSubmissionResult: SubmissionResult | null;
   readonly lastMandateResult: MandateUpdateResult | null;
   readonly error: string | null;
+  readonly sessionError: NightWireProblemError | ApiResponseError | Error | null;
   readonly submissionProblem: NightWireProblemError | ApiResponseError | Error | null;
   readonly mandateProblem: NightWireProblemError | ApiResponseError | Error | null;
+}
+
+interface PendingRebriefState {
+  readonly mandateId: Identifier | null;
+  readonly mandateRevision: number;
+  readonly briefingId: Identifier | null;
+  readonly priorBriefingId: Identifier | null;
+  readonly priorBriefingVersion: number;
+  readonly eventSeq: number;
+  readonly requiresBriefingPublication: boolean;
 }
 
 interface PrincipalTracker {
@@ -191,12 +206,14 @@ function createInitialState(
       lastHeartbeatAt: null,
       lastResetReason: null,
       authorizationLost: true,
+      availableRooms: null,
       isSubmitting: false,
       isUpdatingMandate: false,
       isRebriefing: false,
       lastSubmissionResult: null,
       lastMandateResult: null,
       error: null,
+      sessionError: null,
       submissionProblem: null,
       mandateProblem: null,
     };
@@ -216,12 +233,14 @@ function createInitialState(
       lastHeartbeatAt: null,
       lastResetReason: null,
       authorizationLost: false,
+      availableRooms: null,
       isSubmitting: false,
       isUpdatingMandate: false,
       isRebriefing: false,
       lastSubmissionResult: null,
       lastMandateResult: null,
       error: null,
+      sessionError: null,
       submissionProblem: null,
       mandateProblem: null,
     };
@@ -240,12 +259,14 @@ function createInitialState(
     lastHeartbeatAt: null,
     lastResetReason: null,
     authorizationLost: false,
+    availableRooms: null,
     isSubmitting: false,
     isUpdatingMandate: false,
     isRebriefing: false,
     lastSubmissionResult: null,
     lastMandateResult: null,
     error: null,
+    sessionError: null,
     submissionProblem: null,
     mandateProblem: null,
   };
@@ -268,10 +289,7 @@ function authLossReasonFromError(error: unknown): NightWireAuthorizationLossReas
 }
 
 function errorToFailure(error: unknown, fallbackMessage: string): Error {
-  if (isNightWireProblemError(error) || error instanceof ApiResponseError || error instanceof Error) {
-    return error;
-  }
-  return new Error(fallbackMessage);
+  return error instanceof Error ? error : new Error(fallbackMessage);
 }
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -283,26 +301,41 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
 
 function hasMandateEventConverged(
   snapshot: RoomSnapshot,
-  pendingBriefingId: Identifier | null,
-  pendingMandateId: Identifier | null,
-  pendingMandateRevision: number,
-  pendingEventSeq: number,
+  pending: PendingRebriefState,
 ): boolean {
-  if (snapshot.watermark.event_seq < pendingEventSeq) {
+  if (snapshot.watermark.event_seq < pending.eventSeq) {
     return false;
   }
-  if (pendingBriefingId !== null) {
-    return snapshot.artifacts.some(
-      (artifact) => artifact.kind === "briefing" && artifact.artifact_id === pendingBriefingId,
-    );
-  }
-  if (pendingMandateId !== null) {
-    return snapshot.artifacts.some(
+  if (pending.mandateId !== null) {
+    const mandatePresent = snapshot.artifacts.some(
       (artifact) =>
         artifact.kind === "mandate" &&
-        artifact.artifact_id === pendingMandateId &&
-        artifact.revision >= pendingMandateRevision,
+        artifact.artifact_id === pending.mandateId &&
+        artifact.revision >= pending.mandateRevision,
     );
+    if (!mandatePresent) {
+      return false;
+    }
+  }
+  if (pending.briefingId !== null) {
+    return snapshot.artifacts.some(
+      (artifact) => artifact.kind === "briefing" && artifact.artifact_id === pending.briefingId,
+    );
+  }
+  if (pending.requiresBriefingPublication) {
+    return snapshot.artifacts.some((artifact) => {
+      if (artifact.kind !== "briefing" || artifact.status !== "current") {
+        return false;
+      }
+      if (pending.priorBriefingId === null) {
+        return true;
+      }
+      return (
+        artifact.artifact_id !== pending.priorBriefingId &&
+        (artifact.version > pending.priorBriefingVersion ||
+          artifact.supersedes === pending.priorBriefingId)
+      );
+    });
   }
   return true;
 }
@@ -323,6 +356,7 @@ export function useNightWireDesk({
   loadSession = false,
   pollingIntervalMs = DEFAULT_POLLING_INTERVAL_MS,
   reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
+  onRoomsRefreshed,
   onAuthorizationLost,
 }: UseNightWireDeskOptions): NightWireDeskState {
   const [principalTracker, setPrincipalTracker] = useState<PrincipalTracker>(() => ({
@@ -371,6 +405,8 @@ export function useNightWireDesk({
   const initialSessionRef = useRef<Session | null>(suppressInitialSeed ? null : initialSession);
   initialSessionRef.current = suppressInitialSeed ? null : initialSession;
 
+  const onRoomsRefreshedRef = useRef(onRoomsRefreshed);
+  onRoomsRefreshedRef.current = onRoomsRefreshed;
   const onAuthorizationLostRef = useRef(onAuthorizationLost);
   onAuthorizationLostRef.current = onAuthorizationLost;
 
@@ -397,12 +433,15 @@ export function useNightWireDesk({
     readonly epoch: number;
     readonly isActive: () => boolean;
     readonly fetchSnapshotNow: () => Promise<RoomSnapshot | null>;
-    readonly markRebriefPending: (params: {
+    readonly beginRebrief: (params: {
       readonly mandateId: Identifier | null;
       readonly mandateRevision: number;
       readonly briefingId: Identifier | null;
       readonly eventSeq: number;
+      readonly requiresBriefingPublication: boolean;
     }) => void;
+    readonly hasPendingRebrief: () => boolean;
+    readonly scheduleRebriefRetry: () => void;
     readonly applyAuthLoss: (
       reason: NightWireAuthorizationLossReason,
       resetReason: RoomStreamResetReason | null,
@@ -411,17 +450,27 @@ export function useNightWireDesk({
     readonly getFetch: () => FetchImplementation;
     readonly baseUrl: string;
     readonly activeMutationControllers: Set<AbortController>;
+    submissionInFlightCount: number;
+    latestSubmissionAttemptSeq: number;
+    mandateInFlightCount: number;
+    latestMandateAttemptSeq: number;
   }>({
     roomId: null,
     principalId: undefined,
     epoch: 0,
     isActive: () => false,
     fetchSnapshotNow: async () => null,
-    markRebriefPending: () => undefined,
+    beginRebrief: () => undefined,
+    hasPendingRebrief: () => false,
+    scheduleRebriefRetry: () => undefined,
     applyAuthLoss: () => undefined,
     getFetch: () => globalThis.fetch.bind(globalThis),
     baseUrl,
     activeMutationControllers: new Set(),
+    submissionInFlightCount: 0,
+    latestSubmissionAttemptSeq: 0,
+    mandateInFlightCount: 0,
+    latestMandateAttemptSeq: 0,
   });
 
   useEffect(() => {
@@ -445,11 +494,17 @@ export function useNightWireDesk({
         epoch: nextEpoch,
         isActive: () => false,
         fetchSnapshotNow: async () => null,
-        markRebriefPending: () => undefined,
+        beginRebrief: () => undefined,
+        hasPendingRebrief: () => false,
+        scheduleRebriefRetry: () => undefined,
         applyAuthLoss: () => undefined,
         getFetch: () => resolvedFetch,
         baseUrl,
         activeMutationControllers: mutationControllers,
+        submissionInFlightCount: 0,
+        latestSubmissionAttemptSeq: 0,
+        mandateInFlightCount: 0,
+        latestMandateAttemptSeq: 0,
       };
       setState(createInitialState(roomId, principalId, null, null));
       return;
@@ -462,11 +517,17 @@ export function useNightWireDesk({
         epoch: nextEpoch,
         isActive: () => false,
         fetchSnapshotNow: async () => null,
-        markRebriefPending: () => undefined,
+        beginRebrief: () => undefined,
+        hasPendingRebrief: () => false,
+        scheduleRebriefRetry: () => undefined,
         applyAuthLoss: () => undefined,
         getFetch: () => resolvedFetch,
         baseUrl,
         activeMutationControllers: mutationControllers,
+        submissionInFlightCount: 0,
+        latestSubmissionAttemptSeq: 0,
+        mandateInFlightCount: 0,
+        latestMandateAttemptSeq: 0,
       };
       setState(createInitialState(null, principalId, initialSessionRef.current, null));
       return;
@@ -474,6 +535,10 @@ export function useNightWireDesk({
 
     const activeRoomId = roomId;
     const initialRoomSnapshot = suppressInitialSeed ? null : seedSnapshotRef.current;
+    const discoveryClient = createApiClient({
+      baseUrl,
+      fetchImplementation: resolvedFetch,
+    });
     const resolvedTransport: RoomStreamTransport =
       streamTransport ??
       createFetchRoomStreamTransport({
@@ -494,6 +559,7 @@ export function useNightWireDesk({
     let activeSubscription: RoomStreamSubscription | null = null;
     let activeSnapshotController: AbortController | null = null;
     let activeSessionController: AbortController | null = null;
+    let activeRoomsController: AbortController | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let refreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -504,13 +570,7 @@ export function useNightWireDesk({
     let snapshotFetchInFlight = false;
     let snapshotRefreshQueued = false;
     let snapshotFetchEpoch = 0;
-
-    let pendingRebrief: {
-      readonly mandateId: Identifier | null;
-      readonly mandateRevision: number;
-      readonly briefingId: Identifier | null;
-      readonly eventSeq: number;
-    } | null = null;
+    let pendingRebrief: PendingRebriefState | null = null;
 
     setState(
       createInitialState(
@@ -560,6 +620,60 @@ export function useNightWireDesk({
       }
     }
 
+    function abortScopedRequests(): void {
+      if (activeSessionController) {
+        activeSessionController.abort();
+        activeSessionController = null;
+      }
+      for (const controller of mutationControllers) {
+        controller.abort();
+      }
+      mutationControllers.clear();
+    }
+
+    function beginRebriefState(params: {
+      readonly mandateId: Identifier | null;
+      readonly mandateRevision: number;
+      readonly briefingId: Identifier | null;
+      readonly eventSeq: number;
+      readonly requiresBriefingPublication: boolean;
+    }): void {
+      const currentBriefing = currentSnapshot
+        ? selectCurrentArtifact(currentSnapshot.artifacts, "briefing")
+        : null;
+      const priorBriefingId =
+        pendingRebrief?.priorBriefingId ?? currentBriefing?.artifact_id ?? null;
+      const priorBriefingVersion =
+        pendingRebrief?.priorBriefingVersion ?? currentBriefing?.version ?? 0;
+
+      pendingRebrief = {
+        mandateId: params.mandateId ?? pendingRebrief?.mandateId ?? null,
+        mandateRevision: Math.max(
+          params.mandateRevision,
+          pendingRebrief?.mandateRevision ?? 0,
+        ),
+        briefingId: params.briefingId ?? pendingRebrief?.briefingId ?? null,
+        priorBriefingId,
+        priorBriefingVersion,
+        eventSeq: Math.max(params.eventSeq, pendingRebrief?.eventSeq ?? 0),
+        requiresBriefingPublication:
+          params.requiresBriefingPublication ||
+          (pendingRebrief?.requiresBriefingPublication ?? false),
+      };
+    }
+
+    function schedulePendingRebriefRetry(): void {
+      if (!active || stoppedByAuth || pendingRebrief === null || refreshRetryTimer !== null) {
+        return;
+      }
+      refreshRetryTimer = setTimeout(() => {
+        refreshRetryTimer = null;
+        if (active && !stoppedByAuth && pendingRebrief !== null) {
+          refreshSnapshotFromEvent();
+        }
+      }, effectivePollingIntervalMs);
+    }
+
     function handleAuthorizationLoss(
       reason: NightWireAuthorizationLossReason,
       resetReason: RoomStreamResetReason | null,
@@ -572,6 +686,7 @@ export function useNightWireDesk({
       clearTimers();
       closeSubscription();
       abortSnapshotFetch();
+      abortScopedRequests();
       currentSnapshot = null;
       appliedWatermark = 0;
       lastObservedSeq = 0;
@@ -591,17 +706,37 @@ export function useNightWireDesk({
         lastHeartbeatAt: null,
         lastResetReason: resetReason,
         authorizationLost: true,
+        availableRooms: null,
         isSubmitting: false,
         isUpdatingMandate: false,
         isRebriefing: false,
         lastSubmissionResult: null,
         lastMandateResult: null,
         error: errorMessage,
+        sessionError: null,
         submissionProblem: null,
         mandateProblem: null,
       });
 
       onAuthorizationLostRef.current?.(reason);
+
+      const roomsController = new AbortController();
+      activeRoomsController = roomsController;
+      void discoveryClient
+        .listRooms(roomsController.signal)
+        .then((rooms) => {
+          if (!active || activeRoomsController !== roomsController) {
+            return;
+          }
+          setState((current) => ({
+            ...current,
+            availableRooms: rooms,
+          }));
+          onRoomsRefreshedRef.current?.(rooms);
+        })
+        .catch(() => {
+          // Room discovery refresh is best-effort when session credentials have expired.
+        });
     }
 
     function applyAuthoritativeSnapshot(
@@ -627,23 +762,16 @@ export function useNightWireDesk({
       if (clearEvents || lastObservedSeq < appliedWatermark) {
         lastObservedSeq = appliedWatermark;
       }
-      if (appliedWatermark >= lastObservedSeq) {
-        clearRefreshRetryTimer();
-      }
 
-      if (
-        pendingRebrief !== null &&
-        hasMandateEventConverged(
-          result.snapshot,
-          pendingRebrief.briefingId,
-          pendingRebrief.mandateId,
-          pendingRebrief.mandateRevision,
-          pendingRebrief.eventSeq,
-        )
-      ) {
+      if (pendingRebrief !== null && hasMandateEventConverged(result.snapshot, pendingRebrief)) {
         pendingRebrief = null;
       }
 
+      if (appliedWatermark >= lastObservedSeq && pendingRebrief === null) {
+        clearRefreshRetryTimer();
+      }
+
+      const rebriefStillPending = pendingRebrief !== null;
       setState((current) => {
         const sameScope = current.roomId === activeRoomId && current.principalId === principalId;
         const baseEvents = sameScope ? current.events : NO_EVENTS;
@@ -659,7 +787,7 @@ export function useNightWireDesk({
           watermark: appliedWatermark,
           revision: result.snapshot.revision,
           events: nextEvents,
-          isRebriefing: pendingRebrief !== null,
+          isRebriefing: rebriefStillPending,
           error: null,
         };
       });
@@ -730,6 +858,9 @@ export function useNightWireDesk({
           reconnectAttempt = 0;
         }
         openStream(appliedWatermark, options.fromPollingResume);
+        if (pendingRebrief !== null) {
+          schedulePendingRebriefRetry();
+        }
       } catch (error) {
         if (!active || stoppedByAuth || myEpoch !== snapshotFetchEpoch) {
           return;
@@ -938,19 +1069,20 @@ export function useNightWireDesk({
               if (event.room_seq <= appliedWatermark || event.room_seq <= lastObservedSeq) {
                 return;
               }
-              if (lastObservedSeq > 0 && event.room_seq > lastObservedSeq + 1) {
+              if (event.room_seq > lastObservedSeq + 1) {
                 void handleResetRecovery("sequence_gap");
                 return;
               }
               lastObservedSeq = event.room_seq;
 
               if (event.event_type === "mandate.updated") {
-                pendingRebrief = {
+                beginRebriefState({
                   mandateId: event.payload.artifact_id,
                   mandateRevision: event.payload.revision,
                   briefingId: event.payload.briefing_artifact_id ?? null,
                   eventSeq: event.room_seq,
-                };
+                  requiresBriefingPublication: event.payload.rebrief_status === "queued",
+                });
               } else if (
                 event.event_type === "artifact.published" &&
                 event.payload.artifact_kind === "briefing" &&
@@ -963,6 +1095,7 @@ export function useNightWireDesk({
                 };
               }
 
+              const rebriefActive = pendingRebrief !== null;
               setState((current) => {
                 const currentEvents =
                   current.roomId === activeRoomId && current.principalId === principalId
@@ -976,10 +1109,7 @@ export function useNightWireDesk({
                   streamStatus: "open",
                   transportMode: "sse",
                   events: nextEvents,
-                  isRebriefing:
-                    pendingRebrief !== null ||
-                    (event.event_type === "mandate.updated" &&
-                      event.payload.rebrief_status === "queued"),
+                  isRebriefing: rebriefActive,
                   error: null,
                 };
               });
@@ -1016,8 +1146,7 @@ export function useNightWireDesk({
           subscriptionOptions,
         );
       } catch (error) {
-        const failure =
-          error instanceof Error ? error : new Error("Night Wire stream subscription failed");
+        const failure = errorToFailure(error, "Night Wire stream subscription failed");
         handleStreamDisconnect(failure, fromPollingResume);
       }
     }
@@ -1060,20 +1189,26 @@ export function useNightWireDesk({
       epoch: nextEpoch,
       isActive: () => active && !stoppedByAuth,
       fetchSnapshotNow: fetchSnapshotImperative,
-      markRebriefPending(params) {
+      beginRebrief(params) {
         if (!active || stoppedByAuth) {
           return;
         }
-        pendingRebrief = params;
+        beginRebriefState(params);
         setState((current) => ({
           ...current,
           isRebriefing: true,
         }));
       },
+      hasPendingRebrief: () => pendingRebrief !== null,
+      scheduleRebriefRetry: schedulePendingRebriefRetry,
       applyAuthLoss: handleAuthorizationLoss,
       getFetch: () => resolvedFetch,
       baseUrl,
       activeMutationControllers: mutationControllers,
+      submissionInFlightCount: 0,
+      latestSubmissionAttemptSeq: 0,
+      mandateInFlightCount: 0,
+      latestMandateAttemptSeq: 0,
     };
 
     if (loadSession && initialSessionRef.current === null) {
@@ -1093,6 +1228,11 @@ export function useNightWireDesk({
             const authReason = authLossReasonFromError(problem);
             if (authReason !== null) {
               handleAuthorizationLoss(authReason, null, problem.message);
+            } else {
+              setState((current) => ({
+                ...current,
+                sessionError: problem,
+              }));
             }
             return;
           }
@@ -1101,21 +1241,35 @@ export function useNightWireDesk({
           if (!active || stoppedByAuth || activeSessionController !== sessionController) {
             return;
           }
+          if (
+            typeof principalId === "string" &&
+            session.principal.principal_id !== principalId
+          ) {
+            handleAuthorizationLoss(
+              "identity_changed",
+              null,
+              "Authenticated session principal does not match the active desk scope.",
+            );
+            return;
+          }
           setState((current) => ({
             ...current,
             session,
+            sessionError: null,
           }));
         } catch (error) {
           if (!active || stoppedByAuth || isAbortError(error, sessionController.signal)) {
             return;
           }
-          const authReason = authLossReasonFromError(error);
+          const failure = errorToFailure(error, "Night Wire session load failed");
+          const authReason = authLossReasonFromError(failure);
           if (authReason !== null) {
-            handleAuthorizationLoss(
-              authReason,
-              null,
-              error instanceof Error ? error.message : "Session authorization lost",
-            );
+            handleAuthorizationLoss(authReason, null, failure.message);
+          } else {
+            setState((current) => ({
+              ...current,
+              sessionError: failure,
+            }));
           }
         } finally {
           if (activeSessionController === sessionController) {
@@ -1141,14 +1295,11 @@ export function useNightWireDesk({
       clearTimers();
       closeSubscription();
       abortSnapshotFetch();
-      if (activeSessionController) {
-        activeSessionController.abort();
-        activeSessionController = null;
+      abortScopedRequests();
+      if (activeRoomsController) {
+        activeRoomsController.abort();
+        activeRoomsController = null;
       }
-      for (const controller of mutationControllers) {
-        controller.abort();
-      }
-      mutationControllers.clear();
     };
   }, [
     baseUrl,
@@ -1179,6 +1330,10 @@ export function useNightWireDesk({
       }
       const targetRoomId = scope.roomId;
       const myEpoch = scope.epoch;
+      scope.submissionInFlightCount += 1;
+      scope.latestSubmissionAttemptSeq += 1;
+      const myAttempt = scope.latestSubmissionAttemptSeq;
+
       const controller = new AbortController();
       scope.activeMutationControllers.add(controller);
 
@@ -1200,12 +1355,14 @@ export function useNightWireDesk({
         const result = parseNightWireSubmissionResultText(raw, targetRoomId);
 
         if (activeScopeRef.current.epoch === myEpoch && scope.isActive()) {
-          setState((current) => ({
-            ...current,
-            isSubmitting: false,
-            lastSubmissionResult: result,
-            submissionProblem: null,
-          }));
+          const isLatest = myAttempt === scope.latestSubmissionAttemptSeq;
+          if (isLatest) {
+            setState((current) => ({
+              ...current,
+              lastSubmissionResult: result,
+              submissionProblem: null,
+            }));
+          }
           if (result.status === "filed") {
             try {
               await scope.fetchSnapshotNow();
@@ -1221,10 +1378,9 @@ export function useNightWireDesk({
           const authReason = authLossReasonFromError(failure);
           if (authReason !== null) {
             scope.applyAuthLoss(authReason, null, failure.message);
-          } else {
+          } else if (myAttempt === scope.latestSubmissionAttemptSeq) {
             setState((current) => ({
               ...current,
-              isSubmitting: false,
               submissionProblem: failure,
             }));
           }
@@ -1232,6 +1388,17 @@ export function useNightWireDesk({
         throw failure;
       } finally {
         scope.activeMutationControllers.delete(controller);
+        if (activeScopeRef.current.epoch === myEpoch) {
+          scope.submissionInFlightCount = Math.max(0, scope.submissionInFlightCount - 1);
+          const stillSubmitting = scope.submissionInFlightCount > 0;
+          if (scope.isActive()) {
+            setState((current) =>
+              current.isSubmitting === stillSubmitting
+                ? current
+                : { ...current, isSubmitting: stillSubmitting },
+            );
+          }
+        }
       }
     },
     [],
@@ -1245,6 +1412,10 @@ export function useNightWireDesk({
       }
       const targetRoomId = scope.roomId;
       const myEpoch = scope.epoch;
+      scope.mandateInFlightCount += 1;
+      scope.latestMandateAttemptSeq += 1;
+      const myAttempt = scope.latestMandateAttemptSeq;
+
       const controller = new AbortController();
       scope.activeMutationControllers.add(controller);
 
@@ -1266,27 +1437,34 @@ export function useNightWireDesk({
         const result = parseNightWireMandateUpdateResultText(raw, targetRoomId);
 
         if (activeScopeRef.current.epoch === myEpoch && scope.isActive()) {
-          setState((current) => ({
-            ...current,
-            isUpdatingMandate: false,
-            lastMandateResult: result,
-            mandateProblem: null,
-            isRebriefing: result.changed && result.rebrief_status === "queued",
-          }));
+          const isLatest = myAttempt === scope.latestMandateAttemptSeq;
+          if (result.changed) {
+            scope.beginRebrief({
+              mandateId: result.mandate.artifact_id,
+              mandateRevision: result.mandate.revision,
+              briefingId: result.briefing_artifact_id ?? null,
+              eventSeq: 0,
+              requiresBriefingPublication: result.rebrief_status === "queued",
+            });
+          }
+
+          if (isLatest) {
+            setState((current) => ({
+              ...current,
+              lastMandateResult: result,
+              mandateProblem: null,
+              isRebriefing: result.changed ? true : scope.hasPendingRebrief(),
+            }));
+          }
 
           if (result.changed) {
-            if (result.rebrief_status === "queued") {
-              scope.markRebriefPending({
-                mandateId: result.mandate.artifact_id,
-                mandateRevision: result.mandate.revision,
-                briefingId: result.briefing_artifact_id ?? null,
-                eventSeq: 0,
-              });
-            }
             try {
               await scope.fetchSnapshotNow();
             } catch {
-              // Authoritative snapshot convergence will continue via SSE or polling.
+              // Follow-up retry timer below recovers failed or incomplete snapshot convergence.
+            }
+            if (activeScopeRef.current.epoch === myEpoch && scope.isActive() && scope.hasPendingRebrief()) {
+              scope.scheduleRebriefRetry();
             }
           }
         }
@@ -1299,11 +1477,12 @@ export function useNightWireDesk({
           if (authReason !== null) {
             scope.applyAuthLoss(authReason, null, failure.message);
           } else {
-            setState((current) => ({
-              ...current,
-              isUpdatingMandate: false,
-              mandateProblem: failure,
-            }));
+            if (myAttempt === scope.latestMandateAttemptSeq) {
+              setState((current) => ({
+                ...current,
+                mandateProblem: failure,
+              }));
+            }
             if (isMandateConflictProblemError(failure) && failure.code === "stale_revision") {
               void scope.fetchSnapshotNow().catch(() => undefined);
             }
@@ -1312,6 +1491,17 @@ export function useNightWireDesk({
         throw failure;
       } finally {
         scope.activeMutationControllers.delete(controller);
+        if (activeScopeRef.current.epoch === myEpoch) {
+          scope.mandateInFlightCount = Math.max(0, scope.mandateInFlightCount - 1);
+          const stillUpdating = scope.mandateInFlightCount > 0;
+          if (scope.isActive()) {
+            setState((current) =>
+              current.isUpdatingMandate === stillUpdating
+                ? current
+                : { ...current, isUpdatingMandate: stillUpdating },
+            );
+          }
+        }
       }
     },
     [],
@@ -1373,12 +1563,14 @@ export function useNightWireDesk({
     lastHeartbeatAt: effectiveState.lastHeartbeatAt,
     lastResetReason: effectiveState.lastResetReason,
     authorizationLost: effectiveState.authorizationLost,
+    availableRooms: effectiveState.availableRooms,
     isSubmitting: effectiveState.isSubmitting,
     isUpdatingMandate: effectiveState.isUpdatingMandate,
     isRebriefing: effectiveState.isRebriefing,
     lastSubmissionResult: effectiveState.lastSubmissionResult,
     lastMandateResult: effectiveState.lastMandateResult,
     error: effectiveState.error,
+    sessionError: effectiveState.sessionError,
     submissionProblem: effectiveState.submissionProblem,
     mandateProblem: effectiveState.mandateProblem,
     refresh,

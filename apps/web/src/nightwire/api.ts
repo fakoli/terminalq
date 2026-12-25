@@ -7,7 +7,6 @@ import {
   UTF8_ENCODER,
   hasAllowedKeys,
   hasExactKeys,
-  hasJsonObjectWithoutDuplicateKeys,
   hasMediaType,
   isApiProblemError,
   isConflictProblemError,
@@ -48,6 +47,7 @@ import {
   type ProblemVariantName,
   type RoomDescriptor,
   type RoomEvent,
+  type RoomList,
   type RoomSnapshot,
   type RoomStreamHandlers,
   type RoomStreamHeartbeat,
@@ -119,6 +119,7 @@ export type {
   ProblemVariantName,
   RoomDescriptor,
   RoomEvent,
+  RoomList,
   RoomSnapshot,
   RoomStreamHandlers,
   RoomStreamHeartbeat,
@@ -172,9 +173,21 @@ void MANDATE_CONFLICT_PARITY;
 export const DEFAULT_NIGHT_WIRE_API_BASE_URL = "/api/v1";
 
 const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
+const MAX_JSON_SCAN_DEPTH = 64;
+const MAX_INTEGER_TOKEN_LENGTH = 64;
+const MAX_SAFE_INTEGER_BIGINT = 9007199254740991n;
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const MAX_PROBLEM_INSTANCE_LENGTH = 240;
+const MAX_STARTERS_COUNT = 6;
+const MAX_PARTICIPANT_MARK_LENGTH = 4;
+const MAX_PARTICIPANT_ACTIVITY_LENGTH = 40;
+const MAX_MANDATE_CODE_LENGTH = 64;
+
+const JSON_NUMBER_STICKY_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/uy;
 const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
+const SESSION_ID_PATTERN = /^ses_[a-z0-9][a-z0-9_.-]*$/;
+const PRINCIPAL_ID_PATTERN = /^prn_[a-z0-9][a-z0-9_.-]*$/;
+
 const emptyFieldErrors: readonly Readonly<ProblemFieldError>[] = Object.freeze([]);
 
 const participantActivityStatuses: ReadonlySet<string> = new Set<ParticipantActivityStatus>([
@@ -188,6 +201,36 @@ const participantActivityStatuses: ReadonlySet<string> = new Set<ParticipantActi
 ]);
 
 const PROBLEM_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
+
+const snapshotIntegerKeys: ReadonlySet<string> = new Set([
+  "revision",
+  "event_seq",
+  "order",
+  "version",
+  "position_count",
+  "source_count",
+  "conflict_count",
+]);
+
+const snapshotNullableIntegerKeys: ReadonlySet<string> = new Set(["latency_ms", "convened_ms"]);
+
+const snapshotCountsIntegerKeys: ReadonlySet<string> = new Set([
+  "participants",
+  "human_participants",
+  "bot_participants",
+  "contributions",
+  "messages",
+  "dispatches",
+  "syntheses",
+  "evidence_items",
+  "dissent_items",
+]);
+
+const mandateUpdateIntegerKeys: ReadonlySet<string> = new Set(["room_revision", "revision"]);
+const submissionResultIntegerKeys: ReadonlySet<string> = new Set(["revision"]);
+const submissionResultNullableIntegerKeys: ReadonlySet<string> = new Set(["convened_ms"]);
+const problemStatusIntegerKeys: ReadonlySet<string> = new Set(["status"]);
+const noIntegerKeys: ReadonlySet<string> = new Set();
 
 export class MandateConflictProblemError extends ApiResponseError {
   readonly problem: KnownMandateConflictProblem;
@@ -351,6 +394,249 @@ export async function readBoundedResponseText(
   return rawPayload;
 }
 
+/**
+ * Validates that a JSON number lexeme represents an exact non-negative safe integer
+ * BEFORE JavaScript `JSON.parse` IEEE-754 rounding. Preserves mathematically integral
+ * decimal and exponent representations (e.g., `8.0`, `1e2`) while rejecting rounded
+ * fractional values (e.g., `8.0000000000000001`) and unsafe magnitudes.
+ */
+function parseExactSafeNonNegativeIntegerLexeme(token: string): number | null {
+  if (token.length > MAX_INTEGER_TOKEN_LENGTH) {
+    return null;
+  }
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/u.exec(token);
+  if (!match) {
+    return null;
+  }
+  const [, sign, intDigits, fracDigits = "", expText = "0"] = match;
+  const exp = Number(expText);
+  if (!Number.isSafeInteger(exp)) {
+    return null;
+  }
+  const digits = `${intDigits}${fracDigits}`;
+  if (/^0+$/u.test(digits)) {
+    return 0;
+  }
+  if (sign === "-") {
+    return null;
+  }
+  const scale = exp - fracDigits.length;
+  if (scale > 20 || scale < -MAX_INTEGER_TOKEN_LENGTH) {
+    return null;
+  }
+  let value = BigInt(digits);
+  if (scale > 0) {
+    value *= 10n ** BigInt(scale);
+  } else if (scale < 0) {
+    const divisor = 10n ** BigInt(-scale);
+    if (value % divisor !== 0n) {
+      return null;
+    }
+    value /= divisor;
+  }
+  if (value < 0n || value > MAX_SAFE_INTEGER_BIGINT) {
+    return null;
+  }
+  return Number(value);
+}
+
+interface StrictJsonScanOptions {
+  readonly integerKeys: ReadonlySet<string>;
+  readonly nullableIntegerKeys?: ReadonlySet<string>;
+  readonly countsIntegerKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Single-pass strict JSON object scanner:
+ * rejects duplicate keys anywhere in the payload, enforces nesting depth,
+ * and verifies exact safe non-negative integer lexemes before `JSON.parse`.
+ */
+function scanStrictJsonObject(
+  raw: string,
+  options: StrictJsonScanOptions,
+): ReadonlyMap<string, number> | null {
+  const nullableIntegerKeys = options.nullableIntegerKeys ?? noIntegerKeys;
+  const countsIntegerKeys = options.countsIntegerKeys ?? noIntegerKeys;
+  const rootIntegers = new Map<string, number>();
+  let cursor = 0;
+
+  function skipWs(): void {
+    while (cursor < raw.length && /\s/u.test(raw[cursor] ?? "")) {
+      cursor += 1;
+    }
+  }
+
+  function parseString(): string | null {
+    skipWs();
+    if (raw[cursor] !== '"') {
+      return null;
+    }
+    const start = cursor;
+    cursor += 1;
+    let escaped = false;
+    while (cursor < raw.length) {
+      const ch = raw[cursor];
+      cursor += 1;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        try {
+          const parsed: unknown = JSON.parse(raw.slice(start, cursor));
+          return typeof parsed === "string" ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseNumberToken(): string | null {
+    skipWs();
+    JSON_NUMBER_STICKY_PATTERN.lastIndex = cursor;
+    const match = JSON_NUMBER_STICKY_PATTERN.exec(raw);
+    if (!match) {
+      return null;
+    }
+    cursor = JSON_NUMBER_STICKY_PATTERN.lastIndex;
+    return match[0];
+  }
+
+  function scanValue(
+    depth: number,
+    integerMode: "none" | "required" | "nullable",
+    inCountsObject: boolean,
+    recordRootKey: string | null,
+  ): boolean {
+    if (depth > MAX_JSON_SCAN_DEPTH) {
+      return false;
+    }
+    skipWs();
+    const ch = raw[cursor];
+    if (ch === undefined) {
+      return false;
+    }
+    if (ch === '"') {
+      return integerMode === "none" && parseString() !== null;
+    }
+    if (ch === "{") {
+      if (integerMode !== "none") {
+        return false;
+      }
+      cursor += 1;
+      skipWs();
+      if (raw[cursor] === "}") {
+        cursor += 1;
+        return true;
+      }
+      const keys = new Set<string>();
+      while (true) {
+        const key = parseString();
+        if (key === null || keys.has(key)) {
+          return false;
+        }
+        keys.add(key);
+        skipWs();
+        if (raw[cursor] !== ":") {
+          return false;
+        }
+        cursor += 1;
+        const nextMode: "none" | "required" | "nullable" =
+          options.integerKeys.has(key) || (inCountsObject && countsIntegerKeys.has(key))
+            ? "required"
+            : nullableIntegerKeys.has(key)
+              ? "nullable"
+              : "none";
+        const rootCaptureKey = depth === 0 && nextMode === "required" ? key : null;
+        if (!scanValue(depth + 1, nextMode, depth === 0 && key === "counts", rootCaptureKey)) {
+          return false;
+        }
+        skipWs();
+        if (raw[cursor] === "}") {
+          cursor += 1;
+          return true;
+        }
+        if (raw[cursor] !== ",") {
+          return false;
+        }
+        cursor += 1;
+      }
+    }
+    if (ch === "[") {
+      if (integerMode !== "none") {
+        return false;
+      }
+      cursor += 1;
+      skipWs();
+      if (raw[cursor] === "]") {
+        cursor += 1;
+        return true;
+      }
+      while (true) {
+        if (!scanValue(depth + 1, "none", false, null)) {
+          return false;
+        }
+        skipWs();
+        if (raw[cursor] === "]") {
+          cursor += 1;
+          return true;
+        }
+        if (raw[cursor] !== ",") {
+          return false;
+        }
+        cursor += 1;
+      }
+    }
+    if (raw.startsWith("null", cursor)) {
+      if (integerMode === "required") {
+        return false;
+      }
+      cursor += 4;
+      return true;
+    }
+    if (raw.startsWith("true", cursor)) {
+      if (integerMode !== "none") {
+        return false;
+      }
+      cursor += 4;
+      return true;
+    }
+    if (raw.startsWith("false", cursor)) {
+      if (integerMode !== "none") {
+        return false;
+      }
+      cursor += 5;
+      return true;
+    }
+    const token = parseNumberToken();
+    if (token === null) {
+      return false;
+    }
+    if (integerMode !== "none") {
+      const exact = parseExactSafeNonNegativeIntegerLexeme(token);
+      if (exact === null) {
+        return false;
+      }
+      if (recordRootKey !== null) {
+        rootIntegers.set(recordRootKey, exact);
+      }
+    }
+    return true;
+  }
+
+  skipWs();
+  if (raw[cursor] !== "{") {
+    return null;
+  }
+  if (!scanValue(0, "none", false, null)) {
+    return null;
+  }
+  skipWs();
+  return cursor === raw.length ? rootIntegers : null;
+}
+
 function isValidProblemInstance(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -368,9 +654,15 @@ export function parseNightWireProblemText(
     !Number.isInteger(expectedHttpStatus) ||
     expectedHttpStatus < 400 ||
     expectedHttpStatus > 599 ||
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_PROBLEM_PAYLOAD_BYTES ||
-    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_PROBLEM_PAYLOAD_BYTES
   ) {
+    throw new ApiPayloadError();
+  }
+
+  const exactIntegers = scanStrictJsonObject(rawPayload, {
+    integerKeys: problemStatusIntegerKeys,
+  });
+  if (!exactIntegers || exactIntegers.get("status") !== expectedHttpStatus) {
     throw new ApiPayloadError();
   }
 
@@ -433,8 +725,32 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isNumberInRange(value: unknown, min: number, max: number): value is number {
+  return isFiniteNumber(value) && value >= min && value <= max;
+}
+
+function unicodeScalarLength(value: string): number {
+  let count = 0;
+  for (const _char of value) {
+    count += 1;
+  }
+  return count;
+}
+
+function isBoundedNonEmptyString(value: unknown, maxChars: number): value is string {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const length = unicodeScalarLength(value);
+  return length >= 1 && length <= maxChars;
+}
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string" && item.length >= 1);
 }
 
 function isIdentifierArray(value: unknown): value is Identifier[] {
@@ -497,11 +813,12 @@ function isNightWireParticipant(value: unknown): value is Participant {
     typeof value.joined_at === "string" &&
     isUtcTimestamp(value.joined_at) &&
     (value.callsign === undefined ||
-      (typeof value.callsign === "string" && value.callsign.length > 0)) &&
-    (value.mark === undefined || (typeof value.mark === "string" && value.mark.length > 0)) &&
+      (typeof value.callsign === "string" && value.callsign.length >= 1)) &&
+    (value.mark === undefined || isBoundedNonEmptyString(value.mark, MAX_PARTICIPANT_MARK_LENGTH)) &&
     (value.activity === undefined ||
       value.activity === null ||
-      typeof value.activity === "string") &&
+      (typeof value.activity === "string" &&
+        unicodeScalarLength(value.activity) <= MAX_PARTICIPANT_ACTIVITY_LENGTH)) &&
     (value.activity_status === undefined ||
       (typeof value.activity_status === "string" &&
         participantActivityStatuses.has(value.activity_status)))
@@ -622,12 +939,12 @@ function isMandateRiskBandOption(value: unknown): value is MandateRiskBandOption
     isRecord(value) &&
     hasExactKeys(value, ["value", "label", "short", "cap_pct"]) &&
     typeof value.value === "string" &&
-    value.value.length > 0 &&
+    value.value.length >= 1 &&
     typeof value.label === "string" &&
-    value.label.length > 0 &&
+    value.label.length >= 1 &&
     typeof value.short === "string" &&
-    value.short.length > 0 &&
-    isFiniteNumber(value.cap_pct)
+    value.short.length >= 1 &&
+    isNumberInRange(value.cap_pct, 0, 100)
   );
 }
 
@@ -636,11 +953,11 @@ function isMandateSelectOption(value: unknown): value is MandateSelectOption {
     isRecord(value) &&
     hasExactKeys(value, ["value", "label", "short"]) &&
     typeof value.value === "string" &&
-    value.value.length > 0 &&
+    value.value.length >= 1 &&
     typeof value.label === "string" &&
-    value.label.length > 0 &&
+    value.label.length >= 1 &&
     typeof value.short === "string" &&
-    value.short.length > 0
+    value.short.length >= 1
   );
 }
 
@@ -649,10 +966,13 @@ function isMandateOptions(value: unknown): value is MandateOptions {
     isRecord(value) &&
     hasExactKeys(value, ["risk_bands", "horizons", "coverages"]) &&
     Array.isArray(value.risk_bands) &&
+    value.risk_bands.length >= 1 &&
     value.risk_bands.every(isMandateRiskBandOption) &&
     Array.isArray(value.horizons) &&
+    value.horizons.length >= 1 &&
     value.horizons.every(isMandateSelectOption) &&
     Array.isArray(value.coverages) &&
+    value.coverages.length >= 1 &&
     value.coverages.every(isMandateSelectOption)
   );
 }
@@ -679,9 +999,10 @@ function isNightWireMandateArtifact(value: Record<string, unknown>): boolean {
     ) &&
     typeof value.mandate_text === "string" &&
     typeof value.risk_band === "string" &&
-    (value.horizon === undefined || typeof value.horizon === "string") &&
-    (value.coverage === undefined || typeof value.coverage === "string") &&
-    (value.summary === undefined || typeof value.summary === "string") &&
+    (value.horizon === undefined || isBoundedNonEmptyString(value.horizon, MAX_MANDATE_CODE_LENGTH)) &&
+    (value.coverage === undefined ||
+      isBoundedNonEmptyString(value.coverage, MAX_MANDATE_CODE_LENGTH)) &&
+    (value.summary === undefined || (typeof value.summary === "string" && value.summary.length >= 1)) &&
     (value.options === undefined || isMandateOptions(value.options)) &&
     isRecord(cap) &&
     hasExactKeys(cap, ["max_weight_pct", "cap_label", "cap_status", "cap_detail"]) &&
@@ -714,24 +1035,39 @@ function isNightWireMandateArtifact(value: Record<string, unknown>): boolean {
 }
 
 function isBookCapStatus(value: unknown): value is BookCapStatus {
-  return (
-    isRecord(value) &&
-    hasAllowedKeys(
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
       value,
       ["status", "text"],
       ["symbol", "weight_pct", "cap_pct", "over_pts"],
-    ) &&
-    (value.status === "over" ||
-      value.status === "inside" ||
-      value.status === "not_evaluated") &&
-    typeof value.text === "string" &&
-    (value.symbol === undefined || value.symbol === null || typeof value.symbol === "string") &&
-    (value.weight_pct === undefined ||
-      value.weight_pct === null ||
-      isFiniteNumber(value.weight_pct)) &&
-    (value.cap_pct === undefined || value.cap_pct === null || isFiniteNumber(value.cap_pct)) &&
-    (value.over_pts === undefined || value.over_pts === null || isFiniteNumber(value.over_pts))
-  );
+    ) ||
+    typeof value.text !== "string" ||
+    value.text.length < 1
+  ) {
+    return false;
+  }
+
+  if (value.status === "not_evaluated") {
+    return (
+      (value.symbol === undefined || value.symbol === null) &&
+      (value.weight_pct === undefined || value.weight_pct === null) &&
+      (value.cap_pct === undefined || value.cap_pct === null) &&
+      (value.over_pts === undefined || value.over_pts === null)
+    );
+  }
+
+  if (value.status === "over" || value.status === "inside") {
+    return (
+      typeof value.symbol === "string" &&
+      value.symbol.length >= 1 &&
+      isNumberInRange(value.weight_pct, 0, 100) &&
+      isNumberInRange(value.cap_pct, 0, 100) &&
+      isNumberInRange(value.over_pts, -100, 100)
+    );
+  }
+
+  return false;
 }
 
 function isNightWireBookArtifact(value: Record<string, unknown>): boolean {
@@ -797,7 +1133,7 @@ function isNightWireBookArtifact(value: Record<string, unknown>): boolean {
           isFiniteNumber(position.change_pct)) &&
         (position.change_display === undefined || typeof position.change_display === "string") &&
         (position.cap_eligible === undefined || typeof position.cap_eligible === "boolean") &&
-        (position.flags === undefined || isStringArray(position.flags)),
+        (position.flags === undefined || isNonEmptyStringArray(position.flags)),
     ) &&
     isRecord(totals) &&
     hasExactKeys(totals, ["market_value", "market_value_display", "position_count"]) &&
@@ -816,7 +1152,9 @@ function isProvenanceLedgerEntry(value: unknown): value is ProvenanceLedgerEntry
     hasAllowedKeys(value, ["entry_id", "tag", "text", "status"], ["recorded_at", "evidence_ids"]) &&
     isIdentifier(value.entry_id) &&
     typeof value.tag === "string" &&
+    value.tag.length >= 1 &&
     typeof value.text === "string" &&
+    value.text.length >= 1 &&
     (value.status === "ok" || value.status === "flag" || value.status === "warn") &&
     (value.recorded_at === undefined ||
       (typeof value.recorded_at === "string" && isUtcTimestamp(value.recorded_at))) &&
@@ -1082,9 +1420,9 @@ function isStarterPrompt(value: unknown): value is StarterPrompt {
     hasExactKeys(value, ["starter_id", "label", "prompt"]) &&
     isIdentifier(value.starter_id) &&
     typeof value.label === "string" &&
-    value.label.length > 0 &&
+    value.label.length >= 1 &&
     typeof value.prompt === "string" &&
-    value.prompt.length > 0
+    value.prompt.length >= 1
   );
 }
 
@@ -1134,7 +1472,9 @@ export function isValidNightWireSnapshot(
     (value.filing === undefined ||
       (isNightWireFilingProgress(value.filing) && value.filing.room_id === roomId)) &&
     (value.starters === undefined ||
-      (Array.isArray(value.starters) && value.starters.every(isStarterPrompt))) &&
+      (Array.isArray(value.starters) &&
+        value.starters.length <= MAX_STARTERS_COUNT &&
+        value.starters.every(isStarterPrompt))) &&
     typeof value.generated_at === "string" &&
     isUtcTimestamp(value.generated_at)
   );
@@ -1144,10 +1484,15 @@ export function parseNightWireSnapshotText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): RoomSnapshot {
-  if (
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
-    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
-  ) {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanStrictJsonObject(rawPayload, {
+    integerKeys: snapshotIntegerKeys,
+    nullableIntegerKeys: snapshotNullableIntegerKeys,
+    countsIntegerKeys: snapshotCountsIntegerKeys,
+  });
+  if (!exactIntegers || exactIntegers.get("revision") === undefined) {
     throw new ApiPayloadError();
   }
   let parsed: unknown;
@@ -1178,10 +1523,14 @@ export function parseNightWireSubmissionResultText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): SubmissionResult {
-  if (
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
-    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
-  ) {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanStrictJsonObject(rawPayload, {
+    integerKeys: submissionResultIntegerKeys,
+    nullableIntegerKeys: submissionResultNullableIntegerKeys,
+  });
+  if (!exactIntegers || exactIntegers.get("revision") === undefined) {
     throw new ApiPayloadError();
   }
   let parsed: unknown;
@@ -1254,10 +1603,13 @@ export function parseNightWireMandateUpdateResultText(
   rawPayload: string,
   expectedRoomId?: Identifier,
 ): MandateUpdateResult {
-  if (
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
-    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
-  ) {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  const exactIntegers = scanStrictJsonObject(rawPayload, {
+    integerKeys: mandateUpdateIntegerKeys,
+  });
+  if (!exactIntegers || exactIntegers.get("room_revision") === undefined) {
     throw new ApiPayloadError();
   }
   let parsed: unknown;
@@ -1300,17 +1652,52 @@ export function parseNightWireMandateUpdateResultText(
     ) {
       throw new ApiPayloadError();
     }
-  } else if (parsed.rebrief_status === "unchanged") {
-    throw new ApiPayloadError();
+  } else {
+    if (parsed.rebrief_status === "unchanged") {
+      throw new ApiPayloadError();
+    }
+    if (parsed.rebrief_status === "completed" && !isIdentifier(parsed.briefing_artifact_id)) {
+      throw new ApiPayloadError();
+    }
   }
   return parsed as unknown as MandateUpdateResult;
 }
 
-export function parseNightWireSessionText(rawPayload: string): Session {
+function isValidSessionPrincipal(value: unknown): value is Principal {
   if (
-    UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES ||
-    !hasJsonObjectWithoutDuplicateKeys(rawPayload)
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      ["principal_id", "kind", "display_name", "role", "owner_principal_id"],
+      ["handle"],
+    ) ||
+    !isIdentifier(value.principal_id) ||
+    typeof value.display_name !== "string" ||
+    (value.handle !== undefined && typeof value.handle !== "string")
   ) {
+    return false;
+  }
+
+  if (value.kind === "human") {
+    return (value.role === "owner" || value.role === "member") && value.owner_principal_id === null;
+  }
+
+  if (value.kind === "bot") {
+    return (
+      value.role === "bot" &&
+      typeof value.owner_principal_id === "string" &&
+      PRINCIPAL_ID_PATTERN.test(value.owner_principal_id)
+    );
+  }
+
+  return false;
+}
+
+export function parseNightWireSessionText(rawPayload: string): Session {
+  if (UTF8_ENCODER.encode(rawPayload).byteLength > MAX_JSON_PAYLOAD_BYTES) {
+    throw new ApiPayloadError();
+  }
+  if (!scanStrictJsonObject(rawPayload, { integerKeys: noIntegerKeys })) {
     throw new ApiPayloadError();
   }
   let parsed: unknown;
@@ -1323,27 +1710,13 @@ export function parseNightWireSessionText(rawPayload: string): Session {
     !isRecord(parsed) ||
     !hasExactKeys(parsed, ["session_id", "principal", "mode", "issued_at", "expires_at"]) ||
     typeof parsed.session_id !== "string" ||
-    parsed.session_id.length === 0 ||
+    !SESSION_ID_PATTERN.test(parsed.session_id) ||
     (parsed.mode !== "synthetic" && parsed.mode !== "live") ||
     typeof parsed.issued_at !== "string" ||
     !isUtcTimestamp(parsed.issued_at) ||
     typeof parsed.expires_at !== "string" ||
     !isUtcTimestamp(parsed.expires_at) ||
-    !isRecord(parsed.principal) ||
-    !hasAllowedKeys(
-      parsed.principal,
-      ["principal_id", "kind", "display_name", "role", "owner_principal_id"],
-      ["handle"],
-    ) ||
-    !isIdentifier(parsed.principal.principal_id) ||
-    (parsed.principal.kind !== "human" && parsed.principal.kind !== "bot") ||
-    typeof parsed.principal.display_name !== "string" ||
-    (parsed.principal.handle !== undefined && typeof parsed.principal.handle !== "string") ||
-    (parsed.principal.role !== "owner" &&
-      parsed.principal.role !== "member" &&
-      parsed.principal.role !== "bot") ||
-    (parsed.principal.owner_principal_id !== null &&
-      !isIdentifier(parsed.principal.owner_principal_id))
+    !isValidSessionPrincipal(parsed.principal)
   ) {
     throw new ApiPayloadError();
   }

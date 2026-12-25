@@ -1,6 +1,8 @@
 /* TerminalQ Night Wire — Left Desk Rail roster, legend, and session footer.
  * Source of truth: docs/provenance/DESIGN.md and docs/provenance/frontend/mockups/night-wire.html
  * Flat ink on warm carbon. Sharp 0px corners, flat hairlines, zero elevation layers.
+ * Responsive <= 880px and <= 350px overrides live in layout.css; base layout properties
+ * overridden by those media queries use :where() (zero specificity) so cascade order is invariant.
  */
 
 .nightwire-rail-head {
@@ -16,16 +18,22 @@
   margin: 0;
 }
 
-.nightwire-roster {
+:where(.nightwire-roster) {
   display: flex;
   flex-direction: column;
+}
+
+.nightwire-roster {
   padding: 6px 8px 10px;
   gap: 2px;
 }
 
+:where(.nightwire-agent) {
+  grid-template-columns: var(--nw-mark-size) minmax(0, 1fr);
+}
+
 .nightwire-agent {
   display: grid;
-  grid-template-columns: var(--nw-mark-size) minmax(0, 1fr);
   align-items: center;
   gap: 9px;
   width: 100%;
@@ -55,14 +63,17 @@
   border-color: var(--nw-hairline-amber);
 }
 
-.nightwire-agent-mark {
+:where(.nightwire-agent-mark) {
   width: var(--nw-mark-size);
   height: var(--nw-mark-size);
+  font-size: var(--nw-size-ui-base);
+}
+
+.nightwire-agent-mark {
   display: grid;
   place-items: center;
   font-family: var(--nw-font-serif);
   font-weight: 600;
-  font-size: var(--nw-size-ui-base);
   line-height: 1;
   color: var(--nw-bone);
   background-color: var(--nw-mark-bg);
@@ -206,35 +217,6 @@
   letter-spacing: 0.02em;
   color: var(--nw-bone-2);
   font-variant-numeric: tabular-nums;
-}
-
-/* Mobile stack breakpoint: <= 880px (3-column roster, 24px marks, unpinned footer) */
-@media (max-width: 880px) {
-  .nightwire-roster {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .nightwire-agent {
-    grid-template-columns: var(--nw-mark-size-mobile) minmax(0, 1fr);
-  }
-
-  .nightwire-agent-mark {
-    width: var(--nw-mark-size-mobile);
-    height: var(--nw-mark-size-mobile);
-    font-size: var(--nw-size-note);
-  }
-
-  .nightwire-desk-footer {
-    margin-top: 0;
-  }
-}
-
-/* 320px WCAG 1.4.10 reflow guard */
-@media (max-width: 350px) {
-  .nightwire-roster {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

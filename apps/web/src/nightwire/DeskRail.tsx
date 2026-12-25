@@ -41,19 +41,21 @@ export interface DeskRailProps {
   readonly loading?: boolean;
 }
 
-const ISO_TIMESTAMP_PATTERN =
+// Local UTC formatter matching Masthead.tsx semantics. Masthead.tsx is outside T608 scope,
+// and transport-boundary.test.ts forbids component imports of non-component exports from
+// presentation-component modules or from modules importing src/api/*.
+const RFC3339_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
 
-function pad2(value: number): string {
-  return value < 10 ? `0${value}` : String(value);
-}
-
-function parseStrictUtcTimestamp(iso: string): Date | null {
-  const match = ISO_TIMESTAMP_PATTERN.exec(iso.trim());
+function formatSessionOpenedUtc(openedAt: string): {
+  readonly label: string;
+  readonly dateTime?: string;
+} {
+  const trimmed = openedAt.trim();
+  const match = RFC3339_UTC_PATTERN.exec(trimmed);
   if (!match) {
-    return null;
+    return { label: "opened — UTC" };
   }
-
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
@@ -61,34 +63,31 @@ function parseStrictUtcTimestamp(iso: string): Date | null {
   const minute = Number(match[5]);
   const second = match[6] === undefined ? 0 : Number(match[6]);
   const offset = match[7]!;
-
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
-    return null;
-  }
-
+  const offsetHour = offset === "Z" ? 0 : Number(offset.slice(1, 3));
+  const offsetMinute = offset === "Z" ? 0 : Number(offset.slice(4, 6));
   const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  const epochMs = Date.parse(trimmed);
   if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHour > 23 ||
+    offsetMinute > 59 ||
     calendarCheck.getUTCFullYear() !== year ||
     calendarCheck.getUTCMonth() !== month - 1 ||
-    calendarCheck.getUTCDate() !== day
+    calendarCheck.getUTCDate() !== day ||
+    !Number.isFinite(epochMs)
   ) {
-    return null;
+    return { label: "opened — UTC" };
   }
-
-  if (offset !== "Z") {
-    const offsetHour = Number(offset.slice(1, 3));
-    const offsetMinute = Number(offset.slice(4, 6));
-    if (offsetHour > 23 || offsetMinute > 59) {
-      return null;
-    }
-  }
-
-  const epochMs = Date.parse(iso.trim());
-  if (!Number.isFinite(epochMs)) {
-    return null;
-  }
-
-  return new Date(epochMs);
+  const parsed = new Date(epochMs);
+  const hh = String(parsed.getUTCHours()).padStart(2, "0");
+  const mm = String(parsed.getUTCMinutes()).padStart(2, "0");
+  return { label: `opened ${hh}:${mm} UTC`, dateTime: trimmed };
 }
 
 function resolveActivityStatus(
@@ -205,10 +204,7 @@ export function DeskRail({
   const safeFiledCount = Number.isSafeInteger(filedCount) && filedCount >= 0 ? filedCount : 0;
 
   const normalizedSessionId = sessionId.trim() || "—";
-  const parsedOpenedAt = parseStrictUtcTimestamp(openedAt);
-  const openedLabel = parsedOpenedAt
-    ? `opened ${pad2(parsedOpenedAt.getUTCHours())}:${pad2(parsedOpenedAt.getUTCMinutes())} UTC`
-    : "opened — UTC";
+  const { label: openedLabel, dateTime: openedDateTime } = formatSessionOpenedUtc(openedAt);
 
   return (
     <aside
@@ -322,8 +318,7 @@ export function DeskRail({
 
         <span className="nightwire-micro nightwire-session-heading">SESSION</span>
         <span className="nightwire-session-meta">
-          {normalizedSessionId} ·{" "}
-          <time dateTime={parsedOpenedAt ? openedAt.trim() : undefined}>{openedLabel}</time>
+          {normalizedSessionId} · <time dateTime={openedDateTime}>{openedLabel}</time>
         </span>
       </div>
     </aside>
