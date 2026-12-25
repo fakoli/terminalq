@@ -616,6 +616,45 @@ fn wire_parser_rejects_mismatched_status_extra_keys_invalid_codes_and_leaking_me
         ProblemDetails::parse_wire_value(&missing_field_error_message, StatusCode::BAD_REQUEST),
         Err(ProblemContractError::MissingRequiredField)
     );
+
+    let missing_validation_errors_field = json!({
+        "type": PROBLEM_SAFE_TYPE_VALIDATION,
+        "title": PROBLEM_SAFE_TITLE_VALIDATION,
+        "status": 400,
+        "detail": PROBLEM_SAFE_DETAIL_VALIDATION,
+        "code": "validation_error",
+        "instance": "/api/v1/preferences"
+    });
+    assert_eq!(
+        ProblemDetails::parse_wire_value(&missing_validation_errors_field, StatusCode::BAD_REQUEST),
+        Err(ProblemContractError::MissingRequiredField)
+    );
+
+    let float_status_field = json!({
+        "type": PROBLEM_SAFE_TYPE_UNAUTHORIZED,
+        "title": PROBLEM_SAFE_TITLE_UNAUTHORIZED,
+        "status": 401.0,
+        "detail": PROBLEM_SAFE_DETAIL_UNAUTHORIZED,
+        "code": "unauthorized",
+        "instance": "/api/v1/session"
+    });
+    assert_eq!(
+        ProblemDetails::parse_wire_value(&float_status_field, StatusCode::UNAUTHORIZED),
+        Err(ProblemContractError::InvalidFieldType)
+    );
+
+    let non_string_code_field = json!({
+        "type": PROBLEM_SAFE_TYPE_UNAUTHORIZED,
+        "title": PROBLEM_SAFE_TITLE_UNAUTHORIZED,
+        "status": 401,
+        "detail": PROBLEM_SAFE_DETAIL_UNAUTHORIZED,
+        "code": 401,
+        "instance": "/api/v1/session"
+    });
+    assert_eq!(
+        ProblemDetails::parse_wire_value(&non_string_code_field, StatusCode::UNAUTHORIZED),
+        Err(ProblemContractError::InvalidFieldType)
+    );
 }
 
 struct TempDirGuard(std::path::PathBuf);

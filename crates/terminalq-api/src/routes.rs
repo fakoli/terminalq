@@ -3,6 +3,7 @@
 use crate::auth::{AuthError, AuthState, Session};
 use crate::errors::{
     BootstrapUnauthorizedCode, ForbiddenCode, NotFoundCode, ProblemDetails, safe_known_instance,
+    sanitize_problem_instance,
 };
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Request, State};
@@ -467,8 +468,9 @@ pub(crate) fn problem(
     code: &'static str,
     instance: &str,
 ) -> Response {
-    ProblemDetails::from_non_validation_parts(status, problem_type, title, detail, code, instance)
-        .unwrap_or_else(|_| ProblemDetails::internal(instance))
+    let instance = sanitize_problem_instance(instance);
+    ProblemDetails::from_non_validation_parts(status, problem_type, title, detail, code, &instance)
+        .unwrap_or_else(|_| ProblemDetails::internal(&instance))
         .into_response()
 }
 

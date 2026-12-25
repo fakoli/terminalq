@@ -290,7 +290,8 @@ export class ApiProblemError<P extends KnownProblem = KnownProblem> extends ApiR
   readonly isValidation: boolean;
   readonly isConflict: boolean;
 
-  constructor(problem: P, variant: ProblemVariantName = classifyProblemVariant(problem)) {
+  constructor(problem: P) {
+    const variant = classifyProblemVariant(problem);
     super(problem.status, problem.detail);
     this.name = "ApiProblemError";
     this.problem = problem;
@@ -437,7 +438,6 @@ const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
 const FORBIDDEN_PROBLEM_CONTROL_PATTERN = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const FORBIDDEN_PROBLEM_TERM_PATTERN = /(?:secret|token|password|cookie|bearer)/i;
 const FORBIDDEN_PROBLEM_PHRASE_PATTERN = /(?:submitted\s+value|value\s+was)/iu;
-const MAX_PROBLEM_TITLE_CHARS = 120;
 const MAX_PROBLEM_TEXT_CHARS = 240;
 const MAX_PROBLEM_FIELD_LENGTH = 120;
 const MAX_PROBLEM_INSTANCE_LENGTH = 240;
@@ -448,7 +448,6 @@ const AUTHORITATIVE_INTEGER_KEYS: ReadonlySet<string> = new Set<AuthoritativeRoo
   "participant_count",
   "contribution_count",
 ]);
-const JSON_NUMBER_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u;
 const JSON_NUMBER_STICKY_PATTERN = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/uy;
 const MAX_JSON_SCAN_DEPTH = 64;
 const MAX_JSON_PAYLOAD_BYTES = 1_000_000;
@@ -561,12 +560,20 @@ function parseExactNonNegativeIntegerLexeme(numberToken: string): ContractIntege
   return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
 }
 
-function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
-  let cursor = 0;
+interface JsonScanner {
+  skipWhitespace(): void;
+  peek(): string | undefined;
+  advance(): void;
+  atEnd(): boolean;
+  consume(character: string): boolean;
+  parseString(): string | null;
+  parseNumberToken(): string | null;
+  skipValue(depth: number): boolean;
+  skipObject(depth: number): boolean;
+}
 
-  function claimNode(depth: number): boolean {
-    return depth <= MAX_JSON_SCAN_DEPTH;
-  }
+function createJsonScanner(rawPayload: string): JsonScanner {
+  let cursor = 0;
 
   function skipWhitespace(): void {
     while (/\s/u.test(rawPayload[cursor] ?? "")) {
@@ -612,16 +619,17 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
 
   function parseNumberToken(): string | null {
     skipWhitespace();
-    const numberToken = JSON_NUMBER_PATTERN.exec(rawPayload.slice(cursor))?.[0] ?? null;
-    if (!numberToken) {
+    JSON_NUMBER_STICKY_PATTERN.lastIndex = cursor;
+    const match = JSON_NUMBER_STICKY_PATTERN.exec(rawPayload);
+    if (!match) {
       return null;
     }
-    cursor += numberToken.length;
-    return numberToken;
+    cursor = JSON_NUMBER_STICKY_PATTERN.lastIndex;
+    return match[0];
   }
 
   function skipArray(depth: number): boolean {
-    if (!consume("[")) {
+    if (depth > MAX_JSON_SCAN_DEPTH || !consume("[")) {
       return false;
     }
     skipWhitespace();
@@ -644,7 +652,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function skipObject(depth: number): boolean {
-    if (!consume("{")) {
+    if (depth > MAX_JSON_SCAN_DEPTH || !consume("{")) {
       return false;
     }
     const keys = new Set<string>();
@@ -675,7 +683,7 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function skipValue(depth: number): boolean {
-    if (!claimNode(depth)) {
+    if (depth > MAX_JSON_SCAN_DEPTH) {
       return false;
     }
     skipWhitespace();
@@ -698,45 +706,63 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
     return parseNumberToken() !== null;
   }
 
+  return {
+    skipWhitespace,
+    peek: () => rawPayload[cursor],
+    advance: () => {
+      cursor += 1;
+    },
+    atEnd: () => {
+      skipWhitespace();
+      return cursor === rawPayload.length;
+    },
+    consume,
+    parseString,
+    parseNumberToken,
+    skipValue,
+    skipObject,
+  };
+}
+
+function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerValues | null {
+  const scanner = createJsonScanner(rawPayload);
+
   function parseRoom(): RoomAuthoritativeIntegerValues | null {
-    if (!claimNode(2) || !consume("{")) {
+    if (!scanner.consume("{")) {
       return null;
     }
     const keys = new Set<string>();
     const integers: Partial<RoomAuthoritativeIntegerValues> = {};
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       return null;
     }
     while (true) {
-      const key = parseString();
-      if (key === null || keys.has(key) || !consume(":")) {
+      const key = scanner.parseString();
+      if (key === null || keys.has(key) || !scanner.consume(":")) {
         return null;
       }
       keys.add(key);
       if (AUTHORITATIVE_INTEGER_KEYS.has(key)) {
-        if (!claimNode(3)) {
-          return null;
-        }
-        const numberToken = parseNumberToken();
+        const numberToken = scanner.parseNumberToken();
         const value = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
         if (value === null) {
           return null;
         }
         integers[key as AuthoritativeIntegerKey] = value;
-      } else if (!skipValue(3)) {
+      } else if (!scanner.skipValue(3)) {
         return null;
       }
-      skipWhitespace();
-      if (rawPayload[cursor] === "}") {
-        cursor += 1;
+      scanner.skipWhitespace();
+      if (scanner.peek() === "}") {
+        scanner.advance();
         break;
       }
-      if (rawPayload[cursor] !== ",") {
+      if (scanner.peek() !== ",") {
         return null;
       }
-      cursor += 1;
+      scanner.advance();
     }
     if (
       keys.size !== ROOM_SUMMARY_KEYS.length ||
@@ -755,13 +781,13 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
   }
 
   function parseRooms(): AuthoritativeIntegerValues | null {
-    if (!claimNode(1) || !consume("[")) {
+    if (!scanner.consume("[")) {
       return null;
     }
     const rooms: RoomAuthoritativeIntegerValues[] = [];
-    skipWhitespace();
-    if (rawPayload[cursor] === "]") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "]") {
+      scanner.advance();
       return rooms;
     }
     while (true) {
@@ -770,31 +796,31 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
         return null;
       }
       rooms.push(room);
-      skipWhitespace();
-      if (rawPayload[cursor] === "]") {
-        cursor += 1;
+      scanner.skipWhitespace();
+      if (scanner.peek() === "]") {
+        scanner.advance();
         return rooms;
       }
-      if (rawPayload[cursor] !== ",") {
+      if (scanner.peek() !== ",") {
         return null;
       }
-      cursor += 1;
+      scanner.advance();
     }
   }
 
-  if (!claimNode(0) || !consume("{")) {
+  if (!scanner.consume("{")) {
     return null;
   }
   const rootKeys = new Set<string>();
   let rooms: AuthoritativeIntegerValues | null = null;
   while (true) {
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       break;
     }
-    const key = parseString();
-    if (key === null || rootKeys.has(key) || !consume(":")) {
+    const key = scanner.parseString();
+    if (key === null || rootKeys.has(key) || !scanner.consume(":")) {
       return null;
     }
     rootKeys.add(key);
@@ -803,21 +829,20 @@ function authoritativeIntegerValues(rawPayload: string): AuthoritativeIntegerVal
       if (!rooms) {
         return null;
       }
-    } else if (!skipValue(1)) {
+    } else if (!scanner.skipValue(1)) {
       return null;
     }
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
       break;
     }
-    if (rawPayload[cursor] !== ",") {
+    if (scanner.peek() !== ",") {
       return null;
     }
-    cursor += 1;
+    scanner.advance();
   }
-  skipWhitespace();
-  return cursor === rawPayload.length && rootKeys.size === 1 && rootKeys.has("rooms") ? rooms : null;
+  return scanner.atEnd() && rootKeys.size === 1 && rootKeys.has("rooms") ? rooms : null;
 }
 
 function parseRoomListText(rawPayload: string): RoomList {
@@ -991,160 +1016,49 @@ function parseProblemFieldError(value: unknown): Readonly<ProblemFieldError> | n
 
 function scanJsonObjectWithoutDuplicateKeys(
   rawPayload: string,
-  exactRootIntegerKeys: ReadonlySet<string> = emptyStringSet,
+  exactRootIntegerKeys: ReadonlySet<string>,
 ): ReadonlyMap<string, ContractInteger> | null {
-  let cursor = 0;
+  const scanner = createJsonScanner(rawPayload);
   const rootIntegers = new Map<string, ContractInteger>();
 
-  function skipWhitespace(): void {
-    while (/\s/u.test(rawPayload[cursor] ?? "")) {
-      cursor += 1;
-    }
-  }
-
-  function consume(character: string): boolean {
-    skipWhitespace();
-    if (rawPayload[cursor] !== character) {
-      return false;
-    }
-    cursor += 1;
-    return true;
-  }
-
-  function parseString(): string | null {
-    skipWhitespace();
-    if (rawPayload[cursor] !== '"') {
-      return null;
-    }
-    const start = cursor;
-    cursor += 1;
-    let escaped = false;
-    while (cursor < rawPayload.length) {
-      const character = rawPayload[cursor];
-      cursor += 1;
-      if (escaped) {
-        escaped = false;
-      } else if (character === "\\") {
-        escaped = true;
-      } else if (character === '"') {
-        try {
-          const parsed: unknown = JSON.parse(rawPayload.slice(start, cursor));
-          return typeof parsed === "string" ? parsed : null;
-        } catch {
-          return null;
-        }
-      }
-    }
+  if (!scanner.consume("{")) {
     return null;
   }
-
-  function parseNumberToken(): string | null {
-    skipWhitespace();
-    JSON_NUMBER_STICKY_PATTERN.lastIndex = cursor;
-    const match = JSON_NUMBER_STICKY_PATTERN.exec(rawPayload);
-    if (!match) {
+  const keys = new Set<string>();
+  scanner.skipWhitespace();
+  if (scanner.peek() === "}") {
+    scanner.advance();
+    return scanner.atEnd() ? rootIntegers : null;
+  }
+  while (true) {
+    const key = scanner.parseString();
+    if (key === null || keys.has(key) || !scanner.consume(":")) {
       return null;
     }
-    cursor = JSON_NUMBER_STICKY_PATTERN.lastIndex;
-    return match[0];
+    keys.add(key);
+    if (exactRootIntegerKeys.has(key)) {
+      const numberToken = scanner.parseNumberToken();
+      const exact = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
+      if (exact === null) {
+        return null;
+      }
+      rootIntegers.set(key, exact);
+    } else if (!scanner.skipValue(1)) {
+      return null;
+    }
+    scanner.skipWhitespace();
+    if (scanner.peek() === "}") {
+      scanner.advance();
+      break;
+    }
+    if (scanner.peek() !== ",") {
+      return null;
+    }
+    scanner.advance();
   }
-
-  function scanArray(depth: number): boolean {
-    if (depth > MAX_JSON_SCAN_DEPTH || !consume("[")) {
-      return false;
-    }
-    skipWhitespace();
-    if (rawPayload[cursor] === "]") {
-      cursor += 1;
-      return true;
-    }
-    while (scanValue(depth + 1)) {
-      skipWhitespace();
-      if (rawPayload[cursor] === "]") {
-        cursor += 1;
-        return true;
-      }
-      if (rawPayload[cursor] !== ",") {
-        return false;
-      }
-      cursor += 1;
-    }
-    return false;
-  }
-
-  function scanObject(depth: number): boolean {
-    if (depth > MAX_JSON_SCAN_DEPTH || !consume("{")) {
-      return false;
-    }
-    const keys = new Set<string>();
-    skipWhitespace();
-    if (rawPayload[cursor] === "}") {
-      cursor += 1;
-      return true;
-    }
-    while (true) {
-      const key = parseString();
-      if (key === null || keys.has(key)) {
-        return false;
-      }
-      keys.add(key);
-      if (!consume(":")) {
-        return false;
-      }
-      if (depth === 0 && exactRootIntegerKeys.has(key)) {
-        const numberToken = parseNumberToken();
-        const exact = numberToken ? parseExactNonNegativeIntegerLexeme(numberToken) : null;
-        if (exact === null) {
-          return false;
-        }
-        rootIntegers.set(key, exact);
-      } else if (!scanValue(depth + 1)) {
-        return false;
-      }
-      skipWhitespace();
-      if (rawPayload[cursor] === "}") {
-        cursor += 1;
-        return true;
-      }
-      if (rawPayload[cursor] !== ",") {
-        return false;
-      }
-      cursor += 1;
-    }
-  }
-
-  function scanValue(depth: number): boolean {
-    if (depth > MAX_JSON_SCAN_DEPTH) {
-      return false;
-    }
-    skipWhitespace();
-    const character = rawPayload[cursor];
-    if (character === '"') {
-      return parseString() !== null;
-    }
-    if (character === "{") {
-      return scanObject(depth);
-    }
-    if (character === "[") {
-      return scanArray(depth);
-    }
-    for (const literal of ["true", "false", "null"]) {
-      if (rawPayload.startsWith(literal, cursor)) {
-        cursor += literal.length;
-        return true;
-      }
-    }
-    return parseNumberToken() !== null;
-  }
-
-  if (!scanObject(0)) {
-    return null;
-  }
-  skipWhitespace();
-  return cursor === rawPayload.length ? rootIntegers : null;
+  return scanner.atEnd() ? rootIntegers : null;
 }
 
-const emptyStringSet: ReadonlySet<string> = new Set<string>();
 const problemExactIntegerKeys: ReadonlySet<string> = new Set<string>(["status"]);
 const revisionExactIntegerKeys: ReadonlySet<string> = new Set<string>(["revision"]);
 
@@ -1173,18 +1087,14 @@ export function parseProblemText(rawPayload: string, expectedHttpStatus: number)
     throw new ApiPayloadError();
   }
 
-  const { type, title, status, detail, code, instance } = parsed;
+  const { type, title, detail, code, instance } = parsed;
+  const status = expectedHttpStatus;
   if (
     typeof type !== "string" ||
     typeof title !== "string" ||
-    typeof status !== "number" ||
-    !Number.isSafeInteger(status) ||
-    status !== expectedHttpStatus ||
     typeof detail !== "string" ||
     typeof code !== "string" ||
-    !isValidProblemInstance(instance) ||
-    !isSafeProblemText(title, MAX_PROBLEM_TITLE_CHARS) ||
-    !isSafeProblemText(detail, MAX_PROBLEM_TEXT_CHARS)
+    !isValidProblemInstance(instance)
   ) {
     throw new ApiPayloadError();
   }
@@ -1312,7 +1222,7 @@ export function parseProblemText(rawPayload: string, expectedHttpStatus: number)
 export async function parseProblemResponse(
   response: Response,
 ): Promise<ApiProblemError | ApiResponseError> {
-  if (response.status < 400 || response.status > 599) {
+  if (!Number.isInteger(response.status) || response.status < 100 || response.status > 599) {
     throw new ApiPayloadError();
   }
   const contentType =
@@ -1321,6 +1231,9 @@ export async function parseProblemResponse(
       : null;
   if (!isProblemMediaType(contentType)) {
     return new ApiResponseError(response.status);
+  }
+  if (response.status < 400 || response.status > 599) {
+    throw new ApiPayloadError();
   }
   const rawPayload = await readResponseBodyText(response, MAX_PROBLEM_PAYLOAD_BYTES);
   const problem = parseProblemText(rawPayload, response.status);
@@ -1374,10 +1287,6 @@ const SUBMISSION_RESULT_KEYS = [
   "lede",
   "generated_at",
 ] as const satisfies readonly (keyof SubmissionResult)[];
-
-function isSafeNonNegativeNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
 
 function isIdentifier(value: unknown): value is Identifier {
   return typeof value === "string" && IDENTIFIER_PATTERN.test(value);
@@ -1478,7 +1387,6 @@ function parseSubmissionResultText(rawPayload: string): SubmissionResult {
     !isIdentifier(parsed.submission_id) ||
     !isIdentifier(parsed.room_id) ||
     (parsed.status !== "filed" && parsed.status !== "unsupported") ||
-    !isSafeNonNegativeNumber(parsed.revision) ||
     !isFilingProgress(parsed.filing) ||
     parsed.filing.submission_id !== parsed.submission_id ||
     parsed.filing.room_id !== parsed.room_id ||
@@ -1513,7 +1421,7 @@ function parseSubmissionResultText(rawPayload: string): SubmissionResult {
       throw new ApiPayloadError();
     }
   }
-  return parsed as unknown as SubmissionResult;
+  return { ...(parsed as unknown as SubmissionResult), revision: exactRevision };
 }
 
 function parsePreferencesText(rawPayload: string): Preferences {
@@ -1533,7 +1441,6 @@ function parsePreferencesText(rawPayload: string): Preferences {
   }
   if (
     !isIdentifier(parsed.principal_id) ||
-    !isSafeNonNegativeNumber(parsed.revision) ||
     typeof parsed.updated_at !== "string" ||
     !isUtcTimestamp(parsed.updated_at)
   ) {
@@ -1558,7 +1465,7 @@ function parsePreferencesText(rawPayload: string): Preferences {
   } else {
     throw new ApiPayloadError();
   }
-  return parsed as unknown as Preferences;
+  return { ...(parsed as unknown as Preferences), revision: exactRevision };
 }
 
 function clonePendingInput<TInput>(value: TInput): TInput {
@@ -1609,8 +1516,8 @@ export function createPendingInputController<TInput>(
       const myAttempt = attemptSeq;
       inFlightCount += 1;
       try {
-        const result = await operation(clonePendingInput(submittedDraft));
-        if (editVersion === submittedVersion) {
+        const result = await operation(submittedDraft);
+        if (editVersion === submittedVersion && myAttempt === attemptSeq) {
           pendingInput = null;
         }
         if (myAttempt === attemptSeq) {
@@ -1618,8 +1525,8 @@ export function createPendingInputController<TInput>(
         }
         return result;
       } catch (error) {
-        if (isApiProblemError(error) && myAttempt === attemptSeq) {
-          lastProblem = error;
+        if (myAttempt === attemptSeq) {
+          lastProblem = isApiProblemError(error) ? error : null;
         }
         throw error;
       } finally {

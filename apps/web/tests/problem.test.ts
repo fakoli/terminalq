@@ -607,4 +607,139 @@ describe("pending user input preservation on conflict problems", () => {
     ).rejects.toThrow("Invalid room identifier");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("clears stale lastProblem and hasConflict when a subsequent retry fails with a non-problem error", async () => {
+    const controller = createPendingInputController<SubmissionRequest>({
+      prompt: "Retry after transient conflict",
+      idempotency_key: "sub_non_problem_retry_001",
+      expected_revision: 4,
+    });
+
+    const conflictClient = createApiClient({
+      baseUrl: "http://127.0.0.1:7313/api/v1",
+      fetchImplementation: async () =>
+        problemResponse(
+          {
+            type: "https://terminalq.local/problems/submission-conflict",
+            title: "Conflict",
+            status: 409,
+            detail: "The submission could not be accepted because of a conflict.",
+            code: "stale_revision",
+            instance: "/api/v1/rooms/room_night_wire/submissions",
+          },
+          409,
+        ),
+    });
+
+    await expect(
+      controller.submit((draft) => conflictClient.createSubmission("room_night_wire", draft)),
+    ).rejects.toBeInstanceOf(ApiProblemError);
+    expect(controller.getState().hasConflict).toBe(true);
+    expect(controller.getState().lastProblem).not.toBeNull();
+
+    const networkError = new TypeError("Failed to fetch");
+    await expect(
+      controller.submit(async () => {
+        throw networkError;
+      }),
+    ).rejects.toBe(networkError);
+
+    const stateAfterNetworkError = controller.getState();
+    expect(stateAfterNetworkError.hasConflict).toBe(false);
+    expect(stateAfterNetworkError.lastProblem).toBeNull();
+    expect(stateAfterNetworkError.pendingInput?.prompt).toBe("Retry after transient conflict");
+  });
+
+  it("preserves pendingInput when an earlier overlapping submit resolves before a newer conflicting submit rejects", async () => {
+    const goldenSubmission = readFileSync(SUBMISSION_EXAMPLE_PATH, "utf8");
+    const pendingResolvers: Array<(response: Response) => void> = [];
+
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:7313/api/v1",
+      fetchImplementation: () =>
+        new Promise<Response>((resolveResponse) => {
+          pendingResolvers.push(resolveResponse);
+        }),
+    });
+
+    const draft: SubmissionRequest = {
+      prompt: "Overlapping submit draft must stay intact",
+      idempotency_key: "sub_overlap_001",
+      expected_revision: 5,
+    };
+    const controller = createPendingInputController<SubmissionRequest>(draft);
+
+    const firstAttempt = controller.submit((input) =>
+      client.createSubmission("room_night_wire", input),
+    );
+    const secondAttempt = controller.submit((input) =>
+      client.createSubmission("room_night_wire", input),
+    );
+
+    pendingResolvers[0]!(
+      new Response(goldenSubmission, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await firstAttempt;
+    expect(controller.getState().pendingInput).toEqual(draft);
+    expect(controller.getState().submitting).toBe(true);
+
+    pendingResolvers[1]!(
+      problemResponse(
+        {
+          type: "https://terminalq.local/problems/submission-conflict",
+          title: "Conflict",
+          status: 409,
+          detail: "The submission could not be accepted because of a conflict.",
+          code: "stale_revision",
+          instance: "/api/v1/rooms/room_night_wire/submissions",
+        },
+        409,
+      ),
+    );
+    await expect(secondAttempt).rejects.toBeInstanceOf(ApiProblemError);
+
+    const finalState = controller.getState();
+    expect(finalState.submitting).toBe(false);
+    expect(finalState.hasConflict).toBe(true);
+    expect(finalState.pendingInput).toEqual(draft);
+  });
+
+  it("normalizes -0 revision to +0 and enforces parseProblemResponse status guards", async () => {
+    const preferencesRaw = readFileSync(PREFERENCES_EXAMPLE_PATH, "utf8").replace(
+      '"revision": 3',
+      '"revision": -0',
+    );
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:7313/api/v1",
+      fetchImplementation: async () =>
+        new Response(preferencesRaw, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+
+    const updated = await client.updatePreferences({ last_selected_room_id: "room_night_wire" });
+    expect(Object.is(updated.revision, 0)).toBe(true);
+
+    const redirectError = await parseProblemResponse(
+      new Response("", { status: 302, headers: { "Content-Type": "text/plain" } }),
+    );
+    expect(redirectError).toBeInstanceOf(ApiResponseError);
+    expect(isApiProblemError(redirectError)).toBe(false);
+    expect(redirectError.status).toBe(302);
+
+    await expect(
+      parseProblemResponse({
+        status: Number.NaN,
+        headers: new Headers({ "Content-Type": "text/plain" }),
+      } as unknown as Response),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    await expect(
+      parseProblemResponse(problemResponse("{}", 200, PROBLEM_MEDIA_TYPE)),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+  });
 });

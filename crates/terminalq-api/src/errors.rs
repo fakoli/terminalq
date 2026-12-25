@@ -103,6 +103,7 @@ pub enum ProblemContractError {
     StatusMismatch,
     UnexpectedErrorsField,
     MissingRequiredField,
+    InvalidFieldType,
     UnexpectedExtraField,
 }
 
@@ -127,6 +128,9 @@ impl fmt::Display for ProblemContractError {
             }
             Self::MissingRequiredField => {
                 f.write_str("problem payload is missing a required field")
+            }
+            Self::InvalidFieldType => {
+                f.write_str("problem payload contains a field with an invalid JSON type")
             }
             Self::UnexpectedExtraField => {
                 f.write_str("problem payload contains an undeclared property")
@@ -527,103 +531,71 @@ impl ProblemDetails {
     ) -> Result<Self, ProblemContractError> {
         let object = value
             .as_object()
-            .ok_or(ProblemContractError::MissingRequiredField)?;
+            .ok_or(ProblemContractError::InvalidFieldType)?;
 
-        let problem_type = object
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
-        let title = object
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
-        let status_u64 = object
-            .get("status")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
-        let detail = object
-            .get("detail")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
-        let code = object
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
-        let instance = object
-            .get("instance")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ProblemContractError::MissingRequiredField)?;
+        let problem_type = required_str(object, "type")?;
+        let title = required_str(object, "title")?;
+        let status_u64 = required_u64(object, "status")?;
+        let detail = required_str(object, "detail")?;
+        let code = required_str(object, "code")?;
+        let instance = required_str(object, "instance")?;
 
         if status_u64 != u64::from(http_status.as_u16()) {
             return Err(ProblemContractError::StatusMismatch);
         }
-        if !is_safe_problem_text(title, MAX_PROBLEM_TITLE_CHARS)
-            || !is_safe_problem_text(detail, MAX_PROBLEM_TEXT_CHARS)
-        {
-            return Err(ProblemContractError::UnsafeText);
-        }
-        if !is_valid_problem_instance(instance) {
-            return Err(ProblemContractError::InvalidInstance);
-        }
 
-        let allowed_keys: &[&str] = if http_status == StatusCode::BAD_REQUEST
-            && problem_type == PROBLEM_SAFE_TYPE_VALIDATION
-        {
-            &[
-                "type", "title", "status", "detail", "code", "instance", "errors",
-            ]
-        } else {
-            &["type", "title", "status", "detail", "code", "instance"]
-        };
+        let is_validation =
+            http_status == StatusCode::BAD_REQUEST && problem_type == PROBLEM_SAFE_TYPE_VALIDATION;
 
-        for key in object.keys() {
-            if key == "errors" && !allowed_keys.contains(&"errors") {
-                return Err(ProblemContractError::UnexpectedErrorsField);
+        if is_validation {
+            for key in object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "type" | "title" | "status" | "detail" | "code" | "instance" | "errors"
+                ) {
+                    return Err(ProblemContractError::UnexpectedExtraField);
+                }
             }
-            if !allowed_keys.contains(&key.as_str()) {
-                return Err(ProblemContractError::UnexpectedExtraField);
-            }
-        }
-
-        if http_status == StatusCode::BAD_REQUEST && problem_type == PROBLEM_SAFE_TYPE_VALIDATION {
             if title != PROBLEM_SAFE_TITLE_VALIDATION
                 || detail != PROBLEM_SAFE_DETAIL_VALIDATION
                 || code != "validation_error"
             {
                 return Err(ProblemContractError::InvalidVariantTuple);
             }
-            let raw_errors = object
-                .get("errors")
-                .and_then(serde_json::Value::as_array)
-                .ok_or(ProblemContractError::EmptyValidationErrors)?;
-            if raw_errors.is_empty() {
-                return Err(ProblemContractError::EmptyValidationErrors);
-            }
+            let raw_errors = match object.get("errors") {
+                None => return Err(ProblemContractError::MissingRequiredField),
+                Some(raw) => raw
+                    .as_array()
+                    .ok_or(ProblemContractError::InvalidFieldType)?,
+            };
             let mut parsed_errors = Vec::with_capacity(raw_errors.len());
             for item in raw_errors {
                 let item_obj = item
                     .as_object()
-                    .ok_or(ProblemContractError::MissingRequiredField)?;
+                    .ok_or(ProblemContractError::InvalidFieldType)?;
                 for key in item_obj.keys() {
                     if !matches!(key.as_str(), "field" | "code" | "message") {
                         return Err(ProblemContractError::UnexpectedExtraField);
                     }
                 }
-                let field = item_obj
-                    .get("field")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(ProblemContractError::MissingRequiredField)?;
-                let field_code = item_obj
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(ProblemContractError::MissingRequiredField)?;
-                let message = item_obj
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(ProblemContractError::MissingRequiredField)?;
+                let field = required_str(item_obj, "field")?;
+                let field_code = required_str(item_obj, "code")?;
+                let message = required_str(item_obj, "message")?;
                 parsed_errors.push(ProblemFieldError::new(field, field_code, message)?);
             }
             return Self::try_validation(instance, parsed_errors);
+        }
+
+        for key in object.keys() {
+            if key == "errors" {
+                return Err(ProblemContractError::UnexpectedErrorsField);
+            }
+            if !matches!(
+                key.as_str(),
+                "type" | "title" | "status" | "detail" | "code" | "instance"
+            ) {
+                return Err(ProblemContractError::UnexpectedExtraField);
+            }
         }
 
         Self::from_non_validation_parts(http_status, problem_type, title, detail, code, instance)
@@ -862,6 +834,26 @@ pub fn is_safe_problem_text(value: &str, max_chars: usize) -> bool {
     }
 
     true
+}
+
+fn required_str<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a str, ProblemContractError> {
+    match object.get(key) {
+        None => Err(ProblemContractError::MissingRequiredField),
+        Some(value) => value.as_str().ok_or(ProblemContractError::InvalidFieldType),
+    }
+}
+
+fn required_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u64, ProblemContractError> {
+    match object.get(key) {
+        None => Err(ProblemContractError::MissingRequiredField),
+        Some(value) => value.as_u64().ok_or(ProblemContractError::InvalidFieldType),
+    }
 }
 
 fn contains_whitespace_separated_phrase(haystack_lower: &str, first: &str, second: &str) -> bool {
