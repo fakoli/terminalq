@@ -58,7 +58,7 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomGet` (`GET /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
 | OpenAPI operation | `roomUpdate` (`PATCH /api/v1/rooms/{room_id}`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
 | OpenAPI operation | `roomArchive` (`POST /api/v1/rooms/{room_id}/archive`) | Schema-validated in `contracts/openapi.yaml` (`RoomLifecycleResult`; no dedicated golden fixture yet) |
-| OpenAPI operation | `roomRenew` (`POST /api/v1/rooms/{room_id}/renew`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
+| OpenAPI operation | `roomRenew` (`POST /api/v1/rooms/{room_id}/renew`) | `contracts/examples/room-detail.json` (`RoomDetail` response schema shape; no temporary-renew state fixture yet) |
 | OpenAPI operation | `roomPromote` (`POST /api/v1/rooms/{room_id}/promote`) | `contracts/examples/room-detail.json` (`RoomDetail`) |
 | OpenAPI operation | `roomTombstoneGet` (`GET /api/v1/rooms/{room_id}/tombstone`) | Schema-validated in `contracts/openapi.yaml` (`RoomTombstone`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomSnapshotGet` (`GET /api/v1/rooms/{room_id}/snapshot`) | `contracts/examples/room-snapshot.json`; `contracts/examples/night-wire-snapshot.json` |
@@ -78,7 +78,7 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomMessageCreate` (`POST /api/v1/rooms/{room_id}/messages`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessageCreateResult`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomTurnsList` (`GET /api/v1/rooms/{room_id}/turns`) | Schema-validated in `contracts/openapi.yaml` (`RoomTurnList`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomTurnGet` (`GET /api/v1/rooms/{room_id}/turns/{turn_id}`) | `contracts/examples/room-turn.json` (`RoomTurn`) |
-| OpenAPI operation | `roomTurnCancel` (`POST /api/v1/rooms/{room_id}/turns/{turn_id}/cancel`) | `contracts/examples/room-turn.json` (`RoomTurn`) |
+| OpenAPI operation | `roomTurnCancel` (`POST /api/v1/rooms/{room_id}/turns/{turn_id}/cancel`) | `contracts/examples/room-turn.json` (`RoomTurn` response schema shape; no cancelled-turn state fixture yet) |
 | OpenAPI operation | `roomRunCancel` (`POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel`) | Schema-validated in `contracts/openapi.yaml` (`BotRunCancelResult`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomHandoffCreate` (`POST /api/v1/rooms/{room_id}/handoffs`) | Schema-validated in `contracts/openapi.yaml` (`RoomHandoffResult`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomMandateVersionsList` (`GET /api/v1/rooms/{room_id}/mandate/versions`) | Schema-validated in `contracts/openapi.yaml` (`MandateVersionList`; no dedicated golden fixture yet) |

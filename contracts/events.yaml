@@ -112,9 +112,10 @@ entity_bindings:
       payload.revision.
   bot.run.updated:
     entity_id_field: run_id
-    revision_field: execution_generation
+    revision_field: revision
     rule: entity_id equals payload.run_id and entity_revision equals
-      payload.execution_generation.
+      payload.revision (monotonic across queued/running/terminal run
+      transitions, independent of cancellation fencing execution_generation).
   handoff.created:
     entity_id_field: handoff_id
     revision_field:
@@ -656,7 +657,8 @@ events:
   description: A bot run changed execution state or generation (canonical dotted v1 name matching the frozen event_type pattern).
   payload_schema:
     type: object
-    required: [run_id, turn_id, bot_principal_id, status, execution_generation]
+    required: [run_id, turn_id, bot_principal_id, status, revision,
+      execution_generation]
     properties:
       run_id:
         type: string
@@ -671,6 +673,9 @@ events:
         type: string
         enum: [queued, running, awaiting_approval, completed, failed, timed_out,
           cancelled, rejected_stale_generation]
+      revision:
+        type: integer
+        minimum: 1
       execution_generation:
         type: integer
         minimum: 1

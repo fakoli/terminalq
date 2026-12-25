@@ -1220,24 +1220,6 @@ export interface components {
             owner_principal_id: components["schemas"]["Identifier"];
             revision: number;
             created_at: components["schemas"]["Timestamp"];
-            room_kind?: components["schemas"]["RoomKind"];
-            room_status?: components["schemas"]["RoomStatus"];
-            room_role?: components["schemas"]["RoomMembershipRole"];
-            /** @description Optional room purpose statement. */
-            purpose?: string | null;
-            reply_policy?: components["schemas"]["RoomReplyPolicy"];
-            /**
-             * Format: date-time
-             * @description Expiry timestamp for temporary rooms; null for persistent rooms.
-             */
-            expires_at?: string | null;
-            /**
-             * Format: date-time
-             * @description Archive timestamp when archived; null otherwise.
-             */
-            archived_at?: string | null;
-            unread_counts?: components["schemas"]["UnreadCounts"];
-            execution_limits?: components["schemas"]["RoomExecutionLimits"];
         };
         Participant: {
             principal_id: components["schemas"]["Identifier"];
@@ -2104,7 +2086,7 @@ export interface components {
             expires_at: components["schemas"]["Timestamp"];
             /** Format: date-time */
             resolved_at?: string | null;
-        } & unknown;
+        } & (unknown & unknown);
         RoomInvitationList: {
             room_id: components["schemas"]["Identifier"];
             invitations: components["schemas"]["RoomInvitation"][];
@@ -2241,6 +2223,9 @@ export interface components {
             bot_principal_id: components["schemas"]["Identifier"];
             bot_display_name: string;
             status: components["schemas"]["BotRunStatus"];
+            /** @description Monotonic bot run entity revision matching bot.run.updated SSE events across lifecycle transitions. */
+            revision: number;
+            /** @description Cancellation and fencing epoch incremented or invalidated to reject late adapter outputs. */
             execution_generation: number;
             queue_position?: number | null;
             parent_run_id?: string | null;

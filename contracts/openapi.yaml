@@ -2682,32 +2682,6 @@ components:
           minimum: 0
         created_at:
           $ref: '#/components/schemas/Timestamp'
-        room_kind:
-          $ref: '#/components/schemas/RoomKind'
-        room_status:
-          $ref: '#/components/schemas/RoomStatus'
-        room_role:
-          $ref: '#/components/schemas/RoomMembershipRole'
-        purpose:
-          type: [string, 'null']
-          maxLength: 500
-          description: Optional room purpose statement.
-        reply_policy:
-          $ref: '#/components/schemas/RoomReplyPolicy'
-        expires_at:
-          type: [string, 'null']
-          format: date-time
-          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
-          description: Expiry timestamp for temporary rooms; null for persistent rooms.
-        archived_at:
-          type: [string, 'null']
-          format: date-time
-          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
-          description: Archive timestamp when archived; null otherwise.
-        unread_counts:
-          $ref: '#/components/schemas/UnreadCounts'
-        execution_limits:
-          $ref: '#/components/schemas/RoomExecutionLimits'
       additionalProperties: false
     Participant:
       type: object
@@ -4617,8 +4591,13 @@ components:
           - kind
         then:
           not:
-            required:
-            - bot_disclosure
+            anyOf:
+            - required:
+              - bot_disclosure
+            - required:
+              - availability_status
+            - required:
+              - availability_label
     RoomMemberList:
       type: object
       additionalProperties: false
@@ -4777,6 +4756,16 @@ components:
           properties:
             owner_confirmed_disclosure:
               const: true
+      - if:
+          properties:
+            invitee_kind:
+              const: human
+          required:
+          - invitee_kind
+        then:
+          not:
+            required:
+            - bot_disclosure
     RoomInvitationList:
       type: object
       additionalProperties: false
@@ -5175,6 +5164,7 @@ components:
       - bot_principal_id
       - bot_display_name
       - status
+      - revision
       - execution_generation
       - hop_depth
       - input_cutoff_seq
@@ -5195,9 +5185,14 @@ components:
           minLength: 1
         status:
           $ref: '#/components/schemas/BotRunStatus'
+        revision:
+          type: integer
+          minimum: 1
+          description: Monotonic bot run entity revision matching bot.run.updated SSE events across lifecycle transitions.
         execution_generation:
           type: integer
           minimum: 1
+          description: Cancellation and fencing epoch incremented or invalidated to reject late adapter outputs.
         queue_position:
           type: [integer, 'null']
           minimum: 1
