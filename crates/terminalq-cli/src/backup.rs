@@ -2,7 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use sqlx::pool::PoolConnection;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Connection, Sqlite, SqliteConnection, SqlitePool};
 use std::ffi::OsString;
 use std::fmt;
@@ -263,7 +263,6 @@ impl StoreMaintenanceLock {
 #[derive(Debug)]
 struct CoordinatedStorePoolInner {
     pool: SqlitePool,
-    store_path: PathBuf,
     maintenance_lock: Mutex<Option<StoreMaintenanceLock>>,
 }
 
@@ -306,6 +305,10 @@ impl CoordinatedStorePool {
         })
     }
 
+    pub(crate) fn preference_store(&self) -> terminalq_store::preferences::PreferenceStore {
+        terminalq_store::preferences::PreferenceStore::new(self.inner.pool.clone())
+    }
+
     pub async fn close(self) -> Result<(), BackupError> {
         let inner = Arc::try_unwrap(self.inner).map_err(|remaining| {
             drop(remaining);
@@ -315,32 +318,87 @@ impl CoordinatedStorePool {
         })?;
         let CoordinatedStorePoolInner {
             pool,
-            store_path,
             maintenance_lock,
         } = inner;
-        // Materialize committed WAL frames while this lease still proves that
-        // every coordinated handle is closing. SQLite can then retire its
-        // sidecars when the pool releases the final connection.
-        let _checkpoint = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
-            .fetch_one(&pool)
-            .await;
-        let _rollback_journal: Result<String, _> =
-            sqlx::query_scalar("PRAGMA journal_mode = DELETE")
-                .fetch_one(&pool)
-                .await;
+        // A shared maintenance lease proves only that restore is excluded. Other
+        // coordinated pools may still own SQLite's WAL/SHM state, so pool close
+        // must leave checkpointing, journal transitions, and sidecar retirement
+        // entirely to SQLite.
         pool.close().await;
         drop(pool);
-        let cleanup = cleanup_checkpointed_wal_sidecars(&store_path);
         let maintenance_lock = maintenance_lock.into_inner().map_err(|_| {
             BackupError::Verification("coordinated pool maintenance lease is poisoned".to_owned())
         })?;
-        let release = if let Some(maintenance_lock) = maintenance_lock {
+        if let Some(maintenance_lock) = maintenance_lock {
             maintenance_lock.release().await
         } else {
             Ok(())
+        }
+    }
+}
+
+struct OpenedStoreIdentity {
+    requested_path: PathBuf,
+    canonical_path: PathBuf,
+    file: fs::File,
+    identity: FileIdentity,
+}
+
+impl OpenedStoreIdentity {
+    fn open(requested_path: &Path) -> Result<Self, BackupError> {
+        require_real_parent(requested_path)?;
+        let canonical_path = fs::canonicalize(requested_path)?;
+        require_real_parent(&canonical_path)?;
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let file = options.open(&canonical_path)?;
+        let metadata = file.metadata()?;
+        validate_regular_metadata(&metadata, &canonical_path, "application store")?;
+        let identity = descriptor_identity(&canonical_path, &metadata)?;
+        if file_identity(&canonical_path)? != identity {
+            return Err(BackupError::UnsafePath(
+                "application store changed while its canonical descriptor was opened".to_owned(),
+            ));
+        }
+
+        let opened = Self {
+            requested_path: requested_path.to_path_buf(),
+            canonical_path,
+            file,
+            identity,
         };
-        cleanup?;
-        release
+        opened.require_alias_unchanged()?;
+        Ok(opened)
+    }
+
+    fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    fn require_alias_unchanged(&self) -> Result<(), BackupError> {
+        let descriptor_metadata = self.file.metadata()?;
+        validate_regular_metadata(
+            &descriptor_metadata,
+            &self.canonical_path,
+            "application store",
+        )?;
+        let resolved = fs::canonicalize(&self.requested_path)?;
+        if resolved != self.canonical_path
+            || descriptor_identity(&self.canonical_path, &descriptor_metadata)? != self.identity
+            || file_identity(&resolved)? != self.identity
+        {
+            return Err(BackupError::UnsafePath(
+                "application store alias changed while its maintenance identity was established"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -349,20 +407,36 @@ impl CoordinatedStorePool {
 pub async fn open_coordinated_pool(
     options: SqliteConnectOptions,
 ) -> Result<CoordinatedStorePool, BackupError> {
-    let store_path = options.get_filename().to_path_buf();
+    let requested_store_path = options.get_filename().to_path_buf();
+    let store_identity = OpenedStoreIdentity::open(&requested_store_path)?;
+    let store_path = store_identity.canonical_path().to_path_buf();
     let maintenance_lock = StoreMaintenanceLock::shared(&store_path).await?;
+    if let Err(error) = store_identity.require_alias_unchanged() {
+        let _ = maintenance_lock.release().await;
+        return Err(error);
+    }
+
+    // SQLite must open the same canonical path whose descriptor established the
+    // maintenance domain. The caller's alias is no longer trusted after this point.
+    let canonical_options = options.filename(&store_path);
     let pool_result = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect_with(canonical_options)
         .await;
     match pool_result {
-        Ok(pool) => Ok(CoordinatedStorePool {
-            inner: Arc::new(CoordinatedStorePoolInner {
-                pool,
-                store_path,
-                maintenance_lock: Mutex::new(Some(maintenance_lock)),
-            }),
-        }),
+        Ok(pool) => {
+            if let Err(error) = store_identity.require_alias_unchanged() {
+                pool.close().await;
+                let _ = maintenance_lock.release().await;
+                return Err(error);
+            }
+            Ok(CoordinatedStorePool {
+                inner: Arc::new(CoordinatedStorePoolInner {
+                    pool,
+                    maintenance_lock: Mutex::new(Some(maintenance_lock)),
+                }),
+            })
+        }
         Err(error) => {
             let _ = maintenance_lock.release().await;
             Err(BackupError::Sqlite(error))
@@ -444,6 +518,111 @@ pub async fn initialize_application_store(
         }
         (result, _) => result,
     }
+}
+
+/// Initializes the production store and opens its live SQLite pool before
+/// handing the exclusive maintenance domain over to a shared runtime lease.
+/// A pinned read transaction keeps the opened store observable to restore for
+/// the whole handoff, so replacement cannot interleave between initialization
+/// and server ownership.
+pub async fn initialize_application_store_for_runtime(
+    store: &Path,
+) -> Result<(StoreInitializationReceipt, CoordinatedStorePool), StoreInitializationError> {
+    require_real_parent(store)?;
+    let maintenance = StoreMaintenanceLock::exclusive(store).await?;
+    let receipt = match initialize_application_store_locked(store).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let _ = maintenance.release().await;
+            return Err(error);
+        }
+    };
+
+    let identity = match OpenedStoreIdentity::open(store) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = maintenance.release().await;
+            return Err(error.into());
+        }
+    };
+    let canonical = identity.canonical_path().to_path_buf();
+    let options = SqliteConnectOptions::new()
+        .filename(&canonical)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = match SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+    {
+        Ok(pool) => pool,
+        Err(error) => {
+            let _ = maintenance.release().await;
+            return Err(BackupError::Sqlite(error).into());
+        }
+    };
+    let mut pinned = match pool.acquire().await {
+        Ok(connection) => connection,
+        Err(error) => {
+            pool.close().await;
+            let _ = maintenance.release().await;
+            return Err(BackupError::Sqlite(error).into());
+        }
+    };
+    let pin_result = async {
+        sqlx::query("BEGIN").execute(&mut *pinned).await?;
+        sqlx::query("SELECT COUNT(*) FROM sqlite_schema")
+            .execute(&mut *pinned)
+            .await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    if let Err(error) = pin_result {
+        drop(pinned);
+        pool.close().await;
+        let _ = maintenance.release().await;
+        return Err(BackupError::Sqlite(error).into());
+    }
+
+    if let Err(error) = maintenance.release().await {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *pinned).await;
+        drop(pinned);
+        pool.close().await;
+        return Err(error.into());
+    }
+    let shared = match StoreMaintenanceLock::shared(&canonical).await {
+        Ok(shared) => shared,
+        Err(error) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *pinned).await;
+            drop(pinned);
+            pool.close().await;
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = sqlx::query("ROLLBACK").execute(&mut *pinned).await {
+        drop(pinned);
+        pool.close().await;
+        let _ = shared.release().await;
+        return Err(BackupError::Sqlite(error).into());
+    }
+    drop(pinned);
+    if let Err(error) = identity.require_alias_unchanged() {
+        pool.close().await;
+        let _ = shared.release().await;
+        return Err(error.into());
+    }
+
+    Ok((
+        receipt,
+        CoordinatedStorePool {
+            inner: Arc::new(CoordinatedStorePoolInner {
+                pool,
+                maintenance_lock: Mutex::new(Some(shared)),
+            }),
+        },
+    ))
 }
 
 async fn initialize_application_store_locked(
@@ -706,14 +885,22 @@ pub async fn verify_backup(path: &Path) -> Result<BackupReceipt, BackupError> {
 }
 
 async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupError> {
-    let metadata = require_regular_file(path, "backup")?;
-    if metadata.len() == 0 {
-        return Err(BackupError::Verification(
-            "backup artifact is empty".to_owned(),
-        ));
-    }
+    // Stage from one no-follow descriptor into a private directory. Schema
+    // inspection and hashing are then both bound to that inaccessible snapshot;
+    // the public path is rechecked before any verification result is returned.
+    let mut opened = OpenedBackup::open(path)?;
+    let workspace_hint = std::env::temp_dir().join(
+        path.file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("backup.sqlite3")),
+    );
+    let workspace = PrivateWorkspace::create(&workspace_hint, "verify")?;
+    let snapshot = workspace.file("artifact.sqlite3");
+    opened.copy_to(&snapshot)?;
+    opened.require_path_unchanged(path)?;
     reject_sqlite_sidecars(path, "backup artifact")?;
-    let pool = open_read_only_pool(path).await?;
+
+    let mut private = OpenedBackup::open(&snapshot)?;
+    let pool = open_read_only_pool(&snapshot).await?;
     let schema = inspect(&pool).await?;
     if schema.version != 0 {
         validate_durable_history(&pool).await?;
@@ -724,14 +911,15 @@ async fn verify_backup_unlocked(path: &Path) -> Result<BackupReceipt, BackupErro
             "backup artifact is an uninitialized SQLite database".to_owned(),
         ));
     }
-    reject_sqlite_sidecars(path, "backup artifact")?;
-    let (sha256, bytes) = hash_file(path)?;
-    reject_sqlite_sidecars(path, "backup artifact")?;
+    let (sha256, bytes) = private.hash()?;
     if bytes == 0 {
         return Err(BackupError::Verification(
             "backup artifact is empty".to_owned(),
         ));
     }
+    opened.require_path_unchanged(path)?;
+    reject_sqlite_sidecars(path, "backup artifact")?;
+    workspace.cleanup()?;
     Ok(BackupReceipt {
         path: path.to_path_buf(),
         sha256,
@@ -793,7 +981,7 @@ async fn restore_verified_backup_locked(
         ));
     }
     let destination_status = if destination.exists() {
-        inspect_destination_version(destination).await
+        inspect_destination_version(destination).await?
     } else {
         DestinationVersion::default()
     };
@@ -850,9 +1038,9 @@ async fn replace_existing_with_recovery(
     expected_replacement: &BackupReceipt,
     destination_was_uninspectable: bool,
 ) -> Result<BackupReceipt, BackupError> {
-    reject_sqlite_sidecars(destination, "restore destination")?;
     let mut opened_destination = OpenedBackup::open_recovery_source(destination)?;
     if destination_was_uninspectable {
+        reject_sqlite_sidecars(destination, "restore destination")?;
         return replace_damaged_with_recovery(
             destination,
             replacement,
@@ -863,31 +1051,23 @@ async fn replace_existing_with_recovery(
         .await;
     }
 
-    // Capture the exact pre-maintenance bytes before changing WAL persistence or
-    // opening the exclusive SQLite maintenance transaction.
-    let recovery = prepare_recovery(
+    switch_inspectable_destination(
         destination,
         replacement,
         workspace,
         expected_replacement,
         &mut opened_destination,
     )
-    .await?;
-    let switch = switch_inspectable_destination(destination, replacement, opened_destination).await;
-    match switch {
-        Ok(()) => Ok(recovery),
-        Err(error) => {
-            remove_owned_recovery(&recovery.path);
-            Err(error)
-        }
-    }
+    .await
 }
 
 async fn switch_inspectable_destination(
     destination: &Path,
     replacement: &Path,
-    opened_destination: OpenedBackup,
-) -> Result<(), BackupError> {
+    workspace: &PrivateWorkspace,
+    expected_replacement: &BackupReceipt,
+    opened_destination: &mut OpenedBackup,
+) -> Result<BackupReceipt, BackupError> {
     let original_journal = read_journal_mode(destination).await?;
     let pool = open_maintenance_pool(destination).await?;
     let maintenance_journal: String = sqlx::query_scalar("PRAGMA journal_mode")
@@ -924,7 +1104,6 @@ async fn switch_inspectable_destination(
         pool.close().await;
         return Err(error);
     }
-
     let transaction = match pool.begin_with("BEGIN EXCLUSIVE").await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -939,19 +1118,46 @@ async fn switch_inspectable_destination(
         pool.close().await;
         return Err(error);
     }
-    drop(opened_destination);
-    if let Err(error) = fs::rename(replacement, destination) {
+
+    // The SQLite write lock is acquired before the recovery bytes are captured
+    // and remains live through the namespace switch. A raw writer can therefore
+    // neither commit into the omitted window nor survive behind a stale inode.
+    let recovery = match prepare_recovery(
+        destination,
+        replacement,
+        workspace,
+        expected_replacement,
+        opened_destination,
+    )
+    .await
+    {
+        Ok(recovery) => recovery,
+        Err(error) => {
+            let _ = transaction.rollback().await;
+            restore_wal_mode_if_changed(&pool, changed_from_wal).await;
+            pool.close().await;
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = atomic_replace_bound(destination, replacement, opened_destination) {
+        let cleanup = remove_owned_recovery(&recovery.path);
         let _ = transaction.rollback().await;
         restore_wal_mode_if_changed(&pool, changed_from_wal).await;
         pool.close().await;
-        return Err(BackupError::Io(error));
+        return match cleanup {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(BackupError::Verification(format!(
+                "{error}; published recovery cleanup failed: {cleanup}"
+            ))),
+        };
     }
 
-    // The switch is committed at rename. Lock release failures cannot honestly
-    // turn that committed state change back into a pre-commit error.
+    // The switch is committed when the no-replace publication succeeds. Lock
+    // release failures cannot honestly turn that state change into a pre-commit error.
     let _ = transaction.rollback().await;
     pool.close().await;
-    Ok(())
+    Ok(recovery)
 }
 
 async fn replace_damaged_with_recovery(
@@ -971,14 +1177,14 @@ async fn replace_damaged_with_recovery(
     .await?;
     if let Err(error) = reject_sqlite_sidecars(destination, "restore destination")
         .and_then(|()| opened_destination.require_path_unchanged(destination))
+        .and_then(|()| atomic_replace_bound(destination, replacement, &mut opened_destination))
     {
-        remove_owned_recovery(&recovery.path);
-        return Err(error);
-    }
-    drop(opened_destination);
-    if let Err(error) = fs::rename(replacement, destination) {
-        remove_owned_recovery(&recovery.path);
-        return Err(BackupError::Io(error));
+        return match remove_owned_recovery(&recovery.path) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(BackupError::Verification(format!(
+                "{error}; published recovery cleanup failed: {cleanup}"
+            ))),
+        };
     }
     Ok(recovery)
 }
@@ -1015,9 +1221,80 @@ async fn prepare_recovery(
     publish_unique_recovery(&recovery_temp, destination, recovery)
 }
 
-fn remove_owned_recovery(path: &Path) {
-    let _ = fs::remove_file(path);
-    let _ = sync_parent(path);
+fn atomic_replace_bound(
+    destination: &Path,
+    replacement: &Path,
+    opened_destination: &mut OpenedBackup,
+) -> Result<(), BackupError> {
+    let replacement_anchor = OpenedBackup::open(replacement)?;
+    opened_destination.require_path_unchanged(destination)?;
+    replacement_anchor.require_path_unchanged(replacement)?;
+
+    // First move the public name out of the way without overwriting anything.
+    // The moved inode is then checked against the anchored descriptor. If an
+    // attacker swapped the path in the final pre-rename gap, that file is put
+    // back with a no-replace hard link and the restore fails closed.
+    let displaced = replacement.with_file_name("displaced-destination.sqlite3");
+    match fs::symlink_metadata(&displaced) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err(BackupError::UnsafePath(
+                "private restore displacement path already exists".to_owned(),
+            ));
+        }
+        Err(error) => return Err(BackupError::Io(error)),
+    }
+    fs::rename(destination, &displaced)?;
+    let displaced_validation = opened_destination
+        .require_path_unchanged(&displaced)
+        .and_then(|()| opened_destination.hash().map(|_| ()))
+        .and_then(|()| opened_destination.require_path_unchanged(&displaced));
+    if let Err(error) = displaced_validation {
+        restore_displaced_no_replace(&displaced, destination)?;
+        return Err(error);
+    }
+
+    // Publish only if the destination name is still absent. A concurrent
+    // replacement wins and is never overwritten. Removing the private source
+    // after linking leaves the public path with one link again, allowing both
+    // descriptor anchors to be validated after the commit point.
+    match fs::hard_link(replacement, destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(BackupError::UnsafePath(
+                "restore destination was created concurrently".to_owned(),
+            ));
+        }
+        Err(error) => return Err(BackupError::Io(error)),
+    }
+    fs::remove_file(replacement)?;
+    replacement_anchor.require_path_unchanged(destination)?;
+    opened_destination.require_path_unchanged(&displaced)?;
+    Ok(())
+}
+
+fn restore_displaced_no_replace(displaced: &Path, destination: &Path) -> Result<(), BackupError> {
+    match fs::hard_link(displaced, destination) {
+        Ok(()) => {
+            fs::remove_file(displaced)?;
+            sync_parent(destination)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(BackupError::Io(error)),
+    }
+}
+
+fn remove_owned_recovery(path: &Path) -> Result<(), BackupError> {
+    remove_owned_recovery_with(path, |owned| fs::remove_file(owned), sync_parent)
+}
+
+fn remove_owned_recovery_with<R, S>(path: &Path, remove: R, sync: S) -> Result<(), BackupError>
+where
+    R: FnOnce(&Path) -> io::Result<()>,
+    S: FnOnce(&Path) -> Result<(), BackupError>,
+{
+    remove(path)?;
+    sync(path)
 }
 
 #[derive(Debug, Default)]
@@ -1026,30 +1303,38 @@ struct DestinationVersion {
     inspectable: bool,
 }
 
-async fn inspect_destination_version(path: &Path) -> DestinationVersion {
-    let Ok(mut file) = OpenOptions::new().read(true).open(path) else {
-        return DestinationVersion::default();
-    };
+async fn inspect_destination_version(path: &Path) -> Result<DestinationVersion, BackupError> {
+    let mut file = OpenOptions::new().read(true).open(path)?;
     let mut header = [0_u8; 16];
-    if file.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
-        return DestinationVersion::default();
+    match file.read_exact(&mut header) {
+        Ok(()) if &header == b"SQLite format 3\0" => {}
+        Ok(()) => return Ok(DestinationVersion::default()),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok(DestinationVersion::default());
+        }
+        Err(error) => return Err(BackupError::Io(error)),
     }
-    let Ok(pool) = open_read_only_pool(path).await else {
-        return DestinationVersion::default();
-    };
-    let declared = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+
+    // A valid SQLite header makes open/query failures operational failures, not
+    // evidence of corruption. In particular SQLITE_BUSY/LOCKED must never route
+    // a healthy destination through the damaged-file replacement path.
+    let pool = open_read_only_pool(path).await?;
+    let declared_result = sqlx::query_scalar::<_, i64>("PRAGMA user_version")
         .fetch_one(&pool)
-        .await
-        .ok()
-        .and_then(|version| u32::try_from(version).ok());
-    let inspection = inspect(&pool).await.ok();
+        .await;
+    let inspection_result = inspect(&pool).await;
     pool.close().await;
-    DestinationVersion {
-        detected: inspection
-            .as_ref()
-            .map(|inspection| inspection.version)
-            .or(declared),
-        inspectable: inspection.is_some(),
+    let declared = declared_result?.try_into().ok();
+    match inspection_result {
+        Ok(inspection) => Ok(DestinationVersion {
+            detected: Some(inspection.version),
+            inspectable: true,
+        }),
+        Err(MigrationError::Storage(error)) => Err(BackupError::Sqlite(error)),
+        Err(_) => Ok(DestinationVersion {
+            detected: declared,
+            inspectable: false,
+        }),
     }
 }
 
@@ -1107,6 +1392,12 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                     OR (heads.last_event_sequence > 0
                             AND (event_stats.event_count IS NULL
                                  OR event_stats.max_sequence <> heads.last_event_sequence))
+                    OR (heads.revision > 0
+                            AND (COALESCE(event_stats.event_count, 0) = 0
+                                 OR NOT EXISTS (
+                                     SELECT 1
+                                     FROM idempotency_records AS records
+                                     WHERE records.room_id = heads.room_id)))
                     OR (event_stats.event_count IS NOT NULL
                             AND (event_stats.min_sequence <> 1
                                  OR event_stats.event_count
@@ -1137,7 +1428,19 @@ async fn validate_durable_history(pool: &SqlitePool) -> Result<(), BackupError> 
                  SELECT states.resource_id
                  FROM resource_states AS states
                  LEFT JOIN room_mutation_heads AS heads ON heads.room_id = states.room_id
-                 WHERE heads.room_id IS NULL OR states.revision > heads.revision
+                 WHERE heads.room_id IS NULL
+                    OR states.revision > heads.revision
+                    OR (states.revision > 0
+                        AND (NOT EXISTS (
+                                SELECT 1
+                                FROM durable_events AS events
+                                WHERE events.room_id = states.room_id
+                                  AND events.entity_id = states.resource_id)
+                             OR NOT EXISTS (
+                                SELECT 1
+                                FROM idempotency_records AS records
+                                WHERE records.room_id = states.room_id
+                                  AND records.resource_id = states.resource_id)))
              ),
              idempotency_violations AS (
                  SELECT records.idempotency_key
@@ -1335,39 +1638,6 @@ fn require_regular_file(path: &Path, description: &str) -> Result<fs::Metadata, 
     Ok(metadata)
 }
 
-fn cleanup_checkpointed_wal_sidecars(path: &Path) -> Result<(), BackupError> {
-    let wal = sqlite_sidecar(path, "-wal");
-    match fs::symlink_metadata(&wal) {
-        Ok(metadata) if metadata.len() != 0 => {
-            return Err(BackupError::Verification(format!(
-                "coordinated pool closed with {} committed WAL bytes still pending",
-                metadata.len()
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(BackupError::Io(error)),
-    }
-
-    let mut removed = false;
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = sqlite_sidecar(path, suffix);
-        match fs::symlink_metadata(&sidecar) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Ok(metadata) => {
-                validate_regular_metadata(&metadata, &sidecar, "checkpointed SQLite sidecar")?;
-                fs::remove_file(sidecar)?;
-                removed = true;
-            }
-            Err(error) => return Err(BackupError::Io(error)),
-        }
-    }
-    if removed {
-        sync_parent(path)?;
-    }
-    Ok(())
-}
-
 fn reject_sqlite_sidecars(path: &Path, description: &str) -> Result<(), BackupError> {
     for suffix in SQLITE_SIDECARS {
         let sidecar = sqlite_sidecar(path, suffix);
@@ -1465,6 +1735,34 @@ impl OpenedBackup {
             )));
         }
         Ok(())
+    }
+
+    fn hash(&mut self) -> Result<(String, u64), BackupError> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut bytes = 0_u64;
+        loop {
+            let read = self.file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes = bytes
+                .checked_add(read as u64)
+                .ok_or_else(|| BackupError::Verification("backup size overflow".to_owned()))?;
+        }
+        let metadata = self.file.metadata()?;
+        if descriptor_identity(&self.source, &metadata)? != self.identity
+            || metadata.len() != self.bytes
+            || bytes != self.bytes
+        {
+            return Err(BackupError::Verification(format!(
+                "opened {} changed while it was being hashed",
+                self.description
+            )));
+        }
+        Ok((format!("{:x}", hasher.finalize()), bytes))
     }
 
     fn require_path_unchanged(&self, path: &Path) -> Result<(), BackupError> {
@@ -1598,13 +1896,20 @@ fn publish_unique_recovery(
         match fs::hard_link(source, &recovery_path) {
             Ok(()) => {
                 if let Err(error) = fs::remove_file(source) {
-                    let _ = fs::remove_file(&recovery_path);
-                    return Err(BackupError::Io(error));
+                    return match remove_owned_recovery(&recovery_path) {
+                        Ok(()) => Err(BackupError::Io(error)),
+                        Err(cleanup) => Err(BackupError::Verification(format!(
+                            "recovery publication source cleanup failed: {error}; published recovery cleanup failed: {cleanup}"
+                        ))),
+                    };
                 }
                 if let Err(error) = sync_parent(&recovery_path) {
-                    let _ = fs::remove_file(&recovery_path);
-                    let _ = sync_parent(&recovery_path);
-                    return Err(error);
+                    return match remove_owned_recovery(&recovery_path) {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(BackupError::Verification(format!(
+                            "recovery publication parent sync failed: {error}; published recovery cleanup failed: {cleanup}"
+                        ))),
+                    };
                 }
                 return Ok(BackupReceipt {
                     path: recovery_path,
@@ -1819,5 +2124,37 @@ mod tests {
                 if message.contains("injected temporary cleanup failure")
         ));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_cleanup_propagates_remove_and_parent_sync_failures() {
+        let path = Path::new("owned-recovery.sqlite3");
+        let remove_error = remove_owned_recovery_with(
+            path,
+            |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected remove failure",
+                ))
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(remove_error.contains("injected remove failure"));
+
+        let sync_error = remove_owned_recovery_with(
+            path,
+            |_| Ok(()),
+            |_| {
+                Err(BackupError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected parent sync failure",
+                )))
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(sync_error.contains("injected parent sync failure"));
     }
 }

@@ -218,21 +218,21 @@ pub async fn serve_on(
     listener: TcpListener,
     config: AppConfig,
     live: LiveDependencies,
+    preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
     let auth = AuthState::disabled(config.mode);
-    serve_on_with_auth(listener, config, live, auth).await
+    serve_on_with_auth(listener, config, live, auth, preferences).await
 }
 
-/// Serves with the one-time authentication state created by the launcher.
+/// Serves with launcher-created authentication and an already coordinated store.
+/// The caller owns the maintenance lease for the lifetime of this future.
 pub async fn serve_on_with_auth(
     listener: TcpListener,
     config: AppConfig,
     live: LiveDependencies,
     auth: AuthState,
+    preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
-    let preferences = terminalq_store::preferences::PreferenceStore::open(config.store_path())
-        .await
-        .map_err(|_| ServerError::StoreUnavailable)?;
     let owner =
         PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|_| ServerError::StoreUnavailable)?;
     let now: DateTime<Utc> = SystemTime::now().into();

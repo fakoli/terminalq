@@ -126,19 +126,19 @@ pub fn inspect(
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<SchemaInspection, MigrationError>> + Send + '_>> {
     Box::pin(async move {
         let expected = expected_schemas().await?;
-        let mut connection = pool.acquire().await?;
-        sqlx::query("BEGIN").execute(&mut *connection).await?;
-        let inspection = match detect_version(&mut connection, &expected).await {
-            Ok(version) => validate_integrity(&mut connection, version)
+        let mut transaction = pool.begin().await?;
+        let inspection = match detect_version(&mut transaction, &expected).await {
+            Ok(version) => validate_integrity(&mut transaction, version)
                 .await
                 .map(|()| SchemaInspection { version }),
             Err(error) => Err(error),
         };
-        let rollback = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-        match (inspection, rollback) {
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(MigrationError::Storage(error)),
-            (Ok(inspection), Ok(_)) => Ok(inspection),
+        match inspection {
+            Err(error) => Err(error),
+            Ok(inspection) => {
+                transaction.rollback().await?;
+                Ok(inspection)
+            }
         }
     })
 }
@@ -153,56 +153,72 @@ where
     Fut: Future<Output = ()> + Send,
 {
     let expected = expected_schemas().await?;
-    let mut connection = pool.acquire().await?;
-    sqlx::query("BEGIN").execute(&mut *connection).await?;
+    let mut transaction = pool.begin().await?;
     let inspection = async {
-        let version = detect_version(&mut connection, &expected).await?;
+        let version = detect_version(&mut transaction, &expected).await?;
         interleave().await;
-        validate_integrity(&mut connection, version).await?;
+        validate_integrity(&mut transaction, version).await?;
         Ok::<_, MigrationError>(SchemaInspection { version })
     }
     .await;
-    let rollback = sqlx::query("ROLLBACK").execute(&mut *connection).await;
-    match (inspection, rollback) {
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(MigrationError::Storage(error)),
-        (Ok(inspection), Ok(_)) => Ok(inspection),
+    match inspection {
+        Err(error) => Err(error),
+        Ok(inspection) => {
+            transaction.rollback().await?;
+            Ok(inspection)
+        }
     }
 }
 
-/// Initializes an empty pool through SQLx's embedded migrations, then installs
-/// and validates the application migration ledger. Existing stores are refused.
+/// Initializes an empty pool atomically with the application schema, migration
+/// ledger, and declared version. A concurrent initializer that commits first is
+/// accepted as the same completed initialization.
 pub(crate) fn initialize_fresh(
     pool: &SqlitePool,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<MigrationReport, MigrationError>> + Send + '_>> {
     Box::pin(async move {
-        let inspection = inspect(pool).await?;
-        if inspection.version != 0 {
+        let before = inspect(pool).await?;
+        if before.version == STORE_SCHEMA_VERSION {
+            return Ok(MigrationReport {
+                from_version: before.version,
+                to_version: before.version,
+                applied_versions: Vec::new(),
+            });
+        }
+        if before.version != 0 {
             return Err(incompatible(
-                i64::from(inspection.version),
+                i64::from(before.version),
                 "fresh initialization requires an empty store",
             ));
         }
 
-        SQLX_MIGRATOR
-            .run(pool)
-            .await
-            .map_err(|error| MigrationError::Storage(sqlx::Error::Protocol(error.to_string())))?;
-        sqlx::query(VERSIONED_MIGRATION).execute(pool).await?;
-        for migration in MIGRATIONS {
-            let checksum = Sha256::digest(migration.sql.as_bytes());
-            sqlx::query(
-                "INSERT INTO terminalq_schema_migrations (version, name, checksum)
-                 VALUES (?, ?, ?)",
-            )
-            .bind(i64::from(migration.version))
-            .bind(migration.name)
-            .bind(checksum.as_slice())
-            .execute(pool)
-            .await?;
+        let migration = sqlx::migrate::Migration::new(
+            1,
+            std::borrow::Cow::Borrowed("atomic_terminalq_schema"),
+            sqlx::migrate::MigrationType::Simple,
+            std::borrow::Cow::Owned(fresh_initialization_sql()),
+            false,
+        );
+        let migrator = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(vec![migration]),
+            ignore_missing: false,
+            locking: true,
+            no_tx: false,
+        };
+        if let Err(error) = migrator.run(pool).await {
+            let after_error = inspect(pool).await?;
+            if after_error.version == STORE_SCHEMA_VERSION {
+                return Ok(MigrationReport {
+                    from_version: after_error.version,
+                    to_version: after_error.version,
+                    applied_versions: Vec::new(),
+                });
+            }
+            return Err(MigrationError::Storage(sqlx::Error::Protocol(
+                error.to_string(),
+            )));
         }
-        let user_version = format!("PRAGMA user_version = {STORE_SCHEMA_VERSION}");
-        sqlx::query(&user_version).execute(pool).await?;
+
         let final_version = inspect(pool).await?.version;
         Ok(MigrationReport {
             from_version: 0,
@@ -213,6 +229,21 @@ pub(crate) fn initialize_fresh(
                 .collect(),
         })
     })
+}
+
+fn fresh_initialization_sql() -> String {
+    let initial_checksum = format!("{:x}", Sha256::digest(INITIAL_MIGRATION.as_bytes()));
+    let versioned_checksum = format!("{:x}", Sha256::digest(VERSIONED_MIGRATION.as_bytes()));
+    format!(
+        "{INITIAL_MIGRATION}\n\
+         {PREFERENCES_MIGRATION}\n\
+         {VERSIONED_MIGRATION}\n\
+         INSERT INTO terminalq_schema_migrations (version, name, checksum)\n\
+         VALUES (1, 'initial', X'{initial_checksum}');\n\
+         INSERT INTO terminalq_schema_migrations (version, name, checksum)\n\
+         VALUES (2, 'versioned_migrations', X'{versioned_checksum}');\n\
+         PRAGMA user_version = {STORE_SCHEMA_VERSION};"
+    )
 }
 
 /// Applies every pending migration in one `BEGIN IMMEDIATE` transaction.
@@ -480,7 +511,7 @@ async fn schema_objects(
         "SELECT type, name, tbl_name, sql
          FROM sqlite_schema
          WHERE sql IS NOT NULL
-           AND name NOT LIKE 'sqlite_%'
+           AND name NOT GLOB 'sqlite_*'
            AND name <> '_sqlx_migrations'
          ORDER BY type, name",
     )

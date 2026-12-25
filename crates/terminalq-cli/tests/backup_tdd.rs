@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_cli::backup::{
     BackupError, BackupOutcome, StoreInitializationError, create_verified_backup,
-    initialize_application_store, open_coordinated_pool, restore_verified_backup, verify_backup,
+    initialize_application_store, initialize_application_store_for_runtime, open_coordinated_pool,
+    restore_verified_backup, verify_backup,
 };
 use terminalq_store::migrations::{inspect, migrate};
 
@@ -802,6 +803,115 @@ async fn every_sqlite_sidecar_is_rejected_for_artifacts_and_restore_destinations
 }
 
 #[tokio::test]
+async fn busy_current_destination_is_not_misclassified_as_damaged_or_downgraded() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("v1-source.sqlite3");
+    let backup_path = directory.path().join("v1.backup.sqlite3");
+    let destination_path = directory.path().join("v2-destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create older trusted backup");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    migrate(&destination)
+        .await
+        .expect("upgrade destination to v2");
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let mut exclusive = destination.acquire().await.unwrap();
+    sqlx::query("BEGIN EXCLUSIVE")
+        .execute(&mut *exclusive)
+        .await
+        .unwrap();
+
+    let result = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    assert!(
+        result.is_err(),
+        "SQLITE_BUSY/LOCKED must not route a healthy v2 destination through damaged replacement"
+    );
+    sqlx::query("ROLLBACK")
+        .execute(&mut *exclusive)
+        .await
+        .unwrap();
+    drop(exclusive);
+    destination.close().await;
+
+    let reopened = connect_read_only(&destination_path).await;
+    assert_eq!(inspect(&reopened).await.unwrap().version, 2);
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn recovery_snapshot_includes_commits_that_precede_the_destination_lock() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let destination_path = directory.path().join("destination.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create trusted backup");
+    source.close().await;
+
+    let destination = seed_v1(&destination_path).await;
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = MEMORY")
+        .fetch_one(&destination)
+        .await
+        .unwrap();
+    assert_eq!(mode, "memory");
+    let mut writer = destination.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"committed-before-lock\"}'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+
+    let backup_for_restore = backup_path.clone();
+    let destination_for_restore = destination_path.clone();
+    let digest = trusted.sha256.clone();
+    let restore = async move {
+        restore_verified_backup(&backup_for_restore, &digest, &destination_for_restore).await
+    };
+    let release_writer = async {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while recovery_artifacts(directory.path(), &destination_path).is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+    };
+
+    let (restored, ()) = tokio::join!(restore, release_writer);
+    let restored = restored.expect("restore after the raw writer commits");
+    destination.close().await;
+    let recovery = restored.recovery.expect("existing destination recovery");
+    let recovery_pool = connect_read_only(&recovery.path).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
+        )
+        .fetch_one(&recovery_pool)
+        .await
+        .unwrap(),
+        "{\"status\":\"committed-before-lock\"}",
+        "recovery snapshot omitted a commit completed before BEGIN EXCLUSIVE"
+    );
+    recovery_pool.close().await;
+}
+
+#[tokio::test]
 async fn restore_refuses_an_open_rollback_journal_store_without_switching_files() {
     let directory = TestDirectory::new();
     let source_path = directory.path().join("source.sqlite3");
@@ -853,6 +963,96 @@ async fn restore_refuses_an_open_rollback_journal_store_without_switching_files(
     rollback_pool.close().await;
     let reopened = connect(&destination_path, false).await;
     assert_eq!(recovery_snapshot(&reopened).await, before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_one_coordinated_pool_does_not_retire_another_pools_sqlite_sidecars() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let seeded = seed_v1(&store_path).await;
+    seeded.close().await;
+
+    let options = || {
+        SqliteConnectOptions::new()
+            .filename(&store_path)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+    };
+    let first = open_coordinated_pool(options()).await.unwrap();
+    let second = open_coordinated_pool(options()).await.unwrap();
+    let mut second_connection = second.acquire().await.unwrap();
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"second-live\"}'")
+        .execute(&mut *second_connection)
+        .await
+        .unwrap();
+    let wal_path = PathBuf::from(format!("{}-wal", store_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", store_path.display()));
+    let wal_inode = std::fs::metadata(&wal_path).unwrap().ino();
+    let shm_inode = std::fs::metadata(&shm_path).unwrap().ino();
+
+    first
+        .close()
+        .await
+        .expect("one shared lease must not checkpoint, change journal mode, or unlink sidecars");
+    assert_eq!(
+        std::fs::metadata(&wal_path).unwrap().ino(),
+        wal_inode,
+        "closing an independent pool replaced the live WAL"
+    );
+    assert_eq!(
+        std::fs::metadata(&shm_path).unwrap().ino(),
+        shm_inode,
+        "closing an independent pool replaced the live SHM"
+    );
+    sqlx::query("UPDATE resource_states SET state_json = '{\"status\":\"second-still-live\"}'")
+        .execute(&mut *second_connection)
+        .await
+        .expect("the independent coordinated pool must remain usable");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state_json FROM resource_states WHERE resource_id = 'res_brief'"
+        )
+        .fetch_one(&mut *second_connection)
+        .await
+        .unwrap(),
+        "{\"status\":\"second-still-live\"}"
+    );
+    drop(second_connection);
+    second.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn production_runtime_pool_retains_restore_maintenance_ownership() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("source.backup.sqlite3");
+    let store_path = directory.path().join("production.sqlite3");
+
+    let source = seed_v1(&source_path).await;
+    migrate(&source).await.unwrap();
+    let trusted = create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create current-schema restore artifact");
+    source.close().await;
+    let production = seed_v1(&store_path).await;
+    production.close().await;
+
+    let (_receipt, runtime_pool) = initialize_application_store_for_runtime(&store_path)
+        .await
+        .expect("initialize and open production runtime pool");
+    let error = restore_verified_backup(&backup_path, &trusted.sha256, &store_path)
+        .await
+        .expect_err("restore must not interleave the live production pool")
+        .to_string();
+    assert!(
+        error.contains("maintenance") || error.contains("sidecar"),
+        "unexpected live runtime restore error: {error}"
+    );
+    runtime_pool.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -949,7 +1149,6 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
     let source_path = directory.path().join("source.sqlite3");
     let backup_path = directory.path().join("source.backup.sqlite3");
     let destination_path = directory.path().join("destination.sqlite3");
-    let displaced_path = directory.path().join("destination.displaced.sqlite3");
 
     let source = seed_v1(&source_path).await;
     let trusted = create_verified_backup(&source_path, &backup_path)
@@ -958,6 +1157,17 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
     source.close().await;
 
     let destination = seed_v1(&destination_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(64 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&destination)
+        .await
+        .unwrap();
     let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
         .fetch_one(&destination)
         .await
@@ -965,47 +1175,29 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
     assert_eq!(mode, "delete");
     destination.close().await;
 
-    let rollback_options = SqliteConnectOptions::new()
-        .filename(&destination_path)
-        .create_if_missing(false)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Delete);
-    let blocker = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(rollback_options)
-        .await
-        .unwrap();
-    let mut reader = blocker.acquire().await.unwrap();
-    sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
-    sqlx::query("SELECT state_json FROM resource_states")
-        .fetch_one(&mut *reader)
-        .await
-        .unwrap();
-
-    let backup_for_restore = backup_path.clone();
-    let destination_for_restore = destination_path.clone();
-    let digest = trusted.sha256.clone();
-    let restore = async move {
-        restore_verified_backup(&backup_for_restore, &digest, &destination_for_restore).await
-    };
-    let replace_destination = async {
+    let parent = directory.path().to_path_buf();
+    let destination_for_race = destination_path.clone();
+    let racer = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while recovery_artifacts(directory.path(), &destination_path).is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "restore never published its recovery artifact"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        while !restore_workspace_has_file(
+            &parent,
+            &destination_for_race,
+            "displaced-destination.sqlite3",
+        ) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        std::fs::rename(&destination_path, &displaced_path).unwrap();
-        std::fs::write(&destination_path, b"concurrent replacement").unwrap();
-        sqlx::query("ROLLBACK").execute(&mut *reader).await.unwrap();
-        drop(reader);
-        blocker.close().await;
-    };
+        std::fs::write(&destination_for_race, b"concurrent replacement").unwrap();
+        true
+    });
 
-    let (restore, ()) = tokio::join!(restore, replace_destination);
+    let restore = restore_verified_backup(&backup_path, &trusted.sha256, &destination_path).await;
+    assert!(
+        racer.join().unwrap(),
+        "restore never anchored the displaced destination"
+    );
 
     assert!(
         restore.is_err(),
@@ -1015,7 +1207,6 @@ async fn destination_replaced_after_recovery_publication_is_not_overwritten() {
         std::fs::read(&destination_path).unwrap(),
         b"concurrent replacement"
     );
-    assert!(displaced_path.is_file());
     assert!(
         recovery_artifacts(directory.path(), &destination_path).is_empty(),
         "pre-switch failure leaked an owned recovery artifact"
@@ -1230,6 +1421,40 @@ async fn restore_rejects_backup_path_replaced_after_validation() {
 
     let unchanged = connect(&destination_path, false).await;
     assert_eq!(recovery_snapshot(&unchanged).await, before);
+}
+
+#[tokio::test]
+async fn verification_rejects_nonzero_revisions_without_event_and_idempotency_history() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("source.sqlite3");
+    let backup_path = directory.path().join("history-gap.backup.sqlite3");
+    let source = seed_v1(&source_path).await;
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create baseline backup");
+    source.close().await;
+
+    let artifact = connect(&backup_path, false).await;
+    sqlx::raw_sql(
+        "DELETE FROM durable_events;\
+         DELETE FROM idempotency_records;\
+         UPDATE room_mutation_heads SET last_event_sequence = 0;",
+    )
+    .execute(&artifact)
+    .await
+    .unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+        .fetch_one(&artifact)
+        .await
+        .unwrap();
+    assert_eq!(mode, "delete");
+    artifact.close().await;
+
+    let error = verify_backup(&backup_path).await.unwrap_err().to_string();
+    assert!(
+        error.contains("durable history"),
+        "nonzero resource and room revisions without history were accepted: {error}"
+    );
 }
 
 #[tokio::test]
@@ -1571,6 +1796,76 @@ async fn migration_damage_is_restored_from_the_verified_pre_upgrade_backup() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn standalone_verification_binds_schema_validation_and_hashing_to_one_descriptor() {
+    let directory = TestDirectory::new();
+    let source_path = directory.path().join("verify-source.sqlite3");
+    let unique = directory.path().file_name().unwrap().to_string_lossy();
+    let backup_path = directory
+        .path()
+        .join(format!("verify-race-{unique}.sqlite3"));
+    let saved_path = directory.path().join("verify-race.saved.sqlite3");
+    let source = seed_v1(&source_path).await;
+    let padding = format!("{{\"padding\":\"{}\"}}", "x".repeat(32 * 1024 * 1024));
+    sqlx::query("UPDATE resource_states SET state_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE durable_events SET payload_json = ?")
+        .bind(&padding)
+        .execute(&source)
+        .await
+        .unwrap();
+    create_verified_backup(&source_path, &backup_path)
+        .await
+        .expect("create large verification artifact");
+    source.close().await;
+
+    let workspace_prefix = format!(
+        ".{}.verify-",
+        backup_path.file_name().unwrap().to_string_lossy()
+    );
+    let backup_for_swap = backup_path.clone();
+    let saved_for_swap = saved_path.clone();
+    let swapper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let staged = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&workspace_prefix)
+                });
+            if staged {
+                std::fs::rename(&backup_for_swap, &saved_for_swap).unwrap();
+                std::fs::write(&backup_for_swap, b"concurrent verification replacement").unwrap();
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    });
+
+    let result = verify_backup(&backup_path).await;
+    assert!(
+        swapper.join().unwrap(),
+        "verification staging was not observed"
+    );
+    assert!(
+        result.is_err(),
+        "verification accepted a public path replaced between validation and hashing"
+    );
+    assert_eq!(
+        std::fs::read(&backup_path).unwrap(),
+        b"concurrent verification replacement"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn standalone_verification_is_read_only_and_creates_no_maintenance_file() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1621,6 +1916,80 @@ async fn live_maintenance_files_are_private_single_link_files() {
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(metadata.nlink(), 1);
     pool.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn coordinated_pool_alias_uses_the_canonical_store_maintenance_lock() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let alias_path = directory.path().join("store-alias.sqlite3");
+    let source = seed_v1(&store_path).await;
+    source.close().await;
+    symlink(&store_path, &alias_path).expect("create store alias");
+
+    let options = SqliteConnectOptions::new()
+        .filename(&alias_path)
+        .create_if_missing(false)
+        .foreign_keys(true);
+    let pool = open_coordinated_pool(options)
+        .await
+        .expect("open coordinated pool through a stable alias");
+
+    let canonical_lock = directory
+        .path()
+        .join(".store.sqlite3.terminalq-maintenance.lock");
+    let alias_lock = directory
+        .path()
+        .join(".store-alias.sqlite3.terminalq-maintenance.lock");
+    assert!(canonical_lock.is_file());
+    assert!(
+        !alias_lock.exists(),
+        "a store alias must not create an independent maintenance domain"
+    );
+    let error = initialize_application_store(&store_path)
+        .await
+        .expect_err("canonical maintenance must be blocked by the aliased pool")
+        .to_string();
+    assert!(
+        error.contains("maintenance") || error.contains("closed"),
+        "unexpected canonical maintenance error: {error}"
+    );
+    pool.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hard_link_store_alias_is_rejected_before_creating_a_lock() {
+    let directory = TestDirectory::new();
+    let store_path = directory.path().join("store.sqlite3");
+    let alias_path = directory.path().join("store-hard-link.sqlite3");
+    let source = seed_v1(&store_path).await;
+    source.close().await;
+    std::fs::hard_link(&store_path, &alias_path).expect("create ambiguous store alias");
+
+    let options = SqliteConnectOptions::new()
+        .filename(&alias_path)
+        .create_if_missing(false)
+        .foreign_keys(true);
+    let error = open_coordinated_pool(options)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("hard-linked"),
+        "unexpected alias error: {error}"
+    );
+    assert!(
+        !directory
+            .path()
+            .join(".store-hard-link.sqlite3.terminalq-maintenance.lock")
+            .exists(),
+        "an ambiguous alias must fail before deriving a maintenance lock"
+    );
 }
 
 #[tokio::test]

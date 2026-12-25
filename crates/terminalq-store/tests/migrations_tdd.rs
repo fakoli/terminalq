@@ -284,6 +284,149 @@ async fn fresh_database_applies_all_versions_and_repeated_migration_is_a_noop() 
 }
 
 #[tokio::test]
+async fn failed_fresh_initialization_rolls_back_and_retry_succeeds() {
+    let directory = TestDirectory::new();
+    let template_path = directory.path().join("migration-template.sqlite3");
+    let template = connect(&template_path, true, false).await;
+    migrate(&template)
+        .await
+        .expect("measure the complete application migration footprint");
+    let required_pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&template)
+        .await
+        .unwrap();
+    template.close().await;
+    let failure_limit = required_pages
+        .checked_sub(1)
+        .expect("application schema requires more than one page");
+
+    let path = directory.path().join("store.sqlite3");
+    let pool = connect(&path, true, false).await;
+    let limited: i64 = sqlx::query_scalar(&format!("PRAGMA max_page_count = {failure_limit}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(limited, failure_limit);
+
+    let store = PreferenceStore::new(pool.clone());
+    store
+        .initialize()
+        .await
+        .expect_err("the injected page limit must interrupt fresh initialization");
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE sql IS NOT NULL
+               AND name NOT LIKE 'sqlite_%'
+               AND name <> '_sqlx_migrations'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0,
+        "a failed fresh initialization must leave no partial schema or ledger"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let restored_limit: i64 = sqlx::query_scalar("PRAGMA max_page_count = 1073741823")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(restored_limit > required_pages);
+    store
+        .initialize()
+        .await
+        .expect("retry after a failed fresh initialization");
+    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn concurrent_fresh_initializers_converge_on_one_complete_schema() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("store.sqlite3");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .expect("connect concurrent initialization pool");
+    let first = PreferenceStore::new(pool.clone());
+    let second = PreferenceStore::new(pool.clone());
+    let third = PreferenceStore::new(pool.clone());
+    let fourth = PreferenceStore::new(pool.clone());
+
+    let results = tokio::join!(
+        first.initialize(),
+        second.initialize(),
+        third.initialize(),
+        fourth.initialize()
+    );
+    for result in [results.0, results.1, results.2, results.3] {
+        result.expect("concurrent fresh initializer must recover cleanly");
+    }
+
+    assert_eq!(inspect(&pool).await.unwrap().version, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM terminalq_schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn sqlite_prefix_lookalikes_are_not_hidden_from_schema_validation() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("sqlite-lookalike.sqlite3");
+    let pool = connect(&path, true, false).await;
+    sqlx::raw_sql(
+        "CREATE TABLE sqliteArchive (value TEXT NOT NULL);\
+         INSERT INTO sqliteArchive VALUES ('keep-me');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        migrate(&pool).await,
+        Err(MigrationError::IncompatibleSchema { .. })
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT value FROM sqliteArchive")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "keep-me"
+    );
+}
+
+#[tokio::test]
 async fn rejects_unknown_or_future_schemas_without_destructive_initialization() {
     let directory = TestDirectory::new();
     let unknown_path = directory.path().join("unknown.sqlite3");

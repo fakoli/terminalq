@@ -132,9 +132,10 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
         .map_err(|error| format!("cannot start async runtime: {error}"))?;
     runtime.block_on(async {
         setup::prepare(config).map_err(|error| format!("setup failed: {error}"))?;
-        let store = crate::backup::initialize_application_store(&config.store_path())
-            .await
-            .map_err(|error| format!("store initialization failed: {error}"))?;
+        let (store, coordinated_pool) =
+            crate::backup::initialize_application_store_for_runtime(&config.store_path())
+                .await
+                .map_err(|error| format!("store initialization failed: {error}"))?;
         {
             let mut stderr = io::stderr().lock();
             write_maintenance_warning(&mut stderr, store.maintenance_warning.as_deref())
@@ -157,12 +158,25 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             cleanup_auth.expire_bootstrap();
             let _ = fs::remove_file(cleanup_path);
         });
-        let server = tokio::spawn(serve_on_with_auth(
-            listener,
-            config.clone(),
-            live.clone(),
-            auth,
-        ));
+        let preferences = coordinated_pool.preference_store();
+        let server_config = config.clone();
+        let server_live = live.clone();
+        let server = tokio::spawn(async move {
+            let result = serve_on_with_auth(
+                listener,
+                server_config,
+                server_live,
+                auth,
+                preferences,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            let close = coordinated_pool
+                .close()
+                .await
+                .map_err(|error| format!("cannot close coordinated store pool: {error}"));
+            result.and(close)
+        });
         if let Err(error) = launch_browser(&handoff.path) {
             server.abort();
             return Err(error);
