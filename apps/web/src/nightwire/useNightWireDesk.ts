@@ -16,6 +16,7 @@ import {
   convergeNightWireSnapshot,
   deduplicateRoomSnapshot,
   isMandateConflictProblemError,
+  isValidNightWireSnapshot,
   mergeRoomEvent,
   parseNightWireMandateUpdateResultText,
   parseNightWireProblemResponse,
@@ -180,7 +181,7 @@ function scopedSeedSnapshot(
   if (roomId === null || principalId === null || !snapshot) {
     return null;
   }
-  if (snapshot.room.room_id !== roomId) {
+  if (!isValidNightWireSnapshot(snapshot, roomId)) {
     return null;
   }
   return deduplicateRoomSnapshot(snapshot);

@@ -980,7 +980,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     expect(askInput.value).toBe("What about Bitcoin?");
 
-    // 3. 503 failure surfaces ThreadErrorCard; dismissing returns to activeBriefing (NOT stale ScopeSheetCard!) (F3)
+    // 3. 503 failure surfaces ThreadErrorCard; Retry filing reuses exact same idempotency_key (attempt 4)
     fireEvent.change(askInput, { target: { value: "Check AAPL cap" } });
     fireEvent.submit(askInput.closest("form")!);
 
@@ -1449,10 +1449,18 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     // Reject the FIRST (stale) retry after the second is already in flight: must NOT surface stale error
     await act(async () => {
-      rejectFirstRetry(new Error("Stale first failure"));
+      rejectFirstRetry({
+        type: "about:blank",
+        title: "Mandate unavailable",
+        status: 503,
+        detail: "Stale first failure",
+        code: "mandate_unavailable",
+        instance: "",
+      } as unknown as Error);
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
     expect(screen.queryByText("Stale first failure")).toBeNull();
+    expect(screen.queryByText("Unable to reload mandate.")).toBeNull();
     void resolveFirstRetry;
 
     // Resolve the SECOND (latest) retry cleanly
@@ -1560,12 +1568,15 @@ describe("Night Wire workspace integration, version history, and recovery states
       ).toBeTruthy();
     });
 
-    // Edit draft AND click Retry filing BEFORE the 409 refresh finishes
+    // Edit draft AND double-click Retry filing BEFORE the 409 refresh finishes (Round 3 F1)
     const riskParticipant = golden.participants.find(
       (p) => p.kind === "bot" && (p.callsign?.toLowerCase() === "vigil" || p.handle === "@risk"),
     );
     fireEvent.change(askInput, { target: { value: "@risk Revised prompt after conflict" } });
-    fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
+    const retryButton = screen.getByRole("button", { name: "Retry filing" }) as HTMLButtonElement;
+    fireEvent.click(retryButton);
+    expect(retryButton.disabled).toBe(true);
+    fireEvent.click(retryButton);
 
     // Retry must still be waiting for the slow refresh (not sent with stale expected_revision: 8)
     expect(receivedRequests).toHaveLength(1);
@@ -1573,6 +1584,11 @@ describe("Night Wire workspace integration, version history, and recovery states
     resolveSlowRefresh(jsonResponse(refreshedSnapshot, 200));
 
     await waitFor(() => expect(receivedRequests).toHaveLength(2));
+    // Give microtasks a turn to verify double-click did not dispatch a duplicate 3rd submission
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    });
+    expect(receivedRequests).toHaveLength(2);
     expect(receivedRequests[1]?.prompt).toBe("@risk Revised prompt after conflict");
     expect(receivedRequests[1]?.expected_revision).toBe(12);
     expect(receivedRequests[1]?.idempotency_key).not.toBe(receivedRequests[0]?.idempotency_key);
@@ -1585,7 +1601,9 @@ describe("Night Wire workspace integration, version history, and recovery states
     const golden = loadGoldenSnapshot();
     const goldenSession = loadGoldenSession();
 
-    // 1. TerminalQAppView rejects NaN revision or mismatched synthetic flag (F6)
+    // 1. TerminalQAppView mounts NightWireWorkspace (.nightwire-app) for valid enriched snapshot,
+    // and falls back to legacy NightWireShell for NaN revision, mismatched synthetic flag,
+    // mismatched room_id, or non-integer counts/source_count (Round 3 F2/F4)
     const malformedForApp = structuredClone(golden) as unknown as Record<string, unknown>;
     malformedForApp.revision = Number.NaN;
     const { rerender, unmount } = render(
@@ -1599,7 +1617,9 @@ describe("Night Wire workspace integration, version history, and recovery states
         }}
       />,
     );
-    expect(document.querySelector(".nightwire-workspace")).toBeNull();
+    expect(document.querySelector(".nightwire-app")).toBeNull();
+    expect(document.querySelector(".nw-side-panel")).not.toBeNull();
+    expect(screen.getByText("TerminalQ")).toBeTruthy();
 
     const mismatchedSynthetic = structuredClone(golden);
     mismatchedSynthetic.synthetic = false;
@@ -1614,10 +1634,74 @@ describe("Night Wire workspace integration, version history, and recovery states
         }}
       />,
     );
-    expect(document.querySelector(".nightwire-workspace")).toBeNull();
+    expect(document.querySelector(".nightwire-app")).toBeNull();
+    expect(document.querySelector(".nw-side-panel")).not.toBeNull();
+
+    // Mismatched state.roomId vs snapshot.room.room_id must not mount NightWireWorkspace (F4)
+    rerender(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_other_wire",
+          snapshot: golden as unknown as LastRoomState["snapshot"] & object,
+          notice: null,
+        }}
+      />,
+    );
+    expect(document.querySelector(".nightwire-app")).toBeNull();
+
+    // Invalid counts field must not mount NightWireWorkspace (F4)
+    const badCountsSnapshot = structuredClone(golden);
+    badCountsSnapshot.counts.participants = -1;
+    rerender(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: badCountsSnapshot as unknown as LastRoomState["snapshot"] & object,
+          notice: null,
+        }}
+      />,
+    );
+    expect(document.querySelector(".nightwire-app")).toBeNull();
+
+    // Positive control: valid enriched snapshot mounts .nightwire-app (proves selector is non-vacuous)
+    const positiveSse = createControlledSseResponse();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/session")) {
+          return jsonResponse(goldenSession, 200);
+        }
+        if (url.endsWith("/events")) {
+          return positiveSse.response;
+        }
+        return jsonResponse(golden, 200);
+      }),
+    );
+    rerender(
+      <TerminalQAppView
+        productName="TerminalQ"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: golden as unknown as LastRoomState["snapshot"] & object,
+          notice: null,
+        }}
+        nightWireOptions={{ initialSession: goldenSession, loadSession: false }}
+      />,
+    );
+    expect(document.querySelector(".nightwire-app")).not.toBeNull();
+    expect(document.querySelector('[data-theme="night-wire"]')).not.toBeNull();
+    positiveSse.close();
     unmount();
 
-    // 2. NightWireWorkspace ignores malformed direct initialSnapshot and fetches authoritative snapshot (F6)
+    // 2. NightWireWorkspace rejects malformed nested direct initialSnapshot via canonical
+    // isValidNightWireSnapshot in useNightWireDesk and fetches authoritative snapshot (Round 3 F3)
     const sse = createControlledSseResponse();
     let fetchedSnapshot = false;
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -1637,7 +1721,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     vi.stubGlobal("fetch", fetchMock);
 
     const badSeed = structuredClone(golden);
-    badSeed.revision = -1;
+    badSeed.artifacts[0] = { ...badSeed.artifacts[0]!, room_id: "room_foreign_leak" };
     render(
       <NightWireWorkspace
         roomId="room_night_wire"

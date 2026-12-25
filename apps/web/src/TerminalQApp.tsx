@@ -54,13 +54,19 @@ function isNonEmptyString(value: unknown): value is string {
  */
 function isNightWireWorkspaceSnapshot(
   snapshot: LastRoomState["snapshot"],
+  expectedRoomId: string | null,
 ): snapshot is NonNullable<LastRoomState["snapshot"]> & NightWireWorkspaceSnapshot {
-  if (!snapshot || !isRecord(snapshot.room) || snapshot.room.profile !== "night_wire") {
+  if (
+    !snapshot ||
+    !isNonEmptyString(expectedRoomId) ||
+    !isRecord(snapshot.room) ||
+    snapshot.room.profile !== "night_wire"
+  ) {
     return false;
   }
 
   if (
-    !isNonEmptyString(snapshot.room.room_id) ||
+    snapshot.room.room_id !== expectedRoomId ||
     !isNonEmptyString(snapshot.room.title) ||
     !isNonEmptyString(snapshot.room.owner_principal_id) ||
     !isSafeNonNegativeInteger(snapshot.room.revision) ||
@@ -82,6 +88,15 @@ function isNightWireWorkspaceSnapshot(
     !Array.isArray(snapshot.artifacts) ||
     !Array.isArray(snapshot.evidence) ||
     !isRecord(snapshot.counts) ||
+    !isSafeNonNegativeInteger(snapshot.counts.participants) ||
+    !isSafeNonNegativeInteger(snapshot.counts.human_participants) ||
+    !isSafeNonNegativeInteger(snapshot.counts.bot_participants) ||
+    !isSafeNonNegativeInteger(snapshot.counts.contributions) ||
+    !isSafeNonNegativeInteger(snapshot.counts.messages) ||
+    !isSafeNonNegativeInteger(snapshot.counts.dispatches) ||
+    !isSafeNonNegativeInteger(snapshot.counts.syntheses) ||
+    !isSafeNonNegativeInteger(snapshot.counts.evidence_items) ||
+    !isSafeNonNegativeInteger(snapshot.counts.dissent_items) ||
     !isNonEmptyString(snapshot.generated_at)
   ) {
     return false;
@@ -122,7 +137,7 @@ function isNightWireWorkspaceSnapshot(
       case "ledger":
         return (
           Array.isArray(artifact.provenance_entries) ||
-          typeof artifact.source_count === "number"
+          isSafeNonNegativeInteger(artifact.source_count)
         );
       case "verdict":
         return (
@@ -142,7 +157,7 @@ export function TerminalQAppView({
   assetState,
   nightWireOptions,
 }: TerminalQAppViewProps) {
-  if (state.status === "ready" && isNightWireWorkspaceSnapshot(state.snapshot)) {
+  if (state.status === "ready" && isNightWireWorkspaceSnapshot(state.snapshot, state.roomId)) {
     return (
       <NightWireWorkspace
         productName={productName}
