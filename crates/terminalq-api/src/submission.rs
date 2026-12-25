@@ -1,16 +1,19 @@
 //! Authenticated transport for the scripted Night Wire submission operation.
 
 use crate::auth::AuthState;
+use crate::night_wire_mandate::{MandateUpdateRequest, handle_update_mandate};
 use crate::routes;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use std::collections::BTreeSet;
 use terminalq_domain::identity::PrincipalId;
+use terminalq_runtime::night_wire_desk::{DeskSubmissionCommand, extract_mentioned_principal_ids};
 use terminalq_runtime::submission::{SubmissionCommand, SubmissionError};
 use terminalq_store::preferences::{PreferenceError, PreferenceStore};
 use terminalq_store::startup::SEED_ROOM_ID;
@@ -22,8 +25,22 @@ pub use terminalq_runtime::submission::{
     UNSUPPORTED_SCOPE_EXPLANATION,
 };
 
-const INVALID_REVISION_MARKER: &str =
+pub(crate) const INVALID_REVISION_MARKER: &str =
     "expected_revision must be a non-negative integer when present";
+const INVALID_STARTER_ID_TYPE_MARKER: &str = "starter_id must be a string or null when present";
+const INVALID_ADDRESSED_PRINCIPALS_TYPE_MARKER: &str =
+    "addressed_principal_ids must be an array of strings when present";
+
+const KNOWN_NIGHT_WIRE_STARTERS: [&str; 3] =
+    ["str_aapl_earnings", "str_portfolio_drift", "str_nvda_print"];
+
+const KNOWN_NIGHT_WIRE_SPECIALISTS: [&str; 5] = [
+    "prn_atlas_bot",
+    "prn_mara_bot",
+    "prn_vigil_bot",
+    "prn_quill_bot",
+    "prn_ledger_bot",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedRevision {
@@ -32,7 +49,7 @@ pub enum ExpectedRevision {
 }
 
 impl ExpectedRevision {
-    const fn unmatchable_guard(self) -> u64 {
+    pub(crate) const fn unmatchable_guard(self) -> u64 {
         match self {
             Self::FitsU64(value) => value,
             Self::AboveU64 => u64::MAX,
@@ -47,9 +64,58 @@ pub struct SubmissionRequest {
     pub idempotency_key: String,
     #[serde(default, deserialize_with = "deserialize_non_null_revision")]
     pub expected_revision: Option<ExpectedRevision>,
+    #[serde(default, deserialize_with = "deserialize_nullable_starter_id")]
+    pub starter_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_addressed_principals"
+    )]
+    pub addressed_principal_ids: Option<Vec<String>>,
 }
 
-fn deserialize_non_null_revision<'de, D>(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum PresentNullableString {
+    #[default]
+    Omitted,
+    Present(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionRequestWire {
+    prompt: String,
+    idempotency_key: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_revision")]
+    expected_revision: Option<ExpectedRevision>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_starter_id")]
+    starter_id: PresentNullableString,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_non_null_addressed_principals"
+    )]
+    addressed_principal_ids: Option<Vec<String>>,
+}
+
+impl SubmissionRequestWire {
+    fn into_request(self) -> (SubmissionRequest, bool) {
+        let (starter_id, starter_id_explicit) = match self.starter_id {
+            PresentNullableString::Omitted => (None, false),
+            PresentNullableString::Present(value) => (value, true),
+        };
+        (
+            SubmissionRequest {
+                prompt: self.prompt,
+                idempotency_key: self.idempotency_key,
+                expected_revision: self.expected_revision,
+                starter_id,
+                addressed_principal_ids: self.addressed_principal_ids,
+            },
+            starter_id_explicit,
+        )
+    }
+}
+
+pub(crate) fn deserialize_non_null_revision<'de, D>(
     deserializer: D,
 ) -> Result<Option<ExpectedRevision>, D::Error>
 where
@@ -59,6 +125,34 @@ where
     parse_revision_literal(raw.get())
         .map(Some)
         .ok_or_else(|| serde::de::Error::custom(INVALID_REVISION_MARKER))
+}
+
+fn deserialize_nullable_starter_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
+        .map_err(|_| serde::de::Error::custom(INVALID_STARTER_ID_TYPE_MARKER))
+}
+
+fn deserialize_present_nullable_starter_id<'de, D>(
+    deserializer: D,
+) -> Result<PresentNullableString, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_nullable_starter_id(deserializer).map(PresentNullableString::Present)
+}
+
+fn deserialize_non_null_addressed_principals<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom(INVALID_ADDRESSED_PRINCIPALS_TYPE_MARKER))
 }
 
 /// Accepts the mathematically exact non-negative integers of the JSON number
@@ -183,6 +277,11 @@ fn parse_revision_literal(literal: &str) -> Option<ExpectedRevision> {
 pub enum SubmissionRequestError {
     PromptLength,
     IdempotencyKey,
+    StarterIdFormat,
+    StarterIdUnknown,
+    AddressedPrincipalFormat,
+    AddressedPrincipalDuplicate,
+    AddressedPrincipalUnknown,
 }
 
 impl std::fmt::Display for SubmissionRequestError {
@@ -191,6 +290,19 @@ impl std::fmt::Display for SubmissionRequestError {
             Self::PromptLength => formatter.write_str("prompt must contain 1 to 4000 characters"),
             Self::IdempotencyKey => formatter
                 .write_str("idempotency_key must contain 8 to 128 contract-safe characters"),
+            Self::StarterIdFormat => {
+                formatter.write_str("starter_id must match the contract identifier format")
+            }
+            Self::StarterIdUnknown => {
+                formatter.write_str("starter_id is not recognized for this room")
+            }
+            Self::AddressedPrincipalFormat => formatter
+                .write_str("addressed_principal_ids items must match contract identifier format"),
+            Self::AddressedPrincipalDuplicate => {
+                formatter.write_str("addressed_principal_ids must not contain duplicates")
+            }
+            Self::AddressedPrincipalUnknown => formatter
+                .write_str("addressed_principal_ids must reference recognized room specialists"),
         }
     }
 }
@@ -206,11 +318,33 @@ impl SubmissionRequest {
         if !valid_idempotency_key(&self.idempotency_key) {
             return Err(SubmissionRequestError::IdempotencyKey);
         }
+        if let Some(starter_id) = self.starter_id.as_deref() {
+            if !is_contract_identifier(starter_id) {
+                return Err(SubmissionRequestError::StarterIdFormat);
+            }
+            if !KNOWN_NIGHT_WIRE_STARTERS.contains(&starter_id) {
+                return Err(SubmissionRequestError::StarterIdUnknown);
+            }
+        }
+        if let Some(addressed) = self.addressed_principal_ids.as_deref() {
+            let mut seen = BTreeSet::new();
+            for principal_id in addressed {
+                if !is_contract_identifier(principal_id) {
+                    return Err(SubmissionRequestError::AddressedPrincipalFormat);
+                }
+                if !seen.insert(principal_id.as_str()) {
+                    return Err(SubmissionRequestError::AddressedPrincipalDuplicate);
+                }
+                if !KNOWN_NIGHT_WIRE_SPECIALISTS.contains(&principal_id.as_str()) {
+                    return Err(SubmissionRequestError::AddressedPrincipalUnknown);
+                }
+            }
+        }
         Ok(())
     }
 }
 
-fn valid_idempotency_key(value: &str) -> bool {
+pub(crate) fn valid_idempotency_key(value: &str) -> bool {
     (8..=128).contains(&value.len())
         && value.bytes().enumerate().all(|(index, byte)| match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => true,
@@ -219,7 +353,53 @@ fn valid_idempotency_key(value: &str) -> bool {
         })
 }
 
-fn safe_room_instance(room_id: &str, operation: &str) -> String {
+pub(crate) fn is_contract_identifier(value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return false;
+    };
+    let valid_prefix = prefix
+        .bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase())
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    let valid_suffix = suffix
+        .bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && suffix.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        });
+    valid_prefix && valid_suffix
+}
+
+fn looks_like_night_wire_desk_prompt(prompt: &str) -> bool {
+    if !extract_mentioned_principal_ids(prompt).is_empty() {
+        return true;
+    }
+    let lowered = prompt.trim().to_ascii_lowercase();
+    if lowered.contains("target mix") {
+        return true;
+    }
+    let mut has_allocation = false;
+    let mut has_mandate = false;
+    for word in lowered.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        match word {
+            "aapl" | "apple" | "nvda" | "nvidia" | "drift" | "drifted" | "rebalance"
+            | "rebalancing" => return true,
+            "allocation" => has_allocation = true,
+            "mandate" => has_mandate = true,
+            _ => {}
+        }
+    }
+    has_allocation && has_mandate
+}
+
+pub(crate) fn safe_room_instance(room_id: &str, operation: &str) -> String {
     let fallback = format!("/api/v1/rooms/_/{operation}");
     if routes::parse_contract_room_id(room_id).is_err() {
         return fallback;
@@ -249,7 +429,9 @@ pub(crate) fn router(
     preferences: Option<PreferenceStore>,
 ) -> Router {
     let includes_snapshot = service.is_some();
-    let router = Router::new().route("/api/v1/rooms/{room_id}/submissions", post(submit));
+    let router = Router::new()
+        .route("/api/v1/rooms/{room_id}/submissions", post(submit))
+        .route("/api/v1/rooms/{room_id}/mandate", patch(update_mandate));
     let router = if includes_snapshot {
         router.route("/api/v1/rooms/{room_id}/snapshot", get(snapshot))
     } else {
@@ -260,6 +442,24 @@ pub(crate) fn router(
         service,
         preferences,
     })
+}
+
+async fn update_mandate(
+    State(state): State<SubmissionRouteState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+    payload: Result<Json<MandateUpdateRequest>, JsonRejection>,
+) -> Response {
+    handle_update_mandate(
+        &state.auth,
+        state.service.as_ref(),
+        path,
+        uri,
+        headers,
+        payload,
+    )
+    .await
 }
 
 async fn snapshot(
@@ -325,7 +525,7 @@ async fn submit(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<SubmissionRequest>, JsonRejection>,
+    payload: Result<Json<SubmissionRequestWire>, JsonRejection>,
 ) -> Response {
     const FALLBACK_INSTANCE: &str = "/api/v1/rooms/_/submissions";
     let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
@@ -356,24 +556,9 @@ async fn submit(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) if rejection.body_text().contains(INVALID_REVISION_MARKER) => {
-            return routes::validation(
-                instance,
-                "expected_revision",
-                "invalid_type",
-                "Expected revision must be a non-negative integer when present.",
-            );
-        }
-        Err(_) => {
-            return routes::validation(
-                instance,
-                "$body",
-                "invalid_json",
-                "A valid JSON request body is required.",
-            );
-        }
+    let (request, starter_id_explicit) = match payload {
+        Ok(Json(wire)) => wire.into_request(),
+        Err(rejection) => return submission_json_rejection_problem(instance, &rejection),
     };
     if let Err(error) = request.validate() {
         return request_validation_problem(instance, error);
@@ -382,6 +567,42 @@ async fn submit(
     let Some(service) = state.service.as_ref() else {
         return submission_problem(instance, SubmissionError::SyntheticModeRequired);
     };
+
+    let use_desk_runtime = if room_id != SEED_ROOM_ID {
+        false
+    } else if starter_id_explicit
+        || request.addressed_principal_ids.is_some()
+        || looks_like_night_wire_desk_prompt(&request.prompt)
+    {
+        true
+    } else {
+        match service
+            .room_snapshot(&room_id, session.principal.principal_id)
+            .await
+        {
+            Ok(snapshot) => snapshot.starters.is_some(),
+            Err(error) => return submission_problem(instance, error),
+        }
+    };
+
+    if use_desk_runtime {
+        let command = DeskSubmissionCommand {
+            room_id,
+            actor_principal_id: session.principal.principal_id.to_string(),
+            prompt: request.prompt,
+            idempotency_key: request.idempotency_key,
+            expected_revision: request
+                .expected_revision
+                .map(ExpectedRevision::unmatchable_guard),
+            starter_id: request.starter_id,
+            addressed_principal_ids: request.addressed_principal_ids.unwrap_or_default(),
+        };
+        return match service.submit_desk(command).await {
+            Ok(result) => routes::json_response(StatusCode::OK, result),
+            Err(error) => submission_problem(instance, error),
+        };
+    }
+
     let command = SubmissionCommand {
         room_id,
         actor_principal_id: session.principal.principal_id.to_string(),
@@ -395,6 +616,48 @@ async fn submit(
         Ok(result) => routes::json_response(StatusCode::OK, result),
         Err(error) => submission_problem(instance, error),
     }
+}
+
+fn submission_json_rejection_problem(instance: &str, rejection: &JsonRejection) -> Response {
+    let text = rejection.body_text();
+    if text.contains("unknown field") {
+        return routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    if text.contains(INVALID_REVISION_MARKER) {
+        return routes::validation(
+            instance,
+            "expected_revision",
+            "invalid_type",
+            "Expected revision must be a non-negative integer when present.",
+        );
+    }
+    if text.contains(INVALID_STARTER_ID_TYPE_MARKER) {
+        return routes::validation(
+            instance,
+            "starter_id",
+            "invalid_type",
+            "Starter identifier must be a string or null when present.",
+        );
+    }
+    if text.contains(INVALID_ADDRESSED_PRINCIPALS_TYPE_MARKER) {
+        return routes::validation(
+            instance,
+            "addressed_principal_ids",
+            "invalid_type",
+            "Addressed principal identifiers must be an array of strings when present.",
+        );
+    }
+    routes::validation(
+        instance,
+        "$body",
+        "invalid_json",
+        "A valid JSON request body is required.",
+    )
 }
 
 fn invalid_room_problem(instance: &str, code: &'static str) -> Response {
@@ -414,6 +677,36 @@ fn request_validation_problem(instance: &str, error: SubmissionRequestError) -> 
             "idempotency_key",
             "invalid_format",
             "Required value is missing or outside accepted bounds.",
+        ),
+        SubmissionRequestError::StarterIdFormat => routes::validation(
+            instance,
+            "starter_id",
+            "invalid_identifier",
+            "Starter identifier format is invalid.",
+        ),
+        SubmissionRequestError::StarterIdUnknown => routes::validation(
+            instance,
+            "starter_id",
+            "unknown_starter",
+            "Starter identifier is not recognized for this room.",
+        ),
+        SubmissionRequestError::AddressedPrincipalFormat => routes::validation(
+            instance,
+            "addressed_principal_ids",
+            "invalid_identifier",
+            "Addressed principal identifier format is invalid.",
+        ),
+        SubmissionRequestError::AddressedPrincipalDuplicate => routes::validation(
+            instance,
+            "addressed_principal_ids",
+            "duplicate_items",
+            "Addressed principal identifiers must be unique.",
+        ),
+        SubmissionRequestError::AddressedPrincipalUnknown => routes::validation(
+            instance,
+            "addressed_principal_ids",
+            "unknown_principal",
+            "Addressed principal identifier is not a recognized specialist.",
         ),
     }
 }
@@ -500,6 +793,8 @@ mod tests {
             prompt: NIGHT_WIRE_STARTER_PROMPT.to_string(),
             idempotency_key: "night-wire:0001".to_string(),
             expected_revision: Some(ExpectedRevision::FitsU64(0)),
+            starter_id: None,
+            addressed_principal_ids: None,
         };
         assert_eq!(request.validate(), Ok(()));
 
@@ -511,6 +806,34 @@ mod tests {
                 Err(SubmissionRequestError::IdempotencyKey)
             );
         }
+
+        let mut bad_starter = request.clone();
+        bad_starter.starter_id = Some("BAD-STARTER".to_string());
+        assert_eq!(
+            bad_starter.validate(),
+            Err(SubmissionRequestError::StarterIdFormat)
+        );
+
+        bad_starter.starter_id = Some("str_unknown_case".to_string());
+        assert_eq!(
+            bad_starter.validate(),
+            Err(SubmissionRequestError::StarterIdUnknown)
+        );
+
+        let mut dup_addressed = request.clone();
+        dup_addressed.addressed_principal_ids =
+            Some(vec!["prn_vigil_bot".into(), "prn_vigil_bot".into()]);
+        assert_eq!(
+            dup_addressed.validate(),
+            Err(SubmissionRequestError::AddressedPrincipalDuplicate)
+        );
+
+        let mut unknown_addressed = request;
+        unknown_addressed.addressed_principal_ids = Some(vec!["prn_unknown_bot".into()]);
+        assert_eq!(
+            unknown_addressed.validate(),
+            Err(SubmissionRequestError::AddressedPrincipalUnknown)
+        );
     }
 
     #[test]
