@@ -826,7 +826,7 @@ export interface components {
             superseded_artifact_id?: string | null;
             /** @description Artifact identifier of the newly published linked briefing version, if any. */
             briefing_artifact_id?: string | null;
-        } & (unknown & unknown);
+        } & (unknown & unknown & unknown);
         Position: {
             position_id: components["schemas"]["Identifier"];
             symbol: string;
@@ -869,7 +869,7 @@ export interface components {
             weight_pct?: number | null;
             cap_pct?: number | null;
             over_pts?: number | null;
-        } & unknown;
+        } & (unknown & unknown);
         BookArtifact: {
             artifact_id: components["schemas"]["Identifier"];
             room_id: components["schemas"]["Identifier"];

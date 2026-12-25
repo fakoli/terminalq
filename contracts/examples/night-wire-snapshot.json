@@ -223,7 +223,7 @@
       "kind": "dispatch",
       "title": "What the desk trusts, and what it hedged.",
       "summary": "12 sources verified; one EPS consensus conflict of $0.04 flagged.",
-      "body": "Quotes were stamped 21:59 UTC by Finnhub, four minutes before this thread was filed. Fundamentals come from the FY2025 10-K; the volatility estimate uses 1 year of daily prices with the 2-for-1 split adjusted. Confidence is high for positions, quotes and filings; moderate for consensus, because only one provider returned it. One conflict is logged: EPS consensus differs by $0.04 across providers.",
+      "body": "Quotes were stamped 21:59 UTC by Finnhub, 42 minutes before this thread was filed. Fundamentals come from the FY2025 10-K; the volatility estimate uses 1 year of daily prices with the 2-for-1 split adjusted. Confidence is high for positions, quotes and filings; moderate for consensus, where two providers returned EPS estimates differing by $0.04 (one conflict flagged).",
       "status": "filed",
       "stance": "neutral",
       "revision": 1,

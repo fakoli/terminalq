@@ -1545,6 +1545,8 @@ components:
           maxLength: 128
           pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$'
           description: Optional principal-scoped idempotency key; identical reuse returns the original result.
+      # Wrapped in allOf so openapi-typescript intersects (& unknown) rather than
+      # widening MandateUpdateRequest to (| unknown).
       allOf:
       - anyOf:
         - required: [risk_band]
@@ -1602,6 +1604,22 @@ components:
           properties:
             rebrief_status:
               enum: [queued, completed]
+      - if:
+          properties:
+            changed:
+              const: true
+            rebrief_status:
+              const: completed
+          required:
+          - changed
+          - rebrief_status
+        then:
+          required:
+          - briefing_artifact_id
+          properties:
+            briefing_artifact_id:
+              type: string
+              pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
     Position:
       type: object
       required: [position_id, symbol, name, weight_pct, weight_display, 
@@ -1683,6 +1701,8 @@ components:
           maximum: 100
         over_pts:
           type: [number, 'null']
+          minimum: -100
+          maximum: 100
       allOf:
       - if:
           properties:
@@ -1700,6 +1720,34 @@ components:
               type: 'null'
             over_pts:
               type: 'null'
+      - if:
+          properties:
+            status:
+              enum: [over, inside]
+          required:
+          - status
+        then:
+          required:
+          - symbol
+          - weight_pct
+          - cap_pct
+          - over_pts
+          properties:
+            symbol:
+              type: string
+              minLength: 1
+            weight_pct:
+              type: number
+              minimum: 0
+              maximum: 100
+            cap_pct:
+              type: number
+              minimum: 0
+              maximum: 100
+            over_pts:
+              type: number
+              minimum: -100
+              maximum: 100
     BookArtifact:
       type: object
       required: [artifact_id, room_id, kind, revision, created_at, as_of, 
