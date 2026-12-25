@@ -947,7 +947,7 @@ export function NightWireWorkspacePresentation({
                     chiefRole={chiefRole}
                     starters={snapshot?.starters ?? []}
                     onSelectStarter={onScopeStarterSelect}
-                    isSubmitting={desk.isSubmitting}
+                    isSubmitting={desk.isSubmitting || retryingSubmission}
                   />
                 ) : isConvening && !activeBriefing ? (
                   <ConveningState
@@ -1011,7 +1011,7 @@ export function NightWireWorkspacePresentation({
             onSubmit={onAskSubmit}
             hasActiveFilter={effectiveSelectedAgentId !== null}
             onClearFilter={onClearFilter}
-            isSubmitting={desk.isSubmitting}
+            isSubmitting={desk.isSubmitting || retryingSubmission}
             disabled={isFirstPaintLoading || isRoomUnavailable || snapshot === null}
             error={askInlineError}
           />
@@ -1117,6 +1117,7 @@ export function NightWireWorkspaceView({
     null,
   );
   const retryingSubmissionRef = useRef(false);
+  const submissionRetrySeqRef = useRef(0);
   const pendingQuestionTargetRevisionRef = useRef<number | null>(null);
   const roomRetrySeqRef = useRef(0);
   const panelRetrySeqRef = useRef<Record<NightWireIsolatedPanelKey, number>>({
@@ -1225,6 +1226,7 @@ export function NightWireWorkspaceView({
     pendingRetrySubmissionRef.current = null;
     pendingConflictRefreshRef.current = null;
     retryingSubmissionRef.current = false;
+    submissionRetrySeqRef.current += 1;
     pendingQuestionTargetRevisionRef.current = null;
     setSelectedAgentId(null);
     setSelectedBriefingId(null);
@@ -1413,6 +1415,8 @@ export function NightWireWorkspaceView({
       dismissedUnsupportedIdRef.current = activeUnsupportedId;
       setDismissedUnsupportedId(activeUnsupportedId);
     }
+    pendingQuestionTargetRevisionRef.current = null;
+    setPendingQuestion(null);
     setSelectedBriefingId(artifactId);
     const chosen = desk.briefingVersions.find((item) => item.artifact_id === artifactId);
     if (chosen) {
@@ -1529,6 +1533,9 @@ export function NightWireWorkspaceView({
   };
 
   const handleAskSubmit = async (payload: AskZoneSubmitPayload): Promise<boolean> => {
+    if (retryingSubmissionRef.current || desk.isSubmitting) {
+      return false;
+    }
     idempotencySeqRef.current += 1;
     const request = buildSubmissionRequest(
       payload,
@@ -1551,6 +1558,8 @@ export function NightWireWorkspaceView({
     const pending = pendingRetrySubmissionRef.current;
     if (pending) {
       const myEpoch = roomEpochRef.current;
+      const myRetrySeq = submissionRetrySeqRef.current + 1;
+      submissionRetrySeqRef.current = myRetrySeq;
       const editedDraft = latestAskDraftRef.current.trim();
       const draftWasEdited = editedDraft.length > 0 && editedDraft !== pending.request.prompt;
 
@@ -1561,14 +1570,18 @@ export function NightWireWorkspaceView({
           if (draftWasEdited) {
             const refreshPromise = pendingConflictRefreshRef.current;
             const refreshed = refreshPromise ? await refreshPromise : null;
-            if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+            if (
+              !mountedRef.current ||
+              roomEpochRef.current !== myEpoch ||
+              submissionRetrySeqRef.current !== myRetrySeq
+            ) {
               return;
             }
             const revision = refreshed?.revision ?? latestRevisionRef.current;
             const editedPayload = buildAskSubmitPayload(
               editedDraft,
               null,
-              desk.snapshot?.participants ?? [],
+              refreshed?.participants ?? desk.snapshot?.participants ?? [],
             );
             idempotencySeqRef.current += 1;
             const editedRequest = buildSubmissionRequest(
@@ -1587,7 +1600,11 @@ export function NightWireWorkspaceView({
 
           const refreshPromise = pendingConflictRefreshRef.current;
           const refreshed = refreshPromise ? await refreshPromise : null;
-          if (!mountedRef.current || roomEpochRef.current !== myEpoch) {
+          if (
+            !mountedRef.current ||
+            roomEpochRef.current !== myEpoch ||
+            submissionRetrySeqRef.current !== myRetrySeq
+          ) {
             return;
           }
           const revision = refreshed?.revision ?? latestRevisionRef.current;
@@ -1599,7 +1616,11 @@ export function NightWireWorkspaceView({
           );
           await executeSubmission(refreshedRequest);
         } finally {
-          if (mountedRef.current && roomEpochRef.current === myEpoch) {
+          if (
+            mountedRef.current &&
+            roomEpochRef.current === myEpoch &&
+            submissionRetrySeqRef.current === myRetrySeq
+          ) {
             retryingSubmissionRef.current = false;
             setRetryingSubmission(false);
           }
@@ -1617,8 +1638,13 @@ export function NightWireWorkspaceView({
       dismissedUnsupportedIdRef.current = activeUnsupportedId;
       setDismissedUnsupportedId(activeUnsupportedId);
     }
+    pendingQuestionTargetRevisionRef.current = null;
+    setPendingQuestion(null);
     pendingRetrySubmissionRef.current = null;
     pendingConflictRefreshRef.current = null;
+    submissionRetrySeqRef.current += 1;
+    retryingSubmissionRef.current = false;
+    setRetryingSubmission(false);
     setDismissedThreadError(true);
     desk.clearSubmissionProblem();
   };

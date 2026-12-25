@@ -1568,7 +1568,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       ).toBeTruthy();
     });
 
-    // Edit draft AND double-click Retry filing BEFORE the 409 refresh finishes (Round 3 F1)
+    // Edit draft AND double-click Retry filing + submit AskZone BEFORE the 409 refresh finishes (Round 3 F1, Round 4 F1)
     const riskParticipant = golden.participants.find(
       (p) => p.kind === "bot" && (p.callsign?.toLowerCase() === "vigil" || p.handle === "@risk"),
     );
@@ -1578,13 +1578,21 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(retryButton.disabled).toBe(true);
     fireEvent.click(retryButton);
 
+    // AskZone submit button and starter chips must also be disabled during in-flight 409 retry refresh (Round 4 F1)
+    const askForm = askInput.closest("form")!;
+    const askSubmitButton = askForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(askSubmitButton.disabled).toBe(true);
+    const starterChip = screen.getByRole("button", { name: "AAPL · earnings" }) as HTMLButtonElement;
+    expect(starterChip.disabled).toBe(true);
+    fireEvent.submit(askForm);
+
     // Retry must still be waiting for the slow refresh (not sent with stale expected_revision: 8)
     expect(receivedRequests).toHaveLength(1);
 
     resolveSlowRefresh(jsonResponse(refreshedSnapshot, 200));
 
     await waitFor(() => expect(receivedRequests).toHaveLength(2));
-    // Give microtasks a turn to verify double-click did not dispatch a duplicate 3rd submission
+    // Give microtasks a turn to verify double-click + AskZone submit did not dispatch a duplicate 3rd submission
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 15));
     });
