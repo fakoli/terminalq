@@ -61,6 +61,7 @@ import hmac
 import io
 import json
 import os
+import platform
 import re
 import secrets
 import shlex
@@ -1476,6 +1477,110 @@ def _pytest_item_is_active(
     return True
 
 
+_PYTHON_CONFTEST_FORBIDDEN_HOOKS = {
+    "pytest_runtest_makereport",
+    "pytest_runtest_logreport",
+    "pytest_runtest_protocol",
+    "pytest_runtest_logstart",
+    "pytest_runtest_logfinish",
+    "pytest_sessionfinish",
+    "pytest_sessionstart",
+    "pytest_collection_finish",
+    "pytest_collection_start",
+    "pytest_configure",
+    "pytest_unconfigure",
+    "pytest_terminal_summary",
+    "pytest_testnodedown",
+    "pytest_cmdline_main",
+}
+_PYTHON_CONFTEST_FORBIDDEN_NAMES = {
+    "__main__",
+    "report_key",
+    "gate_item_record",
+    "hmac",
+    "_terminalq_collection_records",
+    "TERMINALQ_PYTEST_REPORT_KEY_FD",
+    "TERMINALQ_PYTEST_COLLECTION_REPORT",
+}
+
+
+def _python_conftest_paths(root: Path, nodeids: list[str]) -> list[Path]:
+    """Find conftest files on the ancestor chain of each mapped Python test."""
+    root_path = Path(os.path.abspath(root))
+    files: dict[str, Path] = {}
+    for nodeid in nodeids:
+        relative = nodeid.split("::", 1)[0]
+        path = root_path / relative
+        directory = path.parent
+        while True:
+            candidate = directory / "conftest.py"
+            if os.path.lexists(candidate):
+                files[str(candidate)] = candidate
+            if directory == root_path:
+                break
+            try:
+                directory.relative_to(root_path)
+            except ValueError:
+                break
+            if directory.parent == directory:
+                break
+            directory = directory.parent
+    return [files[key] for key in sorted(files)]
+
+
+def _python_conftest_forbidden(path: Path) -> bool:
+    """Fail closed when a conftest can forge reports, state or plugin records."""
+    try:
+        metadata = os.lstat(path)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return True
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text, filename=str(path))
+    except (OSError, UnicodeError, SyntaxError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) or isinstance(node, ast.AsyncFunctionDef):
+            if node.name in _PYTHON_CONFTEST_FORBIDDEN_HOOKS or (
+                node.name.startswith("pytest_") and node.name != "pytest_collection_modifyitems"
+            ):
+                return True
+        elif isinstance(node, ast.Name):
+            if node.id in _PYTHON_CONFTEST_FORBIDDEN_NAMES or (
+                node.id.startswith("pytest_") and node.id != "pytest_collection_modifyitems"
+            ):
+                return True
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _PYTHON_CONFTEST_FORBIDDEN_NAMES or (
+                node.attr.startswith("pytest_") and node.attr != "pytest_collection_modifyitems"
+            ):
+                return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _PYTHON_CONFTEST_FORBIDDEN_NAMES:
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "__main__":
+                return True
+            if isinstance(node.module, str) and node.module.endswith("pytest_traceability_plugin"):
+                return True
+        elif isinstance(node, ast.Import):
+            if any(
+                alias.name == "__main__"
+                or alias.name.endswith("pytest_traceability_plugin")
+                for alias in node.names
+            ):
+                return True
+        elif isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name) and function.id in {
+                "exec",
+                "eval",
+                "compile",
+                "__import__",
+            }:
+                return True
+    return False
+
+
 def _run_python_evidence(
     root: Path,
     references: list[str],
@@ -1492,12 +1597,13 @@ def _run_python_evidence(
     }
     if not nodeids:
         return evidence
+    conftest_files = _python_conftest_paths(root, sorted(set(nodeids.values())))
+    if any(_python_conftest_forbidden(path) for path in conftest_files):
+        return evidence
 
     plugin_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="terminalq-pytest-execution-") as directory:
         temporary_root = Path(directory)
-        report = temporary_root / "execution.json"
-        execution_lines = temporary_root / "executed-lines.json"
         isolated_config = temporary_root / "pytest.ini"
         runner = temporary_root / "run_pytest.py"
         try:
@@ -1508,6 +1614,7 @@ import hmac
 import json
 import os
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -1535,11 +1642,47 @@ import contracts.pytest_traceability_plugin as gate_plugin
 root = Path(sys.argv[1]).resolve()
 root_text = os.fspath(root)
 root_prefix = root_text + os.sep
+sys.path.append(root_text)
 output = Path(sys.argv[2])
 report_output = Path(sys.argv[3])
 pytest_args = sys.argv[4:]
 executed = {}
 locations = {}
+trusted_code_objects = set()
+
+def collect_code_objects(code):
+    found = {code}
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            found.update(collect_code_objects(constant))
+    return found
+
+def item_code_objects(item):
+    objects = set()
+    candidates = [getattr(item, "obj", None), getattr(item, "function", None)]
+    testcase = getattr(item, "_testcase", None)
+    if isinstance(testcase, unittest.TestCase):
+        candidates.append(testcase)
+        candidates.append(testcase.__class__)
+        name = getattr(item, "name", None)
+        if isinstance(name, str):
+            candidates.append(getattr(testcase, name, None))
+            candidates.append(getattr(testcase.__class__, name, None))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        function = getattr(candidate, "__func__", candidate)
+        code = getattr(function, "__code__", None)
+        if isinstance(code, types.CodeType):
+            objects.update(collect_code_objects(code))
+        if isinstance(candidate, type):
+            for value in vars(candidate).values():
+                value_function = getattr(value, "__func__", value)
+                value_code = getattr(value_function, "__code__", None)
+                if isinstance(value_code, types.CodeType):
+                    objects.update(collect_code_objects(value_code))
+    return objects
+
 gate_fixtures = dict(gate_plugin._GATE_FIXTURE_FUNCTIONS)
 skip_marks = gate_plugin.evaluate_skip_marks
 xfail_marks = gate_plugin.evaluate_xfail_marks
@@ -1630,6 +1773,8 @@ def relative_source(filename):
     return relative
 
 def trace(frame, event, arg):
+    if frame.f_code not in trusted_code_objects:
+        return None
     relative = relative_source(frame.f_code.co_filename)
     if relative is None:
         return None
@@ -1652,6 +1797,10 @@ class GateEvidencePlugin:
             "failed": bool(report.failed),
             "wasxfail": bool(getattr(report, "wasxfail", False)),
         }
+
+    def pytest_collection_finish(self, session):
+        for item in session.items:
+            trusted_code_objects.update(item_code_objects(item))
 
     def pytest_sessionfinish(self, session, exitstatus):
         state["session"] = session
@@ -1716,92 +1865,122 @@ raise SystemExit(int(status))
         environment["TERMINALQ_PYTEST_TARGET_NODEIDS"] = json.dumps(
             exact_nodeids, sort_keys=True
         )
-        python_path = [str(plugin_root), str(root)]
+        python_path = [str(plugin_root)]
         environment["PYTHONPATH"] = os.pathsep.join(python_path)
-        read_fd, write_fd = os.pipe()
-        report_key = secrets.token_bytes(32)
-        try:
-            written = 0
-            while written < len(report_key):
-                written += os.write(write_fd, report_key[written:])
-        except OSError:
-            os.close(read_fd)
+
+        def run_probe(allow_conftest: bool) -> dict[str, Any] | None:
+            probe_output = temporary_root / (
+                "execution.json" if allow_conftest else "execution-authoritative.json"
+            )
+            probe_report = temporary_root / (
+                "probe.json" if allow_conftest else "authoritative.json"
+            )
+            args = [
+                sys.executable,
+                str(runner),
+                str(root),
+                str(probe_output),
+                str(probe_report),
+                "-q",
+                "--disable-warnings",
+                "-c",
+                str(isolated_config),
+                "--rootdir",
+                str(root),
+                "--confcutdir",
+                str(root),
+                "--import-mode=importlib",
+                "-p",
+                "contracts.pytest_traceability_plugin",
+            ]
+            if not allow_conftest:
+                args.append("--noconftest")
+            args.extend(exact_nodeids)
+            read_fd, write_fd = os.pipe()
+            probe_key = secrets.token_bytes(32)
+            try:
+                written = 0
+                while written < len(probe_key):
+                    written += os.write(write_fd, probe_key[written:])
+            except OSError:
+                os.close(read_fd)
+                os.close(write_fd)
+                return None
             os.close(write_fd)
+            probe_environment = environment.copy()
+            probe_environment["TERMINALQ_PYTEST_REPORT_KEY_FD"] = str(read_fd)
+            try:
+                completed = subprocess.run(
+                    args,
+                    cwd=root,
+                    env=probe_environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                    pass_fds=(read_fd,),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            finally:
+                os.close(read_fd)
+            if (
+                completed.returncode != 0
+                or not probe_report.is_file()
+                or not probe_output.is_file()
+            ):
+                return None
+            try:
+                envelope = json.loads(
+                    probe_report.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_json_object,
+                    parse_constant=_reject_json_constant,
+                )
+            except (OSError, UnicodeError, ValueError):
+                return None
+            if not isinstance(envelope, dict):
+                return None
+            payload = envelope.get("payload")
+            signature = envelope.get("mac")
+            if (
+                not isinstance(payload, dict)
+                or set(payload)
+                != {"exitstatus", "items", "reports", "executed_lines"}
+                or not isinstance(signature, str)
+            ):
+                return None
+            expected_signature = hmac.new(
+                probe_key,
+                json.dumps(payload, sort_keys=True).encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(signature, expected_signature):
+                return None
+            observed = payload.get("executed_lines")
+            if not isinstance(observed, dict):
+                return None
+            return payload
+
+        authoritative = run_probe(False)
+        if authoritative is None:
             return evidence
-        os.close(write_fd)
-        environment["TERMINALQ_PYTEST_REPORT_KEY_FD"] = str(read_fd)
-        try:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(runner),
-                    str(root),
-                    str(execution_lines),
-                    str(report),
-                    "-q",
-                    "--disable-warnings",
-                    "-c",
-                    str(isolated_config),
-                    "--rootdir",
-                    str(root),
-                    "--confcutdir",
-                    str(root),
-                    "--import-mode=importlib",
-                    "-p",
-                    "contracts.pytest_traceability_plugin",
-                    *exact_nodeids,
-                ],
-                cwd=root,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-                pass_fds=(read_fd,),
-            )
-        except (OSError, subprocess.SubprocessError):
+        conftest_probe = run_probe(True) if conftest_files else None
+        if conftest_files and conftest_probe is None:
             return evidence
-        finally:
-            os.close(read_fd)
-        if not report.is_file() or not execution_lines.is_file():
+        observed_lines = authoritative.get("executed_lines")
+        if not isinstance(observed_lines, dict):
             return evidence
-        try:
-            envelope = json.loads(
-                report.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique_json_object,
-                parse_constant=_reject_json_constant,
-            )
-        except (OSError, UnicodeError, ValueError):
-            return evidence
-    if not isinstance(envelope, dict) or completed.returncode != 0:
+        active: dict[str, bool] = {}
+        for reference, nodeid in nodeids.items():
+            is_active = _pytest_item_is_active(authoritative, nodeid)
+            if is_active and conftest_files:
+                assert conftest_probe is not None
+                is_active = _pytest_item_is_active(conftest_probe, nodeid)
+            active[reference] = is_active
+        evidence["active"] = active
+        evidence["executed_lines"] = observed_lines
+        evidence["nodeids"] = nodeids
         return evidence
-    payload = envelope.get("payload")
-    signature = envelope.get("mac")
-    if (
-        not isinstance(payload, dict)
-        or set(payload)
-        != {"exitstatus", "items", "reports", "executed_lines"}
-        or not isinstance(signature, str)
-    ):
-        return evidence
-    expected_signature = hmac.new(
-        report_key,
-        json.dumps(payload, sort_keys=True).encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(signature, expected_signature):
-        return evidence
-    document = payload
-    observed_lines = payload.get("executed_lines")
-    if not isinstance(observed_lines, dict):
-        return evidence
-    evidence["active"] = {
-        reference: _pytest_item_is_active(document, nodeid)
-        for reference, nodeid in nodeids.items()
-    }
-    evidence["executed_lines"] = observed_lines
-    evidence["nodeids"] = nodeids
-    return evidence
 
 
 def _python_test_selector_exists(root: Path, path: Path, selectors: list[str]) -> bool:
@@ -2229,6 +2408,7 @@ def _typescript_tokens(text: str) -> list[tuple[str, str]] | None:
 
 TYPESCRIPT_TEST_RUNNERS = {"vitest", "@jest/globals", "node:test", "bun:test"}
 TYPESCRIPT_RUNNER_PACKAGES = {"vitest": "vitest", "@jest/globals": "jest"}
+TYPESCRIPT_FS_MODULES = {"node:fs", "fs", "node:fs/promises", "fs/promises"}
 
 _TYPESCRIPT_NODE_PARSER = """import { stripTypeScriptTypes } from "node:module";
 let source = "";
@@ -2360,6 +2540,61 @@ def _typescript_runner_bindings(
                 suite_bindings.add(binding)
         index = module_index + 1
     return test_bindings, suite_bindings
+
+
+def _typescript_fs_read_bindings(tokens: list[tuple[str, str]]) -> set[str]:
+    """Return identifiers imported from a filesystem module for read calls."""
+    bindings: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        if tokens[index] != ("identifier", "import"):
+            index += 1
+            continue
+        from_index: int | None = None
+        cursor = index + 1
+        while cursor < len(tokens):
+            if tokens[cursor] == ("identifier", "import"):
+                break
+            if tokens[cursor] == ("identifier", "from"):
+                from_index = cursor
+                break
+            if tokens[cursor] == ("punctuation", ";"):
+                break
+            cursor += 1
+        if from_index is None or from_index + 1 >= len(tokens):
+            index += 1
+            continue
+        module_index = from_index + 1
+        module_kind, module_name = tokens[module_index]
+        if module_kind != "string" or module_name not in TYPESCRIPT_FS_MODULES:
+            index = module_index + 1
+            continue
+        try:
+            open_brace = tokens.index(("punctuation", "{"), index + 1, from_index)
+            close_brace = tokens.index(("punctuation", "}"), open_brace + 1, from_index)
+        except ValueError:
+            index = module_index + 1
+            continue
+        cursor = open_brace + 1
+        while cursor < close_brace:
+            if tokens[cursor][0] != "identifier":
+                cursor += 1
+                continue
+            imported = tokens[cursor][1]
+            binding = imported
+            if (
+                cursor + 2 < close_brace
+                and tokens[cursor + 1] == ("identifier", "as")
+                and tokens[cursor + 2][0] == "identifier"
+            ):
+                binding = tokens[cursor + 2][1]
+                cursor += 3
+            else:
+                cursor += 1
+            if imported in TYPESCRIPT_READ_NAMES:
+                bindings.add(binding)
+        index = module_index + 1
+    return bindings
 
 
 def _typescript_shadowed_bindings(
@@ -3306,32 +3541,133 @@ def _cleanup_runner_execution_cache(cache: dict[tuple[str, str], Any]) -> None:
 
 @contextlib.contextmanager
 def _isolated_cargo_working_directory(root: Path):
-    """Yield a checker-owned cwd that cannot discover candidate Cargo config.
+    """Yield a cwd whose ancestor chain has no candidate-writable directory.
 
     Cargo reads ``.cargo/config.toml`` hierarchically from its invocation cwd
-    and every parent. Running from the candidate repository root (or a temp
-    directory inside it) lets candidate ``[target.*] runner`` or ``[env]``
-    settings intercept build/test execution, so invoke cargo from an unrelated
-    temporary directory and pass ``--manifest-path`` explicitly instead.
+    and every parent. A temporary directory under a user-writable temp root is
+    still unsafe: candidate build scripts can write ``.cargo/config.toml`` into
+    that shared ancestor and inject a fake ``[target.*] runner`` for later
+    invocations. Use the non-writable filesystem root instead, whose only
+    ancestor is itself and cannot receive candidate Cargo configuration.
     """
     try:
         resolved_root = root.resolve()
-        temporary = tempfile.TemporaryDirectory(prefix="terminalq-cargo-cwd-")
-        cwd = Path(os.path.abspath(temporary.name))
-        resolved_cwd = cwd.resolve()
+        isolated = Path("/")
+        resolved_isolated = isolated.resolve()
+        if resolved_root == resolved_isolated:
+            yield None
+            return
+        metadata = os.lstat(isolated)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            yield None
+            return
+        if os.access(isolated, os.W_OK):
+            yield None
+            return
+        for ancestor in (isolated, *isolated.parents):
+            for config_name in ("config.toml", "config"):
+                if os.path.lexists(ancestor / ".cargo" / config_name):
+                    yield None
+                    return
+        yield isolated
     except OSError:
         yield None
         return
+
+
+_RUST_HOST_TRIPLE: str | None = None
+
+
+def _platform_host_target_triple() -> str | None:
+    machine = platform.machine().lower()
+    arch = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "i386": "i686",
+        "i686": "i686",
+        "armv7l": "armv7",
+    }.get(machine)
+    if arch is None:
+        return None
+    if sys.platform.startswith("linux"):
+        return f"{arch}-unknown-linux-gnu"
+    if sys.platform == "darwin":
+        return f"{arch}-apple-darwin"
+    if sys.platform.startswith("win"):
+        return f"{arch}-pc-windows-msvc"
+    return None
+
+
+def _rust_host_target_triple() -> str | None:
+    global _RUST_HOST_TRIPLE
+    if _RUST_HOST_TRIPLE is not None:
+        return _RUST_HOST_TRIPLE
+    triple: str | None = None
     try:
-        if resolved_root == resolved_cwd or resolved_root in resolved_cwd.parents:
-            yield None
-            return
-        yield cwd
-    finally:
-        try:
-            temporary.cleanup()
-        except OSError:
-            pass
+        completed = subprocess.run(
+            ["rustc", "-vV"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if completed.returncode == 0:
+            for line in completed.stdout.splitlines():
+                if line.startswith("host:"):
+                    candidate = line.split(":", 1)[1].strip()
+                    if re.fullmatch(r"[A-Za-z0-9_.-]+", candidate):
+                        triple = candidate
+                        break
+    except (OSError, subprocess.SubprocessError):
+        triple = None
+    if triple is None:
+        triple = _platform_host_target_triple()
+    if triple is not None:
+        _RUST_HOST_TRIPLE = triple
+    return triple
+
+
+def _cargo_configuration_arguments(environment: dict[str, str]) -> list[str]:
+    """Force trusted runner, compiler and gate environment over Cargo config."""
+    arguments: list[str] = []
+    env_binary = shutil.which("env") or "/usr/bin/env"
+    triple = _rust_host_target_triple()
+    if triple is not None:
+        arguments.extend(
+            [
+                "--config",
+                f"target.{triple}.runner={json.dumps(env_binary)}",
+                "--config",
+                f"target.{triple}.rustflags=[]",
+            ]
+        )
+    rustc = shutil.which("rustc")
+    if rustc is not None:
+        arguments.extend(["--config", f"build.rustc={json.dumps(rustc)}"])
+    rustdoc = shutil.which("rustdoc")
+    if rustdoc is not None:
+        arguments.extend(["--config", f"build.rustdoc={json.dumps(rustdoc)}"])
+    for key in ("build.rustc-wrapper", "build.rustc-workspace-wrapper"):
+        arguments.extend(["--config", f"{key}={json.dumps(env_binary)}"])
+    arguments.extend(["--config", "build.rustflags=[]"])
+    for variable in (
+        "PATH",
+        "TERMINALQ_TRACEABILITY_ROOT",
+        "TERMINALQ_TRACEABILITY_CONTROLLED_RESULTS",
+    ):
+        value = environment.get(variable)
+        if isinstance(value, str) and value:
+            arguments.extend(
+                [
+                    "--config",
+                    f"env.{variable}.value={json.dumps(value)}",
+                    "--config",
+                    f"env.{variable}.force=true",
+                ]
+            )
+    return arguments
 
 
 def _cargo_listed_tests(
@@ -3345,21 +3681,6 @@ def _cargo_listed_tests(
     candidate repository so repository Cargo config cannot select a runner.
     """
     root_path = Path(os.path.abspath(root_text))
-    command = [
-        "cargo",
-        "test",
-        "--locked",
-        "--manifest-path",
-        str(root_path / "Cargo.toml"),
-        "-p",
-        package,
-        "--test",
-        target,
-        "--",
-        "--list",
-    ]
-    if ignored_only:
-        command.append("--ignored")
     with _isolated_cargo_target(root_path) as target_directory:
         if target_directory is None:
             return None, f"cargo test target directory is unsafe for package {package!r}"
@@ -3369,6 +3690,22 @@ def _cargo_listed_tests(
             environment = os.environ.copy()
             environment["CARGO_NET_OFFLINE"] = "true"
             environment["CARGO_TARGET_DIR"] = str(target_directory)
+            command = [
+                "cargo",
+                "test",
+                *_cargo_configuration_arguments(environment),
+                "--locked",
+                "--manifest-path",
+                str(root_path / "Cargo.toml"),
+                "-p",
+                package,
+                "--test",
+                target,
+                "--",
+                "--list",
+            ]
+            if ignored_only:
+                command.append("--ignored")
             timeout = _cargo_listing_timeout_seconds()
             try:
                 completed = subprocess.run(
@@ -3596,6 +3933,7 @@ def _rust_exact_test_passes(root: Path, source: Path, selector: str) -> bool:
                         [
                             "cargo",
                             "test",
+                            *_cargo_configuration_arguments(environment),
                             "--locked",
                             "--manifest-path",
                             str(resolved_root / "Cargo.toml"),
@@ -3730,7 +4068,7 @@ def _typescript_package_runner_matches_source(
 
 def _typescript_selected_test_body(
     path: Path, selector: str
-) -> tuple[list[tuple[str, str]], str] | None:
+) -> tuple[list[tuple[str, str]], str, set[str]] | None:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -3745,6 +4083,8 @@ def _typescript_selected_test_body(
     modules = _typescript_runner_modules(tokens)
     if len(modules) != 1:
         return None
+    read_bindings = _typescript_fs_read_bindings(tokens)
+    read_bindings -= _typescript_shadowed_bindings(tokens, read_bindings)
     candidates: list[list[tuple[str, str]]] = []
     for index, token in enumerate(tokens):
         if token[0] != "identifier" or token[1] not in test_bindings:
@@ -3782,7 +4122,7 @@ def _typescript_selected_test_body(
         candidates.append(tokens[body_open + 1 : body_close])
     if len(candidates) != 1:
         return None
-    return candidates[0], next(iter(modules))
+    return candidates[0], next(iter(modules)), read_bindings
 
 
 def _typescript_runner_timeout_seconds() -> int:
@@ -4339,6 +4679,13 @@ RUST_FIXTURE_UNSUPPORTED_IDENTIFIERS = {
     "unimplemented",
 }
 
+RUST_FIXTURE_SHADOWED_BINDINGS = {
+    "read_to_string",
+    "include_str",
+    "std",
+    "fs",
+}
+
 
 def _rust_fixture_body_straight_line(tokens: list[tuple[str, str]]) -> bool:
     """Accept only straight-line, single-scope Rust fixture bodies.
@@ -4467,7 +4814,7 @@ def _rust_file_source_expression(
         return False
     if read_indices:
         index = read_indices[0]
-        if expression[:index] not in ([], allowed_prefix):
+        if expression[:index] != allowed_prefix:
             return False
         argument = _rust_call_argument(expression, index + 1)
         if argument is None:
@@ -4604,6 +4951,8 @@ def _rust_asserted_fixture_values(
         return set(), set(), False
     fixture_path = fixture_reference.split("#", 1)[0]
     events = _rust_binding_events(tokens)
+    if any(name in RUST_FIXTURE_SHADOWED_BINDINGS for _, _, name, _ in events):
+        return set(), set(), False
     events_by_start: dict[int, tuple[int, str, list[tuple[str, str]]]] = {
         start: (end, name, expression)
         for start, end, name, expression in events
@@ -4842,6 +5191,7 @@ def _typescript_expression_category(
     state: dict[str, str],
     fixture_reference: str,
     fixture_path: str,
+    trusted_read_bindings: set[str],
 ) -> str | None:
     if expression in (
         [("string", fixture_reference)],
@@ -4877,7 +5227,7 @@ def _typescript_expression_category(
     if (
         len(expression) >= 2
         and expression[0][0] == "identifier"
-        and expression[0][1] in TYPESCRIPT_READ_NAMES
+        and expression[0][1] in trusted_read_bindings
         and expression[1] == ("punctuation", "(")
     ):
         closing = _matching_typescript_token(expression, 1, "(", ")")
@@ -4948,7 +5298,9 @@ def _typescript_contains_assertion_statement(
 
 
 def _typescript_asserted_fixture_values(
-    tokens: list[tuple[str, str]], fixture_reference: str
+    tokens: list[tuple[str, str]],
+    fixture_reference: str,
+    trusted_read_bindings: set[str],
 ) -> tuple[set[str], set[str], bool]:
     """Evaluate a fail-closed, straight-line TypeScript fixture body subset."""
     fixture_path = fixture_reference.split("#", 1)[0]
@@ -4983,7 +5335,11 @@ def _typescript_asserted_fixture_values(
                 elif token == ("punctuation", ",") and depth == 0:
                     return set(), set(), False
             category = _typescript_expression_category(
-                expression, state, fixture_reference, fixture_path
+                expression,
+                state,
+                fixture_reference,
+                fixture_path,
+                trusted_read_bindings,
             )
             if category is None:
                 state.pop(name, None)
@@ -5012,7 +5368,11 @@ def _typescript_asserted_fixture_values(
             name = first[1]
             expression = statement[2:]
             category = _typescript_expression_category(
-                expression, state, fixture_reference, fixture_path
+                expression,
+                state,
+                fixture_reference,
+                fixture_path,
+                trusted_read_bindings,
             )
             if category is None:
                 state.pop(name, None)
@@ -5075,9 +5435,11 @@ def _runner_test_proves_fixture(
         selected = _typescript_selected_test_body(source, selector)
         if selected is None:
             return False
-        body_tokens, module = selected
+        body_tokens, module, trusted_read_bindings = selected
         file_asserted, runtime_asserted, consumes_file = (
-            _typescript_asserted_fixture_values(body_tokens, fixture_reference)
+            _typescript_asserted_fixture_values(
+                body_tokens, fixture_reference, trusted_read_bindings
+            )
         )
         runtime_required = {
             value for value in proof_values if value.startswith("actual_")
