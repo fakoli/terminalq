@@ -8,8 +8,8 @@ use std::str::FromStr;
 use terminalq_finance::{
     CapStatusKind, Coverage, DispatchStance, EM_DASH, FinanceError, Horizon, MAX_ACTIVITY_CHARS,
     MandateConfig, NBSP, NIGHT_WIRE_PROFILE_ID, NightWireAgent, ParticipantActivityStatus,
-    PromptResolution, ProvenanceLedgerEntry, ProvenanceStatus, RiskBand, ScenarioId,
-    TOP_LEDGER_VISIBLE_ROWS, TargetMix, apply_cap_policy, build_missing_quote_fixture,
+    PromptResolution, ProvenanceLedger, ProvenanceLedgerEntry, ProvenanceStatus, RiskBand,
+    ScenarioId, TOP_LEDGER_VISIBLE_ROWS, TargetMix, apply_cap_policy, build_missing_quote_fixture,
     build_provenance_ledger, compute_demo_megacap_cluster, compute_portfolio_drift,
     instantiate_night_wire_preset, match_synthetic_prompt, provider_timeout_failure_fixture,
     resolve_all_nine_cells, resolve_prompt, resolve_scenario, value_demo_book,
@@ -352,6 +352,22 @@ fn all_nine_scenario_cells_match_settled_stances_t602_math_dissent_and_provenanc
             }
         }
         assert!(!cell.all_sources().is_empty());
+        if scenario_id == ScenarioId::NvdaPrint {
+            let sources = cell.all_sources();
+            assert!(
+                sources
+                    .iter()
+                    .any(|s| s.evidence_id == "evd_local_positions_megacap"
+                        && s.locator == "synthetic://positions/2026-12-22-close#megacap"),
+                "NVDA megacap cluster evidence must remain distinct in all_sources()"
+            );
+            let ledger_act = cell
+                .participant_activities
+                .iter()
+                .find(|a| a.agent == NightWireAgent::Ledger)
+                .unwrap();
+            assert_eq!(ledger_act.activity, "2 stale estimates");
+        }
 
         // 6. Conflict-first ProvenanceLedger invariants (entries == [], all flags in top 3)
         //    plus strict evidence_id referential integrity against all_sources().
@@ -606,6 +622,33 @@ fn provenance_ledger_enforces_empty_entries_conflict_first_order_and_max_three_f
             reason: "duplicate entry_id",
         })
     );
+
+    // Out-of-order or duplicate deserialized ledgers fail invariants_hold().
+    let out_of_order = ProvenanceLedger {
+        entries: vec![],
+        source_count: 2,
+        conflict_count: 1,
+        provenance_entries: vec![
+            ProvenanceLedgerEntry {
+                entry_id: "prov_ok".to_string(),
+                tag: "LOCAL".to_string(),
+                text: "positions".to_string(),
+                status: ProvenanceStatus::Ok,
+                recorded_at: None,
+                evidence_ids: vec![],
+            },
+            ProvenanceLedgerEntry {
+                entry_id: "prov_flag".to_string(),
+                tag: "FINNHUB".to_string(),
+                text: "EPS differs $0.04".to_string(),
+                status: ProvenanceStatus::Flag,
+                recorded_at: None,
+                evidence_ids: vec![],
+            },
+        ],
+        note: "Synthetic demo · US+DM coverage · not advice.".to_string(),
+    };
+    assert!(!out_of_order.invariants_hold());
 }
 
 #[test]
@@ -642,29 +685,54 @@ fn unmatched_prompts_return_honest_scope_fallback_and_valid_starters_route_clean
         Some(ScenarioId::NvdaPrint)
     );
 
-    // Unknown explicit starter_id fails closed.
-    assert_eq!(
-        resolve_prompt(Some("str_unknown_ticker"), "test", mandate),
-        Err(FinanceError::UnknownScenario(
-            "str_unknown_ticker".to_string()
-        ))
-    );
+    // Unknown or non-canonical starter_id fails closed (strict lowercase OpenAPI Identifier).
+    for invalid_id in [
+        "str_unknown_ticker",
+        "STR_AAPL_EARNINGS",
+        " str_aapl_earnings ",
+    ] {
+        assert_eq!(
+            resolve_prompt(Some(invalid_id), "test", mandate),
+            Err(FinanceError::UnknownScenario(invalid_id.to_string()))
+        );
+    }
 
-    // Unmatched or ambiguous prompts produce an honest Unsupported scope fallback.
+    // PromptResolution::Filed serde round-trip emits exactly one "status" key.
+    let filed = resolve_prompt(Some("str_aapl_earnings"), "ignored", mandate).unwrap();
+    let filed_json = serde_json::to_string(&filed).unwrap();
+    assert_eq!(filed_json.matches("\"status\":\"filed\"").count(), 1);
+    let filed_rt: PromptResolution = serde_json::from_str(&filed_json).unwrap();
+    assert_eq!(filed_rt, filed);
+
+    // Unmatched, mixed-ticker, or comparison prompts produce an honest Unsupported scope fallback.
     for unmatched in [
         "Should I buy TSLA ahead of deliveries?",
         "Brief the desk on MSFT.",
         "Compare AAPL and NVDA weights into earnings",
+        "Compare AAPL and MSFT weights into earnings",
+        "Should I buy TSLA or Apple?",
+        "Compare AAPL vs peers",
         "   ",
     ] {
         assert_eq!(match_synthetic_prompt(unmatched), None);
         let outcome = resolve_prompt(None, unmatched, mandate).unwrap();
+
+        // Serde round-trip for PromptResolution::Unsupported must emit exactly one "status" key.
+        let wire_json = serde_json::to_string(&outcome).unwrap();
+        assert_eq!(
+            wire_json.matches("\"status\":").count(),
+            1,
+            "PromptResolution::Unsupported must emit a single 'status' key, got: {wire_json}"
+        );
+        let round_trip: PromptResolution = serde_json::from_str(&wire_json).unwrap();
+        assert_eq!(round_trip, outcome);
+
         let PromptResolution::Unsupported(fallback) = outcome else {
             panic!("expected Unsupported scope fallback for '{unmatched}'");
         };
 
         // Frozen SubmissionResult status="unsupported" invariants (PRD D007).
-        assert_eq!(fallback.status, "unsupported");
+        assert_eq!(fallback.status(), "unsupported");
         assert_eq!(fallback.lede, None);
         assert!(fallback.dispatches.is_empty());
         assert!(fallback.artifact_ids.is_empty());

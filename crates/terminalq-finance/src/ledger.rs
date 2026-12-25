@@ -77,22 +77,51 @@ pub struct ProvenanceLedger {
 impl ProvenanceLedger {
     /// Returns `true` when every `ProvenanceLedger` contract invariant holds:
     /// - `entries` is empty (`[]`)
+    /// - `note` is non-empty and `source_count >= provenance_entries.len()`
+    /// - every `entry_id`, `tag`, and `text` is non-empty with unique `entry_id`s
+    /// - `provenance_entries` is strictly ordered `Flag -> Warn -> Ok`
+    /// - all `status == Flag` rows form a contiguous prefix within the first 3 rows
     /// - `conflict_count` equals the exact count of `status == Flag` rows
-    /// - every `status == Flag` row appears within the first 3 rows
     pub fn invariants_hold(&self) -> bool {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty()
+            || self.note.trim().is_empty()
+            || (self.source_count as usize) < self.provenance_entries.len()
+        {
             return false;
         }
-        let flagged_indices: Vec<usize> = self
-            .provenance_entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, row)| (row.status == ProvenanceStatus::Flag).then_some(idx))
-            .collect();
-        flagged_indices.len() == self.conflict_count as usize
-            && flagged_indices
-                .iter()
-                .all(|&idx| idx < TOP_LEDGER_VISIBLE_ROWS)
+        let mut seen_ids = HashSet::with_capacity(self.provenance_entries.len());
+        let mut flag_count: usize = 0;
+        let mut seen_non_flag = false;
+        let mut seen_ok = false;
+
+        for (idx, row) in self.provenance_entries.iter().enumerate() {
+            if row.entry_id.trim().is_empty()
+                || row.tag.trim().is_empty()
+                || row.text.trim().is_empty()
+                || !seen_ids.insert(row.entry_id.as_str())
+            {
+                return false;
+            }
+            match row.status {
+                ProvenanceStatus::Flag => {
+                    if seen_non_flag || idx >= TOP_LEDGER_VISIBLE_ROWS {
+                        return false;
+                    }
+                    flag_count += 1;
+                }
+                ProvenanceStatus::Warn => {
+                    if seen_ok {
+                        return false;
+                    }
+                    seen_non_flag = true;
+                }
+                ProvenanceStatus::Ok => {
+                    seen_non_flag = true;
+                    seen_ok = true;
+                }
+            }
+        }
+        flag_count == self.conflict_count as usize
     }
 }
 

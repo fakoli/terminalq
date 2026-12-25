@@ -76,7 +76,7 @@ impl FromStr for ScenarioId {
     type Err = FinanceError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match s {
             "str_aapl_earnings" => Ok(Self::AaplEarnings),
             "str_portfolio_drift" => Ok(Self::PortfolioDrift),
             "str_nvda_print" => Ok(Self::NvdaPrint),
@@ -257,10 +257,12 @@ impl ResolvedScenario {
 /// Honors frozen `SubmissionResult` `status: "unsupported"` invariants:
 /// `lede` is `None`, `dispatches` is empty (`[]`), `artifact_ids` is empty (`[]`),
 /// and `scope_explanation` is non-empty without fabricated market claims.
+///
+/// When wrapped in `PromptResolution::Unsupported`, serde's `#[serde(tag = "status")]`
+/// emits the single `"status": "unsupported"` discriminator without duplicating keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeFallback {
-    pub status: String,
     pub prompt: String,
     pub lede: Option<String>,
     pub dispatches: Vec<ResolvedDispatch>,
@@ -268,6 +270,13 @@ pub struct ScopeFallback {
     pub scope_explanation: String,
     pub available_scenarios: Vec<ScenarioStarter>,
     pub specialist_remits: Vec<SpecialistRemit>,
+}
+
+impl ScopeFallback {
+    /// Frozen `SubmissionResult.status` string for unmatched synthetic prompts.
+    pub const fn status(&self) -> &'static str {
+        "unsupported"
+    }
 }
 
 /// Outcome of routing an arbitrary user prompt or explicit `starter_id` in synthetic mode.
@@ -723,17 +732,34 @@ pub fn resolve_scenario(
         participant_activities,
     };
 
-    // Enforce referential integrity: every evidence_id referenced by dissent or ledger rows
-    // must exist in the resolved scenario's structured SourceRef catalog.
-    let known_evidence: HashSet<&str> = resolved
+    // Enforce referential integrity & metadata consistency:
+    // 1. Repeated `evidence_id` entries across lede/dispatches must share identical
+    //    `source_kind` and `locator` so `all_sources()` deduplication never drops distinct provenance.
+    // 2. Every `evidence_id` referenced by dissent or ledger rows must exist in the catalog.
+    let mut known_evidence: BTreeMap<&str, (EvidenceSourceKind, &str)> = BTreeMap::new();
+    for src in resolved
         .lede
         .sources
         .iter()
         .chain(resolved.dispatches.iter().flat_map(|d| d.sources.iter()))
-        .map(|s| s.evidence_id.as_str())
-        .collect();
+    {
+        if let Some((prev_kind, prev_locator)) = known_evidence.insert(
+            src.evidence_id.as_str(),
+            (src.source_kind, src.locator.as_str()),
+        ) {
+            if prev_kind != src.source_kind || prev_locator != src.locator.as_str() {
+                return Err(FinanceError::FixtureIntegrity {
+                    detail: format!(
+                        "conflicting provenance metadata for duplicate evidence_id '{}' in scenario '{}'",
+                        src.evidence_id,
+                        scenario_id.as_str()
+                    ),
+                });
+            }
+        }
+    }
     for ev_id in &resolved.lede.dissent.evidence_ids {
-        if !known_evidence.contains(ev_id.as_str()) {
+        if !known_evidence.contains_key(ev_id.as_str()) {
             return Err(FinanceError::FixtureIntegrity {
                 detail: format!(
                     "dissent references unknown evidence_id '{ev_id}' in scenario '{}'",
@@ -744,7 +770,7 @@ pub fn resolve_scenario(
     }
     for row in &resolved.ledger.provenance_entries {
         for ev_id in &row.evidence_ids {
-            if !known_evidence.contains(ev_id.as_str()) {
+            if !known_evidence.contains_key(ev_id.as_str()) {
                 return Err(FinanceError::FixtureIntegrity {
                     detail: format!(
                         "ledger entry '{}' references unknown evidence_id '{ev_id}' in scenario '{}'",
@@ -797,6 +823,38 @@ pub fn match_synthetic_prompt(prompt: &str) -> Option<ScenarioId> {
         .filter(|w| !w.is_empty())
         .collect();
 
+    const UNAUTHORED_SECURITIES: &[&str] = &[
+        "msft",
+        "microsoft",
+        "vti",
+        "vxus",
+        "bnd",
+        "cash",
+        "tsla",
+        "tesla",
+        "amzn",
+        "amazon",
+        "goog",
+        "googl",
+        "google",
+        "alphabet",
+        "meta",
+        "spy",
+        "qqq",
+        "amd",
+        "intc",
+        "intel",
+        "nflx",
+        "netflix",
+        "btc",
+        "bitcoin",
+        "eth",
+        "ethereum",
+    ];
+    let unauthored_hit = UNAUTHORED_SECURITIES.iter().any(|tok| words.contains(tok));
+    let comparison_hit =
+        words.contains("compare") || words.contains("versus") || words.contains("vs");
+
     let aapl_hit = words.contains("aapl") || words.contains("apple");
     let nvda_hit = words.contains("nvda") || words.contains("nvidia");
     let drift_hit = words.contains("drift")
@@ -805,6 +863,10 @@ pub fn match_synthetic_prompt(prompt: &str) -> Option<ScenarioId> {
         || words.contains("rebalancing")
         || lowered.contains("target mix")
         || (words.contains("allocation") && words.contains("mandate"));
+
+    if unauthored_hit || ((aapl_hit || nvda_hit) && comparison_hit) {
+        return None;
+    }
 
     match (aapl_hit, drift_hit, nvda_hit) {
         (true, false, false) => Some(ScenarioId::AaplEarnings),
@@ -847,7 +909,6 @@ pub fn build_scope_fallback(prompt: &str, mandate: MandateConfig) -> ScopeFallba
     );
 
     ScopeFallback {
-        status: "unsupported".to_string(),
         prompt: prompt.trim().to_string(),
         lede: None,
         dispatches: Vec::new(),

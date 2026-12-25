@@ -678,8 +678,8 @@
           "evidence_id": "evd_local_positions",
           "source_kind": "portfolio",
           "label": "LOCAL · POSITIONS",
-          "title": "NVDA holding valuation",
-          "locator": "synthetic://positions/2026-12-22-close#NVDA",
+          "title": "Portfolio holdings snapshot",
+          "locator": "synthetic://positions/2026-12-22-close",
           "detail": "NVDA 55 sh at $178.40 = {{nvda_value}} ({{nvda_weight}} of {{total_value_display}}); megacap cluster {{megacap_breakdown}}.",
           "observation_time": "2026-12-22T21:00:00Z"
         }
@@ -795,7 +795,7 @@
         "ATLAS": "wrote the lede",
         "MARA": "capex + rates",
         "QUILL": "read the 10-Q",
-        "LEDGER": "consensus fresh"
+        "LEDGER": "2 stale estimates"
       },
       "dispatches": [
         {
@@ -878,9 +878,9 @@
               "observation_time": "2026-12-22T21:00:00Z"
             },
             {
-              "evidence_id": "evd_local_positions",
+              "evidence_id": "evd_local_positions_megacap",
               "source_kind": "portfolio",
-              "label": "LOCAL · POSITIONS",
+              "label": "LOCAL · MEGACAP",
               "title": "Megacap cluster concentration",
               "locator": "synthetic://positions/2026-12-22-close#megacap",
               "detail": "megacap cluster {{megacap_breakdown}} of {{total_value_display}}.",
