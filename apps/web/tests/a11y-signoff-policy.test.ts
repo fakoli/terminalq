@@ -337,6 +337,12 @@ export function evaluateSignoffDocument(markdown: string): SignoffValidationResu
   };
 }
 
+const DEFAULT_BASELINE_REASONS: Readonly<Record<string, string>> = {
+  "night-wire-1440-chromium.png": "Initial 1440px desktop three-column baseline reviewed",
+  "night-wire-960-chromium.png": "Initial 960px compact three-column baseline reviewed",
+  "night-wire-390-chromium.png": "Initial 390px mobile stacked baseline reviewed",
+};
+
 function buildCompleteSignoffFixture(templateMarkdown: string): string {
   const srSection = [
     "## Manual Screen-Reader Sign-Off Matrix",
@@ -349,14 +355,18 @@ function buildCompleteSignoffFixture(templateMarkdown: string): string {
     "| Linux Orca | Firefox | approved | reviewer-b | 2026-12-25 | Verified landmarks, keyboard focus, and live announcements |",
   ].join("\n");
 
+  const baselineTableRows = getRequiredBaselines().map((baseline) => {
+    const reason =
+      DEFAULT_BASELINE_REASONS[baseline] ?? `Committed visual baseline ${baseline} reviewed`;
+    return `| \`${baseline}\` | ${reason} | approved | reviewer-c | 2026-12-25 | T513 (\`apps/web/tests/screenshot-policy.test.ts\`, \`maxDiffPixelRatio: 0.005\`, \`updateSnapshots: "none"\`) |`;
+  });
+
   const baselineSection = [
     "## Visual Baseline Approval Log",
     "",
     "| Baseline | Reason | Status | Approving Reviewer | Date | Automated Check Reference |",
     "| --- | --- | --- | --- | --- | --- |",
-    '| `night-wire-1440-chromium.png` | Initial 1440px desktop three-column baseline reviewed | approved | reviewer-c | 2026-12-25 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |',
-    '| `night-wire-960-chromium.png` | Initial 960px compact three-column baseline reviewed | approved | reviewer-c | 2026-12-25 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |',
-    '| `night-wire-390-chromium.png` | Initial 390px mobile stacked baseline reviewed | approved | reviewer-c | 2026-12-25 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |',
+    ...baselineTableRows,
   ].join("\n");
 
   return templateMarkdown
@@ -435,16 +445,16 @@ describe("manual accessibility sign-off and visual baseline approval policy (D00
 
   it("fails closed when the promotion gate banner claims approved while sign-off entries remain pending", () => {
     const template = readFileSync(SIGNOFF_DOC_PATH, "utf8");
-    const claimedApproved = template.replace(
-      /\*\*Current promotion gate status:\*\*\s*`[^`]+`/,
-      "**Current promotion gate status:** `approved`",
+    const claimedApprovedWithPendingCell = buildCompleteSignoffFixture(template).replace(
+      "| macOS VoiceOver | Chromium | approved | reviewer-a | 2026-12-25 |",
+      "| macOS VoiceOver | Chromium | pending manual sign-off | pending | pending |",
     );
 
-    const result = evaluateSignoffDocument(claimedApproved);
+    const result = evaluateSignoffDocument(claimedApprovedWithPendingCell);
     expect(result.promotable).toBe(false);
     expect(
       result.errors.some((err) =>
-        err.includes('Screen-reader sign-off not approved for macOS VoiceOver + Chromium'),
+        err.includes("Screen-reader sign-off not approved for macOS VoiceOver + Chromium"),
       ),
     ).toBe(true);
   });
