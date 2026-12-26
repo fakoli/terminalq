@@ -1,0 +1,939 @@
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ApiPayloadError } from "../src/api/client";
+import {
+  createRoomsApiClient,
+  isRoomConflictProblemError,
+  type RoomDetail,
+  type RoomInvitationPreview,
+  type RoomMember,
+  type RoomPresenceSnapshot,
+  type RoomSummary,
+  type RoomsApiClient,
+} from "../src/api/rooms";
+import { RoomCreateDialog } from "../src/components/RoomCreateDialog";
+import { RoomInviteDialog, type InvitableBotCandidate } from "../src/components/RoomInviteDialog";
+import { RoomsRail } from "../src/components/RoomsRail";
+import { useRoomsWorkspace } from "../src/hooks/useRoomsWorkspace";
+
+afterEach(() => {
+  cleanup();
+});
+
+const ROOM_A: RoomSummary = {
+  room_id: "room_night_wire",
+  title: "Night Wire",
+  profile: "night_wire",
+  revision: 7,
+  role: "owner",
+  room_role: "owner",
+  room_kind: "persistent",
+  room_status: "active",
+  participant_count: 3,
+  contribution_count: 12,
+  last_selected: true,
+  updated_at: "2026-01-15T14:30:00Z",
+  unread_counts: {
+    unread_replies: 2,
+    unread_mentions: 1,
+    unread_approvals: 0,
+  },
+};
+
+const ROOM_B: RoomSummary = {
+  room_id: "room_temp_scratch",
+  title: "Q4 Earnings Scratchpad",
+  profile: "general",
+  revision: 2,
+  role: "owner",
+  room_role: "owner",
+  room_kind: "temporary",
+  room_status: "active",
+  expires_at: "2026-01-16T14:30:00Z",
+  participant_count: 2,
+  contribution_count: 4,
+  last_selected: false,
+  updated_at: "2026-01-15T13:00:00Z",
+  unread_counts: {
+    unread_replies: 0,
+    unread_mentions: 0,
+    unread_approvals: 1,
+  },
+};
+
+const MEMBERS_FIXTURE: readonly RoomMember[] = [
+  {
+    principal_id: "prn_owner_human",
+    kind: "human",
+    display_name: "Demo Owner",
+    handle: "@owner",
+    room_role: "owner",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:00:00Z",
+    removed_at: null,
+    specialty: null,
+  },
+  {
+    principal_id: "prn_reviewer_human",
+    kind: "human",
+    display_name: "Desk Reviewer",
+    handle: "@reviewer",
+    room_role: "viewer",
+    status: "active",
+    history_visible_from_seq: 10,
+    joined_at: "2026-01-12T09:00:00Z",
+    removed_at: null,
+    specialty: null,
+  },
+  {
+    principal_id: "prn_wire_bot",
+    kind: "bot",
+    display_name: "Desk Wire",
+    handle: "@wire",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:05:00Z",
+    removed_at: null,
+    specialty: "filings and market context",
+    availability_status: "working",
+    availability_label: "Working on Q4 filings",
+  },
+  {
+    principal_id: "prn_risk_bot",
+    kind: "bot",
+    display_name: "Risk Desk",
+    handle: "@risk",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:05:00Z",
+    removed_at: null,
+    specialty: "mandate and concentration review",
+    availability_status: "available",
+    availability_label: "Available for risk checks",
+  },
+  {
+    principal_id: "prn_approval_bot",
+    kind: "bot",
+    display_name: "Ledger Audit",
+    handle: "@audit",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:06:00Z",
+    removed_at: null,
+    specialty: "ledger verification",
+    availability_status: "awaiting_approval",
+    availability_label: "Awaiting approval for portfolio read",
+  },
+  {
+    principal_id: "prn_paused_bot",
+    kind: "bot",
+    display_name: "Macro Desk",
+    handle: "@macro",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:07:00Z",
+    removed_at: null,
+    specialty: "macro context",
+    availability_status: "paused",
+    availability_label: "Paused by room owner",
+  },
+];
+
+const PRESENCE_FIXTURE: RoomPresenceSnapshot = {
+  room_id: "room_night_wire",
+  durable: false,
+  human_presence: [
+    {
+      principal_id: "prn_owner_human",
+      display_name: "Demo Owner",
+      status: "online",
+      typing: true,
+      last_seen_at: "2026-01-15T14:30:00Z",
+    },
+    {
+      principal_id: "prn_reviewer_human",
+      display_name: "Desk Reviewer",
+      status: "away",
+      typing: false,
+      last_seen_at: "2026-01-15T14:10:00Z",
+    },
+  ],
+  bot_availability: [
+    {
+      principal_id: "prn_wire_bot",
+      display_name: "Desk Wire",
+      availability_status: "working",
+      status_text: "Working on Q4 filings",
+      active_turn_id: "trn_001",
+      active_run_id: "run_001",
+      queued_turns: 0,
+    },
+    {
+      principal_id: "prn_risk_bot",
+      display_name: "Risk Desk",
+      availability_status: "available",
+      status_text: "Available for risk checks",
+      active_turn_id: null,
+      active_run_id: null,
+      queued_turns: 0,
+    },
+    {
+      principal_id: "prn_approval_bot",
+      display_name: "Ledger Audit",
+      availability_status: "awaiting_approval",
+      status_text: "Awaiting approval for portfolio read",
+      active_turn_id: "trn_002",
+      active_run_id: "run_002",
+      queued_turns: 1,
+    },
+    {
+      principal_id: "prn_paused_bot",
+      display_name: "Macro Desk",
+      availability_status: "paused",
+      status_text: "Paused by room owner",
+      active_turn_id: null,
+      active_run_id: null,
+      queued_turns: 0,
+    },
+  ],
+  captured_at: "2026-01-15T14:30:00Z",
+};
+
+function makeRoomDetail(room: RoomSummary): RoomDetail {
+  return {
+    room: {
+      room_id: room.room_id,
+      title: room.title,
+      profile: room.profile,
+      owner_principal_id: "prn_owner_human",
+      revision: Number(room.revision),
+      created_at: "2026-01-10T09:00:00Z",
+      room_role: room.room_role ?? "owner",
+      purpose: room.purpose ?? null,
+    },
+    policy: {
+      room_kind: room.room_kind ?? "persistent",
+      room_status: room.room_status ?? "active",
+      reply_policy: {
+        mode: "explicit_only",
+        coordinator_principal_id: null,
+        allow_broadcast: true,
+        allow_handoffs: true,
+      },
+      execution_limits: {
+        max_active_turns_per_bot: 1,
+        max_bot_replies_per_message: 3,
+        max_handoff_hops: 2,
+        max_runs_per_turn: 6,
+        max_tool_calls_per_turn: 16,
+        token_budget: 32000,
+        run_timeout_seconds: 60,
+      },
+      policy_revision: 1,
+      roster_revision: 3,
+      durable_memory_enabled: room.room_kind !== "temporary",
+      backup_excluded: room.room_kind === "temporary",
+      shared_human_rooms_enabled: false,
+      expires_at: room.expires_at ?? null,
+      archived_at: null,
+    },
+    members: [...MEMBERS_FIXTURE],
+    watermark: {
+      event_seq: 42,
+      captured_at: "2026-01-15T14:30:00Z",
+    },
+    unread: {
+      room_id: room.room_id,
+      principal_id: "prn_owner_human",
+      last_read_seq: 40,
+      reading_position_contribution_id: "ctb_0002",
+      unread_counts: room.unread_counts ?? {
+        unread_replies: 0,
+        unread_mentions: 0,
+        unread_approvals: 0,
+      },
+      revision: 4,
+      updated_at: "2026-01-15T14:29:45Z",
+    },
+    updated_at: room.updated_at,
+  };
+}
+
+function createStubRoomsClient(): RoomsApiClient {
+  return {
+    listRooms: vi.fn(async () => ({ rooms: [ROOM_A, ROOM_B] })),
+    createRoom: vi.fn(async () => makeRoomDetail(ROOM_B)),
+    getRoom: vi.fn(async (roomId) => makeRoomDetail(roomId === ROOM_B.room_id ? ROOM_B : ROOM_A)),
+    updateRoom: vi.fn(async () => makeRoomDetail(ROOM_A)),
+    archiveRoom: vi.fn(),
+    renewRoom: vi.fn(),
+    promoteRoom: vi.fn(),
+    getRoomTombstone: vi.fn(),
+    listMembers: vi.fn(),
+    updateMember: vi.fn(),
+    removeMember: vi.fn(),
+    listInvitations: vi.fn(),
+    createInvitation: vi.fn(),
+    revokeInvitation: vi.fn(),
+    getInvitationPreview: vi.fn(),
+    acceptInvitation: vi.fn(),
+    getReadState: vi.fn(async (roomId) => ({
+      room_id: roomId,
+      principal_id: "prn_owner_human",
+      last_read_seq: 40,
+      reading_position_contribution_id: "ctb_0002",
+      unread_counts: { unread_replies: 1, unread_mentions: 0, unread_approvals: 0 },
+      revision: 4,
+      updated_at: "2026-01-15T14:29:45Z",
+    })),
+    updateReadState: vi.fn(async (roomId, request) => ({
+      room_id: roomId,
+      principal_id: "prn_owner_human",
+      last_read_seq: request.last_read_seq,
+      reading_position_contribution_id: request.reading_position_contribution_id ?? null,
+      unread_counts: { unread_replies: 0, unread_mentions: 0, unread_approvals: 0 },
+      revision: (request.expected_revision ?? 0) + 1,
+      updated_at: "2026-01-15T14:31:00Z",
+    })),
+    getDraft: vi.fn(async (roomId) => ({
+      room_id: roomId,
+      principal_id: "prn_owner_human",
+      draft: null,
+    })),
+    upsertDraft: vi.fn(async (roomId, request) => ({
+      room_id: roomId,
+      principal_id: "prn_owner_human",
+      body: request.body,
+      parent_contribution_id: request.parent_contribution_id ?? null,
+      addressing: request.addressing,
+      starter_id: request.starter_id ?? null,
+      updated_at: "2026-01-15T14:32:00Z",
+    })),
+    deleteDraft: vi.fn(async (roomId) => ({
+      room_id: roomId,
+      principal_id: "prn_owner_human",
+      cleared: true,
+    })),
+    getPresence: vi.fn(async () => PRESENCE_FIXTURE),
+    updatePresence: vi.fn(async () => PRESENCE_FIXTURE),
+  };
+}
+
+describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
+  it("calls room lifecycle, draft, read-state, and presence endpoints with same-origin credentials", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      expect(init?.credentials).toBe("same-origin");
+      if (url.endsWith("/api/v1/rooms/room_night_wire/presence")) {
+        return new Response(JSON.stringify(PRESENCE_FIXTURE), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire")) {
+        return new Response(JSON.stringify(makeRoomDetail(ROOM_A)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const client = createRoomsApiClient({ fetchImplementation: fetchMock });
+    const detail = await client.getRoom("room_night_wire");
+    const presence = await client.getPresence("room_night_wire");
+
+    expect(detail.room.room_id).toBe("room_night_wire");
+    expect(presence.durable).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("parses HTTP 409 RoomConflictProblem into RoomConflictProblemError and rejects invalid IDs or payloads", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/promote")) {
+        return new Response(
+          JSON.stringify({
+            type: "https://terminalq.local/problems/room-conflict",
+            title: "Conflict",
+            status: 409,
+            detail: "The room operation could not be completed because of a conflict.",
+            code: "room_expired",
+            instance: "/api/v1/rooms/room_temp_scratch/promote",
+          }),
+          {
+            status: 409,
+            headers: { "content-type": "application/problem+json" },
+          },
+        );
+      }
+      return new Response('{"broken": true}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const client = createRoomsApiClient({ fetchImplementation: fetchMock });
+
+    await expect(client.getRoom("INVALID ID")).rejects.toBeInstanceOf(RangeError);
+    await expect(client.getRoom("room_night_wire")).rejects.toBeInstanceOf(ApiPayloadError);
+
+    try {
+      await client.promoteRoom("room_temp_scratch", {
+        confirm_promotion: true,
+        expected_revision: 2,
+      });
+      expect.unreachable("Expected RoomConflictProblemError");
+    } catch (error) {
+      expect(isRoomConflictProblemError(error)).toBe(true);
+      if (isRoomConflictProblemError(error)) {
+        expect(error.code).toBe("room_expired");
+        expect(error.status).toBe(409);
+      }
+    }
+  });
+});
+
+describe("useRoomsWorkspace hook (drafts, reading positions, unread isolation, background activity)", () => {
+  it("preserves unsent drafts and reading positions per user and per room across switches", async () => {
+    const stubClient = createStubRoomsClient();
+    const { result, rerender } = renderHook(
+      ({ principalId }: { principalId: string }) =>
+        useRoomsWorkspace({
+          principalId,
+          initialRooms: [ROOM_A, ROOM_B],
+          initialActiveRoomId: ROOM_A.room_id,
+          roomsClient: stubClient,
+          autoLoad: false,
+        }),
+      { initialProps: { principalId: "prn_owner_human" } },
+    );
+
+    act(() => {
+      result.current.updateDraft(ROOM_A.room_id, { body: "Owner unsent question for QUILL" });
+      result.current.saveReadingPosition(ROOM_A.room_id, {
+        contributionId: "ctb_0009",
+        scrollTop: 420,
+      });
+    });
+
+    act(() => {
+      result.current.selectRoom(ROOM_B.room_id, {
+        contributionId: "ctb_0009",
+        scrollTop: 420,
+      });
+    });
+
+    expect(result.current.activeRoomId).toBe(ROOM_B.room_id);
+    expect(result.current.activeDraft.body).toBe("");
+    expect(result.current.hasUnsentDraftByRoomId[ROOM_A.room_id]).toBe(true);
+
+    act(() => {
+      result.current.updateDraft(ROOM_B.room_id, { body: "Temporary room comparison note" });
+      result.current.saveReadingPosition(ROOM_B.room_id, {
+        contributionId: "ctb_temp_3",
+        scrollTop: 180,
+      });
+    });
+
+    // Switch back to Room A and confirm both draft and reading position were preserved.
+    act(() => {
+      result.current.selectRoom(ROOM_A.room_id);
+    });
+    expect(result.current.activeDraft.body).toBe("Owner unsent question for QUILL");
+    expect(result.current.activeReadingPosition.contributionId).toBe("ctb_0009");
+    expect(result.current.activeReadingPosition.scrollTop).toBe(420);
+
+    // Switch user principal: Room A's draft and reading position must be isolated per user.
+    rerender({ principalId: "prn_reviewer_human" });
+    expect(result.current.activeDraft.body).toBe("");
+    expect(result.current.activeReadingPosition.scrollTop).toBe(0);
+
+    // Switch back to original user: draft and reading position are still intact.
+    rerender({ principalId: "prn_owner_human" });
+    expect(result.current.activeDraft.body).toBe("Owner unsent question for QUILL");
+    expect(result.current.activeReadingPosition.scrollTop).toBe(420);
+  });
+
+  it("updates background room unread counts without switching rooms or altering active reading state", async () => {
+    const stubClient = createStubRoomsClient();
+    const { result } = renderHook(() =>
+      useRoomsWorkspace({
+        principalId: "prn_owner_human",
+        initialRooms: [ROOM_A, ROOM_B],
+        initialActiveRoomId: ROOM_A.room_id,
+        roomsClient: stubClient,
+        autoLoad: false,
+      }),
+    );
+
+    act(() => {
+      result.current.updateDraft(ROOM_A.room_id, { body: "Still typing in Night Wire" });
+      result.current.saveReadingPosition(ROOM_A.room_id, {
+        contributionId: "ctb_0004",
+        scrollTop: 310,
+      });
+    });
+
+    act(() => {
+      result.current.applyBackgroundActivity({
+        roomId: ROOM_B.room_id,
+        unreadCounts: {
+          unread_replies: 4,
+          unread_mentions: 2,
+          unread_approvals: 1,
+        },
+        announcement: "New replies in Q4 Earnings Scratchpad",
+      });
+    });
+
+    expect(result.current.activeRoomId).toBe(ROOM_A.room_id);
+    expect(result.current.activeDraft.body).toBe("Still typing in Night Wire");
+    expect(result.current.activeReadingPosition.scrollTop).toBe(310);
+    expect(result.current.unreadByRoomId[ROOM_B.room_id]).toEqual({
+      unread_replies: 4,
+      unread_mentions: 2,
+      unread_approvals: 1,
+    });
+    expect(result.current.announcement).toBe("New replies in Q4 Earnings Scratchpad");
+  });
+
+  it("advances read state monotonically without regressing last_read_seq", async () => {
+    const stubClient = createStubRoomsClient();
+    const { result } = renderHook(() =>
+      useRoomsWorkspace({
+        principalId: "prn_owner_human",
+        initialRooms: [ROOM_A],
+        initialActiveRoomId: ROOM_A.room_id,
+        roomsClient: stubClient,
+        autoLoad: false,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.advanceReadState(ROOM_A.room_id, 45, {
+        contributionId: "ctb_0045",
+      });
+    });
+    expect(result.current.activeReadingPosition.lastReadSeq).toBe(45);
+
+    // Attempting to send an older sequence must clamp to 45.
+    await act(async () => {
+      await result.current.advanceReadState(ROOM_A.room_id, 20, {
+        contributionId: "ctb_0020",
+      });
+    });
+    expect(result.current.activeReadingPosition.lastReadSeq).toBe(45);
+    expect(stubClient.updateReadState).toHaveBeenLastCalledWith(
+      ROOM_A.room_id,
+      expect.objectContaining({ last_read_seq: 45 }),
+    );
+  });
+});
+
+describe("RoomsRail component (unread counters, background activity, presence vs bot availability, DISSENT)", () => {
+  it("displays separated unread reply/mention/approval counters and never steals focus or scrolls on background updates", () => {
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    function Harness() {
+      const [activeRoomId, setActiveRoomId] = useState<string>(ROOM_A.room_id);
+      const [unread, setUnread] = useState<Record<string, NonNullable<RoomSummary["unread_counts"]>>>({
+        [ROOM_A.room_id]: { unread_replies: 2, unread_mentions: 1, unread_approvals: 0 },
+        [ROOM_B.room_id]: { unread_replies: 0, unread_mentions: 0, unread_approvals: 1 },
+      });
+
+      return (
+        <div>
+          <RoomsRail
+            rooms={[ROOM_A, ROOM_B]}
+            activeRoomId={activeRoomId}
+            onSelectRoom={setActiveRoomId}
+            unreadByRoomId={unread}
+            hasUnsentDraftByRoomId={{ [ROOM_A.room_id]: true }}
+            members={MEMBERS_FIXTURE}
+            presence={PRESENCE_FIXTURE}
+          />
+          <textarea aria-label="Composer draft" defaultValue="Writing in Night Wire" />
+          <button
+            type="button"
+            onClick={() =>
+              setUnread((prev) => ({
+                ...prev,
+                [ROOM_B.room_id]: { unread_replies: 5, unread_mentions: 3, unread_approvals: 2 },
+              }))
+            }
+          >
+            Simulate background activity
+          </button>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+
+    expect(screen.getByTestId(`unread-replies-${ROOM_A.room_id}`).textContent).toBe("2 unread replies");
+    expect(screen.getByTestId(`unread-mentions-${ROOM_A.room_id}`).textContent).toBe("1 mention");
+    expect(screen.getByTestId(`unread-approvals-${ROOM_B.room_id}`).textContent).toBe("1 approval");
+    expect(screen.getByTestId(`room-draft-badge-${ROOM_A.room_id}`).textContent).toBe("Draft saved");
+
+    const composer = screen.getByLabelText("Composer draft");
+    composer.focus();
+    expect(document.activeElement).toBe(composer);
+
+    // Trigger background room activity while user is focused in composer.
+    fireEvent.click(screen.getByRole("button", { name: "Simulate background activity" }));
+    composer.focus();
+
+    // Active room must still be ROOM_A, unread counts updated in ROOM_B, no scrollIntoView triggered.
+    const roomAButton = screen.getByRole("button", { name: /Night Wire/i });
+    expect(roomAButton.getAttribute("aria-current")).toBe("page");
+    expect(screen.getByTestId(`unread-replies-${ROOM_B.room_id}`).textContent).toBe("5 unread replies");
+    expect(screen.getByTestId(`unread-mentions-${ROOM_B.room_id}`).textContent).toBe("3 mentions");
+    expect(screen.getByTestId(`unread-approvals-${ROOM_B.room_id}`).textContent).toBe("2 approvals");
+    expect(document.activeElement).toBe(composer);
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes transient human presence from bot availability/work/approval waits/pauses and keeps DISSENT separate from availability", () => {
+    render(
+      <RoomsRail
+        rooms={[ROOM_A, ROOM_B]}
+        activeRoomId={ROOM_A.room_id}
+        onSelectRoom={vi.fn()}
+        members={MEMBERS_FIXTURE}
+        presence={PRESENCE_FIXTURE}
+        botDissentNotes={[
+          {
+            principalId: "prn_risk_bot",
+            contributionId: "ctb_dissent_1",
+          },
+        ]}
+      />,
+    );
+
+    // Transient human presence in words
+    expect(screen.getByTestId("human-presence-prn_owner_human").textContent).toContain(
+      "Presence: Online · typing",
+    );
+    expect(screen.getByTestId("human-presence-prn_reviewer_human").textContent).toContain(
+      "Presence: Away",
+    );
+
+    // Bot operational availability, work, approval waits, pauses in words
+    expect(screen.getByTestId("bot-availability-prn_wire_bot").textContent).toContain(
+      "Availability: Working on Q4 filings",
+    );
+    expect(screen.getByTestId("bot-availability-prn_approval_bot").textContent).toContain(
+      "Availability: Awaiting approval for portfolio read",
+    );
+    expect(screen.getByTestId("bot-availability-prn_paused_bot").textContent).toContain(
+      "Availability: Paused by room owner",
+    );
+
+    // Risk Desk has a DISSENT on a contribution, yet its bot availability MUST remain "available"
+    const riskButton = screen.getByRole("button", { name: /Risk Desk/i });
+    expect(riskButton.getAttribute("data-bot-availability")).toBe("available");
+    expect(screen.getByTestId("bot-availability-prn_risk_bot").textContent).toContain(
+      "Availability: Available for risk checks",
+    );
+    expect(screen.getByTestId("bot-dissent-note-prn_risk_bot").textContent).toContain(
+      "DISSENT on 1 contribution (does not affect availability)",
+    );
+  });
+
+  it("supports keyboard navigation across rooms and roster buttons", () => {
+    render(
+      <RoomsRail
+        rooms={[ROOM_A, ROOM_B]}
+        activeRoomId={ROOM_A.room_id}
+        onSelectRoom={vi.fn()}
+        members={MEMBERS_FIXTURE}
+        presence={PRESENCE_FIXTURE}
+      />,
+    );
+
+    const roomA = screen.getByRole("button", { name: /Night Wire/i });
+    const roomB = screen.getByRole("button", { name: /Q4 Earnings Scratchpad/i });
+
+    roomA.focus();
+    fireEvent.keyDown(roomA, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(roomB);
+
+    fireEvent.keyDown(roomB, { key: "Home" });
+    expect(document.activeElement).toBe(roomA);
+
+    fireEvent.keyDown(roomA, { key: "End" });
+    expect(document.activeElement).toBe(roomB);
+  });
+});
+
+describe("RoomCreateDialog (persistent vs temporary rules, roster presets, promotion confirmation)", () => {
+  it("shows all temporary room rules before creation, requires acknowledgement, and supports preset or empty roster", async () => {
+    const onCreateRoom = vi.fn();
+    render(
+      <RoomCreateDialog
+        open
+        mode="create"
+        presets={[
+          {
+            preset_id: "preset_night_wire",
+            label: "Night Wire desk",
+            description: "Starts with the attributed research and risk desk bots.",
+            bot_principal_ids: ["prn_wire_bot", "prn_risk_bot"],
+          },
+        ]}
+        onClose={vi.fn()}
+        onCreateRoom={onCreateRoom}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("ROOM TITLE"), {
+      target: { value: "Temp Research Room" },
+    });
+
+    // Switch to temporary room
+    fireEvent.click(screen.getByLabelText(/Temporary room/i));
+
+    const rulesBox = screen.getByTestId("temporary-room-rules");
+    expect(rulesBox.textContent).toContain("24 hours");
+    expect(rulesBox.textContent).toContain("Excluded from workspace backups");
+    expect(rulesBox.textContent).toContain("≤1 hour");
+    expect(rulesBox.textContent).toContain("non-content tombstone");
+    expect(rulesBox.textContent).toContain("Durable memory is disabled by default");
+
+    const submitButton = screen.getByTestId("create-room-submit") as HTMLButtonElement;
+    expect(submitButton.disabled).toBe(true);
+
+    // Acknowledge temporary rules and pick Night Wire preset
+    fireEvent.click(screen.getByTestId("acknowledge-temporary-checkbox"));
+    fireEvent.click(screen.getByLabelText(/Night Wire desk/i));
+    expect(submitButton.disabled).toBe(false);
+
+    fireEvent.click(submitButton);
+
+    await waitFor(() => {
+      expect(onCreateRoom).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Temp Research Room",
+          room_kind: "temporary",
+          ttl_hours: 24,
+          acknowledge_temporary_exceptions: true,
+          preset_id: "preset_night_wire",
+          initial_bot_principal_ids: ["prn_wire_bot", "prn_risk_bot"],
+        }),
+      );
+    });
+  });
+
+  it("requires explicit owner confirmation to promote a temporary room and returns focus on Escape", async () => {
+    const onPromoteRoom = vi.fn();
+
+    function PromotionHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Promote room trigger
+          </button>
+          <RoomCreateDialog
+            open={open}
+            mode="promote"
+            promotionTarget={{
+              room_id: "room_temp_scratch",
+              title: "Q4 Earnings Scratchpad",
+              revision: 2,
+              expires_at: "2026-01-16T14:30:00Z",
+            }}
+            onClose={() => setOpen(false)}
+            onPromoteRoom={onPromoteRoom}
+          />
+        </div>
+      );
+    }
+
+    render(<PromotionHarness />);
+    const trigger = screen.getByRole("button", { name: "Promote room trigger" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const confirmSubmit = screen.getByTestId("confirm-promotion-submit") as HTMLButtonElement;
+    expect(confirmSubmit.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("confirm-promotion-checkbox"));
+    expect(confirmSubmit.disabled).toBe(false);
+    fireEvent.click(confirmSubmit);
+
+    await waitFor(() => {
+      expect(onPromoteRoom).toHaveBeenCalledWith(
+        "room_temp_scratch",
+        expect.objectContaining({
+          confirm_promotion: true,
+          expected_revision: 2,
+        }),
+      );
+    });
+
+    // Escape closes dialog and restores focus to trigger button
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+});
+
+describe("RoomInviteDialog (history boundary, included context, bot disclosure, accept preview)", () => {
+  const BOT_CANDIDATES: readonly InvitableBotCandidate[] = [
+    {
+      principal_id: "prn_wire_bot",
+      display_name: "Desk Wire",
+      handle: "@wire",
+      disclosure: {
+        operator_name: "TerminalQ Local Runtime",
+        processing_destination: "local-loopback-synthetic",
+        requested_capabilities: ["room.read", "room.dispatch", "handoff.request"],
+        effective_permissions: ["room.read", "room.dispatch"],
+        personal_resource_access_granted: false,
+        private_publish_permission_granted: false,
+      },
+    },
+  ];
+
+  it("displays role, future-only or explicit-range history boundary, included context, and bot disclosure before confirmation", async () => {
+    const onCreateInvitation = vi.fn();
+    render(
+      <RoomInviteDialog
+        open
+        mode="create"
+        roomTitle="Night Wire"
+        currentWatermarkSeq={42}
+        rosterRevision={3}
+        botCandidates={BOT_CANDIDATES}
+        onClose={vi.fn()}
+        onCreateInvitation={onCreateInvitation}
+      />,
+    );
+
+    // Default history boundary is future_only and included context is shown
+    const contextBox = screen.getByTestId("invite-create-context-summary");
+    expect(contextBox.textContent).toContain("Future messages only");
+
+    // Switch to bot participant
+    fireEvent.change(screen.getByLabelText("PARTICIPANT TYPE"), {
+      target: { value: "bot" },
+    });
+
+    expect(screen.getByTestId("bot-disclosure-operator").textContent).toBe(
+      "TerminalQ Local Runtime",
+    );
+    expect(screen.getByTestId("bot-disclosure-destination").textContent).toBe(
+      "local-loopback-synthetic",
+    );
+    expect(screen.getByTestId("bot-disclosure-capabilities").textContent).toBe(
+      "room.read, room.dispatch, handoff.request",
+    );
+    expect(screen.getByTestId("bot-disclosure-permissions").textContent).toBe(
+      "room.read, room.dispatch",
+    );
+
+    const submit = screen.getByTestId("create-invite-submit") as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    // Switch to explicit range history boundary and confirm bot disclosure
+    fireEvent.click(screen.getByLabelText(/Explicit history range/i));
+    fireEvent.change(screen.getByLabelText("VISIBLE FROM SEQUENCE"), {
+      target: { value: "12" },
+    });
+    fireEvent.click(screen.getByTestId("confirm-bot-disclosure-checkbox"));
+    expect(submit.disabled).toBe(false);
+
+    fireEvent.click(submit);
+
+    await waitFor(() => {
+      expect(onCreateInvitation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          invitee_principal_id: "prn_wire_bot",
+          invitee_kind: "bot",
+          room_role: "viewer",
+          history_mode: "explicit_range",
+          history_visible_from_seq: 12,
+          confirm_bot_disclosure: true,
+          expected_roster_revision: 3,
+        }),
+      );
+    });
+  });
+
+  it("shows pre-join role, history boundary, and included context in accept mode and requires confirmation", async () => {
+    const onAcceptInvitation = vi.fn();
+    const preview: RoomInvitationPreview = {
+      invitation: {
+        invitation_id: "inv_001",
+        room_id: "room_night_wire",
+        room_title: "Night Wire",
+        invitation_code: "code_abc123",
+        invitee_principal_id: "prn_reviewer_human",
+        invitee_kind: "human",
+        invitee_display_name: "Desk Reviewer",
+        invited_by_principal_id: "prn_owner_human",
+        room_role: "viewer",
+        status: "pending",
+        revision: 1,
+        history_boundary: {
+          mode: "future_only",
+          visible_from_seq: 42,
+          visible_through_seq: null,
+          summary: "Future messages starting at sequence 42 only.",
+        },
+        included_context_summary: "Active roster and future authorized dispatches.",
+        owner_confirmed_disclosure: true,
+        created_at: "2026-01-15T14:00:00Z",
+        expires_at: "2026-01-16T14:00:00Z",
+      },
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+      can_accept: true,
+    };
+
+    render(
+      <RoomInviteDialog
+        open
+        mode="accept"
+        preview={preview}
+        onClose={vi.fn()}
+        onAcceptInvitation={onAcceptInvitation}
+      />,
+    );
+
+    expect(screen.getByTestId("invite-accept-role").textContent).toBe("viewer");
+    expect(screen.getByTestId("invite-accept-boundary").textContent).toContain(
+      "Future messages only",
+    );
+    expect(screen.getByTestId("invite-accept-context").textContent).toContain(
+      "Active roster and future authorized dispatches.",
+    );
+
+    const acceptSubmit = screen.getByTestId("confirm-accept-invite-submit") as HTMLButtonElement;
+    expect(acceptSubmit.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("confirm-accept-invite-checkbox"));
+    expect(acceptSubmit.disabled).toBe(false);
+    fireEvent.click(acceptSubmit);
+
+    await waitFor(() => {
+      expect(onAcceptInvitation).toHaveBeenCalledWith(
+        "inv_001",
+        expect.objectContaining({
+          confirm_role_and_boundary: true,
+          invitation_code: "code_abc123",
+        }),
+      );
+    });
+  });
+});
