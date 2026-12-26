@@ -16,6 +16,7 @@ pub mod live_portfolio;
 pub mod memory_routes;
 pub mod night_wire_mandate;
 pub mod policy_guard;
+pub mod privacy_lifecycle_routes;
 pub mod rooms_lifecycle;
 pub mod rooms_membership;
 pub mod rooms_messages;

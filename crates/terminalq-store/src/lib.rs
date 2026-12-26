@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod events;
 pub mod idempotency;
 pub mod membership;
+pub mod memory_lifecycle;
 pub mod memory_store;
 pub mod messages;
 pub mod migrations;
