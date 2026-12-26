@@ -92,7 +92,7 @@ async fn synthetic_harness_exercises_production_stack_against_isolated_demo_stor
     // 3. Health readiness reports ready + isolated synthetic mode.
     let health = owner.get_health().await.expect("health response");
     assert_eq!(health.status, StatusCode::OK);
-    assert_eq!(health.body["status"], HealthStatus::Ready.as_str());
+    assert_eq!(health.body["status"], HealthStatus::Ok.as_str());
     assert_eq!(health.body["mode"], "synthetic");
     assert_eq!(health.body["schema_version"], STORE_SCHEMA_VERSION);
     assert_eq!(health.body["store_configured"], true);
@@ -767,7 +767,7 @@ async fn loopback_server_serves_ready_synthetic_health_over_local_tcp() {
         .map(|(_, body)| body)
         .expect("HTTP response body separator");
     let health: serde_json::Value = serde_json::from_str(body).expect("parse health JSON");
-    assert_eq!(health["status"], "ready");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["mode"], "synthetic");
     assert_eq!(health["schema_version"], STORE_SCHEMA_VERSION);
     assert_eq!(health["synthetic_isolated"], true);

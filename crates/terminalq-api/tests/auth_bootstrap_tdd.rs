@@ -146,9 +146,16 @@ async fn generic_local_client_cannot_obtain_or_exchange_bootstrap() {
     let authority = server.addr.to_string();
     let origin = format!("http://{authority}");
 
-    for target in ["/", "/api/v1/health", "/api/v1/diagnostics", "/api/v1/mode"] {
+    for target in ["/", "/api/v1/health"] {
         let response = request(server.addr, get(target, &authority, None, None)).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(header_values(&response, "set-cookie").is_empty());
+        assert!(!response.contains("tq_bootstrap"));
+        assert!(!response.contains(launcher_secret.expose_for_launcher()));
+    }
+    for target in ["/api/v1/diagnostics", "/api/v1/mode"] {
+        let response = request(server.addr, get(target, &authority, None, None)).await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
         assert!(header_values(&response, "set-cookie").is_empty());
         assert!(!response.contains("tq_bootstrap"));
         assert!(!response.contains(launcher_secret.expose_for_launcher()));

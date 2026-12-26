@@ -5,7 +5,7 @@
 //! `Cache-Control: no-store`, stable machine-readable codes and non-echoing
 //! safe text remain locked to `contracts/openapi.yaml`.
 
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
@@ -740,6 +740,9 @@ impl IntoResponse for ProblemDetails {
             CACHE_CONTROL,
             HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
         );
+        response
+            .headers_mut()
+            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         response
     }
 }

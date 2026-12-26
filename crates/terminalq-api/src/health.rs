@@ -1,28 +1,56 @@
 //! Health and readiness reporting shared by health, diagnostics and chrome.
 
 use crate::config::{AppConfig, Mode};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use std::net::ToSocketAddrs;
+use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_store::STORE_SCHEMA_VERSION;
 
 /// Application version reported consistently across surfaces.
 pub const APPLICATION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Health status vocabulary shared with diagnostics and browser chrome.
+/// Health status vocabulary aligned strictly with `contracts/openapi.yaml#/components/schemas/Health`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthStatus {
-    Ready,
+    Ok,
+    Degraded,
     Unconfigured,
 }
 
 impl HealthStatus {
-    /// Stable lowercase label used in health, diagnostics and chrome.
+    /// Stable lowercase label used in `/api/v1/health` and `/api/v1/diagnostics`.
     pub const fn as_str(self) -> &'static str {
         match self {
-            HealthStatus::Ready => "ready",
+            HealthStatus::Ok => "ok",
+            HealthStatus::Degraded => "degraded",
             HealthStatus::Unconfigured => "unconfigured",
+        }
+    }
+}
+
+/// Startup stage vocabulary aligned strictly with `contracts/openapi.yaml#/components/schemas/Health`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStartupStage {
+    Initializing,
+    Migrating,
+    Ready,
+    Degraded,
+    Failed,
+}
+
+impl HealthStartupStage {
+    /// Stable lowercase label used in `Health.startup_stage` and HTML shell status injection.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HealthStartupStage::Initializing => "initializing",
+            HealthStartupStage::Migrating => "migrating",
+            HealthStartupStage::Ready => "ready",
+            HealthStartupStage::Degraded => "degraded",
+            HealthStartupStage::Failed => "failed",
         }
     }
 }
@@ -34,18 +62,34 @@ pub struct LiveDependencies {
     pub endpoint: Option<String>,
 }
 
-/// Safe readiness report; never includes credentials or private content.
+/// Safe readiness report conforming strictly to `contracts/openapi.yaml#/components/schemas/Health`;
+/// never includes credentials or private content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthReport {
     pub status: HealthStatus,
     pub mode: Mode,
-    pub instance_id: String,
-    pub application_version: &'static str,
+    pub app_version: &'static str,
     pub schema_version: u32,
-    pub domain_model_version: u32,
+    pub startup_stage: HealthStartupStage,
+    pub synthetic: bool,
+    pub live_configured: bool,
+    pub remediation: Vec<String>,
+    pub generated_at: String,
+    pub instance_id: String,
+    pub domain_model_version: String,
     pub store_configured: bool,
     pub synthetic_isolated: bool,
-    pub remediation: Option<String>,
+}
+
+/// Formats the domain model version string reported in `Health.domain_model_version`.
+pub fn domain_model_version_label() -> String {
+    format!("{DOMAIN_MODEL_VERSION}.0.0")
+}
+
+/// Formats the current UTC timestamp in canonical RFC 3339 seconds precision (`Z`).
+pub fn current_utc_timestamp() -> String {
+    let now: DateTime<Utc> = SystemTime::now().into();
+    now.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 /// Returns an opaque stable identifier for this terminalq home.
@@ -131,37 +175,47 @@ impl HealthReport {
         };
         let configured = isolated && safe && config_matches;
         let instance_id = instance_identity(config);
+        let generated_at = current_utc_timestamp();
+        let domain_model_version = domain_model_version_label();
         match config.mode {
             Mode::Synthetic => Self {
                 status: if configured {
-                    HealthStatus::Ready
+                    HealthStatus::Ok
                 } else {
                     HealthStatus::Unconfigured
                 },
                 mode: config.mode,
-                instance_id,
-                application_version: APPLICATION_VERSION,
+                app_version: APPLICATION_VERSION,
                 schema_version: STORE_SCHEMA_VERSION,
-                domain_model_version: DOMAIN_MODEL_VERSION,
-                store_configured: configured,
-                synthetic_isolated: isolated,
+                startup_stage: if configured {
+                    HealthStartupStage::Ready
+                } else {
+                    HealthStartupStage::Degraded
+                },
+                synthetic: true,
+                live_configured: false,
                 remediation: if configured {
-                    None
+                    Vec::new()
                 } else if !safe {
-                    Some(state_layout_remediation(config))
+                    vec![state_layout_remediation(config)]
                 } else if !isolated && config.synthetic_root.is_dir() && config.live_root.is_dir() {
-                    Some(
+                    vec![
                         "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
                             .to_owned(),
-                    )
+                    ]
                 } else if !config_matches {
-                    Some(
+                    vec![
                         "Configuration drift: the selected mode config.toml does not match the requested mode; restore its mode value or choose the matching --mode."
                             .to_owned(),
-                    )
+                    ]
                 } else {
-                    Some("Run `tq setup` to prepare the synthetic environment.".to_owned())
+                    vec!["Run `tq setup` to prepare the synthetic environment.".to_owned()]
                 },
+                generated_at,
+                instance_id,
+                domain_model_version,
+                store_configured: configured,
+                synthetic_isolated: isolated,
             },
             Mode::Live => {
                 let endpoint_text = live.endpoint.as_deref().map(str::trim);
@@ -175,47 +229,55 @@ impl HealthReport {
                 let configured = endpoint_available;
                 Self {
                     status: if configured {
-                        HealthStatus::Ready
+                        HealthStatus::Ok
                     } else {
                         HealthStatus::Unconfigured
                     },
                     mode: config.mode,
-                    instance_id,
-                    application_version: APPLICATION_VERSION,
+                    app_version: APPLICATION_VERSION,
                     schema_version: STORE_SCHEMA_VERSION,
-                    domain_model_version: DOMAIN_MODEL_VERSION,
-                    store_configured: configured,
-                    synthetic_isolated: isolated,
+                    startup_stage: if configured {
+                        HealthStartupStage::Ready
+                    } else {
+                        HealthStartupStage::Degraded
+                    },
+                    synthetic: false,
+                    live_configured: configured,
                     remediation: if configured {
-                        None
+                        Vec::new()
                     } else if !safe {
-                        Some(state_layout_remediation(config))
+                        vec![state_layout_remediation(config)]
                     } else if !isolated
                         && config.synthetic_root.is_dir()
                         && config.live_root.is_dir()
                     {
-                        Some(
+                        vec![
                             "Synthetic and live state roots are not physically isolated; replace symlinked state paths with separate directories and run `tq setup`."
                                 .to_owned(),
-                        )
+                        ]
                     } else if !config.synthetic_root.is_dir() || !config.live_root.is_dir() {
-                        Some("Run `tq setup` to prepare the live environment.".to_owned())
+                        vec!["Run `tq setup` to prepare the live environment.".to_owned()]
                     } else if !config_matches {
-                        Some(
+                        vec![
                             "Configuration drift: the selected mode config.toml does not match the requested mode; restore its mode value or choose the matching --mode."
                                 .to_owned(),
-                        )
+                        ]
                     } else if live.opt_in && endpoint_present && !endpoint_available {
-                        Some(
+                        vec![
                             "Live endpoint is unavailable; start the local Anvil smoke adapter or use `--mode synthetic`."
                                 .to_owned(),
-                        )
+                        ]
                     } else {
-                        Some(
+                        vec![
                             "Live mode is unconfigured: opt in to the local Anvil smoke adapter and provide its endpoint, or use `--mode synthetic`."
                                 .to_owned(),
-                        )
+                        ]
                     },
+                    generated_at,
+                    instance_id,
+                    domain_model_version,
+                    store_configured: configured,
+                    synthetic_isolated: isolated,
                 }
             }
         }
@@ -225,6 +287,20 @@ impl HealthReport {
     pub fn chrome_mode_label(&self) -> &'static str {
         self.mode.as_str()
     }
+
+    /// Status label injected into the HTML shell (`startup_stage == "ready"` when healthy,
+    /// otherwise `status.as_str()`).
+    pub const fn html_status_label(&self) -> &'static str {
+        match self.status {
+            HealthStatus::Ok => self.startup_stage.as_str(),
+            HealthStatus::Degraded | HealthStatus::Unconfigured => self.status.as_str(),
+        }
+    }
+
+    /// First actionable remediation message, when present.
+    pub fn primary_remediation(&self) -> Option<&str> {
+        self.remediation.first().map(String::as_str)
+    }
 }
 
 /// Human-readable diagnostics lines sharing health truth.
@@ -232,15 +308,16 @@ pub fn diagnostic_lines(config: &AppConfig, live: &LiveDependencies) -> Vec<Stri
     let report = HealthReport::for_config(config, live);
     vec![
         format!("mode: {}", report.chrome_mode_label()),
-        format!("status: {:?}", report.status).to_lowercase(),
-        format!("application_version: {}", report.application_version),
+        format!("status: {}", report.status.as_str()),
+        format!("app_version: {}", report.app_version),
         format!("schema_version: {}", report.schema_version),
+        format!("startup_stage: {}", report.startup_stage.as_str()),
         format!("domain_model_version: {}", report.domain_model_version),
         format!("store_configured: {}", report.store_configured),
         format!("synthetic_isolated: {}", report.synthetic_isolated),
         format!(
             "remediation: {}",
-            report.remediation.as_deref().unwrap_or("none")
+            report.primary_remediation().unwrap_or("none")
         ),
     ]
 }

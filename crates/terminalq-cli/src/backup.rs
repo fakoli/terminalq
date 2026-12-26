@@ -587,6 +587,66 @@ pub async fn initialize_application_store(
     }
 }
 
+/// Initializes or migrates the application store, synchronizes the `_sqlx_migrations`
+/// ledger, and loads owner principals all inside a single exclusive
+/// [`StoreMaintenanceLock`] scope with `busy_timeout`, preventing any unlocked write
+/// window between schema migration and ledger synchronization.
+pub(crate) async fn initialize_application_store_and_sync_ledger(
+    store: &Path,
+) -> Result<(StoreInitializationReceipt, Vec<String>), StoreInitializationError> {
+    require_application_store_path(store)?;
+    let maintenance = StoreMaintenanceLock::exclusive(store).await?;
+    let init_and_sync = async {
+        let (receipt, identity) = initialize_application_store_locked(store).await?;
+        identity.require_alias_unchanged()?;
+        let canonical = identity.canonical_path().to_path_buf();
+        let options = SqliteConnectOptions::new()
+            .filename(&canonical)
+            .create_if_missing(false)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(BackupError::Sqlite)?;
+        let sync_result = terminalq_store::encrypted_backup::sync_sqlx_migration_ledger(&pool)
+            .await
+            .map_err(|err| match err {
+                terminalq_store::encrypted_backup::EncryptedBackupError::Sqlite(sqlite) => {
+                    BackupError::Sqlite(sqlite)
+                }
+                other => BackupError::UnsafePath(other.to_string()),
+            });
+        let owners = if sync_result.is_ok() {
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM principals WHERE kind = 'human' ORDER BY id ASC",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        pool.close().await;
+        sync_result?;
+        identity.require_alias_unchanged()?;
+        Ok::<(StoreInitializationReceipt, Vec<String>), StoreInitializationError>((receipt, owners))
+    }
+    .await;
+    let release = maintenance.release().await;
+    match (init_and_sync, release) {
+        (Ok((mut receipt, owners)), Err(error)) => {
+            receipt.maintenance_warning = Some(format!(
+                "exclusive initialization maintenance lease release failed: {error}"
+            ));
+            Ok((receipt, owners))
+        }
+        (result, _) => result,
+    }
+}
+
 /// Initializes the production store and opens its live SQLite pool before
 /// handing the exclusive maintenance domain over to a shared runtime lease.
 /// A pinned read transaction keeps the opened store observable to restore for

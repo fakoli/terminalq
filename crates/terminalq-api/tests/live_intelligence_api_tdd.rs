@@ -1469,7 +1469,7 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     // 3. Health + provider status now report local_portfolio and local_anvil as healthy!
     let (status, _, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["status"], "ready");
+    assert_eq!(health["status"], "ok");
     let lp = health["live_providers"].as_array().unwrap();
     assert_eq!(
         lp.iter()
@@ -2070,7 +2070,7 @@ async fn synthetic_mode_keeps_live_routes_inactive_and_omits_health_live_provide
     assert_eq!(status, StatusCode::OK);
     assert_no_store_headers(&headers);
     assert_eq!(health["mode"], "synthetic");
-    assert_eq!(health["status"], "ready");
+    assert_eq!(health["status"], "ok");
     assert!(
         health.get("live_providers").is_none(),
         "Health.live_providers must be omitted in synthetic mode"

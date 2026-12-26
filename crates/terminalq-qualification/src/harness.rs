@@ -861,7 +861,7 @@ impl SyntheticQualificationHarness {
         };
 
         let report = HealthReport::for_config(home.config(), &LiveDependencies::default());
-        if report.status != HealthStatus::Ready || !report.synthetic_isolated {
+        if report.status != HealthStatus::Ok || !report.synthetic_isolated {
             drop(services);
             drop(preferences);
             pool.close().await;
@@ -1452,8 +1452,11 @@ fn canonical_health_report(value: &Value) -> Result<Value, HarnessError> {
     Ok(canonicalize_json(&json!({
         "status": value["status"],
         "mode": value["mode"],
-        "application_version": value["application_version"],
+        "app_version": value["app_version"],
         "schema_version": value["schema_version"],
+        "startup_stage": value["startup_stage"],
+        "synthetic": value["synthetic"],
+        "live_configured": value["live_configured"],
         "domain_model_version": value["domain_model_version"],
         "store_configured": value["store_configured"],
         "synthetic_isolated": value["synthetic_isolated"],

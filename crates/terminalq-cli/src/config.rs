@@ -103,7 +103,10 @@ impl CliConfig {
             Some(value) => parse_port(value)?,
             None => match std::env::var("TERMINALQ_PORT") {
                 Ok(value) if !value.trim().is_empty() => parse_port(&value)?,
-                _ => DEFAULT_PORT,
+                Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_PORT,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(CliConfigError::Port("<non-utf8>".to_owned()));
+                }
             },
         };
         Ok(Self {
@@ -126,7 +129,14 @@ impl CliConfig {
             Some(value) => Some(value.to_owned()),
             None => match std::env::var("TERMINALQ_ALLOWED_ORIGIN") {
                 Ok(value) if !value.trim().is_empty() => Some(value),
-                _ => None,
+                Ok(_) | Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(CliConfigError::AllowedOrigin {
+                        value: "<non-utf8>".to_owned(),
+                        reason: "environment variable TERMINALQ_ALLOWED_ORIGIN is not valid UTF-8"
+                            .to_owned(),
+                    });
+                }
             },
         };
         config.allowed_origin = match raw_origin {

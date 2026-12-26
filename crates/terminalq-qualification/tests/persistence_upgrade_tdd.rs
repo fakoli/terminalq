@@ -1792,7 +1792,7 @@ async fn restart_durability_converges_snapshots_replay_preferences_and_idempoten
 
     let health = owner_after.get_health().await;
     assert_eq!(health.status, StatusCode::OK);
-    assert_eq!(health.body["status"], HealthStatus::Ready.as_str());
+    assert_eq!(health.body["status"], HealthStatus::Ok.as_str());
     assert_eq!(health.body["schema_version"], STORE_SCHEMA_VERSION);
     assert_eq!(health.body["synthetic_isolated"], true);
 

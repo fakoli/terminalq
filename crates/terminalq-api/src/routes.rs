@@ -6,16 +6,22 @@ use crate::errors::{
     sanitize_problem_instance,
 };
 use crate::policy_guard::{AllowedOrigin, validate_request_host_and_origin};
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Path, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
+use std::fmt;
 use std::time::SystemTime;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
@@ -29,6 +35,9 @@ const UNKNOWN_PATH: &str = "/unknown";
 const COOKIE_NAME: &str = "tq_session";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
 const SECURE_COOKIE_SUFFIX: &str = "; HttpOnly; Secure; SameSite=Strict; Path=/api/v1";
+
+/// Default maximum HTTP JSON request body size enforced across standard `/api/v1` endpoints.
+pub(crate) const DEFAULT_JSON_BODY_LIMIT_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct RouteState {
@@ -152,7 +161,7 @@ async fn bootstrap(
     State(state): State<RouteState>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<BootstrapRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if uri.query().is_some() {
         return validation(
@@ -171,7 +180,11 @@ async fn bootstrap(
             "A valid JSON request body is required.",
         );
     }
-    let Ok(Json(payload)) = payload else {
+    let bytes = match extract_strict_json_bytes(uri.path(), body, DEFAULT_JSON_BODY_LIMIT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let Ok(payload) = serde_json::from_slice::<BootstrapRequest>(&bytes) else {
         return validation(
             uri.path(),
             "$body",
@@ -237,7 +250,7 @@ async fn get_preferences(State(state): State<RouteState>, headers: HeaderMap) ->
 async fn update_preferences(
     State(state): State<RouteState>,
     headers: HeaderMap,
-    payload: Result<Json<PreferencesUpdate>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let Some(principal) = authenticated_principal(&state.auth, &headers) else {
         return unauthorized(PREFERENCES_PATH);
@@ -250,7 +263,12 @@ async fn update_preferences(
             "A valid JSON request body is required.",
         );
     }
-    let Ok(Json(payload)) = payload else {
+    let bytes =
+        match extract_strict_json_bytes(PREFERENCES_PATH, body, DEFAULT_JSON_BODY_LIMIT_BYTES) {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+    let Ok(payload) = serde_json::from_slice::<PreferencesUpdate>(&bytes) else {
         return validation(
             PREFERENCES_PATH,
             "$body",
@@ -443,6 +461,146 @@ pub(crate) fn json_response(status: StatusCode, value: impl Serialize) -> Respon
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+struct StrictNoDuplicateKeys;
+
+impl<'de> Deserialize<'de> for StrictNoDuplicateKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct NoDupVisitor;
+
+        impl<'de> Visitor<'de> for NoDupVisitor {
+            type Value = StrictNoDuplicateKeys;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("valid JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictNoDuplicateKeys>()?.is_some() {}
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate_json_key"));
+                    }
+                    let _: StrictNoDuplicateKeys = map.next_value()?;
+                }
+                Ok(StrictNoDuplicateKeys)
+            }
+        }
+
+        deserializer.deserialize_any(NoDupVisitor)
+    }
+}
+
+/// Validates bounded JSON request bytes, rejecting oversized payloads, empty
+/// bodies, invalid syntax, and duplicate object keys at any nesting depth as
+/// HTTP `400 ValidationProblem` (never HTTP `422`).
+pub(crate) fn extract_strict_json_bytes(
+    instance: &str,
+    body: Result<Bytes, BytesRejection>,
+    max_bytes: usize,
+) -> Result<Bytes, Response> {
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return Err(validation(
+                    instance,
+                    "$body",
+                    "payload_too_large",
+                    "Request body exceeds the maximum permitted byte limit.",
+                ));
+            }
+            return Err(validation(
+                instance,
+                "$body",
+                "invalid_json",
+                "A valid JSON request body is required.",
+            ));
+        }
+    };
+    if bytes.is_empty() {
+        return Err(validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(validation(
+            instance,
+            "$body",
+            "payload_too_large",
+            "Request body exceeds the maximum permitted byte limit.",
+        ));
+    }
+    if let Err(error) = serde_json::from_slice::<StrictNoDuplicateKeys>(&bytes) {
+        if error.to_string().contains("duplicate_json_key") {
+            return Err(validation(
+                instance,
+                "$body",
+                "duplicate_key",
+                "Request JSON must not contain duplicate object keys.",
+            ));
+        }
+        return Err(validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn validation(
