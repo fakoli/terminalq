@@ -130,6 +130,12 @@ impl TestDb {
             std::env::temp_dir().join(format!("tq-run-e2e-{label}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 test temp dir");
+        }
         let db_path = dir.join("store.sqlite");
         let pool = startup::open_local(&db_path, false)
             .await
@@ -1616,9 +1622,15 @@ async fn bounded_correction_retry_recovers_within_limit_and_fails_explicitly_whe
     assert_eq!(res_ok.validation_attempts, 2);
     assert_eq!(harness_recover.calls(), 2);
     assert!(
-        harness_recover.prompts()[1].contains("<validation_retry>"),
-        "second attempt must receive safe bounded correction feedback"
+        harness_recover.prompts()[1].contains(r#"<untrusted_evidence kind="validation_retry""#),
+        "second attempt must receive fenced bounded correction feedback"
     );
+    assert!(
+        !harness_recover.prompts()[1].contains("<validation_retry>"),
+        "retry feedback must not use unfenced <validation_retry> tags"
+    );
+    terminalq_runtime::context::verify_prompt_fencing(&harness_recover.prompts()[1])
+        .expect("retry prompt must pass structural fencing verification");
     assert!(res_ok.validated_contribution.is_some());
 
     // Case B: Both attempt 0 and attempt 1 emit invented citations -> FailedInvalidOutput,

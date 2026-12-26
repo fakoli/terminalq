@@ -52,14 +52,21 @@ use terminalq_store::tool_calls::{
     ToolCallStoreError, TransitionToolCallCommand, WorkerIsolationReceiptRecord,
 };
 
+use crate::context::fence::{
+    FencedEvidenceInput, UntrustedEvidenceKind, fence_untrusted_evidence, verify_prompt_fencing,
+};
+use crate::context::truncation::{
+    estimate_quarter_tokens, estimate_tokens, truncate_fenced_block_to_budget,
+};
 use crate::context::{
     AssembledContext, ContextAssembler, ContextAssemblyError, ContextAssemblyRequest,
     ContextTruncationReceipt, DelegationContext, RoomArtifactInput, RoomMessageInput,
     SupplementalEvidenceInput, ToolEvidenceInput,
 };
 use crate::harness::{
-    ExecutionRestrictions, HarnessAdapter, HarnessCancelHandle, HarnessExecutionRequest,
-    HarnessStartError, NormalizedHarnessEvent, RestrictionViolation, TerminalOutcomeDetail,
+    DEFAULT_MAX_PROMPT_BYTES, ExecutionRestrictions, HarnessAdapter, HarnessCancelHandle,
+    HarnessExecutionRequest, HarnessStartError, NormalizedHarnessEvent, RestrictionViolation,
+    TerminalOutcomeDetail,
 };
 use crate::tools::authority::{
     ApprovalVerificationError, ApprovalVerifier, EvidenceStatusResolver, VerifiedApproval,
@@ -80,13 +87,101 @@ pub use completion_policy::{
 pub use output_validator::{
     AuthorizedEvidence, ConflictRecord, DEFAULT_MAX_CORRECTION_RETRIES, DISSENT_PREFIX,
     DissentLinkDraft, GroundingContext, InterpretationNote, KnownConflict, KnownContribution,
-    MAX_CALLSIGN_CHARS, MAX_CLAIM_TEXT_CHARS, MAX_CORRECTION_RETRIES, NumericalClaim,
-    ObservationClaim, OutputValidator, ParsedDissentLine, StructuredBotDraft, ValidatedConflict,
-    ValidatedContribution, ValidatedDissentLink, ValidatedInterpretation, ValidatedNumericalValue,
-    ValidatedObservation, ValidationAttemptOutcome, ValidationFailure, ValidationIssue,
-    ValidationIssueCode, ValidationPolicy, is_valid_callsign, parse_structured_dissent_line,
-    parse_structured_draft,
+    MAX_CALLSIGN_CHARS, MAX_CLAIM_TEXT_CHARS, MAX_CORRECTION_RETRIES,
+    MAX_SAFE_CORRECTION_FEEDBACK_BYTES, NumericalClaim, ObservationClaim, OutputValidator,
+    ParsedDissentLine, StructuredBotDraft, ValidatedConflict, ValidatedContribution,
+    ValidatedDissentLink, ValidatedInterpretation, ValidatedNumericalValue, ValidatedObservation,
+    ValidationAttemptOutcome, ValidationFailure, ValidationIssue, ValidationIssueCode,
+    ValidationPolicy, is_valid_callsign, parse_structured_dissent_line, parse_structured_draft,
 };
+
+/// Maximum total UTF-8 bytes allowed for a fenced validation-retry block
+/// appended to a retry prompt.
+pub const MAX_VALIDATION_RETRY_BLOCK_BYTES: usize = 2_048;
+
+/// Minimum preserved escaped feedback bytes inside a fenced validation-retry block.
+const MIN_VALIDATION_RETRY_BODY_BYTES: usize = 16;
+
+/// Appends validation retry feedback strictly inside a budgeted, escaped
+/// `<untrusted_evidence kind="validation_retry" ...>` fence and re-verifies
+/// structural prompt fencing and remaining byte/token budgets before dispatch.
+pub fn append_fenced_validation_retry(
+    prompt_payload: &mut String,
+    attempt_index: u32,
+    feedback: &str,
+    max_prompt_bytes: usize,
+    max_prompt_tokens: u64,
+) -> Result<(), RunTerminalFailure> {
+    const SEPARATOR: &str = "\n\n";
+
+    let effective_max_bytes = max_prompt_bytes.min(DEFAULT_MAX_PROMPT_BYTES);
+    let max_quarter_tokens = max_prompt_tokens.saturating_mul(4);
+    let base_bytes = prompt_payload.len();
+    let base_quarter_tokens = estimate_quarter_tokens(prompt_payload);
+    let sep_bytes = SEPARATOR.len();
+    let sep_quarter_tokens = estimate_quarter_tokens(SEPARATOR);
+
+    let overhead_bytes = base_bytes.saturating_add(sep_bytes);
+    let overhead_quarter_tokens = base_quarter_tokens.saturating_add(sep_quarter_tokens);
+    if overhead_bytes >= effective_max_bytes || overhead_quarter_tokens >= max_quarter_tokens {
+        return Err(RunTerminalFailure::AuthorizationDenied {
+            code: "budget_exceeded".to_owned(),
+            detail: "remaining prompt budget exhausted before fenced validation retry".to_owned(),
+        });
+    }
+
+    let avail_bytes = (effective_max_bytes - overhead_bytes).min(MAX_VALIDATION_RETRY_BLOCK_BYTES);
+    let avail_quarter_tokens = max_quarter_tokens - overhead_quarter_tokens;
+
+    let input = FencedEvidenceInput {
+        ref_id: format!("validation_retry:attempt_{attempt_index}"),
+        kind: UntrustedEvidenceKind::ValidationRetry,
+        metadata: BTreeMap::from([
+            ("attempt".to_owned(), attempt_index.to_string()),
+            ("section".to_owned(), "validation_retry".to_owned()),
+        ]),
+        body: feedback.to_owned(),
+    };
+
+    let full_block = fence_untrusted_evidence(&input).map_err(|err| {
+        RunTerminalFailure::AuthorizationDenied {
+            code: "prompt_fencing_failed".to_owned(),
+            detail: err.to_string(),
+        }
+    })?;
+
+    let (fenced_block, _) = truncate_fenced_block_to_budget(
+        &full_block,
+        avail_bytes,
+        avail_quarter_tokens,
+        MIN_VALIDATION_RETRY_BODY_BYTES,
+    )
+    .ok_or_else(|| RunTerminalFailure::AuthorizationDenied {
+        code: "budget_exceeded".to_owned(),
+        detail: "fenced validation retry exceeds remaining prompt byte or token budget".to_owned(),
+    })?;
+
+    let mut candidate =
+        String::with_capacity(overhead_bytes.saturating_add(fenced_block.rendered.len()));
+    candidate.push_str(prompt_payload);
+    candidate.push_str(SEPARATOR);
+    candidate.push_str(&fenced_block.rendered);
+
+    if candidate.len() > effective_max_bytes || estimate_tokens(&candidate) > max_prompt_tokens {
+        return Err(RunTerminalFailure::AuthorizationDenied {
+            code: "budget_exceeded".to_owned(),
+            detail: "fenced validation retry exceeded prompt budget bounds".to_owned(),
+        });
+    }
+
+    verify_prompt_fencing(&candidate).map_err(|err| RunTerminalFailure::AuthorizationDenied {
+        code: "prompt_fencing_failed".to_owned(),
+        detail: err.to_string(),
+    })?;
+
+    *prompt_payload = candidate;
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // Store-Backed ApprovalVerifier Adapter (SQLite BEGIN IMMEDIATE single-use)
@@ -1114,11 +1209,35 @@ impl RunExecutor {
                                 request.expected_output_type,
                             );
                         if let Some(feedback) = &correction_feedback {
-                            harness_req
-                                .prompt_payload
-                                .push_str("\n\n<validation_retry>\n");
-                            harness_req.prompt_payload.push_str(feedback);
-                            harness_req.prompt_payload.push_str("\n</validation_retry>");
+                            let max_prompt_bytes =
+                                assembled.receipt.byte_budget.min(DEFAULT_MAX_PROMPT_BYTES);
+                            let remaining_turn_tokens = request
+                                .budget
+                                .remaining_tokens()
+                                .saturating_sub(cumulative_usage.tokens_used);
+                            let max_prompt_tokens =
+                                assembled.receipt.token_budget.min(remaining_turn_tokens);
+                            if let Err(failure) = append_fenced_validation_retry(
+                                &mut harness_req.prompt_payload,
+                                attempt_index,
+                                feedback,
+                                max_prompt_bytes,
+                                max_prompt_tokens,
+                            ) {
+                                let audit = self
+                                    .append_run_audit(
+                                        &request,
+                                        RuntimeAuditActionKind::RunTransitioned,
+                                        RuntimePolicyDecision::FailClosed,
+                                        "validation_retry_fence_or_budget_denied",
+                                        "Refused validation retry that could not fit safely inside fenced prompt budget.",
+                                        &request.completed_at,
+                                    )
+                                    .await?;
+                                audit_event_ids.push(audit);
+                                terminal_failure = Some(failure);
+                                break;
+                            }
                         }
 
                         let mut handle = match self.harness.start(harness_req).await {

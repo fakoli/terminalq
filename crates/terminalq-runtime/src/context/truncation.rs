@@ -24,15 +24,56 @@ pub const DEFAULT_MIN_PARTIAL_BODY_BYTES: usize = 32;
 /// Separator placed between prompt sections and fenced evidence blocks.
 const BLOCK_SEPARATOR: &str = "\n\n";
 
-/// Deterministic, strictly monotonic token estimator (`ceil(utf8_bytes / 4)`).
+/// Conservative per-byte weight in quarter-tokens (`1` = 0.25 tokens/byte).
 ///
-/// Monotonicity with respect to UTF-8 byte length guarantees that truncating
-/// bytes can never increase token usage and yields exact token/byte equivalence.
+/// - ASCII alphanumeric and whitespace (`0.25` tokens/byte) match typical prose.
+/// - ASCII punctuation and control characters (`0.75` tokens/byte) conservatively
+///   bound minified JSON, XML-escaped HTML, and code syntax without undercount.
+/// - Non-ASCII UTF-8 bytes (`0.50` tokens/byte, i.e. `1.0` token per 2-byte char,
+///   `1.5` tokens per 3-byte CJK char, `2.0` tokens per 4-byte emoji) prevent
+///   multi-byte Unicode undercounting.
+#[inline]
+pub(crate) const fn byte_quarter_token_weight(byte: u8) -> u64 {
+    if byte.is_ascii_alphanumeric()
+        || byte == b' '
+        || byte == b'\n'
+        || byte == b'\r'
+        || byte == b'\t'
+    {
+        1
+    } else if !byte.is_ascii() {
+        2
+    } else {
+        3
+    }
+}
+
+/// Exact additive quarter-token sum across all UTF-8 bytes in `text`.
+///
+/// Positive per-byte weights guarantee both strict monotonicity with respect to
+/// prefix truncation and exact additivity across concatenated slices.
+pub(crate) const fn estimate_quarter_tokens(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut total = 0u64;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        total = total.saturating_add(byte_quarter_token_weight(bytes[idx]));
+        idx += 1;
+    }
+    total
+}
+
+/// Deterministic, strictly monotonic, conservative token estimator.
+///
+/// Weights ASCII prose at `0.25` tokens/byte, non-ASCII UTF-8 bytes at `0.50`
+/// tokens/byte, and ASCII punctuation/symbols at `0.75` tokens/byte so minified
+/// JSON, XML-escaped HTML, code, and CJK text are budgeted conservatively while
+/// truncating bytes can never increase token usage.
 pub const fn estimate_tokens(text: &str) -> u64 {
     if text.is_empty() {
         0
     } else {
-        (text.len() as u64).div_ceil(4)
+        estimate_quarter_tokens(text).div_ceil(4)
     }
 }
 
@@ -341,8 +382,8 @@ impl BudgetingConfig {
         self
     }
 
-    /// Exact maximum UTF-8 bytes allowed under both `byte_budget` and
-    /// `token_budget` (given `estimate_tokens(s) = ceil(len / 4)`).
+    /// Upper bound on UTF-8 bytes allowed under both `byte_budget` and
+    /// `token_budget` (every byte costs at least 1 quarter-token).
     pub(crate) fn effective_max_bytes(self) -> usize {
         let token_byte_cap =
             usize::try_from(self.token_budget.saturating_mul(4)).unwrap_or(usize::MAX);
@@ -458,13 +499,51 @@ struct SelectedBlock {
     block: FencedEvidenceBlock,
 }
 
-fn classify_omission_reason(needed_bytes: usize, config: BudgetingConfig) -> OmissionReason {
-    let needed_tokens = (needed_bytes as u64).div_ceil(4);
+fn classify_omission_reason(needed_quarter_tokens: u64, config: BudgetingConfig) -> OmissionReason {
+    let needed_tokens = needed_quarter_tokens.div_ceil(4);
     if needed_tokens > config.token_budget {
         OmissionReason::TokenBudgetExceeded
     } else {
         OmissionReason::ByteBudgetExceeded
     }
+}
+
+/// Truncates `full` so the rendered fenced block fits strictly within BOTH
+/// `max_total_bytes` and `max_quarter_tokens` while preserving at least
+/// `min_body_bytes` of escaped body inside intact delimiters.
+pub(crate) fn truncate_fenced_block_to_budget(
+    full: &FencedEvidenceBlock,
+    max_total_bytes: usize,
+    max_quarter_tokens: u64,
+    min_body_bytes: usize,
+) -> Option<(FencedEvidenceBlock, usize)> {
+    let first = truncate_fenced_block_to_byte_limit(full, max_total_bytes, min_body_bytes)?;
+    if estimate_quarter_tokens(&first.0.rendered) <= max_quarter_tokens {
+        return Some(first);
+    }
+
+    let mut lo = 1usize;
+    let mut hi = max_total_bytes.saturating_sub(1);
+    let mut best: Option<(FencedEvidenceBlock, usize)> = None;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        match truncate_fenced_block_to_byte_limit(full, mid, min_body_bytes) {
+            Some((block, omitted)) => {
+                if estimate_quarter_tokens(&block.rendered) <= max_quarter_tokens {
+                    best = Some((block, omitted));
+                    lo = mid.saturating_add(1);
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            None => {
+                lo = mid.saturating_add(1);
+            }
+        }
+    }
+
+    best
 }
 
 /// Deterministically fences, prioritizes, budgets, and renders authorized
@@ -488,9 +567,11 @@ pub fn select_and_budget_evidence(
     }
 
     let effective_max_bytes = config.effective_max_bytes();
+    let max_quarter_tokens = config.token_budget.saturating_mul(4);
     let policy_bytes = trusted_policy_section.len();
-    let policy_tokens = estimate_tokens(trusted_policy_section);
-    if policy_bytes > effective_max_bytes {
+    let policy_quarter_tokens = estimate_quarter_tokens(trusted_policy_section);
+    let policy_tokens = policy_quarter_tokens.div_ceil(4);
+    if policy_bytes > effective_max_bytes || policy_quarter_tokens > max_quarter_tokens {
         return Err(TruncationError::InsufficientBudgetForTrustedPolicy {
             required_tokens: policy_tokens,
             token_budget: config.token_budget,
@@ -530,7 +611,10 @@ pub fn select_and_budget_evidence(
             .then_with(|| a.input.ref_id.cmp(&b.input.ref_id))
     });
 
+    let sep_bytes = BLOCK_SEPARATOR.len();
+    let sep_quarter_tokens = estimate_quarter_tokens(BLOCK_SEPARATOR);
     let mut current_bytes = policy_bytes;
+    let mut current_quarter_tokens = policy_quarter_tokens;
     let mut selected_blocks: Vec<SelectedBlock> = Vec::new();
     let mut included_refs: Vec<IncludedRefRecord> = Vec::new();
     let mut omitted_refs: Vec<OmittedRefRecord> = Vec::new();
@@ -540,23 +624,28 @@ pub fn select_and_budget_evidence(
     // Phase 1: Mandatory safety, dissent, and conflict markers (fail closed if they do not fit).
     for candidate in mandatory {
         let block = fence_untrusted_evidence(&candidate.input)?;
+        let block_bytes = block.rendered.len();
+        let block_quarter_tokens = estimate_quarter_tokens(&block.rendered);
         let needed_bytes = current_bytes
-            .saturating_add(BLOCK_SEPARATOR.len())
-            .saturating_add(block.rendered.len());
-        if needed_bytes > effective_max_bytes {
+            .saturating_add(sep_bytes)
+            .saturating_add(block_bytes);
+        let needed_quarter_tokens = current_quarter_tokens
+            .saturating_add(sep_quarter_tokens)
+            .saturating_add(block_quarter_tokens);
+        if needed_bytes > effective_max_bytes || needed_quarter_tokens > max_quarter_tokens {
             return Err(TruncationError::InsufficientBudgetForMandatoryMarker {
                 ref_id: block.ref_id,
                 priority: candidate.priority,
-                required_tokens: (needed_bytes as u64).div_ceil(4),
+                required_tokens: needed_quarter_tokens.div_ceil(4),
                 token_budget: config.token_budget,
                 required_bytes: needed_bytes,
                 byte_budget: config.byte_budget,
             });
         }
 
-        let block_tokens = estimate_tokens(&block.rendered);
-        let block_bytes = block.rendered.len();
+        let block_tokens = block_quarter_tokens.div_ceil(4);
         current_bytes = needed_bytes;
+        current_quarter_tokens = needed_quarter_tokens;
 
         included_refs.push(IncludedRefRecord {
             ref_id: block.ref_id.clone(),
@@ -584,13 +673,18 @@ pub fn select_and_budget_evidence(
     for candidate in optional {
         let full_block = fence_untrusted_evidence(&candidate.input)?;
         let full_bytes = full_block.rendered.len();
-        let full_tokens = estimate_tokens(&full_block.rendered);
+        let full_quarter_tokens = estimate_quarter_tokens(&full_block.rendered);
+        let full_tokens = full_quarter_tokens.div_ceil(4);
         let needed_bytes = current_bytes
-            .saturating_add(BLOCK_SEPARATOR.len())
+            .saturating_add(sep_bytes)
             .saturating_add(full_bytes);
+        let needed_quarter_tokens = current_quarter_tokens
+            .saturating_add(sep_quarter_tokens)
+            .saturating_add(full_quarter_tokens);
 
-        if needed_bytes <= effective_max_bytes {
+        if needed_bytes <= effective_max_bytes && needed_quarter_tokens <= max_quarter_tokens {
             current_bytes = needed_bytes;
+            current_quarter_tokens = needed_quarter_tokens;
             included_refs.push(IncludedRefRecord {
                 ref_id: full_block.ref_id.clone(),
                 kind: full_block.kind,
@@ -614,20 +708,27 @@ pub fn select_and_budget_evidence(
             continue;
         }
 
-        let reason = classify_omission_reason(needed_bytes, config);
+        let reason = classify_omission_reason(needed_quarter_tokens, config);
 
         if config.allow_partial_truncation {
-            let overhead_start = current_bytes.saturating_add(BLOCK_SEPARATOR.len());
-            if effective_max_bytes > overhead_start {
-                let avail_for_block = effective_max_bytes - overhead_start;
-                if let Some((partial_block, omitted_bytes)) = truncate_fenced_block_to_byte_limit(
+            let overhead_bytes = current_bytes.saturating_add(sep_bytes);
+            let overhead_quarter_tokens = current_quarter_tokens.saturating_add(sep_quarter_tokens);
+            if effective_max_bytes > overhead_bytes && max_quarter_tokens > overhead_quarter_tokens
+            {
+                let avail_bytes = effective_max_bytes - overhead_bytes;
+                let avail_quarter_tokens = max_quarter_tokens - overhead_quarter_tokens;
+                if let Some((partial_block, omitted_bytes)) = truncate_fenced_block_to_budget(
                     &full_block,
-                    avail_for_block,
+                    avail_bytes,
+                    avail_quarter_tokens,
                     config.min_partial_body_bytes,
                 ) {
                     let partial_bytes = partial_block.rendered.len();
-                    let partial_tokens = estimate_tokens(&partial_block.rendered);
-                    current_bytes = overhead_start.saturating_add(partial_bytes);
+                    let partial_quarter_tokens = estimate_quarter_tokens(&partial_block.rendered);
+                    let partial_tokens = partial_quarter_tokens.div_ceil(4);
+                    current_bytes = overhead_bytes.saturating_add(partial_bytes);
+                    current_quarter_tokens =
+                        overhead_quarter_tokens.saturating_add(partial_quarter_tokens);
                     any_partial = true;
 
                     included_refs.push(IncludedRefRecord {
@@ -690,6 +791,10 @@ pub fn select_and_budget_evidence(
     }
 
     debug_assert_eq!(prompt_payload.len(), current_bytes);
+    debug_assert_eq!(
+        estimate_quarter_tokens(&prompt_payload),
+        current_quarter_tokens
+    );
     verify_prompt_fencing(&prompt_payload)?;
 
     let bytes_used = prompt_payload.len();
