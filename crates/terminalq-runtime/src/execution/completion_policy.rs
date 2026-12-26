@@ -423,6 +423,7 @@ impl CompletionPolicy {
         let mut satisfied_sources = 0usize;
         let mut required_gap_exists = false;
         let mut has_non_live_source = false;
+        let mut has_mode_mismatch = false;
 
         for planned in &plan.sources {
             match observed_sources.get(&planned.source_id) {
@@ -450,7 +451,27 @@ impl CompletionPolicy {
 
                     match outcome {
                         SourceOutcome::AvailableLive { .. } => {
-                            satisfied_sources += 1;
+                            if plan.expected_execution_mode == ExecutionMode::Live {
+                                satisfied_sources += 1;
+                            } else {
+                                // Synthetic run MUST NEVER accept live data as synthetic
+                                // fixture evidence (isolates synthetic and live modes).
+                                has_mode_mismatch = true;
+                                if planned.required {
+                                    required_gap_exists = true;
+                                }
+                                gaps.push(SourceCoverageGap {
+                                    source_id: planned.source_id.clone(),
+                                    label: planned.label.clone(),
+                                    required: planned.required,
+                                    freshness_label: EvidenceFreshnessLabel::CurrentLive,
+                                    reason_code: "live_data_in_synthetic_run".to_owned(),
+                                    detail: format!(
+                                        "source '{}' returned live data during a synthetic run and violates synthetic-mode isolation",
+                                        planned.label
+                                    ),
+                                });
+                            }
                         }
                         SourceOutcome::AvailableSynthetic { .. } => {
                             has_non_live_source = true;
@@ -458,6 +479,7 @@ impl CompletionPolicy {
                                 satisfied_sources += 1;
                             } else {
                                 // Live run MUST NEVER accept synthetic data as current live evidence!
+                                has_mode_mismatch = true;
                                 if planned.required {
                                     required_gap_exists = true;
                                 }
@@ -630,6 +652,8 @@ impl CompletionPolicy {
                 provenance_disclosure: build_provenance_disclosure(
                     plan.expected_execution_mode,
                     has_non_live_source,
+                    has_mode_mismatch,
+                    !plan.sources.is_empty(),
                     false,
                 ),
                 failure_code: Some(failure_code),
@@ -681,6 +705,8 @@ impl CompletionPolicy {
                 provenance_disclosure: build_provenance_disclosure(
                     plan.expected_execution_mode,
                     has_non_live_source,
+                    has_mode_mismatch,
+                    !plan.sources.is_empty(),
                     false,
                 ),
                 failure_code: Some("missing_required_synthesis".to_owned()),
@@ -696,32 +722,33 @@ impl CompletionPolicy {
         // 4. Evaluate required and optional source gaps under strict vs. permissive room profile.
         if required_gap_exists || !gaps.is_empty() {
             if strict_mode {
-                // Night Wire and synthesis rooms strictly fail when any required source
-                // fails, times out, is revoked, is stale, or returns synthetic data in live mode.
-                if required_gap_exists || !has_useful_validated_contributions {
-                    return CompletionDecision {
-                        plan_id: plan.plan_id.clone(),
-                        room_profile: plan.room_profile,
-                        expected_execution_mode: plan.expected_execution_mode,
-                        outcome: CompletionOutcome::FailedMissingEvidence,
-                        publishable: false,
-                        strict_mode,
-                        source_labels,
-                        gaps: gaps.clone(),
-                        partial_coverage: None,
-                        provenance_disclosure: build_provenance_disclosure(
-                            plan.expected_execution_mode,
-                            has_non_live_source,
-                            false,
-                        ),
-                        failure_code: Some("strict_missing_required_evidence".to_owned()),
-                        failure_detail: Some(format!(
-                            "{} room requires strict completion; {} required source gap(s) prevented publication",
-                            plan.room_profile.as_str(),
-                            gaps.iter().filter(|g| g.required).count().max(1)
-                        )),
-                    };
-                }
+                // Night Wire and synthesis rooms strictly fail closed on ANY planned
+                // source gap (required or optional) so strict rooms never publish
+                // Complete with unresolved gaps or contradictory provenance.
+                return CompletionDecision {
+                    plan_id: plan.plan_id.clone(),
+                    room_profile: plan.room_profile,
+                    expected_execution_mode: plan.expected_execution_mode,
+                    outcome: CompletionOutcome::FailedMissingEvidence,
+                    publishable: false,
+                    strict_mode,
+                    source_labels,
+                    gaps: gaps.clone(),
+                    partial_coverage: None,
+                    provenance_disclosure: build_provenance_disclosure(
+                        plan.expected_execution_mode,
+                        has_non_live_source,
+                        has_mode_mismatch,
+                        !plan.sources.is_empty(),
+                        false,
+                    ),
+                    failure_code: Some("strict_missing_required_evidence".to_owned()),
+                    failure_detail: Some(format!(
+                        "{} room requires strict completion; {} planned source gap(s) prevented publication",
+                        plan.room_profile.as_str(),
+                        gaps.len().max(1)
+                    )),
+                };
             } else {
                 // Permissive rooms may publish clearly marked partial coverage ONLY when
                 // policy permits AND useful validated contributions remain.
@@ -768,6 +795,8 @@ impl CompletionPolicy {
                     provenance_disclosure: build_provenance_disclosure(
                         plan.expected_execution_mode,
                         has_non_live_source,
+                        has_mode_mismatch,
+                        !plan.sources.is_empty(),
                         false,
                     ),
                     failure_code: Some("missing_required_evidence".to_owned()),
@@ -794,6 +823,8 @@ impl CompletionPolicy {
                 provenance_disclosure: build_provenance_disclosure(
                     plan.expected_execution_mode,
                     has_non_live_source,
+                    has_mode_mismatch,
+                    !plan.sources.is_empty(),
                     false,
                 ),
                 failure_code: Some("no_validated_contributions".to_owned()),
@@ -819,6 +850,8 @@ impl CompletionPolicy {
             provenance_disclosure: build_provenance_disclosure(
                 plan.expected_execution_mode,
                 has_non_live_source,
+                has_mode_mismatch,
+                !plan.sources.is_empty(),
                 true,
             ),
             failure_code: None,
@@ -830,17 +863,36 @@ impl CompletionPolicy {
 fn build_provenance_disclosure(
     expected_mode: ExecutionMode,
     has_non_live_source: bool,
+    has_mode_mismatch: bool,
+    has_planned_sources: bool,
     complete: bool,
 ) -> String {
-    match (expected_mode, has_non_live_source, complete) {
-        (ExecutionMode::Synthetic, _, _) => {
-            "Synthetic execution mode: outputs are backed by deterministic synthetic fixtures, not current live evidence.".to_owned()
+    match (
+        expected_mode,
+        has_mode_mismatch,
+        has_non_live_source,
+        has_planned_sources,
+        complete,
+    ) {
+        (ExecutionMode::Synthetic, true, _, _, _) => {
+            "Synthetic execution mode: live source data violates synthetic-mode isolation and was withheld."
+                .to_owned()
         }
-        (ExecutionMode::Live, false, true) => {
-            "Live execution mode: all planned evidence sources verified current and authorized.".to_owned()
+        (ExecutionMode::Synthetic, false, _, _, _) => {
+            "Synthetic execution mode: outputs are backed by deterministic synthetic fixtures, not current live evidence."
+                .to_owned()
         }
-        (ExecutionMode::Live, _, _) => {
-            "Live execution mode: incomplete, stale, revoked or non-live sources are withheld from current live claims.".to_owned()
+        (ExecutionMode::Live, false, false, true, true) => {
+            "Live execution mode: all planned evidence sources verified current and authorized."
+                .to_owned()
+        }
+        (ExecutionMode::Live, false, false, false, true) => {
+            "Live execution mode: completed with zero planned evidence sources."
+                .to_owned()
+        }
+        (ExecutionMode::Live, _, _, _, _) => {
+            "Live execution mode: incomplete, stale, revoked or non-live sources are withheld from current live claims."
+                .to_owned()
         }
     }
 }

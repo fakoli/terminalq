@@ -2363,3 +2363,144 @@ async fn budget_ceiling_enforcement_blocks_token_overrun_and_synthetic_runs_are_
 
     assert_eq!(outputs[0], outputs[1]);
 }
+
+#[tokio::test]
+async fn private_owner_brokered_evidence_is_not_relabeled_for_room_publication() {
+    let db = TestDb::new("audience-boundary").await;
+    let env = seed_runtime_env(&db.pool, "synthetic").await;
+
+    let budget = TurnBudget::new(60_000, 16_000, 4, 1).unwrap();
+    let run_id = enqueue_root_run(&env, "run_priv_leak", "trn_801", budget).await;
+
+    let docs = vec![DocumentRecord {
+        document_id: "doc_owner_private".to_owned(),
+        title: "Owner Private Tax Lot".to_owned(),
+        source_name: "Private Vault".to_owned(),
+        source_kind: EvidenceSourceKind::Document,
+        locator: "synthetic://documents/doc_owner_private".to_owned(),
+        excerpt: "PRIVATE_TAX_SCHEDULE: owner holds $500,000 in private lot.".to_owned(),
+        content_digest: DocumentRecord::digest_excerpt(
+            "PRIVATE_TAX_SCHEDULE: owner holds $500,000 in private lot.",
+        ),
+        observation_time: T0_RFC3339.to_owned(),
+        visibility: EvidenceVisibility::PrivateOwner,
+        revoked: false,
+    }];
+    let suite = Arc::new(ReadOnlyToolSuite::with_initial_tools(
+        Arc::new(InMemoryDocumentProvider::new(
+            docs,
+            CacheStatus::CacheHit,
+            EvidenceVisibility::PrivateOwner,
+        )),
+        Arc::new(StaticPortfolioProvider::demo("pf_demo", T0_RFC3339)),
+    ));
+    let broker = Arc::new(ToolBroker::new(
+        Arc::clone(&env.tool_registry),
+        Arc::new(InMemoryApprovalVerifier::new()) as Arc<dyn ApprovalVerifier>,
+        Arc::new(ReadOnlySuiteWorker::new(
+            suite,
+            Arc::clone(&env.tool_registry),
+        )) as Arc<dyn ToolWorkerDispatcher>,
+    ));
+
+    // Model tries to cite the PrivateOwner-disclosed envelope in a Room contribution.
+    let harness = Arc::new(
+        SyntheticHarnessAdapter::new(
+            SyntheticHarnessConfig::new(
+                SyntheticClock::stepped(T0_MS, 100).unwrap(),
+                SyntheticIdGenerator::default(),
+            )
+            .with_default_response(
+                SyntheticScriptedResponse::completed(json!({
+                    "summary": "Owner holds $500,000 in private lot.",
+                    "observations": ["Owner holds $500,000 in private lot."],
+                    "interpretations": [],
+                    "citations": ["ev_priv_1"]
+                }))
+                .unwrap(),
+            ),
+        )
+        .unwrap(),
+    );
+
+    let executor = RunExecutor::new(
+        Arc::new(ContextAssembler::synthetic(RevocationBus::new())),
+        Arc::clone(&env.tool_registry),
+        broker,
+        harness,
+        OutputValidator::new(ValidationPolicy::strict_no_retry()),
+        CompletionPolicy::default(),
+        env.stores.clone(),
+    );
+
+    let turn_id = TurnId::parse("trn_801").unwrap();
+    let plan = ExecutionPlan::new(
+        "plan_priv_leak",
+        RoomCompletionProfile::ResearchDesk,
+        ExecutionMode::Synthetic,
+    )
+    .with_source(PlannedSource::required("priv_doc", "Private Doc"))
+    .with_requires_synthesis(false);
+
+    let snapshot_provider = Arc::new(StaticSnapshotProvider {
+        snapshot: build_authority_snapshot(
+            &env,
+            &run_id,
+            &turn_id,
+            ExecutionGeneration::initial(),
+            false,
+        ),
+    });
+
+    let mut req = base_run_request(
+        &env,
+        run_id,
+        turn_id,
+        ExecutionGeneration::initial(),
+        budget,
+        plan,
+    );
+    // Run targets the shared Room, while the tool step is disclosed strictly to PrivateOwner(alice).
+    req.target_audience = DisclosureAudience::Room(env.room_id.clone());
+    req.planned_tools = vec![PlannedToolStep {
+        source_id: "priv_doc".to_owned(),
+        proposal: ProposedToolInvocation {
+            call_id: ToolCallId::parse("tc_priv_1").unwrap(),
+            evidence_id: EvidenceId::parse("ev_priv_1").unwrap(),
+            tool_id: tool_id(TOOL_ID_DOCUMENT_RETRIEVE),
+            tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+            target_resource_id: ResourceId::parse("doc_owner_private").unwrap(),
+            raw_args: json!({ "document_id": "doc_owner_private", "include_excerpt": true }),
+            execution_mode: ExecutionMode::Synthetic,
+            requested_destination: ProcessingDestination::local("synthetic").unwrap(),
+            execution_disclosure_audience: DisclosureAudience::PrivateOwner(env.owner.id().clone()),
+            execution_approval_id: None,
+            require_approval: false,
+            additional_required_capabilities: BTreeSet::new(),
+            requested_at: T0_RFC3339.to_owned(),
+            requested_at_epoch_ms: T0_MS,
+        },
+        target_disclosure_audience: DisclosureAudience::PrivateOwner(env.owner.id().clone()),
+        disclosure_approval_id: None,
+        snapshots: snapshot_provider,
+        isolation_receipt: WorkerIsolationReceiptRecord::synthetic_default(),
+        cost_summary: ToolCallCostSummaryRecord::default(),
+        dispatch_at: T1_RFC3339.to_owned(),
+        dispatch_at_epoch_ms: T1_MS,
+        disclose_at: T2_RFC3339.to_owned(),
+        disclose_at_epoch_ms: T2_MS,
+    }];
+
+    let res = executor.execute_run(req).await.unwrap();
+    assert_eq!(res.run.status, BotRunState::Failed);
+    assert_eq!(
+        res.run.completion_outcome,
+        Some(CompletionOutcome::FailedInvalidOutput)
+    );
+    assert_eq!(
+        res.run.failure_code.as_deref(),
+        Some("unauthorized_citation")
+    );
+    assert!(res.validated_contribution.is_none());
+    assert!(res.run.contribution_id.is_none());
+}

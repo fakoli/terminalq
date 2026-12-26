@@ -870,3 +870,126 @@ fn completion_policy_enforces_strict_night_wire_vs_permissive_partial_and_blocks
     assert_eq!(cancelled.outcome, CompletionOutcome::Cancelled);
     assert!(!cancelled.publishable);
 }
+
+#[test]
+fn completion_policy_rejects_live_data_in_synthetic_mode_and_optional_gaps_in_strict_rooms() {
+    let rm = room_id("rm_nightwire");
+    let ev_live = make_doc_envelope(
+        "ev_live_iso",
+        "tc_live_iso",
+        "Live filing reports $125,000 revenue.",
+        EvidenceVisibility::Room,
+        ExecutionMode::Live,
+        CacheStatus::LiveFetch,
+        T0_RFC3339,
+    );
+    let ev_synth = make_doc_envelope(
+        "ev_synth_iso",
+        "tc_synth_iso",
+        "Synthetic filing reports $125,000 revenue.",
+        EvidenceVisibility::Room,
+        ExecutionMode::Synthetic,
+        CacheStatus::CacheHit,
+        T0_RFC3339,
+    );
+
+    let ctx = base_context()
+        .with_evidence(AuthorizedEvidence::room_authorized(
+            ev_live.clone(),
+            rm.clone(),
+        ))
+        .with_evidence(AuthorizedEvidence::room_authorized(ev_synth.clone(), rm));
+    let validator = OutputValidator::default();
+    let contrib = validator
+        .validate_value(
+            BotOutputType::Contribution,
+            &json!({
+                "summary": "Filing reports $125,000 revenue.",
+                "observations": ["Revenue is $125,000."],
+                "interpretations": ["Steady quarter."],
+                "citations": ["ev_synth_iso"]
+            }),
+            &ctx,
+            None,
+        )
+        .unwrap();
+
+    let policy = CompletionPolicy::new(CompletionPolicyConfig::default());
+
+    // 1. Synthetic plan MUST reject AvailableLive source outcomes (`live_data_in_synthetic_run`).
+    let strict_synth_plan = ExecutionPlan::new(
+        "plan_synth_iso",
+        RoomCompletionProfile::NightWire,
+        ExecutionMode::Synthetic,
+    )
+    .with_source(PlannedSource::required("filing_feed", "Synthetic Filing"))
+    .with_requires_synthesis(true);
+
+    let mut live_in_synth_sources = BTreeMap::new();
+    live_in_synth_sources.insert(
+        "filing_feed".to_owned(),
+        SourceOutcome::from_envelope(&ev_live, T1_RFC3339, Some(600)),
+    );
+    let mode_mismatch = policy.evaluate(
+        &strict_synth_plan,
+        &live_in_synth_sources,
+        std::slice::from_ref(&contrib),
+        true,
+        None,
+    );
+    assert_eq!(
+        mode_mismatch.outcome,
+        CompletionOutcome::FailedMissingEvidence
+    );
+    assert!(!mode_mismatch.publishable);
+    assert!(
+        mode_mismatch
+            .gaps
+            .iter()
+            .any(|g| g.reason_code == "live_data_in_synthetic_run")
+    );
+    assert!(
+        mode_mismatch
+            .provenance_disclosure
+            .contains("synthetic-mode isolation")
+    );
+
+    // 2. Strict Night Wire plan with an optional-source gap fails closed (never publishes
+    //    contradictory Complete + non-empty gaps).
+    let strict_with_opt = ExecutionPlan::new(
+        "plan_strict_opt",
+        RoomCompletionProfile::NightWire,
+        ExecutionMode::Live,
+    )
+    .with_source(PlannedSource::required("filing_feed", "Live Filing").with_max_age_secs(600))
+    .with_source(PlannedSource::optional(
+        "sentiment_feed",
+        "Optional Sentiment",
+    ))
+    .with_requires_synthesis(true);
+
+    let mut opt_gap_sources = BTreeMap::new();
+    opt_gap_sources.insert(
+        "filing_feed".to_owned(),
+        SourceOutcome::from_envelope(&ev_live, T1_RFC3339, Some(600)),
+    );
+    opt_gap_sources.insert(
+        "sentiment_feed".to_owned(),
+        SourceOutcome::Unavailable {
+            reason: "feed offline".to_owned(),
+        },
+    );
+    let strict_opt_res = policy.evaluate(
+        &strict_with_opt,
+        &opt_gap_sources,
+        std::slice::from_ref(&contrib),
+        true,
+        None,
+    );
+    assert_eq!(
+        strict_opt_res.outcome,
+        CompletionOutcome::FailedMissingEvidence
+    );
+    assert!(!strict_opt_res.publishable);
+    assert_eq!(strict_opt_res.gaps.len(), 1);
+}

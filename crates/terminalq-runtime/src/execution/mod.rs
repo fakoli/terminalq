@@ -342,7 +342,17 @@ impl ActiveRunEntry {
     }
 
     fn bind_harness_cancel(&self, handle: HarnessCancelHandle) {
-        if self.cancelled.load(Ordering::SeqCst) {
+        // Store the handle while holding `harness_cancel` BEFORE checking
+        // `self.cancelled` so a concurrent `signal_cancel` (which sets
+        // `self.cancelled = true` before locking `harness_cancel`) can never
+        // miss the newly bound handle.
+        let cancel_now = if let Ok(mut guard) = self.harness_cancel.lock() {
+            *guard = Some(handle.clone());
+            self.cancelled.load(Ordering::SeqCst)
+        } else {
+            self.cancelled.load(Ordering::SeqCst)
+        };
+        if cancel_now {
             let reason = self
                 .cancel_reason
                 .lock()
@@ -350,9 +360,6 @@ impl ActiveRunEntry {
                 .and_then(|g| g.clone())
                 .unwrap_or_else(|| "cancelled".to_owned());
             handle.cancel(reason);
-        }
-        if let Ok(mut guard) = self.harness_cancel.lock() {
-            *guard = Some(handle);
         }
     }
 
@@ -887,17 +894,22 @@ impl RunExecutor {
                     );
                     observed_sources.insert(step.source_id.clone(), source_outcome);
 
-                    let auth_entry = match &request.target_audience {
+                    // Preserve the exact audience verified by `ToolBroker::authorize_disclosure`
+                    // rather than relabeling to `request.target_audience`, so `OutputValidator`
+                    // enforces cross-room and private-owner boundaries fail-closed.
+                    let disclosed_audience = &disclosed.disclosure.target_audience;
+                    let authorized_for_audience = disclosed_audience == &request.target_audience;
+                    let auth_entry = match disclosed_audience {
                         DisclosureAudience::Room(room_id) => AuthorizedEvidence {
                             envelope: disclosed.envelope.clone(),
-                            authorized_for_audience: true,
+                            authorized_for_audience,
                             origin_room_id: Some(room_id.clone()),
-                            owner_principal_id: Some(request.initiating_user.id().clone()),
+                            owner_principal_id: None,
                         },
                         DisclosureAudience::PrivateOwner(owner_id) => AuthorizedEvidence {
                             envelope: disclosed.envelope.clone(),
-                            authorized_for_audience: true,
-                            origin_room_id: Some(request.room_id.clone()),
+                            authorized_for_audience,
+                            origin_room_id: None,
                             owner_principal_id: Some(owner_id.clone()),
                         },
                     };
