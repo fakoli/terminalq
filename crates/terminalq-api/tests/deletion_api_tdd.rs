@@ -56,7 +56,6 @@ const SECRET_BOT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const LOOPBACK_HOST: &str = "127.0.0.1:7313";
 const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:7313";
 const T0: &str = "2026-01-15T14:00:00Z";
-const T_PURGE: &str = "2026-01-15T14:12:00Z";
 const T_TEMP_EXP: &str = "2026-01-16T15:00:00Z";
 const T_TEMP_PURGE: &str = "2026-01-16T15:10:00Z";
 
@@ -1071,16 +1070,120 @@ async fn forget_memory_and_deletions_list_match_openapi_and_write_0600_journal()
     );
     let final_integrity = journal.verify_integrity().await.expect("chain still valid");
     assert_eq!(final_integrity.entry_count, 3);
-    let _ = T_PURGE;
 }
 
 // ============================================================================
-// Test 3: Tampered journal fails closed on DELETE /api/v1/memories/{memory_id}
+// Test 3: Percent-encoded path IDs record canonical digests in privacy journal
+// ============================================================================
+
+#[tokio::test]
+async fn percent_encoded_memory_and_service_ids_record_canonical_digests_in_journal() {
+    let h = boot_full_server("percent-encoded-ids").await;
+
+    // 1. Create a memory and DELETE it using a percent-encoded first character (`%6d` == 'm').
+    let (create_st, _, created) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/memories",
+        &h.owner_cookie,
+        Some(
+            &json!({
+                "subject": "Encoded delete check",
+                "content": "Encoded path segment must still hash canonical memory_id.",
+                "scope": "user_private",
+                "capture_method": "explicit_user_save"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::CREATED);
+    let memory_id = created["memory_id"].as_str().unwrap().to_owned();
+    let encoded_mem_id = format!("%{:02x}{}", memory_id.as_bytes()[0], &memory_id[1..]);
+
+    let (del_st, _, _) = send_authed(
+        &h.owner_app,
+        Method::DELETE,
+        &format!("/api/v1/memories/{encoded_mem_id}"),
+        &h.owner_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK);
+
+    // 2. Connect a service and revoke it using a percent-encoded first character (`%73` == 's').
+    let (svc_st, _, svc_body) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/me/services",
+        &h.owner_cookie,
+        Some(
+            &json!({
+                "provider": "watchlist",
+                "account_ref": "acct_enc_01",
+                "account_label": "Encoded Watchlist",
+                "granted_scopes": ["watchlist:read"],
+                "vault_ref": "vlt_enc_01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(svc_st, StatusCode::CREATED);
+    let binding_id = svc_body["binding_id"].as_str().unwrap().to_owned();
+    let encoded_binding_id = format!("%{:02x}{}", binding_id.as_bytes()[0], &binding_id[1..]);
+
+    let (rev_st, _, _) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        &format!("/api/v1/me/services/{encoded_binding_id}/revoke"),
+        &h.owner_cookie,
+        Some(&json!({ "expected_revision": 1 }).to_string()),
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::OK);
+
+    // 3. Verify journal holds canonical decoded digests (and NOT percent-encoded digests).
+    let journal = PrivacyJournal::open(&h.journal_path)
+        .await
+        .expect("open journal");
+    assert!(
+        journal
+            .is_tombstoned(JournalTargetKind::SavedMemory, &memory_id)
+            .await
+            .unwrap(),
+        "decoded memory_id must be tombstoned in privacy-journal.sqlite3"
+    );
+    assert!(
+        !journal
+            .is_tombstoned(JournalTargetKind::SavedMemory, &encoded_mem_id)
+            .await
+            .unwrap(),
+        "raw percent-encoded memory_id must not be recorded in privacy-journal.sqlite3"
+    );
+    assert!(
+        journal
+            .is_revoked(JournalTargetKind::ServiceBinding, &binding_id)
+            .await
+            .unwrap(),
+        "decoded binding_id must be revoked in privacy-journal.sqlite3"
+    );
+    assert!(
+        !journal
+            .is_revoked(JournalTargetKind::ServiceBinding, &encoded_binding_id)
+            .await
+            .unwrap(),
+        "raw percent-encoded binding_id must not be recorded in privacy-journal.sqlite3"
+    );
+}
+
+// ============================================================================
+// Test 4: Tampered journal fails closed on memory forget AND service revoke
 // ============================================================================
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tampered_journal_permissions_fail_closed_on_memory_forget() {
+async fn tampered_journal_permissions_fail_closed_on_memory_forget_and_service_revoke() {
     use std::os::unix::fs::PermissionsExt;
 
     let h = boot_full_server("tampered-journal-fail-closed").await;
@@ -1103,11 +1206,31 @@ async fn tampered_journal_permissions_fail_closed_on_memory_forget() {
     assert_eq!(st, StatusCode::CREATED);
     let memory_id = created["memory_id"].as_str().unwrap();
 
+    let (svc_st, _, svc_body) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/me/services",
+        &h.owner_cookie,
+        Some(
+            &json!({
+                "provider": "portfolio",
+                "account_ref": "acct_fail_closed_01",
+                "account_label": "Fail Closed Portfolio",
+                "granted_scopes": ["portfolio:read"],
+                "vault_ref": "vlt_fail_closed_01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(svc_st, StatusCode::CREATED);
+    let binding_id = svc_body["binding_id"].as_str().unwrap().to_owned();
+
     // Tamper journal permissions from 0600 -> 0644.
     std::fs::set_permissions(&h.journal_path, std::fs::Permissions::from_mode(0o644))
         .expect("loosen journal perms");
 
-    let (del_st, del_headers, _) = send_authed(
+    let (del_st, del_headers, del_body) = send_authed(
         &h.owner_app,
         Method::DELETE,
         &format!("/api/v1/memories/{memory_id}"),
@@ -1120,9 +1243,38 @@ async fn tampered_journal_permissions_fail_closed_on_memory_forget() {
         StatusCode::SERVICE_UNAVAILABLE,
         "DELETE must fail closed when privacy-journal.sqlite3 permissions are tampered"
     );
+    assert_eq!(del_body["instance"], "/api/v1/memories/_");
     assert_security_headers(&del_headers);
 
-    // Restore 0600 so teardown & subsequent checks are clean, and verify forget now succeeds.
+    let (rev_st, rev_headers, rev_body) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        &format!("/api/v1/me/services/{binding_id}/revoke"),
+        &h.owner_cookie,
+        Some(&json!({ "expected_revision": 1 }).to_string()),
+    )
+    .await;
+    assert_eq!(
+        rev_st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "service revoke must fail closed BEFORE mutating when privacy-journal.sqlite3 is tampered"
+    );
+    assert_eq!(rev_body["instance"], "/api/v1/me/services/_/revoke");
+    assert_security_headers(&rev_headers);
+
+    // Confirm service binding was NOT mutated while journal failed closed.
+    let (get_svc_st, _, get_svc_body) = send_authed(
+        &h.owner_app,
+        Method::GET,
+        &format!("/api/v1/me/services/{binding_id}"),
+        &h.owner_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(get_svc_st, StatusCode::OK);
+    assert_eq!(get_svc_body["status"], "connected");
+
+    // Restore 0600 and verify both forget and revoke now succeed and append cleanly.
     std::fs::set_permissions(&h.journal_path, std::fs::Permissions::from_mode(0o600))
         .expect("restore 0600");
     let (del_ok, _, _) = send_authed(
@@ -1134,4 +1286,14 @@ async fn tampered_journal_permissions_fail_closed_on_memory_forget() {
     )
     .await;
     assert_eq!(del_ok, StatusCode::OK);
+
+    let (rev_ok, _, _) = send_authed(
+        &h.owner_app,
+        Method::POST,
+        &format!("/api/v1/me/services/{binding_id}/revoke"),
+        &h.owner_cookie,
+        Some(&json!({ "expected_revision": 1 }).to_string()),
+    )
+    .await;
+    assert_eq!(rev_ok, StatusCode::OK);
 }

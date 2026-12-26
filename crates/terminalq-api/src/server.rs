@@ -890,13 +890,11 @@ fn router_with_components(
             revocation_bus.clone(),
         );
         let effective_promotion_hook = promotion_privacy_hook
-            .or_else(|| Some(services_disclosure_state.promotion_privacy_hook()));
+            .unwrap_or_else(|| services_disclosure_state.promotion_privacy_hook());
 
-        let mut lifecycle_state =
-            RoomsLifecycleState::new(auth.clone(), RoomLifecycleStore::new(pool.clone()));
-        if let Some(hook) = effective_promotion_hook {
-            lifecycle_state = lifecycle_state.with_promotion_privacy_hook(hook);
-        }
+        let lifecycle_state =
+            RoomsLifecycleState::new(auth.clone(), RoomLifecycleStore::new(pool.clone()))
+                .with_promotion_privacy_hook(effective_promotion_hook);
         let membership_state =
             RoomsMembershipState::new(auth.clone(), MembershipStore::new(pool.clone()));
         let messages_state = RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
@@ -936,7 +934,7 @@ fn router_with_components(
 
         // Mount all PRD-4 privacy sub-routers (services/disclosures REST without
         // duplicating `/api/v1/rooms/{room_id}/events`, scoped memories, exports,
-        // and tracked deletions) behind `policy_guard` with zero route collisions.
+        // and tracked deletions) behind the app-wide `policy_guard` with zero route collisions.
         let mut privacy_routers = Router::new()
             .merge(
                 crate::services_disclosure_routes::router(services_disclosure_state).layer(
@@ -949,9 +947,6 @@ fn router_with_components(
             .merge(compose_memory_lifecycle_router(
                 memory_state,
                 privacy_lifecycle_state,
-            ))
-            .layer(middleware::from_fn(
-                crate::policy_guard::enforce_request_safety,
             ));
 
         let mut cancel_router = crate::rooms_turns::run_cancel_router(turns_state);

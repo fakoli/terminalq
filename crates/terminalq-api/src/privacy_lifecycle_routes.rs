@@ -382,8 +382,8 @@ async fn scrub_cached_exports_on_memory_forget(
                 .map(|session| {
                     (
                         session.principal.principal_id.to_owned(),
-                        memory_id.to_owned(),
-                        request.uri().path().to_owned(),
+                        memory_id,
+                        safe_lifecycle_request_instance(request.uri().path()),
                     )
                 })
         })
@@ -416,7 +416,7 @@ async fn scrub_cached_exports_on_memory_forget(
 
     let response = next.run(request).await;
     if response.status().is_success() {
-        if let Some((owner_id, memory_id, instance)) = forget_ctx {
+        if let Some((owner_id, decoded_memory_id, instance)) = forget_ctx {
             state.invalidate_for_owner(&owner_id);
 
             let (parts, body) = response.into_parts();
@@ -430,6 +430,11 @@ async fn scrub_cached_exports_on_memory_forget(
             };
 
             let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+            let canonical_memory_id = parsed
+                .as_ref()
+                .and_then(|v| v.get("memory_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&decoded_memory_id);
             let deletion_id = parsed
                 .as_ref()
                 .and_then(|v| v.get("deletion_id"))
@@ -475,7 +480,7 @@ async fn scrub_cached_exports_on_memory_forget(
                 if coordinator
                     .record_memory_forget_tombstone(
                         &owner_id,
-                        &memory_id,
+                        canonical_memory_id,
                         del_id,
                         policy_version,
                         revocation_epoch,
@@ -500,7 +505,8 @@ async fn scrub_cached_exports_on_memory_forget(
 
 /// Middleware mounted on `services_disclosure_routes::router` inside `server.rs`
 /// so successful `POST /api/v1/me/services/{binding_id}/revoke` responses also
-/// append a content-free `revocation_marker` into `privacy-journal.sqlite3`.
+/// append a content-free `revocation_marker` into `privacy-journal.sqlite3`,
+/// failing closed before mutation if journal resolution or integrity fails.
 pub async fn record_service_revocation_on_revoke(
     State(state): State<PrivacyLifecycleRoutesState>,
     request: Request,
@@ -513,8 +519,8 @@ pub async fn record_service_revocation_on_revoke(
                 .map(|session| {
                     (
                         session.principal.principal_id.to_owned(),
-                        binding_id.to_owned(),
-                        request.uri().path().to_owned(),
+                        binding_id,
+                        safe_lifecycle_request_instance(request.uri().path()),
                     )
                 })
         })
@@ -522,10 +528,33 @@ pub async fn record_service_revocation_on_revoke(
         None
     };
 
+    // Fail closed BEFORE mutating service bindings if an attached privacy
+    // journal cannot be opened or fails permission/hash-chain verification.
+    let resolved_journal = if let Some((_, _, ref instance)) = revoke_ctx {
+        match state.resolve_journal().await {
+            Ok(Some(journal)) => {
+                if journal.verify_integrity().await.is_err() {
+                    let mut resp = ProblemDetails::unavailable(instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                Some(journal)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                let mut resp = ProblemDetails::unavailable(instance).into_response();
+                apply_no_store_headers(&mut resp);
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+
     let response = next.run(request).await;
     if response.status().is_success() {
-        if let Some((owner_id, binding_id, instance)) = revoke_ctx {
-            if let Ok(Some(journal)) = state.resolve_journal().await {
+        if let Some((owner_id, decoded_binding_id, instance)) = revoke_ctx {
+            if let Some(journal) = resolved_journal {
                 let (parts, body) = response.into_parts();
                 let Ok(body_bytes) = to_bytes(body, MAX_JSON_BODY_BYTES).await else {
                     let mut resp = ProblemDetails::unavailable(&instance).into_response();
@@ -533,6 +562,12 @@ pub async fn record_service_revocation_on_revoke(
                     return resp;
                 };
                 let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+                let canonical_binding_id = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("binding"))
+                    .and_then(|b| b.get("binding_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&decoded_binding_id);
                 let policy_version = parsed
                     .as_ref()
                     .and_then(|v| v.get("policy_version"))
@@ -558,7 +593,7 @@ pub async fn record_service_revocation_on_revoke(
                 if coordinator
                     .record_service_revocation(
                         &owner_id,
-                        &binding_id,
+                        canonical_binding_id,
                         policy_version.max(1),
                         revocation_epoch,
                         &revoked_at,
@@ -579,15 +614,42 @@ pub async fn record_service_revocation_on_revoke(
     response
 }
 
-fn extract_memory_item_id(path: &str) -> Option<&str> {
-    path.strip_prefix("/api/v1/memories/")
-        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+fn extract_memory_item_id(path: &str) -> Option<String> {
+    let raw = path
+        .strip_prefix("/api/v1/memories/")
+        .filter(|rest| !rest.is_empty() && !rest.contains('/'))?;
+    let decoded = percent_decode_path_segment(raw)?;
+    (!decoded.is_empty() && !decoded.contains('/')).then_some(decoded)
 }
 
-fn extract_service_revoke_binding_id(path: &str) -> Option<&str> {
-    path.strip_prefix("/api/v1/me/services/")
+fn extract_service_revoke_binding_id(path: &str) -> Option<String> {
+    let raw = path
+        .strip_prefix("/api/v1/me/services/")
         .and_then(|rest| rest.strip_suffix("/revoke"))
-        .filter(|id| !id.is_empty() && !id.contains('/'))
+        .filter(|id| !id.is_empty() && !id.contains('/'))?;
+    let decoded = percent_decode_path_segment(raw)?;
+    (!decoded.is_empty() && !decoded.contains('/')).then_some(decoded)
+}
+
+fn percent_decode_path_segment(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 async fn read_owner_policy_version_from_pool(
@@ -1200,6 +1262,10 @@ fn safe_lifecycle_request_instance(path: &str) -> String {
         ME_EXPORTS_PATH.to_owned()
     } else if path == ME_DELETIONS_PATH {
         ME_DELETIONS_PATH.to_owned()
+    } else if extract_memory_item_id(path).is_some() {
+        "/api/v1/memories/_".to_owned()
+    } else if extract_service_revoke_binding_id(path).is_some() {
+        "/api/v1/me/services/_/revoke".to_owned()
     } else {
         crate::errors::safe_known_instance(path).to_owned()
     }
