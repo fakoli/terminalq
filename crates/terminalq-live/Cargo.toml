@@ -10,8 +10,8 @@ build = false
 [lints]
 workspace = true
 
-# `reqwest` uses `rustls` (pure-Rust TLS, zero OpenSSL bindings) with `json`
-# and `gzip` enabled and default features disabled.
+# `reqwest` uses `rustls`-backed TLS (`aws-lc-rs`, zero OpenSSL bindings) with
+# `json` and `gzip` enabled and default features disabled.
 # `libc = "0.2"` is already locked in `Cargo.lock` (used by `terminalq-store`)
 # and enables Unix `O_NOFOLLOW | O_CLOEXEC` symlink-safe file opens.
 [dependencies]

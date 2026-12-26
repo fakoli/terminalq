@@ -123,10 +123,6 @@ pub enum RevocationReason {
         min_active_policy_version: u64,
         epoch: u64,
     },
-    EpochAdvancedDuringFlight {
-        captured_epoch: u64,
-        current_epoch: u64,
-    },
 }
 
 /// Event emitted on [`RevocationBus`] whenever authorization state invalidates
@@ -230,29 +226,16 @@ impl RevocationBus {
         revoked_at: DateTime<Utc>,
     ) -> RevocationEvent {
         let service_binding_id = service_binding_id.into().trim().to_string();
-        let (event, live_listeners) = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.epoch = state.epoch.saturating_add(1);
-            let epoch = state.epoch;
+        self.apply_revocation(|state, epoch| {
             state
                 .revoked_bindings
                 .insert(service_binding_id.clone(), epoch);
-            let event = RevocationEvent::ServiceBindingRevoked {
+            RevocationEvent::ServiceBindingRevoked {
                 service_binding_id,
                 epoch,
                 revoked_at,
-            };
-            let listeners = collect_live_listeners(&mut state.listeners);
-            (event, listeners)
-        };
-        for listener in live_listeners {
-            listener.on_revocation(&event);
-        }
-        let _ = self.tx.send(event.clone());
-        event
+            }
+        })
     }
 
     /// Immediately revokes a principal, purging all attached caches and blocking
@@ -263,29 +246,16 @@ impl RevocationBus {
         revoked_at: DateTime<Utc>,
     ) -> RevocationEvent {
         let principal_str = principal_id.as_str().to_string();
-        let (event, live_listeners) = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.epoch = state.epoch.saturating_add(1);
-            let epoch = state.epoch;
+        self.apply_revocation(|state, epoch| {
             state
                 .revoked_principals
                 .insert(principal_str.clone(), epoch);
-            let event = RevocationEvent::PrincipalRevoked {
+            RevocationEvent::PrincipalRevoked {
                 principal_id: principal_str,
                 epoch,
                 revoked_at,
-            };
-            let listeners = collect_live_listeners(&mut state.listeners);
-            (event, listeners)
-        };
-        for listener in live_listeners {
-            listener.on_revocation(&event);
-        }
-        let _ = self.tx.send(event.clone());
-        event
+            }
+        })
     }
 
     /// Advances the minimum active `policy_version` for a principal, immediately
@@ -297,13 +267,7 @@ impl RevocationBus {
         updated_at: DateTime<Utc>,
     ) -> RevocationEvent {
         let principal_str = principal_id.as_str().to_string();
-        let (event, live_listeners) = {
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.epoch = state.epoch.saturating_add(1);
-            let epoch = state.epoch;
+        self.apply_revocation(|state, epoch| {
             let effective_min = state
                 .min_policy_versions
                 .get(&principal_str)
@@ -313,12 +277,27 @@ impl RevocationBus {
             state
                 .min_policy_versions
                 .insert(principal_str.clone(), effective_min);
-            let event = RevocationEvent::PolicyVersionAdvanced {
+            RevocationEvent::PolicyVersionAdvanced {
                 principal_id: principal_str,
                 min_policy_version: effective_min,
                 epoch,
                 updated_at,
-            };
+            }
+        })
+    }
+
+    fn apply_revocation(
+        &self,
+        mutate: impl FnOnce(&mut RevocationState, u64) -> RevocationEvent,
+    ) -> RevocationEvent {
+        let (event, live_listeners) = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.epoch = state.epoch.saturating_add(1);
+            let epoch = state.epoch;
+            let event = mutate(&mut state, epoch);
             let listeners = collect_live_listeners(&mut state.listeners);
             (event, listeners)
         };
@@ -335,49 +314,18 @@ impl RevocationBus {
             .state
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&epoch) = state.revoked_principals.get(&key.principal_id) {
-            return Err(RevocationReason::PrincipalRevoked {
-                principal_id: key.principal_id.clone(),
-                epoch,
-            });
-        }
-        if let Some(binding_id) = &key.service_binding_id
-            && let Some(&epoch) = state.revoked_bindings.get(binding_id)
-        {
-            return Err(RevocationReason::ServiceBindingRevoked {
-                service_binding_id: binding_id.clone(),
-                epoch,
-            });
-        }
-        if let Some(&min_active) = state.min_policy_versions.get(&key.principal_id)
-            && key.policy_version < min_active
-        {
-            return Err(RevocationReason::PolicyVersionSuperseded {
-                principal_id: key.principal_id.clone(),
-                policy_version: key.policy_version,
-                min_active_policy_version: min_active,
-                epoch: state.epoch,
-            });
-        }
-        Ok(())
+        check_key_locked(&state, key)
     }
 
-    /// Checks that `key` is still authorized and that no revocation invalidated
-    /// it since `captured_epoch`.
-    pub fn check_in_flight(
-        &self,
-        key: &AdapterCacheKey,
-        captured_epoch: u64,
-    ) -> Result<(), RevocationReason> {
-        self.check_key(key)?;
-        let current_epoch = self.epoch();
-        if captured_epoch > current_epoch {
-            return Err(RevocationReason::EpochAdvancedDuringFlight {
-                captured_epoch,
-                current_epoch,
-            });
-        }
-        Ok(())
+    /// Atomically verifies `key` is authorized and returns the observed revocation
+    /// epoch under a single read lock.
+    pub fn authorize_key(&self, key: &AdapterCacheKey) -> Result<u64, RevocationReason> {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_key_locked(&state, key)?;
+        Ok(state.epoch)
     }
 
     fn register_listener(&self, listener: Weak<dyn RevocationListener>) {
@@ -388,6 +336,37 @@ impl RevocationBus {
         state.listeners.retain(|w| w.strong_count() > 0);
         state.listeners.push(listener);
     }
+}
+
+fn check_key_locked(
+    state: &RevocationState,
+    key: &AdapterCacheKey,
+) -> Result<(), RevocationReason> {
+    if let Some(&epoch) = state.revoked_principals.get(&key.principal_id) {
+        return Err(RevocationReason::PrincipalRevoked {
+            principal_id: key.principal_id.clone(),
+            epoch,
+        });
+    }
+    if let Some(binding_id) = &key.service_binding_id
+        && let Some(&epoch) = state.revoked_bindings.get(binding_id)
+    {
+        return Err(RevocationReason::ServiceBindingRevoked {
+            service_binding_id: binding_id.clone(),
+            epoch,
+        });
+    }
+    if let Some(&min_active) = state.min_policy_versions.get(&key.principal_id)
+        && key.policy_version < min_active
+    {
+        return Err(RevocationReason::PolicyVersionSuperseded {
+            principal_id: key.principal_id.clone(),
+            policy_version: key.policy_version,
+            min_active_policy_version: min_active,
+            epoch: state.epoch,
+        });
+    }
+    Ok(())
 }
 
 fn collect_live_listeners(
@@ -429,7 +408,7 @@ pub enum CacheError {
     #[error("cache capacity must be >= 1")]
     InvalidCapacity,
 
-    #[error("cache TTL must be positive")]
+    #[error("cache TTL must be positive and within valid timestamp range")]
     InvalidTtl,
 
     #[error("cache operation blocked due to revocation: {reason:?}")]
@@ -533,11 +512,9 @@ impl<T: Clone + Send + Sync + 'static> AuthPartitionedCache<T> {
         &self.bus
     }
 
-    /// Captures the current revocation epoch after verifying `key` is authorized.
+    /// Atomically verifies `key` is authorized and returns the current revocation epoch.
     pub fn authorize_fetch(&self, key: &AdapterCacheKey) -> Result<u64, RevocationReason> {
-        let epoch = self.bus.epoch();
-        self.bus.check_key(key)?;
-        Ok(epoch)
+        self.bus.authorize_key(key)
     }
 
     /// Looks up an observation strictly under the 5-tuple `key`.
@@ -586,9 +563,6 @@ impl<T: Clone + Send + Sync + 'static> AuthPartitionedCache<T> {
     }
 
     /// Stores an observation under `key` if and only if the key is not revoked.
-    ///
-    /// When `captured_epoch` is provided (from [`Self::authorize_fetch`]),
-    /// concurrent revocation during an in-flight upstream call blocks insertion.
     pub fn put(
         &self,
         key: AdapterCacheKey,
@@ -596,34 +570,28 @@ impl<T: Clone + Send + Sync + 'static> AuthPartitionedCache<T> {
         now: DateTime<Utc>,
         fresh_ttl: Duration,
         stale_ttl: Option<Duration>,
-        captured_epoch: Option<u64>,
     ) -> Result<(), CacheError> {
         if fresh_ttl.is_zero() {
             return Err(CacheError::InvalidTtl);
         }
         let fresh_delta =
             chrono::Duration::from_std(fresh_ttl).map_err(|_| CacheError::InvalidTtl)?;
+        let fresh_until = now
+            .checked_add_signed(fresh_delta)
+            .ok_or(CacheError::InvalidTtl)?;
         let stale_until = match stale_ttl {
             Some(st) if !st.is_zero() => {
                 let stale_delta =
                     chrono::Duration::from_std(st).map_err(|_| CacheError::InvalidTtl)?;
-                Some(now + fresh_delta + stale_delta)
+                Some(
+                    fresh_until
+                        .checked_add_signed(stale_delta)
+                        .ok_or(CacheError::InvalidTtl)?,
+                )
             }
             Some(_) => return Err(CacheError::InvalidTtl),
             None => None,
         };
-        let fresh_until = now + fresh_delta;
-
-        // First revocation check before acquiring store lock.
-        if let Some(ep) = captured_epoch {
-            self.bus
-                .check_in_flight(&key, ep)
-                .map_err(|reason| CacheError::Revoked { reason })?;
-        } else {
-            self.bus
-                .check_key(&key)
-                .map_err(|reason| CacheError::Revoked { reason })?;
-        }
 
         let mut inner = self
             .store
@@ -631,17 +599,11 @@ impl<T: Clone + Send + Sync + 'static> AuthPartitionedCache<T> {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // Re-check revocation while holding the cache write lock to close any
-        // race between an in-flight put and a synchronous revocation purge.
-        if let Some(ep) = captured_epoch {
-            self.bus
-                .check_in_flight(&key, ep)
-                .map_err(|reason| CacheError::Revoked { reason })?;
-        } else {
-            self.bus
-                .check_key(&key)
-                .map_err(|reason| CacheError::Revoked { reason })?;
-        }
+        // Check revocation while holding the cache write lock to close any race
+        // between an in-flight put and a synchronous revocation purge.
+        self.bus
+            .check_key(&key)
+            .map_err(|reason| CacheError::Revoked { reason })?;
 
         if !inner.entries.contains_key(&key) && inner.entries.len() >= inner.max_entries {
             evict_for_capacity(&mut inner, now);
@@ -688,12 +650,10 @@ impl<T: Clone + Send + Sync + 'static> AuthPartitionedCache<T> {
 }
 
 fn evict_for_capacity<T>(inner: &mut CacheInner<T>, now: DateTime<Utc>) {
-    // First purge completely expired entries.
     inner.entries.retain(|_, entry| {
         let effective_expiry = entry.stale_until.unwrap_or(entry.fresh_until);
         now <= effective_expiry
     });
-    // If still at capacity, evict the least-recently-accessed entry.
     while inner.entries.len() >= inner.max_entries {
         let victim = inner
             .entries
@@ -782,15 +742,18 @@ fn sanitize_canonical_query_key(raw: &str) -> Result<String, CacheError> {
             reason: "canonical_query must not contain control characters",
         });
     }
-    // Reject credential-shaped segments inside cache keys so secrets can never
-    // accidentally enter cache keys or diagnostics.
     for segment in trimmed.split('&') {
-        if let Some((k, v)) = segment.split_once('=')
-            && (is_sensitive_param_name(k) || looks_like_secret_value(v))
-        {
+        if let Some((k, v)) = segment.split_once('=') {
+            if is_sensitive_param_name(k) || looks_like_secret_value(v) {
+                return Err(CacheError::InvalidKey {
+                    field: "canonical_query",
+                    reason: "canonical_query must not contain credential-shaped parameters",
+                });
+            }
+        } else if is_sensitive_param_name(segment) || looks_like_secret_value(segment) {
             return Err(CacheError::InvalidKey {
                 field: "canonical_query",
-                reason: "canonical_query must not contain credential-shaped parameters",
+                reason: "canonical_query must not contain credential-shaped segments",
             });
         }
     }

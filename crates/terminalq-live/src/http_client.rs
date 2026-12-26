@@ -3,8 +3,8 @@
 //!
 //! Guarantees:
 //! - Strictly read-only HTTP methods (`GET` and `HEAD` only).
-//! - Pure-Rust TLS (`reqwest` with `rustls`, zero OpenSSL bindings) and
-//!   ambient proxy bypass (`.no_proxy()`).
+//! - `rustls`-backed TLS (`aws-lc-rs`, zero OpenSSL bindings) and ambient proxy
+//!   bypass (`.no_proxy()`).
 //! - `https://` required for all non-loopback hosts; `http://` permitted
 //!   exclusively for loopback IP literals (`127.0.0.1`, `[::1]`) when enabled.
 //! - Rejects URL userinfo (`user:pass@host`) and fragments.
@@ -22,6 +22,7 @@
 //!   values, raw `reqwest::Error` strings, or upstream response bodies.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -103,7 +104,7 @@ impl ReadOnlyMethod {
         }
     }
 
-    /// Lowercase HTTP method name for diagnostics.
+    /// Uppercase HTTP method name for diagnostics.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
@@ -180,6 +181,9 @@ impl HttpClientConfig {
                 max_allowed: MAX_RETRIES_LIMIT,
             });
         }
+        if self.initial_backoff > MAX_TOTAL_DEADLINE || self.max_backoff > MAX_TOTAL_DEADLINE {
+            return Err(HttpConfigError::InvalidBackoff);
+        }
         if self.max_retries > 0
             && (self.initial_backoff.is_zero()
                 || self.max_backoff.is_zero()
@@ -211,7 +215,9 @@ pub enum HttpConfigError {
     #[error("max_retries must be <= {max_allowed}")]
     InvalidRetryLimit { max_allowed: u32 },
 
-    #[error("retry backoff bounds must be positive with initial_backoff <= max_backoff")]
+    #[error(
+        "retry backoff bounds must be positive, initial_backoff <= max_backoff, and <= total deadline cap"
+    )]
     InvalidBackoff,
 
     #[error("user_agent must be non-empty single-line printable ASCII (<= 200 chars)")]
@@ -698,8 +704,6 @@ impl BoundedHttpClient {
 
         let headers = build_validated_headers(&request.headers)?;
 
-        // Collect all query params (existing URL params + explicit request params)
-        // for sanitized canonical query reporting, while building the wire URL.
         let mut combined_params: Vec<QueryParam> = parsed_url
             .query_pairs()
             .map(|(k, v)| QueryParam::new(k.into_owned(), v.into_owned()))
@@ -715,33 +719,34 @@ impl BoundedHttpClient {
 
         let start = Instant::now();
         let deadline_ms = duration_ms_u64(total_deadline);
-        let deadline = TokioInstant::now() + total_deadline;
+        let deadline = TokioInstant::now().checked_add(total_deadline).ok_or(
+            HttpTransportError::InvalidRequestBound {
+                field: "total_deadline",
+            },
+        )?;
         let max_attempts = self.config.max_retries.saturating_add(1);
 
-        let mut last_error: Option<HttpTransportError> = None;
-
-        for attempt_idx in 0..max_attempts {
-            let attempts = attempt_idx + 1;
+        let mut attempt_idx = 0u32;
+        loop {
             let now = TokioInstant::now();
             if now >= deadline {
                 return Err(HttpTransportError::TotalDeadlineExceeded {
                     safe_target,
                     deadline_ms,
-                    attempts,
+                    attempts: attempt_idx,
                     elapsed_ms: elapsed_ms_u64(start),
                 });
             }
-            let remaining = deadline.saturating_duration_since(now);
 
+            let attempts = attempt_idx + 1;
+            let remaining = deadline.saturating_duration_since(now);
             let req_builder = self
                 .client
                 .request(request.method.as_reqwest(), parsed_url.clone())
                 .headers(headers.clone())
                 .timeout(remaining);
 
-            let send_outcome = timeout_at(deadline, req_builder.send()).await;
-
-            let response = match send_outcome {
+            let response = match timeout_at(deadline, req_builder.send()).await {
                 Err(_) => {
                     return Err(HttpTransportError::TotalDeadlineExceeded {
                         safe_target,
@@ -762,27 +767,24 @@ impl BoundedHttpClient {
                     }
                     let transport_err =
                         classify_reqwest_error(&err, &safe_target, attempts, elapsed_ms);
-                    last_error = Some(transport_err);
-                    if attempt_idx + 1 < max_attempts {
-                        let backoff = self.compute_backoff(attempt_idx);
-                        if !sleep_within_deadline(backoff, deadline).await {
-                            return Err(HttpTransportError::TotalDeadlineExceeded {
-                                safe_target,
-                                deadline_ms,
-                                attempts,
-                                elapsed_ms: elapsed_ms_u64(start),
-                            });
-                        }
-                        continue;
-                    }
-                    break;
+                    self.sleep_or_fail_retry(
+                        transport_err,
+                        attempt_idx,
+                        max_attempts,
+                        deadline,
+                        &safe_target,
+                        deadline_ms,
+                        start,
+                    )
+                    .await?;
+                    attempt_idx += 1;
+                    continue;
                 }
                 Ok(Ok(resp)) => resp,
             };
 
             let status = response.status().as_u16();
 
-            // Redirect rejection (never follow, never retry, never echo Location).
             if (300..=399).contains(&status) {
                 return Err(HttpTransportError::RedirectRejected {
                     safe_target,
@@ -792,7 +794,6 @@ impl BoundedHttpClient {
                 });
             }
 
-            // 4xx handling: never retry auth/validation errors; 429 retried only if explicitly enabled.
             if (400..=499).contains(&status) {
                 if status == 429 {
                     let err = HttpTransportError::RateLimited {
@@ -800,17 +801,18 @@ impl BoundedHttpClient {
                         attempts,
                         elapsed_ms: elapsed_ms_u64(start),
                     };
-                    if self.config.retry_rate_limit_429 && attempt_idx + 1 < max_attempts {
-                        last_error = Some(err);
-                        let backoff = self.compute_backoff(attempt_idx);
-                        if !sleep_within_deadline(backoff, deadline).await {
-                            return Err(HttpTransportError::TotalDeadlineExceeded {
-                                safe_target,
-                                deadline_ms,
-                                attempts,
-                                elapsed_ms: elapsed_ms_u64(start),
-                            });
-                        }
+                    if self.config.retry_rate_limit_429 {
+                        self.sleep_or_fail_retry(
+                            err,
+                            attempt_idx,
+                            max_attempts,
+                            deadline,
+                            &safe_target,
+                            deadline_ms,
+                            start,
+                        )
+                        .await?;
+                        attempt_idx += 1;
                         continue;
                     }
                     return Err(err);
@@ -823,7 +825,6 @@ impl BoundedHttpClient {
                 });
             }
 
-            // 5xx handling: retry transient 5xx only.
             if (500..=599).contains(&status) {
                 let err = HttpTransportError::UpstreamServerError {
                     safe_target: safe_target.clone(),
@@ -831,24 +832,23 @@ impl BoundedHttpClient {
                     attempts,
                     elapsed_ms: elapsed_ms_u64(start),
                 };
-                let is_transient_5xx = matches!(status, 500 | 502 | 503 | 504);
-                if is_transient_5xx && attempt_idx + 1 < max_attempts {
-                    last_error = Some(err);
-                    let backoff = self.compute_backoff(attempt_idx);
-                    if !sleep_within_deadline(backoff, deadline).await {
-                        return Err(HttpTransportError::TotalDeadlineExceeded {
-                            safe_target,
-                            deadline_ms,
-                            attempts,
-                            elapsed_ms: elapsed_ms_u64(start),
-                        });
-                    }
+                if matches!(status, 500 | 502 | 503 | 504) {
+                    self.sleep_or_fail_retry(
+                        err,
+                        attempt_idx,
+                        max_attempts,
+                        deadline,
+                        &safe_target,
+                        deadline_ms,
+                        start,
+                    )
+                    .await?;
+                    attempt_idx += 1;
                     continue;
                 }
                 return Err(err);
             }
 
-            // Non-2xx (e.g. 1xx).
             if !(200..=299).contains(&status) {
                 return Err(HttpTransportError::UnexpectedStatus {
                     safe_target,
@@ -858,12 +858,13 @@ impl BoundedHttpClient {
                 });
             }
 
-            // Extract safe Content-Type header before consuming response body.
             let content_type = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().chars().take(128).collect::<String>());
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .map(|s| s.chars().take(128).collect::<String>());
 
             if request.method == ReadOnlyMethod::Head {
                 return Ok(BoundedHttpResponse {
@@ -877,7 +878,6 @@ impl BoundedHttpClient {
                 });
             }
 
-            // Preflight Content-Length check before reading any chunks.
             if let Some(cl) = response.content_length()
                 && cl > max_response_bytes as u64
             {
@@ -890,7 +890,6 @@ impl BoundedHttpClient {
                 });
             }
 
-            // Stream response chunks under the single end-to-end deadline and byte cap.
             let body_bytes = match read_bounded_body(
                 response,
                 max_response_bytes,
@@ -905,20 +904,18 @@ impl BoundedHttpClient {
                 Ok(bytes) => bytes,
                 Err(BodyReadError::Fatal(err)) => return Err(err),
                 Err(BodyReadError::Transient(err)) => {
-                    last_error = Some(err);
-                    if attempt_idx + 1 < max_attempts {
-                        let backoff = self.compute_backoff(attempt_idx);
-                        if !sleep_within_deadline(backoff, deadline).await {
-                            return Err(HttpTransportError::TotalDeadlineExceeded {
-                                safe_target,
-                                deadline_ms,
-                                attempts,
-                                elapsed_ms: elapsed_ms_u64(start),
-                            });
-                        }
-                        continue;
-                    }
-                    break;
+                    self.sleep_or_fail_retry(
+                        err,
+                        attempt_idx,
+                        max_attempts,
+                        deadline,
+                        &safe_target,
+                        deadline_ms,
+                        start,
+                    )
+                    .await?;
+                    attempt_idx += 1;
+                    continue;
                 }
             };
 
@@ -941,13 +938,32 @@ impl BoundedHttpClient {
                 content_type,
             });
         }
+    }
 
-        Err(last_error.unwrap_or(HttpTransportError::Transport {
-            safe_target,
-            category: "unknown_transport_failure",
-            attempts: max_attempts,
-            elapsed_ms: elapsed_ms_u64(start),
-        }))
+    #[allow(clippy::too_many_arguments)]
+    async fn sleep_or_fail_retry(
+        &self,
+        err: HttpTransportError,
+        attempt_idx: u32,
+        max_attempts: u32,
+        deadline: TokioInstant,
+        safe_target: &str,
+        deadline_ms: u64,
+        start: Instant,
+    ) -> Result<(), HttpTransportError> {
+        if attempt_idx + 1 >= max_attempts {
+            return Err(err);
+        }
+        let backoff = self.compute_backoff(attempt_idx);
+        if !sleep_within_deadline(backoff, deadline).await {
+            return Err(HttpTransportError::TotalDeadlineExceeded {
+                safe_target: safe_target.to_string(),
+                deadline_ms,
+                attempts: attempt_idx + 1,
+                elapsed_ms: elapsed_ms_u64(start),
+            });
+        }
+        Ok(())
     }
 
     fn compute_backoff(&self, retry_index: u32) -> Duration {
@@ -1025,7 +1041,9 @@ async fn read_bounded_body(
 
 async fn sleep_within_deadline(backoff: Duration, deadline: TokioInstant) -> bool {
     let now = TokioInstant::now();
-    let target = now + backoff;
+    let Some(target) = now.checked_add(backoff) else {
+        return false;
+    };
     if target >= deadline {
         return false;
     }
@@ -1112,48 +1130,37 @@ pub fn validate_request_url(
             reason: "URL fragments are forbidden",
         });
     }
-    if !matches!(url.scheme(), "https" | "http") {
-        return Err(HttpTransportError::DisallowedScheme {
-            safe_target: format!("{}://<redacted>", url.scheme()),
-        });
-    }
+    let is_https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        other => {
+            return Err(HttpTransportError::DisallowedScheme {
+                safe_target: format!("{other}://<redacted>"),
+            });
+        }
+    };
     if url.host().is_none() {
         return Err(HttpTransportError::InvalidUrl {
             reason: "URL host is required",
         });
     }
-    let safe_target = sanitize_url_locator(&url);
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" => {
-            if allow_loopback_http && is_loopback_host(&url) {
-                Ok(url)
-            } else {
-                Err(HttpTransportError::DisallowedScheme { safe_target })
-            }
-        }
-        _ => unreachable!(),
+    if is_https || (allow_loopback_http && is_loopback_host(&url)) {
+        Ok(url)
+    } else {
+        Err(HttpTransportError::DisallowedScheme {
+            safe_target: sanitize_url_locator(&url),
+        })
     }
 }
 
 fn is_loopback_host(url: &Url) -> bool {
-    match url.host_str() {
-        Some(host) => {
-            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                ip.is_loopback()
-            } else if let Some(stripped) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-            {
-                stripped
-                    .parse::<std::net::Ipv6Addr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-            } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-                ip.is_loopback()
-            } else {
-                false
-            }
-        }
-        None => false,
-    }
+    url.host_str().is_some_and(|host| {
+        let stripped = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 fn build_validated_headers(headers: &[RequestHeader]) -> Result<HeaderMap, HttpTransportError> {
@@ -1243,15 +1250,37 @@ pub fn looks_like_secret_value(value: &str) -> bool {
         || trimmed.starts_with("eyJ")
 }
 
+/// Percent-encodes reserved query delimiter bytes (`&`, `=`, `%`, `#`, `+`, whitespace,
+/// and non-unreserved bytes) so values cannot smuggle extra query parameters.
+fn percent_encode_query_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
 /// Formats query parameters in deterministic sorted order while stripping every
-/// sensitive or credential-shaped parameter.
+/// sensitive or credential-shaped parameter and percent-encoding reserved delimiters.
 pub fn format_sanitized_query(params: &[QueryParam]) -> String {
     let mut safe: Vec<(String, String)> = params
         .iter()
         .filter(|p| {
             !p.sensitive && !is_sensitive_param_name(&p.key) && !looks_like_secret_value(&p.value)
         })
-        .map(|p| (p.key.trim().to_string(), p.value.trim().to_string()))
+        .map(|p| {
+            (
+                percent_encode_query_component(p.key.trim()),
+                percent_encode_query_component(p.value.trim()),
+            )
+        })
         .filter(|(k, _)| !k.is_empty())
         .collect();
     safe.sort();

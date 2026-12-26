@@ -11,9 +11,10 @@ use terminalq_finance::EvidenceSourceKind;
 use terminalq_live::{
     AdapterCacheKey, AdapterRequestContext, AuthPartitionedCache, BoundedHttpClient, CacheError,
     CacheLookup, DEFAULT_MARKET_QUOTES_PROVIDER_ID, EvidenceCacheStatus, EvidenceFreshnessStatus,
-    HttpClientConfig, HttpTransportError, LiveProviderKind, MarketQuoteError, MarketQuotesAdapter,
-    MarketQuotesProviderConfig, ProviderAuth, ReadOnlyRequest, RevocationBus, RevocationEvent,
-    RevocationReason, parse_ohlcv_1y_json, parse_quote_json,
+    HttpClientConfig, HttpConfigError, HttpTransportError, LiveProviderKind, MarketQuoteError,
+    MarketQuoteParseError, MarketQuotesAdapter, MarketQuotesProviderConfig, ProviderAuth,
+    ReadOnlyRequest, RevocationBus, RevocationEvent, RevocationReason,
+    canonicalize_sanitized_query, parse_ohlcv_1y_json, parse_quote_json,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -577,7 +578,6 @@ async fn cache_partitions_by_full_5_tuple_and_invalidates_immediately_on_revocat
             now,
             Duration::from_secs(60),
             Some(Duration::from_secs(120)),
-            None,
         )
         .expect("insert alice v1");
     cache
@@ -586,7 +586,6 @@ async fn cache_partitions_by_full_5_tuple_and_invalidates_immediately_on_revocat
             "alice_other_binding".to_string(),
             now,
             Duration::from_secs(60),
-            None,
             None,
         )
         .expect("insert other binding");
@@ -600,7 +599,7 @@ async fn cache_partitions_by_full_5_tuple_and_invalidates_immediately_on_revocat
     assert_eq!(cache.get(&k_alice_v2, now), CacheLookup::Miss);
     assert_eq!(cache.get(&k_alice_other_provider, now), CacheLookup::Miss);
 
-    // Reject credential-shaped canonical_query inside cache keys.
+    // Reject credential-shaped canonical_query inside cache keys (both k=v and bare segments).
     let bad_key = AdapterCacheKey::for_binding(
         &alice,
         "bnd_market_alice",
@@ -609,6 +608,32 @@ async fn cache_partitions_by_full_5_tuple_and_invalidates_immediately_on_revocat
         "symbol=AAPL&api_key=sk_live_secret",
     );
     assert!(matches!(bad_key, Err(CacheError::InvalidKey { .. })));
+    let bad_bare = AdapterCacheKey::for_binding(
+        &alice,
+        "bnd_market_alice",
+        1,
+        "market_quotes",
+        "sk_live_bare_secret_token",
+    );
+    assert!(matches!(bad_bare, Err(CacheError::InvalidKey { .. })));
+
+    // Overflowing TTL durations return Err(CacheError::InvalidTtl) instead of panicking.
+    let overflow_ttl = cache.put(
+        k_alice_v2.clone(),
+        "overflow".to_string(),
+        now,
+        Duration::from_secs(u64::MAX),
+        None,
+    );
+    assert_eq!(overflow_ttl, Err(CacheError::InvalidTtl));
+    let overflow_stale = cache.put(
+        k_alice_v2.clone(),
+        "overflow_stale".to_string(),
+        now,
+        Duration::from_secs(60),
+        Some(Duration::from_secs(i64::MAX as u64 / 2)),
+    );
+    assert_eq!(overflow_stale, Err(CacheError::InvalidTtl));
 
     // Revoking `bnd_market_alice` synchronously purges its entries while preserving unrelated bindings.
     let event = bus.revoke_service_binding("bnd_market_alice", now);
@@ -635,7 +660,6 @@ async fn cache_partitions_by_full_5_tuple_and_invalidates_immediately_on_revocat
         "stale_reinsert".to_string(),
         now,
         Duration::from_secs(60),
-        None,
         None,
     );
     assert!(matches!(put_after_revoke, Err(CacheError::Revoked { .. })));
@@ -1025,19 +1049,42 @@ async fn market_quotes_adapter_supports_stale_cache_fallback_on_outage_and_secon
 fn closed_schema_parsers_reject_duplicate_keys_symbol_mismatch_and_invalid_bars() {
     let now = utc("2026-12-26T15:00:00Z");
 
-    // Duplicate JSON key rejected.
+    // Duplicate JSON key rejected specifically as DuplicateJsonKey.
     let dup = r#"{"symbol":"AAPL","currency":"USD","price":100.0,"price":200.0,"observation_time":"2026-12-26T14:55:00Z"}"#;
-    assert!(parse_quote_json(dup, "AAPL", now).is_err());
+    assert_eq!(
+        parse_quote_json(dup, "AAPL", now),
+        Err(MarketQuoteParseError::DuplicateJsonKey)
+    );
 
-    // Symbol mismatch rejected.
+    // Truncated JSON and HTML 200 error pages are classified as MalformedJson (never DuplicateJsonKey).
+    assert_eq!(
+        parse_quote_json(r#"{"symbol":"AAPL","price":"#, "AAPL", now),
+        Err(MarketQuoteParseError::MalformedJson)
+    );
+    assert_eq!(
+        parse_quote_json("<html><body>502 Bad Gateway</body></html>", "AAPL", now),
+        Err(MarketQuoteParseError::MalformedJson)
+    );
+    assert_eq!(
+        parse_ohlcv_1y_json("<html><body>maintenance</body></html>", "AAPL", now),
+        Err(MarketQuoteParseError::MalformedJson)
+    );
+
+    // Symbol mismatch rejected as SchemaDrift.
     let wrong_sym = r#"{"symbol":"MSFT","currency":"USD","price":420.0,"observation_time":"2026-12-26T14:55:00Z"}"#;
-    assert!(parse_quote_json(wrong_sym, "AAPL", now).is_err());
+    assert!(matches!(
+        parse_quote_json(wrong_sym, "AAPL", now),
+        Err(MarketQuoteParseError::SchemaDrift { .. })
+    ));
 
-    // Future observation_time rejected.
+    // Future observation_time rejected as SchemaDrift.
     let future_obs = r#"{"symbol":"AAPL","currency":"USD","price":248.0,"observation_time":"2026-12-27T15:00:00Z"}"#;
-    assert!(parse_quote_json(future_obs, "AAPL", now).is_err());
+    assert!(matches!(
+        parse_quote_json(future_obs, "AAPL", now),
+        Err(MarketQuoteParseError::SchemaDrift { .. })
+    ));
 
-    // OHLCV with low > high or non-monotonic dates rejected.
+    // OHLCV with low > high or non-monotonic dates rejected as SchemaDrift.
     let bad_bar = r#"{
         "symbol": "AAPL",
         "currency": "USD",
@@ -1049,7 +1096,10 @@ fn closed_schema_parsers_reject_duplicate_keys_symbol_mismatch_and_invalid_bars(
             {"date":"2026-12-24","open":250.0,"high":248.0,"low":249.0,"close":248.5,"adjusted_close":248.5,"volume":100}
         ]
     }"#;
-    assert!(parse_ohlcv_1y_json(bad_bar, "AAPL", now).is_err());
+    assert!(matches!(
+        parse_ohlcv_1y_json(bad_bar, "AAPL", now),
+        Err(MarketQuoteParseError::SchemaDrift { .. })
+    ));
 
     let unsorted_bars = r#"{
         "symbol": "AAPL",
@@ -1063,7 +1113,32 @@ fn closed_schema_parsers_reject_duplicate_keys_symbol_mismatch_and_invalid_bars(
             {"date":"2026-12-24","open":246.0,"high":249.0,"low":245.0,"close":248.5,"adjusted_close":248.5,"volume":100}
         ]
     }"#;
-    assert!(parse_ohlcv_1y_json(unsorted_bars, "AAPL", now).is_err());
+    assert!(matches!(
+        parse_ohlcv_1y_json(unsorted_bars, "AAPL", now),
+        Err(MarketQuoteParseError::SchemaDrift { .. })
+    ));
+
+    // Bounds validation: excessive HTTP backoff and oversized adapter TTLs fail closed at config time.
+    let mut bad_http = fast_http_config();
+    bad_http.max_backoff = Duration::from_secs(u64::MAX);
+    assert_eq!(
+        BoundedHttpClient::new(bad_http).unwrap_err(),
+        HttpConfigError::InvalidBackoff
+    );
+
+    let http = BoundedHttpClient::new(fast_http_config()).expect("valid http");
+    let mut bad_provider =
+        MarketQuotesProviderConfig::new("market_quotes", "Quotes", "https://quotes.example.test");
+    bad_provider.quote_cache_ttl = Duration::from_secs(u64::MAX);
+    assert!(matches!(
+        MarketQuotesAdapter::new(http, bad_provider, RevocationBus::new()),
+        Err(MarketQuoteError::InvalidConfig { .. })
+    ));
+
+    // Percent-encoding prevents parameter smuggling via '&'/'=' inside query values.
+    let sanitized = canonicalize_sanitized_query(&[("symbol", "AAPL&api_key=leak")]);
+    assert_eq!(sanitized, "symbol=AAPL%26api_key%3Dleak");
+    assert!(!sanitized.contains("&api_key="));
 }
 
 #[tokio::test]
@@ -1083,15 +1158,15 @@ async fn mid_flight_revocation_blocks_delivery_and_cache_insertion_and_lru_is_bo
         .expect("k3");
 
     lru_cache
-        .put(k1.clone(), 1, now, Duration::from_secs(60), None, None)
+        .put(k1.clone(), 1, now, Duration::from_secs(60), None)
         .expect("put k1");
     lru_cache
-        .put(k2.clone(), 2, now, Duration::from_secs(60), None, None)
+        .put(k2.clone(), 2, now, Duration::from_secs(60), None)
         .expect("put k2");
     // Touch k1 so k2 becomes least-recently-used.
     assert_eq!(lru_cache.get(&k1, now), CacheLookup::Fresh(1));
     lru_cache
-        .put(k3.clone(), 3, now, Duration::from_secs(60), None, None)
+        .put(k3.clone(), 3, now, Duration::from_secs(60), None)
         .expect("put k3");
     assert_eq!(lru_cache.len(), 2);
     assert_eq!(lru_cache.get(&k2, now), CacheLookup::Miss);

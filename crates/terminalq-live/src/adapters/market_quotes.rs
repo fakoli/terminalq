@@ -34,7 +34,7 @@ use crate::http_client::{
     BoundedHttpClient, ReadOnlyRequest, canonicalize_sanitized_query, sanitize_url_locator,
     validate_request_url,
 };
-use crate::portfolio_ingest::{reject_duplicate_json_keys, validate_symbol};
+use crate::portfolio_ingest::{IngestError, reject_duplicate_json_keys, validate_symbol};
 
 /// Default primary provider identifier matching `contracts/examples/provider-status.json`.
 pub const DEFAULT_MARKET_QUOTES_PROVIDER_ID: &str = "market_quotes";
@@ -51,13 +51,20 @@ pub const DEFAULT_QUOTE_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Default fresh cache TTL for 1-year OHLCV bars (1 hour).
 pub const DEFAULT_OHLCV_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// Upper bound on configurable freshness windows (365 days).
+pub const MAX_FRESHNESS_WINDOW: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Upper bound on configurable cache TTLs and stale-cache grace windows (30 days).
+pub const MAX_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
 /// Allowed future clock skew for provider observation timestamps (5 minutes).
 const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 
 /// Hard upper bound on daily bars in a 1-year OHLCV response.
 const MAX_OHLCV_1Y_BARS: usize = 400;
 
-/// Supported ISO 4217 3-letter uppercase currency codes (aligned with `portfolio_ingest`).
+/// Supported ISO 4217 3-letter uppercase currency codes (mirrors `portfolio_ingest.rs`,
+/// kept local so T704 does not modify out-of-scope files).
 const VALID_ISO_CURRENCIES: &[&str] = &[
     "AED", "AUD", "BRL", "CAD", "CHF", "CNY", "CZK", "DKK", "EUR", "GBP", "HKD", "HUF", "ILS",
     "INR", "JPY", "KRW", "MXN", "NOK", "NZD", "PLN", "SAR", "SEK", "SGD", "TRY", "TWD", "USD",
@@ -165,21 +172,32 @@ impl MarketQuotesProviderConfig {
                 reason: "source_name must be 1..=120 non-blank characters",
             });
         }
-        if self.quote_freshness_window.is_zero()
-            || self.ohlcv_freshness_window.is_zero()
-            || self.quote_cache_ttl.is_zero()
-            || self.ohlcv_cache_ttl.is_zero()
-        {
-            return Err(MarketQuoteError::InvalidConfig {
-                reason: "freshness windows and cache TTLs must be positive",
-            });
-        }
-        if let Some(st) = self.stale_cache_ttl
-            && st.is_zero()
-        {
-            return Err(MarketQuoteError::InvalidConfig {
-                reason: "stale_cache_ttl when set must be positive",
-            });
+        validate_duration_bound(
+            self.quote_freshness_window,
+            MAX_FRESHNESS_WINDOW,
+            "quote_freshness_window must be positive and <= 365 days",
+        )?;
+        validate_duration_bound(
+            self.ohlcv_freshness_window,
+            MAX_FRESHNESS_WINDOW,
+            "ohlcv_freshness_window must be positive and <= 365 days",
+        )?;
+        validate_duration_bound(
+            self.quote_cache_ttl,
+            MAX_CACHE_TTL,
+            "quote_cache_ttl must be positive and <= 30 days",
+        )?;
+        validate_duration_bound(
+            self.ohlcv_cache_ttl,
+            MAX_CACHE_TTL,
+            "ohlcv_cache_ttl must be positive and <= 30 days",
+        )?;
+        if let Some(st) = self.stale_cache_ttl {
+            validate_duration_bound(
+                st,
+                MAX_CACHE_TTL,
+                "stale_cache_ttl when set must be positive and <= 30 days",
+            )?;
         }
 
         let quote_url = join_endpoint_url(&self.base_url, &self.quote_path)?;
@@ -210,6 +228,17 @@ impl MarketQuotesProviderConfig {
             stale_cache_ttl: self.stale_cache_ttl,
         })
     }
+}
+
+fn validate_duration_bound(
+    value: Duration,
+    max_allowed: Duration,
+    reason: &'static str,
+) -> Result<(), MarketQuoteError> {
+    if value.is_zero() || value > max_allowed || chrono::Duration::from_std(value).is_err() {
+        return Err(MarketQuoteError::InvalidConfig { reason });
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -377,13 +406,26 @@ struct RawOhlcvSeriesPayload {
     bars: Vec<RawOhlcvBar>,
 }
 
+/// Strictly validates JSON syntax and rejects duplicate object keys without
+/// misclassifying syntax/truncation errors as duplicate keys.
+fn check_valid_unique_json(raw_json: &str) -> Result<(), MarketQuoteParseError> {
+    reject_duplicate_json_keys(raw_json).map_err(|err| match err {
+        IngestError::MalformedJson { message }
+            if message.contains("duplicate JSON object key:") =>
+        {
+            MarketQuoteParseError::DuplicateJsonKey
+        }
+        _ => MarketQuoteParseError::MalformedJson,
+    })
+}
+
 /// Strictly parses and validates a closed-schema Market Quote JSON payload.
 pub fn parse_quote_json(
     raw_json: &str,
     expected_symbol: &str,
     reference_now: DateTime<Utc>,
 ) -> Result<MarketQuote, MarketQuoteParseError> {
-    reject_duplicate_json_keys(raw_json).map_err(|_| MarketQuoteParseError::DuplicateJsonKey)?;
+    check_valid_unique_json(raw_json)?;
     let raw: RawMarketQuotePayload =
         serde_json::from_str(raw_json).map_err(|_| MarketQuoteParseError::MalformedJson)?;
 
@@ -440,8 +482,8 @@ pub fn parse_quote_json(
         });
     }
 
-    let exchange = sanitize_optional_label(raw.exchange, "exchange")?;
-    let market_state = sanitize_optional_label(raw.market_state, "market_state")?;
+    let exchange = sanitize_optional_label(raw.exchange)?;
+    let market_state = sanitize_optional_label(raw.market_state)?;
     let observation_time = parse_observation_timestamp(&raw.observation_time, reference_now)?;
 
     Ok(MarketQuote {
@@ -465,7 +507,7 @@ pub fn parse_ohlcv_1y_json(
     expected_symbol: &str,
     reference_now: DateTime<Utc>,
 ) -> Result<OhlcvSeries, MarketQuoteParseError> {
-    reject_duplicate_json_keys(raw_json).map_err(|_| MarketQuoteParseError::DuplicateJsonKey)?;
+    check_valid_unique_json(raw_json)?;
     let raw: RawOhlcvSeriesPayload =
         serde_json::from_str(raw_json).map_err(|_| MarketQuoteParseError::MalformedJson)?;
 
@@ -579,6 +621,16 @@ pub fn parse_ohlcv_1y_json(
     })
 }
 
+/// Shared metadata describing how one observation kind builds envelopes and caches.
+struct ObservationSpec<'a> {
+    id_prefix: &'static str,
+    locator: &'a str,
+    freshness_window: Duration,
+    cache_ttl: Duration,
+    stale_code: &'static str,
+    label: &'static str,
+}
+
 /// Read-only Market Quote and 1-year split-adjusted OHLCV adapter backed by
 /// [`BoundedHttpClient`] and [`AuthPartitionedCache`].
 #[derive(Clone)]
@@ -671,11 +723,7 @@ impl MarketQuotesAdapter {
         ctx: &AdapterRequestContext,
         symbol: &str,
     ) -> Result<EvidenceEnvelope<OhlcvSeries>, MarketQuoteError> {
-        let normalized_symbol = validate_symbol(symbol, None, "symbol").map_err(|issue| {
-            MarketQuoteError::InvalidSymbol {
-                message: issue.message,
-            }
-        })?;
+        let normalized_symbol = normalize_symbol(symbol)?;
         let canonical_query = canonicalize_sanitized_query(&[
             ("endpoint", "ohlcv"),
             ("interval", "1d"),
@@ -683,37 +731,7 @@ impl MarketQuotesAdapter {
             ("split_adjusted", "true"),
             ("symbol", normalized_symbol.as_str()),
         ]);
-        let cache_key = AdapterCacheKey::new(
-            &ctx.principal_id,
-            ctx.service_binding_id.clone(),
-            ctx.policy_version,
-            self.primary.provider_id.clone(),
-            canonical_query.clone(),
-        )?;
-
-        let stale_fallback = match self.ohlcv_cache.get(&cache_key, ctx.now) {
-            CacheLookup::Revoked(reason) => return Err(MarketQuoteError::Revoked { reason }),
-            CacheLookup::Fresh(series) => {
-                return Ok(build_ohlcv_envelope(
-                    &self.primary,
-                    canonical_query,
-                    series,
-                    ctx.now,
-                    EvidenceCacheStatus::CacheHit,
-                    None,
-                    None,
-                ));
-            }
-            CacheLookup::Stale(series) => Some(series),
-            CacheLookup::Miss => None,
-        };
-
-        let captured_epoch = self
-            .ohlcv_cache
-            .authorize_fetch(&cache_key)
-            .map_err(|reason| MarketQuoteError::Revoked { reason })?;
-
-        let req = apply_provider_auth(
+        let request = apply_provider_auth(
             ReadOnlyRequest::get(&self.primary.ohlcv_url)
                 .with_query_param("symbol", &normalized_symbol)
                 .with_query_param("interval", "1d")
@@ -721,85 +739,25 @@ impl MarketQuotesAdapter {
                 .with_query_param("split_adjusted", "true"),
             &self.primary.auth,
         );
-
-        let response = match self.http.execute(&req).await {
-            Ok(resp) => resp,
-            Err(http_err) => {
-                // Re-verify revocation before returning any stale fallback.
-                self.ohlcv_cache
-                    .revocation_bus()
-                    .check_in_flight(&cache_key, captured_epoch)
-                    .map_err(|reason| MarketQuoteError::Revoked { reason })?;
-
-                if http_err.is_transient_outage()
-                    && let Some(cached_series) = stale_fallback
-                {
-                    return Ok(build_stale_cache_ohlcv_envelope(
-                        &self.primary,
-                        canonical_query,
-                        cached_series,
-                        ctx.now,
-                        http_err.diagnostic_code(),
-                        http_err.to_string(),
-                    ));
-                }
-                return Ok(build_unavailable_envelope(
-                    "ohlcv",
-                    &self.primary.provider_id,
-                    &self.primary.source_name,
-                    &self.primary.ohlcv_locator,
-                    canonical_query,
-                    ctx.now,
-                    EvidenceCacheStatus::LiveFetch,
-                    http_err.diagnostic_code(),
-                    http_err.to_string(),
-                ));
-            }
+        let spec = ObservationSpec {
+            id_prefix: "ohlcv",
+            locator: &self.primary.ohlcv_locator,
+            freshness_window: self.primary.ohlcv_freshness_window,
+            cache_ttl: self.primary.ohlcv_cache_ttl,
+            stale_code: "ohlcv_observation_stale",
+            label: "1y OHLCV",
         };
-
-        // Re-check revocation after upstream response before parsing/caching.
-        self.ohlcv_cache
-            .revocation_bus()
-            .check_in_flight(&cache_key, captured_epoch)
-            .map_err(|reason| MarketQuoteError::Revoked { reason })?;
-
-        let series = match parse_ohlcv_1y_json(&response.body, &normalized_symbol, ctx.now) {
-            Ok(parsed) => parsed,
-            Err(parse_err) => {
-                return Ok(build_unavailable_envelope(
-                    "ohlcv",
-                    &self.primary.provider_id,
-                    &self.primary.source_name,
-                    &self.primary.ohlcv_locator,
-                    canonical_query,
-                    ctx.now,
-                    EvidenceCacheStatus::LiveFetch,
-                    parse_err.diagnostic_code(),
-                    parse_err.to_string(),
-                ));
-            }
-        };
-
-        if let Err(CacheError::Revoked { reason }) = self.ohlcv_cache.put(
-            cache_key,
-            series.clone(),
-            ctx.now,
-            self.primary.ohlcv_cache_ttl,
-            self.primary.stale_cache_ttl,
-            Some(captured_epoch),
-        ) {
-            return Err(MarketQuoteError::Revoked { reason });
-        }
-
-        Ok(build_ohlcv_envelope(
+        self.fetch_cached_observation(
             &self.primary,
+            &self.ohlcv_cache,
+            ctx,
             canonical_query,
-            series,
-            ctx.now,
-            EvidenceCacheStatus::LiveFetch,
-            None,
-            None,
-        ))
+            request,
+            &spec,
+            |body| parse_ohlcv_1y_json(body, &normalized_symbol, ctx.now),
+            |series| series.observation_time,
+        )
+        .await
     }
 
     async fn fetch_quote_from(
@@ -808,15 +766,54 @@ impl MarketQuotesAdapter {
         ctx: &AdapterRequestContext,
         symbol: &str,
     ) -> Result<EvidenceEnvelope<MarketQuote>, MarketQuoteError> {
-        let normalized_symbol = validate_symbol(symbol, None, "symbol").map_err(|issue| {
-            MarketQuoteError::InvalidSymbol {
-                message: issue.message,
-            }
-        })?;
+        let normalized_symbol = normalize_symbol(symbol)?;
         let canonical_query = canonicalize_sanitized_query(&[
             ("endpoint", "quote"),
             ("symbol", normalized_symbol.as_str()),
         ]);
+        let request = apply_provider_auth(
+            ReadOnlyRequest::get(&endpoint.quote_url)
+                .with_query_param("symbol", &normalized_symbol),
+            &endpoint.auth,
+        );
+        let spec = ObservationSpec {
+            id_prefix: "mkt",
+            locator: &endpoint.quote_locator,
+            freshness_window: endpoint.quote_freshness_window,
+            cache_ttl: endpoint.quote_cache_ttl,
+            stale_code: "quote_observation_stale",
+            label: "Quote",
+        };
+        self.fetch_cached_observation(
+            endpoint,
+            &self.quote_cache,
+            ctx,
+            canonical_query,
+            request,
+            &spec,
+            |body| parse_quote_json(body, &normalized_symbol, ctx.now),
+            |quote| quote.observation_time,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_cached_observation<T, ParseFn, ObsTimeFn>(
+        &self,
+        endpoint: &ValidatedProviderEndpoint,
+        cache: &AuthPartitionedCache<T>,
+        ctx: &AdapterRequestContext,
+        canonical_query: String,
+        request: ReadOnlyRequest,
+        spec: &ObservationSpec<'_>,
+        parse: ParseFn,
+        observation_time_of: ObsTimeFn,
+    ) -> Result<EvidenceEnvelope<T>, MarketQuoteError>
+    where
+        T: Clone + Send + Sync + 'static,
+        ParseFn: FnOnce(&str) -> Result<T, MarketQuoteParseError>,
+        ObsTimeFn: Fn(&T) -> DateTime<Utc>,
+    {
         let cache_key = AdapterCacheKey::new(
             &ctx.principal_id,
             ctx.service_binding_id.clone(),
@@ -825,59 +822,57 @@ impl MarketQuotesAdapter {
             canonical_query.clone(),
         )?;
 
-        let stale_fallback = match self.quote_cache.get(&cache_key, ctx.now) {
+        let stale_fallback = match cache.get(&cache_key, ctx.now) {
             CacheLookup::Revoked(reason) => return Err(MarketQuoteError::Revoked { reason }),
-            CacheLookup::Fresh(quote) => {
-                return Ok(build_quote_envelope(
+            CacheLookup::Fresh(value) => {
+                let obs = observation_time_of(&value);
+                return Ok(build_observation_envelope(
                     endpoint,
+                    spec,
                     canonical_query,
-                    quote,
+                    value,
+                    obs,
                     ctx.now,
                     EvidenceCacheStatus::CacheHit,
                     None,
-                    None,
                 ));
             }
-            CacheLookup::Stale(quote) => Some(quote),
+            CacheLookup::Stale(value) => Some(value),
             CacheLookup::Miss => None,
         };
 
-        let captured_epoch = self
-            .quote_cache
+        let _epoch = cache
             .authorize_fetch(&cache_key)
             .map_err(|reason| MarketQuoteError::Revoked { reason })?;
 
-        let req = apply_provider_auth(
-            ReadOnlyRequest::get(&endpoint.quote_url)
-                .with_query_param("symbol", &normalized_symbol),
-            &endpoint.auth,
-        );
-
-        let response = match self.http.execute(&req).await {
+        let response = match self.http.execute(&request).await {
             Ok(resp) => resp,
             Err(http_err) => {
-                self.quote_cache
+                cache
                     .revocation_bus()
-                    .check_in_flight(&cache_key, captured_epoch)
+                    .check_key(&cache_key)
                     .map_err(|reason| MarketQuoteError::Revoked { reason })?;
 
                 if http_err.is_transient_outage()
-                    && let Some(cached_quote) = stale_fallback
+                    && let Some(cached) = stale_fallback
                 {
-                    return Ok(build_stale_cache_quote_envelope(
+                    let obs = observation_time_of(&cached);
+                    return Ok(build_observation_envelope(
                         endpoint,
+                        spec,
                         canonical_query,
-                        cached_quote,
+                        cached,
+                        obs,
                         ctx.now,
-                        http_err.diagnostic_code(),
-                        http_err.to_string(),
+                        EvidenceCacheStatus::StaleCache,
+                        Some((http_err.diagnostic_code(), http_err.to_string())),
                     ));
                 }
                 return Ok(build_unavailable_envelope(
-                    "mkt",
+                    spec.id_prefix,
                     &endpoint.provider_id,
                     &endpoint.source_name,
-                    &endpoint.quote_locator,
+                    spec.locator,
                     canonical_query,
                     ctx.now,
                     EvidenceCacheStatus::LiveFetch,
@@ -887,19 +882,19 @@ impl MarketQuotesAdapter {
             }
         };
 
-        self.quote_cache
+        cache
             .revocation_bus()
-            .check_in_flight(&cache_key, captured_epoch)
+            .check_key(&cache_key)
             .map_err(|reason| MarketQuoteError::Revoked { reason })?;
 
-        let quote = match parse_quote_json(&response.body, &normalized_symbol, ctx.now) {
-            Ok(parsed) => parsed,
+        let parsed = match parse(&response.body) {
+            Ok(value) => value,
             Err(parse_err) => {
                 return Ok(build_unavailable_envelope(
-                    "mkt",
+                    spec.id_prefix,
                     &endpoint.provider_id,
                     &endpoint.source_name,
-                    &endpoint.quote_locator,
+                    spec.locator,
                     canonical_query,
                     ctx.now,
                     EvidenceCacheStatus::LiveFetch,
@@ -909,27 +904,37 @@ impl MarketQuotesAdapter {
             }
         };
 
-        if let Err(CacheError::Revoked { reason }) = self.quote_cache.put(
+        if let Err(err) = cache.put(
             cache_key,
-            quote.clone(),
+            parsed.clone(),
             ctx.now,
-            endpoint.quote_cache_ttl,
+            spec.cache_ttl,
             endpoint.stale_cache_ttl,
-            Some(captured_epoch),
         ) {
-            return Err(MarketQuoteError::Revoked { reason });
+            return Err(match err {
+                CacheError::Revoked { reason } => MarketQuoteError::Revoked { reason },
+                other => MarketQuoteError::Cache(other),
+            });
         }
 
-        Ok(build_quote_envelope(
+        let obs = observation_time_of(&parsed);
+        Ok(build_observation_envelope(
             endpoint,
+            spec,
             canonical_query,
-            quote,
+            parsed,
+            obs,
             ctx.now,
             EvidenceCacheStatus::LiveFetch,
             None,
-            None,
         ))
     }
+}
+
+fn normalize_symbol(symbol: &str) -> Result<String, MarketQuoteError> {
+    validate_symbol(symbol, None, "symbol").map_err(|issue| MarketQuoteError::InvalidSymbol {
+        message: issue.message,
+    })
 }
 
 fn apply_provider_auth(req: ReadOnlyRequest, auth: &ProviderAuth) -> ReadOnlyRequest {
@@ -940,45 +945,47 @@ fn apply_provider_auth(req: ReadOnlyRequest, auth: &ProviderAuth) -> ReadOnlyReq
     }
 }
 
-fn build_quote_envelope(
+#[allow(clippy::too_many_arguments)]
+fn build_observation_envelope<T>(
     endpoint: &ValidatedProviderEndpoint,
+    spec: &ObservationSpec<'_>,
     query: String,
-    quote: MarketQuote,
+    payload: T,
+    observation_time: DateTime<Utc>,
     retrieved_at: DateTime<Utc>,
     cache_status: EvidenceCacheStatus,
-    override_code: Option<String>,
-    override_summary: Option<String>,
-) -> EvidenceEnvelope<MarketQuote> {
-    let obs = quote.observation_time;
-    let staleness_secs = age_seconds(retrieved_at, obs);
-    let is_stale = staleness_secs > endpoint.quote_freshness_window.as_secs();
-    let freshness_status = if is_stale {
-        EvidenceFreshnessStatus::Stale
-    } else {
-        EvidenceFreshnessStatus::Fresh
-    };
-    let diagnostic_code = override_code.or_else(|| {
-        if is_stale {
-            Some("quote_observation_stale".to_string())
+    stale_fallback_reason: Option<(&str, String)>,
+) -> EvidenceEnvelope<T> {
+    let staleness_secs = age_seconds(retrieved_at, observation_time);
+    let (freshness_status, diagnostic_code, diagnostic_summary) =
+        if let Some((upstream_code, upstream_summary)) = stale_fallback_reason {
+            (
+                EvidenceFreshnessStatus::Stale,
+                Some(format!("stale_cache_fallback.{upstream_code}")),
+                Some(truncate_diagnostic(&format!(
+                    "Serving stale cached {} after transient upstream failure: {upstream_summary}",
+                    spec.label
+                ))),
+            )
+        } else if staleness_secs > spec.freshness_window.as_secs() {
+            (
+                EvidenceFreshnessStatus::Stale,
+                Some(spec.stale_code.to_string()),
+                Some(format!(
+                    "{} observation age ({staleness_secs}s) exceeds freshness window ({}s).",
+                    spec.label,
+                    spec.freshness_window.as_secs()
+                )),
+            )
         } else {
-            None
-        }
-    });
-    let diagnostic_summary = override_summary.or_else(|| {
-        if is_stale {
-            Some(format!(
-                "Quote observation age ({staleness_secs}s) exceeds freshness window ({}s).",
-                endpoint.quote_freshness_window.as_secs()
-            ))
-        } else {
-            None
-        }
-    });
+            (EvidenceFreshnessStatus::Fresh, None, None)
+        };
+
     let evidence_id = deterministic_evidence_id(
-        "mkt",
+        spec.id_prefix,
         &endpoint.provider_id,
         &query,
-        Some(obs),
+        Some(observation_time),
         retrieved_at,
         freshness_status,
     );
@@ -988,157 +995,16 @@ fn build_quote_envelope(
         provider_kind: LiveProviderKind::MarketQuotes,
         source_name: endpoint.source_name.clone(),
         source_kind: EvidenceSourceKind::MarketData,
-        locator: endpoint.quote_locator.clone(),
+        locator: spec.locator.to_string(),
         query,
-        observation_time: Some(obs),
+        observation_time: Some(observation_time),
         retrieved_at,
         freshness_status,
         cache_status,
         staleness_seconds: Some(staleness_secs),
         diagnostic_code,
         diagnostic_summary,
-        payload: Some(quote),
-    }
-}
-
-fn build_stale_cache_quote_envelope(
-    endpoint: &ValidatedProviderEndpoint,
-    query: String,
-    quote: MarketQuote,
-    retrieved_at: DateTime<Utc>,
-    upstream_code: &str,
-    upstream_summary: String,
-) -> EvidenceEnvelope<MarketQuote> {
-    let obs = quote.observation_time;
-    let staleness_secs = age_seconds(retrieved_at, obs);
-    let freshness_status = EvidenceFreshnessStatus::Stale;
-    let evidence_id = deterministic_evidence_id(
-        "mkt",
-        &endpoint.provider_id,
-        &query,
-        Some(obs),
-        retrieved_at,
-        freshness_status,
-    );
-    EvidenceEnvelope {
-        evidence_id,
-        provider_id: endpoint.provider_id.clone(),
-        provider_kind: LiveProviderKind::MarketQuotes,
-        source_name: endpoint.source_name.clone(),
-        source_kind: EvidenceSourceKind::MarketData,
-        locator: endpoint.quote_locator.clone(),
-        query,
-        observation_time: Some(obs),
-        retrieved_at,
-        freshness_status,
-        cache_status: EvidenceCacheStatus::StaleCache,
-        staleness_seconds: Some(staleness_secs),
-        diagnostic_code: Some(format!("stale_cache_fallback.{upstream_code}")),
-        diagnostic_summary: Some(truncate_diagnostic(&format!(
-            "Serving stale cached quote after transient upstream failure: {upstream_summary}"
-        ))),
-        payload: Some(quote),
-    }
-}
-
-fn build_ohlcv_envelope(
-    endpoint: &ValidatedProviderEndpoint,
-    query: String,
-    series: OhlcvSeries,
-    retrieved_at: DateTime<Utc>,
-    cache_status: EvidenceCacheStatus,
-    override_code: Option<String>,
-    override_summary: Option<String>,
-) -> EvidenceEnvelope<OhlcvSeries> {
-    let obs = series.observation_time;
-    let staleness_secs = age_seconds(retrieved_at, obs);
-    let is_stale = staleness_secs > endpoint.ohlcv_freshness_window.as_secs();
-    let freshness_status = if is_stale {
-        EvidenceFreshnessStatus::Stale
-    } else {
-        EvidenceFreshnessStatus::Fresh
-    };
-    let diagnostic_code = override_code.or_else(|| {
-        if is_stale {
-            Some("ohlcv_observation_stale".to_string())
-        } else {
-            None
-        }
-    });
-    let diagnostic_summary = override_summary.or_else(|| {
-        if is_stale {
-            Some(format!(
-                "1y OHLCV observation age ({staleness_secs}s) exceeds freshness window ({}s).",
-                endpoint.ohlcv_freshness_window.as_secs()
-            ))
-        } else {
-            None
-        }
-    });
-    let evidence_id = deterministic_evidence_id(
-        "ohlcv",
-        &endpoint.provider_id,
-        &query,
-        Some(obs),
-        retrieved_at,
-        freshness_status,
-    );
-    EvidenceEnvelope {
-        evidence_id,
-        provider_id: endpoint.provider_id.clone(),
-        provider_kind: LiveProviderKind::MarketQuotes,
-        source_name: endpoint.source_name.clone(),
-        source_kind: EvidenceSourceKind::MarketData,
-        locator: endpoint.ohlcv_locator.clone(),
-        query,
-        observation_time: Some(obs),
-        retrieved_at,
-        freshness_status,
-        cache_status,
-        staleness_seconds: Some(staleness_secs),
-        diagnostic_code,
-        diagnostic_summary,
-        payload: Some(series),
-    }
-}
-
-fn build_stale_cache_ohlcv_envelope(
-    endpoint: &ValidatedProviderEndpoint,
-    query: String,
-    series: OhlcvSeries,
-    retrieved_at: DateTime<Utc>,
-    upstream_code: &str,
-    upstream_summary: String,
-) -> EvidenceEnvelope<OhlcvSeries> {
-    let obs = series.observation_time;
-    let staleness_secs = age_seconds(retrieved_at, obs);
-    let freshness_status = EvidenceFreshnessStatus::Stale;
-    let evidence_id = deterministic_evidence_id(
-        "ohlcv",
-        &endpoint.provider_id,
-        &query,
-        Some(obs),
-        retrieved_at,
-        freshness_status,
-    );
-    EvidenceEnvelope {
-        evidence_id,
-        provider_id: endpoint.provider_id.clone(),
-        provider_kind: LiveProviderKind::MarketQuotes,
-        source_name: endpoint.source_name.clone(),
-        source_kind: EvidenceSourceKind::MarketData,
-        locator: endpoint.ohlcv_locator.clone(),
-        query,
-        observation_time: Some(obs),
-        retrieved_at,
-        freshness_status,
-        cache_status: EvidenceCacheStatus::StaleCache,
-        staleness_seconds: Some(staleness_secs),
-        diagnostic_code: Some(format!("stale_cache_fallback.{upstream_code}")),
-        diagnostic_summary: Some(truncate_diagnostic(&format!(
-            "Serving stale cached 1y OHLCV after transient upstream failure: {upstream_summary}"
-        ))),
-        payload: Some(series),
+        payload: Some(payload),
     }
 }
 
@@ -1222,10 +1088,7 @@ fn validate_positive_finite(value: f64, reason: &'static str) -> Result<(), Mark
     Ok(())
 }
 
-fn sanitize_optional_label(
-    raw: Option<String>,
-    _field: &'static str,
-) -> Result<Option<String>, MarketQuoteParseError> {
+fn sanitize_optional_label(raw: Option<String>) -> Result<Option<String>, MarketQuoteParseError> {
     match raw {
         None => Ok(None),
         Some(s) => {
