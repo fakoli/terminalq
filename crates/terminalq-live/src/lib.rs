@@ -8,9 +8,11 @@
 
 pub mod adapters;
 pub mod cache;
+pub mod conflict_ledger;
 pub mod http_client;
 pub mod portfolio_ingest;
 pub mod portfolio_store;
+pub mod provider_health;
 pub mod watchlist_ingest;
 
 /// Short identifier of the live crate used in diagnostics and workspace checks.
@@ -32,6 +34,12 @@ pub use cache::{
     AdapterCacheKey, AuthPartitionedCache, CacheError, CacheLookup, DEFAULT_MAX_CACHE_ENTRIES,
     RevocationBus, RevocationEvent, RevocationReason,
 };
+pub use conflict_ledger::{
+    ConflictKind, ConflictLedgerConfig, ConflictLedgerError, ConflictLedgerReport,
+    DEFAULT_EPS_CONFLICT_THRESHOLD, DEFAULT_LIVE_LEDGER_NOTE, DEFAULT_MACRO_CONFLICT_TOLERANCE,
+    DEFAULT_QUOTE_TOLERANCE_BPS, DetectedConflict, LedgerArtifactStatus, LiveLedgerArtifact,
+    LiveObservationBatch, aggregate_conflict_ledger,
+};
 pub use http_client::{
     BoundedHttpClient, BoundedHttpResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_INITIAL_BACKOFF,
     DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_RETRIES, DEFAULT_TOTAL_DEADLINE,
@@ -49,6 +57,12 @@ pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,
     LiveBookQueryState, LivePortfolioStore, LivePortfolioStoreError, PersistedPortfolioImport,
     PortfolioImportReceipt, PortfolioServiceBinding, validate_vault_ref,
+};
+pub use provider_health::{
+    LiveOperatingMode, LiveOverallStatus, LiveProvidersStatus, MAX_DIAGNOSTIC_CODE_LEN,
+    MAX_DIAGNOSTIC_SUMMARY_LEN, ProviderHealthError, ProviderHealthInput, ProviderHealthSummary,
+    ProviderObservationSignal, build_live_providers_status, evaluate_live_providers,
+    evaluate_provider_health,
 };
 pub use watchlist_ingest::{
     ValidatedWatchlist, WatchlistEntry, WatchlistPriority, ingest_watchlist_file,
