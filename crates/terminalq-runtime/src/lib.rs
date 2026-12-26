@@ -11,6 +11,7 @@ pub mod auth_cache;
 pub mod clock;
 pub mod context;
 pub mod credential_broker;
+pub mod execution;
 pub mod fixture;
 pub mod harness;
 pub mod ids;
