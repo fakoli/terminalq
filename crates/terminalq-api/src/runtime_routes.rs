@@ -1216,7 +1216,7 @@ async fn create_bot(
         Ok(caller) => caller,
         Err(response) => return response,
     };
-    if caller.is_bot {
+    if !caller.is_operator() {
         return forbidden_response(ForbiddenCode::Forbidden, BOTS_PATH);
     }
     if uri.query().is_some() {
@@ -1432,7 +1432,7 @@ async fn update_bot(
         Ok(pair) => pair,
         Err(response) => return response,
     };
-    if caller.is_bot {
+    if !caller.is_operator() {
         return forbidden_response(ForbiddenCode::Forbidden, &instance);
     }
     if uri.query().is_some() {
@@ -2097,7 +2097,7 @@ async fn create_tool(
         Ok(caller) => caller,
         Err(response) => return response,
     };
-    if caller.is_bot {
+    if !caller.is_operator() {
         return forbidden_response(ForbiddenCode::Forbidden, TOOLS_PATH);
     }
     if uri.query().is_some() {
@@ -2449,7 +2449,7 @@ async fn update_tool_version(
         Ok(tuple) => tuple,
         Err(response) => return response,
     };
-    if caller.is_bot {
+    if !caller.is_operator() {
         return forbidden_response(ForbiddenCode::Forbidden, &instance);
     }
     if uri.query().is_some() {
@@ -2789,6 +2789,13 @@ pub(crate) struct AuthenticatedRuntimeCaller {
     pub(crate) is_bot: bool,
     pub(crate) role: &'static str,
     pub(crate) _session: Session,
+}
+
+impl AuthenticatedRuntimeCaller {
+    /// True only when the authenticated session belongs to a human operator (`role == "owner"`).
+    pub(crate) fn is_operator(&self) -> bool {
+        !self.is_bot && self.role == "owner"
+    }
 }
 
 #[allow(clippy::result_large_err)]

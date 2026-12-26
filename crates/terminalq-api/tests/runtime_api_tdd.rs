@@ -961,7 +961,7 @@ async fn bots_endpoints_enforce_versioning_permissions_and_conflicts() {
         },
     );
     let bot_app = terminalq_api::routes::router(bot_auth.clone()).merge(runtime_router(
-        RuntimeRoutesState::new(bot_auth, Some(pool)),
+        RuntimeRoutesState::new(bot_auth, Some(pool.clone())),
     ));
     let bot_cookie = bootstrap_cookie(&bot_app, TEST_BOT_SECRET).await;
     let (status, headers, body) = send_req(
@@ -970,6 +970,52 @@ async fn bots_endpoints_enforce_versioning_permissions_and_conflicts() {
         "/api/v1/bots",
         Some(&bot_cookie),
         Some(valid_bot_create_payload(Some("bot_rogue"), "idem_rogue_bot_01").to_string()),
+        &[],
+    )
+    .await;
+    assert_standard_problem(status, &headers, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    // 7. Non-owner human principal attempting POST /api/v1/bots or PATCH /api/v1/bots/{bot_id} -> 403 Forbidden.
+    let member_auth = AuthState::from_bootstrap_secret_for_principal(
+        TEST_OTHER_SECRET,
+        Mode::Synthetic,
+        SessionPrincipal {
+            principal_id: "prn_other_human",
+            kind: "human",
+            display_name: "Other Reviewer",
+            role: "member",
+            owner_principal_id: None,
+        },
+    );
+    let member_app = terminalq_api::routes::router(member_auth.clone()).merge(runtime_router(
+        RuntimeRoutesState::new(member_auth, Some(pool)),
+    ));
+    let member_cookie = bootstrap_cookie(&member_app, TEST_OTHER_SECRET).await;
+    let (status, headers, body) = send_req(
+        &member_app,
+        Method::POST,
+        "/api/v1/bots",
+        Some(&member_cookie),
+        Some(valid_bot_create_payload(Some("bot_non_owner"), "idem_member_bot_01").to_string()),
+        &[],
+    )
+    .await;
+    assert_standard_problem(status, &headers, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    let (status, headers, body) = send_req(
+        &member_app,
+        Method::PATCH,
+        "/api/v1/bots/bot_desk_alpha",
+        Some(&member_cookie),
+        Some(
+            json!({
+                "expected_version": 2,
+                "expected_revision": 3,
+                "status": "active",
+                "idempotency_key": "idem_member_patch_bot"
+            })
+            .to_string(),
+        ),
         &[],
     )
     .await;
@@ -990,7 +1036,7 @@ async fn tools_endpoints_enforce_immutability_isolation_and_conflicts() {
         config,
         LiveDependencies::default(),
         auth,
-        PreferenceStore::new(pool),
+        PreferenceStore::new(pool.clone()),
         RuntimeCancellationRegistry::new(),
     );
     let cookie = bootstrap_cookie(&app, TEST_OWNER_SECRET).await;
@@ -1112,6 +1158,55 @@ async fn tools_endpoints_enforce_immutability_isolation_and_conflicts() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 1);
     assert_eq!(list["items"][0]["tool_id"], "document_retrieve");
+
+    // 6. Non-owner human principal cannot register or toggle global operator-approved tool manifests (403).
+    let member_auth = AuthState::from_bootstrap_secret_for_principal(
+        TEST_OTHER_SECRET,
+        Mode::Synthetic,
+        SessionPrincipal {
+            principal_id: "prn_other_human",
+            kind: "human",
+            display_name: "Other Reviewer",
+            role: "member",
+            owner_principal_id: None,
+        },
+    );
+    let member_app = terminalq_api::routes::router(member_auth.clone()).merge(runtime_router(
+        RuntimeRoutesState::new(member_auth, Some(pool)),
+    ));
+    let member_cookie = bootstrap_cookie(&member_app, TEST_OTHER_SECRET).await;
+
+    let (status, headers, body) = send_req(
+        &member_app,
+        Method::POST,
+        "/api/v1/tools",
+        Some(&member_cookie),
+        Some(
+            valid_tool_create_payload("member_unauthorized_tool", "1.0.0", "idem_member_tool_01")
+                .to_string(),
+        ),
+        &[],
+    )
+    .await;
+    assert_standard_problem(status, &headers, &body, StatusCode::FORBIDDEN, "forbidden");
+
+    let (status, headers, body) = send_req(
+        &member_app,
+        Method::PATCH,
+        "/api/v1/tools/document_retrieve/versions/1.0.0",
+        Some(&member_cookie),
+        Some(
+            json!({
+                "status": "enabled",
+                "expected_revision": 2,
+                "idempotency_key": "idem_member_tool_toggle"
+            })
+            .to_string(),
+        ),
+        &[],
+    )
+    .await;
+    assert_standard_problem(status, &headers, &body, StatusCode::FORBIDDEN, "forbidden");
 
     let _ = std::fs::remove_dir_all(&home);
 }
