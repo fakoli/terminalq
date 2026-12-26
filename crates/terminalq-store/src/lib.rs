@@ -27,6 +27,7 @@ pub mod startup;
 pub mod tool_calls;
 pub mod turns;
 pub mod tx;
+pub mod user_room_state;
 
 /// Short identifier of the store crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-store";
