@@ -513,14 +513,14 @@ impl UserRoomStateStore {
         let now_str = normalize_utc_timestamp(&command.now, "now")?;
         let now_epoch = parse_utc_epoch_secs(&now_str, "now")?;
 
-        if let ReadingPositionPatch::Set(ref contrib_id) = command.reading_position
-            && !is_contract_identifier(contrib_id)
-        {
-            return Err(validation_error(
-                "reading_position_contribution_id",
-                "invalid_identifier",
-                "Reading position contribution identifier must match the contract identifier pattern.",
-            ));
+        if let ReadingPositionPatch::Set(ref contrib_id) = command.reading_position {
+            if !is_contract_identifier(contrib_id) {
+                return Err(validation_error(
+                    "reading_position_contribution_id",
+                    "invalid_identifier",
+                    "Reading position contribution identifier must match the contract identifier pattern.",
+                ));
+            }
         }
 
         let mut tx = begin_immediate(&self.pool).await?;
@@ -551,12 +551,12 @@ impl UserRoomStateStore {
             None => (0, None, 0),
         };
 
-        if let Some(expected_rev) = command.expected_revision
-            && expected_rev != current_revision
-        {
-            return Err(UserRoomStateError::Conflict {
-                code: RoomConflictCode::StaleRevision,
-            });
+        if let Some(expected_rev) = command.expected_revision {
+            if expected_rev != current_revision {
+                return Err(UserRoomStateError::Conflict {
+                    code: RoomConflictCode::StaleRevision,
+                });
+            }
         }
 
         let max_room_seq = current_max_room_seq_tx(&mut tx, &command.room_id).await?;
@@ -752,23 +752,23 @@ impl UserRoomStateStore {
             UserRoomStateError::CorruptData("failed to serialize draft addressing_json")
         })?;
 
-        if let Some(ref parent_id) = command.parent_contribution_id
-            && !is_contract_identifier(parent_id)
-        {
-            return Err(validation_error(
-                "parent_contribution_id",
-                "invalid_identifier",
-                "Parent contribution identifier must match the contract identifier pattern.",
-            ));
+        if let Some(ref parent_id) = command.parent_contribution_id {
+            if !is_contract_identifier(parent_id) {
+                return Err(validation_error(
+                    "parent_contribution_id",
+                    "invalid_identifier",
+                    "Parent contribution identifier must match the contract identifier pattern.",
+                ));
+            }
         }
-        if let Some(ref starter_id) = command.starter_id
-            && !is_contract_identifier(starter_id)
-        {
-            return Err(validation_error(
-                "starter_id",
-                "invalid_identifier",
-                "Starter identifier must match the contract identifier pattern.",
-            ));
+        if let Some(ref starter_id) = command.starter_id {
+            if !is_contract_identifier(starter_id) {
+                return Err(validation_error(
+                    "starter_id",
+                    "invalid_identifier",
+                    "Starter identifier must match the contract identifier pattern.",
+                ));
+            }
         }
 
         let mut tx = begin_immediate(&self.pool).await?;
@@ -1172,13 +1172,13 @@ fn effective_room_status(
     if room.room_status == RoomStatus::Expired {
         return Ok(RoomStatus::Expired);
     }
-    if room.room_kind == RoomKind::Temporary
-        && let Some(ref expires_at) = room.expires_at
-    {
-        let exp_epoch = parse_utc_epoch_secs(expires_at, "expires_at")
-            .map_err(|_| UserRoomStateError::CorruptData("invalid room expires_at"))?;
-        if now_epoch >= exp_epoch {
-            return Ok(RoomStatus::Expired);
+    if room.room_kind == RoomKind::Temporary {
+        if let Some(ref expires_at) = room.expires_at {
+            let exp_epoch = parse_utc_epoch_secs(expires_at, "expires_at")
+                .map_err(|_| UserRoomStateError::CorruptData("invalid room expires_at"))?;
+            if now_epoch >= exp_epoch {
+                return Ok(RoomStatus::Expired);
+            }
         }
     }
     Ok(room.room_status)

@@ -696,16 +696,16 @@ impl BotRunStore {
                 ),
             });
         }
-        if let Some(expected_rev) = cmd.expected_parent_revision
-            && expected_rev != parent.revision
-        {
-            return Err(BotRunStoreError::Conflict {
-                code: RuntimeConflictCode::StaleRevision,
-                detail: format!(
-                    "stale parent run revision: expected {}, actual {}",
-                    expected_rev, parent.revision
-                ),
-            });
+        if let Some(expected_rev) = cmd.expected_parent_revision {
+            if expected_rev != parent.revision {
+                return Err(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: format!(
+                        "stale parent run revision: expected {}, actual {}",
+                        expected_rev, parent.revision
+                    ),
+                });
+            }
         }
         if parent.status != BotRunState::Running {
             return Err(BotRunStoreError::Domain(
@@ -907,14 +907,14 @@ impl BotRunStore {
                 None
             }
         };
-        if let (Some(now_dt), Some(expires_dt)) = (now_dt, expires_dt)
-            && expires_dt <= now_dt
-        {
-            errors.push(RuntimeValidationError::new(
-                "expires_at",
-                "invalid_lease_window",
-                "lease expires_at must be strictly after now",
-            ));
+        if let (Some(now_dt), Some(expires_dt)) = (now_dt, expires_dt) {
+            if expires_dt <= now_dt {
+                errors.push(RuntimeValidationError::new(
+                    "expires_at",
+                    "invalid_lease_window",
+                    "lease expires_at must be strictly after now",
+                ));
+            }
         }
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
@@ -928,16 +928,16 @@ impl BotRunStore {
                 state: run.status,
             }));
         }
-        if let Some(expected_gen) = cmd.expected_generation
-            && expected_gen != run.execution_generation
-        {
-            return Err(BotRunStoreError::Conflict {
-                code: RuntimeConflictCode::StaleExecutionGeneration,
-                detail: format!(
-                    "expected execution_generation {}, actual {}",
-                    expected_gen, run.execution_generation
-                ),
-            });
+        if let Some(expected_gen) = cmd.expected_generation {
+            if expected_gen != run.execution_generation {
+                return Err(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleExecutionGeneration,
+                    detail: format!(
+                        "expected execution_generation {}, actual {}",
+                        expected_gen, run.execution_generation
+                    ),
+                });
+            }
         }
 
         let existing = load_lease_tx(&mut tx, &cmd.run_id).await?;
@@ -1096,14 +1096,14 @@ impl BotRunStore {
                 None
             }
         };
-        if let (Some(now_dt), Some(expires_dt)) = (now_dt, expires_dt)
-            && expires_dt <= now_dt
-        {
-            errors.push(RuntimeValidationError::new(
-                "expires_at",
-                "invalid_lease_window",
-                "renewed expires_at must be strictly after now",
-            ));
+        if let (Some(now_dt), Some(expires_dt)) = (now_dt, expires_dt) {
+            if expires_dt <= now_dt {
+                errors.push(RuntimeValidationError::new(
+                    "expires_at",
+                    "invalid_lease_window",
+                    "renewed expires_at must be strictly after now",
+                ));
+            }
         }
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
@@ -1210,50 +1210,50 @@ impl BotRunStore {
                 None
             }
         };
-        if let Some(harness) = cmd.actual_harness_id.as_ref()
-            && !is_valid_runtime_slug(harness.as_str())
-        {
-            errors.push(RuntimeValidationError::new(
-                "actual_harness_id",
-                "invalid_identifier",
-                "actual_harness_id must be a lowercase runtime slug",
-            ));
+        if let Some(harness) = cmd.actual_harness_id.as_ref() {
+            if !is_valid_runtime_slug(harness.as_str()) {
+                errors.push(RuntimeValidationError::new(
+                    "actual_harness_id",
+                    "invalid_identifier",
+                    "actual_harness_id must be a lowercase runtime slug",
+                ));
+            }
         }
-        if let Some(model_id) = cmd.actual_model_id.as_deref()
-            && (model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS)
-        {
-            errors.push(RuntimeValidationError::new(
-                "actual_model_id",
-                "invalid_length",
-                "actual_model_id must be 1..=128 non-blank characters",
-            ));
+        if let Some(model_id) = cmd.actual_model_id.as_deref() {
+            if model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS {
+                errors.push(RuntimeValidationError::new(
+                    "actual_model_id",
+                    "invalid_length",
+                    "actual_model_id must be 1..=128 non-blank characters",
+                ));
+            }
         }
-        if let Some(code) = cmd.failure_code.as_deref()
-            && !is_valid_dotted_code(code)
-        {
-            errors.push(RuntimeValidationError::new(
-                "failure_code",
-                "invalid_code",
-                "failure_code must match ^[a-z][a-z0-9_.]*$",
-            ));
+        if let Some(code) = cmd.failure_code.as_deref() {
+            if !is_valid_dotted_code(code) {
+                errors.push(RuntimeValidationError::new(
+                    "failure_code",
+                    "invalid_code",
+                    "failure_code must match ^[a-z][a-z0-9_.]*$",
+                ));
+            }
         }
-        if let Some(detail) = cmd.failure_detail.as_deref()
-            && detail.chars().count() > MAX_FAILURE_DETAIL_CHARS
-        {
-            errors.push(RuntimeValidationError::new(
-                "failure_detail",
-                "too_long",
-                "failure_detail must be at most 240 characters",
-            ));
+        if let Some(detail) = cmd.failure_detail.as_deref() {
+            if detail.chars().count() > MAX_FAILURE_DETAIL_CHARS {
+                errors.push(RuntimeValidationError::new(
+                    "failure_detail",
+                    "too_long",
+                    "failure_detail must be at most 240 characters",
+                ));
+            }
         }
-        if let Some(contrib_id) = cmd.contribution_id.as_ref()
-            && !is_valid_contract_identifier(contrib_id.as_str())
-        {
-            errors.push(RuntimeValidationError::new(
-                "contribution_id",
-                "invalid_identifier",
-                "contribution_id must match the contract identifier pattern",
-            ));
+        if let Some(contrib_id) = cmd.contribution_id.as_ref() {
+            if !is_valid_contract_identifier(contrib_id.as_str()) {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "invalid_identifier",
+                    "contribution_id must match the contract identifier pattern",
+                ));
+            }
         }
         if let Some(receipt_json) = cmd.context_receipt_json.as_deref() {
             match serde_json::from_str::<Value>(receipt_json) {
@@ -1293,16 +1293,16 @@ impl BotRunStore {
                 ),
             });
         }
-        if let Some(expected_rev) = cmd.expected_revision
-            && expected_rev != current.revision
-        {
-            return Err(BotRunStoreError::Conflict {
-                code: RuntimeConflictCode::StaleRevision,
-                detail: format!(
-                    "stale run revision: expected {}, actual {}",
-                    expected_rev, current.revision
-                ),
-            });
+        if let Some(expected_rev) = cmd.expected_revision {
+            if expected_rev != current.revision {
+                return Err(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: format!(
+                        "stale run revision: expected {}, actual {}",
+                        expected_rev, current.revision
+                    ),
+                });
+            }
         }
 
         // 2. Optional active-lease ownership check.
@@ -1652,16 +1652,16 @@ impl BotRunStore {
                 ),
             });
         }
-        if let Some(expected_rev) = cmd.expected_revision
-            && expected_rev != current.revision
-        {
-            return Err(BotRunStoreError::Conflict {
-                code: RuntimeConflictCode::StaleRevision,
-                detail: format!(
-                    "stale run revision: expected {}, actual {}",
-                    expected_rev, current.revision
-                ),
-            });
+        if let Some(expected_rev) = cmd.expected_revision {
+            if expected_rev != current.revision {
+                return Err(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: format!(
+                        "stale run revision: expected {}, actual {}",
+                        expected_rev, current.revision
+                    ),
+                });
+            }
         }
         if current.status.is_terminal() {
             return Err(BotRunStoreError::Domain(BotRunError::RunNotActive {
@@ -1799,14 +1799,14 @@ impl BotRunStore {
                 "failure_code must match ^[a-z][a-z0-9_.]*$",
             ));
         }
-        if let Some(detail) = cmd.failure_detail.as_deref()
-            && detail.chars().count() > MAX_FAILURE_DETAIL_CHARS
-        {
-            errors.push(RuntimeValidationError::new(
-                "failure_detail",
-                "too_long",
-                "failure_detail must be at most 240 characters",
-            ));
+        if let Some(detail) = cmd.failure_detail.as_deref() {
+            if detail.chars().count() > MAX_FAILURE_DETAIL_CHARS {
+                errors.push(RuntimeValidationError::new(
+                    "failure_detail",
+                    "too_long",
+                    "failure_detail must be at most 240 characters",
+                ));
+            }
         }
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
@@ -2168,23 +2168,23 @@ fn validate_dispatch_common_fields(
             "paid API processing destinations are disabled in v1",
         ));
     }
-    if let Some(model_id) = selected_model_id
-        && (model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS)
-    {
-        errors.push(RuntimeValidationError::new(
-            "selected_model_id",
-            "invalid_length",
-            "selected_model_id must be 1..=128 non-blank characters",
-        ));
+    if let Some(model_id) = selected_model_id {
+        if model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS {
+            errors.push(RuntimeValidationError::new(
+                "selected_model_id",
+                "invalid_length",
+                "selected_model_id must be 1..=128 non-blank characters",
+            ));
+        }
     }
-    if let Some(harness) = selected_harness_id
-        && !is_valid_runtime_slug(harness.as_str())
-    {
-        errors.push(RuntimeValidationError::new(
-            "selected_harness_id",
-            "invalid_identifier",
-            "selected_harness_id must be a lowercase runtime slug",
-        ));
+    if let Some(harness) = selected_harness_id {
+        if !is_valid_runtime_slug(harness.as_str()) {
+            errors.push(RuntimeValidationError::new(
+                "selected_harness_id",
+                "invalid_identifier",
+                "selected_harness_id must be a lowercase runtime slug",
+            ));
+        }
     }
 }
 
@@ -2229,17 +2229,17 @@ fn validate_transition_fields_for_target(
             }
         }
         BotRunState::Completed => {
-            if let Some(outcome) = completion_outcome
-                && !matches!(
+            if let Some(outcome) = completion_outcome {
+                if !matches!(
                     outcome,
                     CompletionOutcome::Complete | CompletionOutcome::Partial
-                )
-            {
-                errors.push(RuntimeValidationError::new(
-                    "completion_outcome",
-                    "incompatible_with_state",
-                    "completed transitions only allow complete or partial outcomes",
-                ));
+                ) {
+                    errors.push(RuntimeValidationError::new(
+                        "completion_outcome",
+                        "incompatible_with_state",
+                        "completed transitions only allow complete or partial outcomes",
+                    ));
+                }
             }
             if failure_code.is_some() {
                 errors.push(RuntimeValidationError::new(
@@ -2257,8 +2257,8 @@ fn validate_transition_fields_for_target(
             }
         }
         BotRunState::Failed => {
-            if let Some(outcome) = completion_outcome
-                && !matches!(
+            if let Some(outcome) = completion_outcome {
+                if !matches!(
                     outcome,
                     CompletionOutcome::FailedMissingEvidence
                         | CompletionOutcome::FailedMissingSynthesis
@@ -2266,13 +2266,13 @@ fn validate_transition_fields_for_target(
                         | CompletionOutcome::FailedAuthorization
                         | CompletionOutcome::FailedInvalidOutput
                         | CompletionOutcome::FailedUnavailableSelection
-                )
-            {
-                errors.push(RuntimeValidationError::new(
-                    "completion_outcome",
-                    "incompatible_with_state",
-                    "failed transitions only allow failed_* completion outcomes",
-                ));
+                ) {
+                    errors.push(RuntimeValidationError::new(
+                        "completion_outcome",
+                        "incompatible_with_state",
+                        "failed transitions only allow failed_* completion outcomes",
+                    ));
+                }
             }
             if contribution_id.is_some() {
                 errors.push(RuntimeValidationError::new(
@@ -2283,14 +2283,14 @@ fn validate_transition_fields_for_target(
             }
         }
         BotRunState::Cancelled => {
-            if let Some(outcome) = completion_outcome
-                && outcome != CompletionOutcome::Cancelled
-            {
-                errors.push(RuntimeValidationError::new(
-                    "completion_outcome",
-                    "incompatible_with_state",
-                    "cancelled transitions only allow the cancelled completion outcome",
-                ));
+            if let Some(outcome) = completion_outcome {
+                if outcome != CompletionOutcome::Cancelled {
+                    errors.push(RuntimeValidationError::new(
+                        "completion_outcome",
+                        "incompatible_with_state",
+                        "cancelled transitions only allow the cancelled completion outcome",
+                    ));
+                }
             }
             if contribution_id.is_some() {
                 errors.push(RuntimeValidationError::new(
@@ -2301,14 +2301,14 @@ fn validate_transition_fields_for_target(
             }
         }
         BotRunState::TimedOut => {
-            if let Some(outcome) = completion_outcome
-                && outcome != CompletionOutcome::TimedOut
-            {
-                errors.push(RuntimeValidationError::new(
-                    "completion_outcome",
-                    "incompatible_with_state",
-                    "timed_out transitions only allow the timed_out completion outcome",
-                ));
+            if let Some(outcome) = completion_outcome {
+                if outcome != CompletionOutcome::TimedOut {
+                    errors.push(RuntimeValidationError::new(
+                        "completion_outcome",
+                        "incompatible_with_state",
+                        "timed_out transitions only allow the timed_out completion outcome",
+                    ));
+                }
             }
             if contribution_id.is_some() {
                 errors.push(RuntimeValidationError::new(
@@ -2320,14 +2320,14 @@ fn validate_transition_fields_for_target(
         }
         BotRunState::Interrupted => {
             let explicit_uncertain = has_uncertain_external_effect.unwrap_or(true);
-            if let Some(outcome) = completion_outcome
-                && (outcome != CompletionOutcome::InterruptedUncertain || !explicit_uncertain)
-            {
-                errors.push(RuntimeValidationError::new(
-                    "completion_outcome",
-                    "incompatible_with_state",
-                    "interrupted transitions only allow interrupted_uncertain when uncertain",
-                ));
+            if let Some(outcome) = completion_outcome {
+                if outcome != CompletionOutcome::InterruptedUncertain || !explicit_uncertain {
+                    errors.push(RuntimeValidationError::new(
+                        "completion_outcome",
+                        "incompatible_with_state",
+                        "interrupted transitions only allow interrupted_uncertain when uncertain",
+                    ));
+                }
             }
             if contribution_id.is_some() {
                 errors.push(RuntimeValidationError::new(

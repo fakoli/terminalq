@@ -1037,14 +1037,14 @@ impl TurnStore {
             .await?
             .ok_or(TurnStoreError::NotFound)?;
         let current_gen = non_neg_u64(run.execution_generation, "negative execution_generation")?;
-        if let Some(expected_gen) = query.expected_execution_generation
-            && expected_gen != current_gen
-        {
-            return Err(TurnStoreError::StaleExecutionGeneration {
-                run_id: query.run_id,
-                expected: expected_gen,
-                actual: current_gen,
-            });
+        if let Some(expected_gen) = query.expected_execution_generation {
+            if expected_gen != current_gen {
+                return Err(TurnStoreError::StaleExecutionGeneration {
+                    run_id: query.run_id,
+                    expected: expected_gen,
+                    actual: current_gen,
+                });
+            }
         }
         let bot_pid = PrincipalId::parse(&run.bot_principal_id)
             .map_err(|_| TurnStoreError::CorruptData("invalid bot_principal_id"))?;
@@ -1080,14 +1080,14 @@ impl TurnStore {
             .ok_or(TurnStoreError::CorruptData("invalid room_bot_runs.status"))?;
         let current_gen = non_neg_u64(run.execution_generation, "negative execution_generation")?;
 
-        if let Some(expected_gen) = cmd.expected_execution_generation
-            && expected_gen != current_gen
-        {
-            return Err(TurnStoreError::StaleExecutionGeneration {
-                run_id: cmd.run_id,
-                expected: expected_gen,
-                actual: current_gen,
-            });
+        if let Some(expected_gen) = cmd.expected_execution_generation {
+            if expected_gen != current_gen {
+                return Err(TurnStoreError::StaleExecutionGeneration {
+                    run_id: cmd.run_id,
+                    expected: expected_gen,
+                    actual: current_gen,
+                });
+            }
         }
         if current_status != RoomBotRunStatus::Queued {
             return Err(TurnStoreError::IllegalStateTransition {
@@ -1129,14 +1129,15 @@ impl TurnStore {
         // 3. Enforce strict FIFO filing order for this bot in this room.
         if let Some(head_run_id) =
             find_fifo_head_queued_run_tx(&mut tx, &cmd.room_id, &bot_pid).await?
-            && head_run_id != run.run_id
         {
-            return Err(TurnStoreError::OutOfFifoOrder {
-                room_id: cmd.room_id.as_str().to_owned(),
-                bot_principal_id: bot_pid.as_str().to_owned(),
-                requested_run_id: run.run_id,
-                head_run_id,
-            });
+            if head_run_id != run.run_id {
+                return Err(TurnStoreError::OutOfFifoOrder {
+                    room_id: cmd.room_id.as_str().to_owned(),
+                    bot_principal_id: bot_pid.as_str().to_owned(),
+                    requested_run_id: run.run_id,
+                    head_run_id,
+                });
+            }
         }
 
         // 4. Transition run `queued -> running`, clear `queue_position`, set `started_at`.
@@ -1877,14 +1878,14 @@ impl TurnStore {
             .ok_or(TurnStoreError::CorruptData("invalid room_bot_runs.status"))?;
         let current_gen = non_neg_u64(run.execution_generation, "negative execution_generation")?;
 
-        if let Some(expected_gen) = cmd.expected_execution_generation
-            && expected_gen != current_gen
-        {
-            return Err(TurnStoreError::StaleExecutionGeneration {
-                run_id: cmd.run_id,
-                expected: expected_gen,
-                actual: current_gen,
-            });
+        if let Some(expected_gen) = cmd.expected_execution_generation {
+            if expected_gen != current_gen {
+                return Err(TurnStoreError::StaleExecutionGeneration {
+                    run_id: cmd.run_id,
+                    expected: expected_gen,
+                    actual: current_gen,
+                });
+            }
         }
         if !current_status.can_transition_to(cmd.terminal_status) {
             return Err(TurnStoreError::IllegalStateTransition {
@@ -1997,11 +1998,12 @@ impl TurnStore {
 
         let bot_pid = PrincipalId::parse(&run.bot_principal_id)
             .map_err(|_| TurnStoreError::CorruptData("invalid bot_principal_id"))?;
-        if current_status == RoomBotRunStatus::Queued
-            && let Some(seq) =
+        if current_status == RoomBotRunStatus::Queued {
+            if let Some(seq) =
                 compact_bot_queue_positions_tx(&mut tx, &cmd.room_id, &bot_pid, &cmd.now).await?
-        {
-            last_event_seq = seq;
+            {
+                last_event_seq = seq;
+            }
         }
         update_bot_availability_tx(&mut tx, &cmd.room_id, &bot_pid).await?;
         if let Some(seq) =
@@ -2674,11 +2676,12 @@ fn effective_room_status(
     if state.room_status == RoomStatus::Expired {
         return Ok(RoomStatus::Expired);
     }
-    if state.room_kind == RoomKind::Temporary
-        && let Some(expires_at) = state.expires_at.as_deref()
-        && parse_utc_epoch_secs(expires_at)? <= now_epoch
-    {
-        return Ok(RoomStatus::Expired);
+    if state.room_kind == RoomKind::Temporary {
+        if let Some(expires_at) = state.expires_at.as_deref() {
+            if parse_utc_epoch_secs(expires_at)? <= now_epoch {
+                return Ok(RoomStatus::Expired);
+            }
+        }
     }
     Ok(state.room_status)
 }
@@ -2884,21 +2887,21 @@ async fn recheck_bot_execution_authority_tx(
                 detail: "disclosure proposal has expired".to_owned(),
             });
         }
-        if let Some(expected_sha) = req.expected_content_sha256.as_deref()
-            && proposal.content_sha256 != expected_sha
-        {
-            return Err(TurnStoreError::AuthorizationDenied {
-                reason: MissingContributionReason::ApprovalDenied,
-                detail: "disclosure content_sha256 mismatch".to_owned(),
-            });
+        if let Some(expected_sha) = req.expected_content_sha256.as_deref() {
+            if proposal.content_sha256 != expected_sha {
+                return Err(TurnStoreError::AuthorizationDenied {
+                    reason: MissingContributionReason::ApprovalDenied,
+                    detail: "disclosure content_sha256 mismatch".to_owned(),
+                });
+            }
         }
-        if let Some(expected_audience) = req.expected_audience_scope.as_deref()
-            && proposal.audience_scope != expected_audience
-        {
-            return Err(TurnStoreError::AuthorizationDenied {
-                reason: MissingContributionReason::ApprovalDenied,
-                detail: "disclosure audience_scope mismatch".to_owned(),
-            });
+        if let Some(expected_audience) = req.expected_audience_scope.as_deref() {
+            if proposal.audience_scope != expected_audience {
+                return Err(TurnStoreError::AuthorizationDenied {
+                    reason: MissingContributionReason::ApprovalDenied,
+                    detail: "disclosure audience_scope mismatch".to_owned(),
+                });
+            }
         }
         if let Some(binding_id) = proposal.source_binding_id.as_deref() {
             let binding_status: Option<String> =
@@ -3805,16 +3808,16 @@ fn classify_missing_contribution(
     failure_reason: Option<&str>,
 ) -> (MissingContributionReason, String) {
     let raw = failure_reason.unwrap_or("").trim();
-    if let Some((prefix, rest)) = raw.split_once(':')
-        && let Some(parsed) = MissingContributionReason::parse(prefix.trim())
-    {
-        let detail_text = rest.trim();
-        let detail = if detail_text.is_empty() {
-            default_detail_for_reason(parsed).to_owned()
-        } else {
-            detail_text.chars().take(MAX_FAILURE_REASON_CHARS).collect()
-        };
-        return (parsed, detail);
+    if let Some((prefix, rest)) = raw.split_once(':') {
+        if let Some(parsed) = MissingContributionReason::parse(prefix.trim()) {
+            let detail_text = rest.trim();
+            let detail = if detail_text.is_empty() {
+                default_detail_for_reason(parsed).to_owned()
+            } else {
+                detail_text.chars().take(MAX_FAILURE_REASON_CHARS).collect()
+            };
+            return (parsed, detail);
+        }
     }
 
     let reason = match status {

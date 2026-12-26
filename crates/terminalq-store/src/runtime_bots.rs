@@ -973,16 +973,16 @@ impl RuntimeBotStore {
             &cmd.processing_policy,
             &cmd.occurred_at,
         )?;
-        if let Some(principal_id) = cmd.principal_id.as_ref()
-            && !is_valid_contract_identifier(principal_id.as_str())
-        {
-            return Err(RuntimeBotStoreError::Validation(vec![
-                RuntimeValidationError::new(
-                    "principal_id",
-                    "invalid_identifier",
-                    "principal_id must match the contract identifier pattern",
-                ),
-            ]));
+        if let Some(principal_id) = cmd.principal_id.as_ref() {
+            if !is_valid_contract_identifier(principal_id.as_str()) {
+                return Err(RuntimeBotStoreError::Validation(vec![
+                    RuntimeValidationError::new(
+                        "principal_id",
+                        "invalid_identifier",
+                        "principal_id must match the contract identifier pattern",
+                    ),
+                ]));
+            }
         }
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1242,14 +1242,14 @@ impl RuntimeBotStore {
         if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
             errors.push(err);
         }
-        if let Some(reason) = cmd.reason.as_deref()
-            && reason.chars().count() > MAX_REASON_CHARS
-        {
-            errors.push(RuntimeValidationError::new(
-                "reason",
-                "too_long",
-                "reason must be at most 240 characters",
-            ));
+        if let Some(reason) = cmd.reason.as_deref() {
+            if reason.chars().count() > MAX_REASON_CHARS {
+                errors.push(RuntimeValidationError::new(
+                    "reason",
+                    "too_long",
+                    "reason must be at most 240 characters",
+                ));
+            }
         }
         if !errors.is_empty() {
             return Err(RuntimeBotStoreError::Validation(errors));
@@ -1269,16 +1269,16 @@ impl RuntimeBotStore {
                 ),
             });
         }
-        if let Some(expected_version) = cmd.expected_version
-            && expected_version != bot.current_version
-        {
-            return Err(RuntimeBotStoreError::Conflict {
-                code: RuntimeConflictCode::StaleRevision,
-                detail: format!(
-                    "stale bot version: expected {}, actual {}",
-                    expected_version, bot.current_version
-                ),
-            });
+        if let Some(expected_version) = cmd.expected_version {
+            if expected_version != bot.current_version {
+                return Err(RuntimeBotStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: format!(
+                        "stale bot version: expected {}, actual {}",
+                        expected_version, bot.current_version
+                    ),
+                });
+            }
         }
 
         let next_revision = bot
@@ -1437,16 +1437,16 @@ impl RuntimeBotStore {
         if let Some(existing_rev) = existing {
             let existing_rev = Revision::from_i64(existing_rev)
                 .map_err(|_| RuntimeBotStoreError::CorruptData("invalid stored policy_revision"))?;
-            if let Some(expected_rev) = cmd.expected_policy_revision
-                && expected_rev != existing_rev
-            {
-                return Err(RuntimeBotStoreError::Conflict {
-                    code: RuntimeConflictCode::StalePolicyRevision,
-                    detail: format!(
-                        "stale room grant policy_revision: expected {}, actual {}",
-                        expected_rev, existing_rev
-                    ),
-                });
+            if let Some(expected_rev) = cmd.expected_policy_revision {
+                if expected_rev != existing_rev {
+                    return Err(RuntimeBotStoreError::Conflict {
+                        code: RuntimeConflictCode::StalePolicyRevision,
+                        detail: format!(
+                            "stale room grant policy_revision: expected {}, actual {}",
+                            expected_rev, existing_rev
+                        ),
+                    });
+                }
             }
             if cmd.policy_revision <= existing_rev {
                 return Err(RuntimeBotStoreError::Conflict {
@@ -1457,16 +1457,16 @@ impl RuntimeBotStore {
                     ),
                 });
             }
-        } else if let Some(expected_rev) = cmd.expected_policy_revision
-            && expected_rev.get() != 0
-        {
-            return Err(RuntimeBotStoreError::Conflict {
-                code: RuntimeConflictCode::StalePolicyRevision,
-                detail: format!(
-                    "expected existing room grant at policy_revision {}, none found",
-                    expected_rev
-                ),
-            });
+        } else if let Some(expected_rev) = cmd.expected_policy_revision {
+            if expected_rev.get() != 0 {
+                return Err(RuntimeBotStoreError::Conflict {
+                    code: RuntimeConflictCode::StalePolicyRevision,
+                    detail: format!(
+                        "expected existing room grant at policy_revision {}, none found",
+                        expected_rev
+                    ),
+                });
+            }
         }
 
         // Strict intersection against declared bot capabilities, required tools and policy.

@@ -910,19 +910,19 @@ fn parse_event_payload(
                     }
                 }
             }
-            if let Some(summary) = safe_input_summary.0.as_deref()
-                && (summary.trim().is_empty() || summary.chars().count() > 500)
-            {
-                return Err(MutationError::InvalidMutation(
-                    "toolcall.status safe_input_summary must be non-blank and at most 500 characters",
-                ));
+            if let Some(summary) = safe_input_summary.0.as_deref() {
+                if summary.trim().is_empty() || summary.chars().count() > 500 {
+                    return Err(MutationError::InvalidMutation(
+                        "toolcall.status safe_input_summary must be non-blank and at most 500 characters",
+                    ));
+                }
             }
-            if let Some(summary) = outcome_summary.as_deref()
-                && summary.chars().count() > 500
-            {
-                return Err(MutationError::InvalidMutation(
-                    "toolcall.status outcome_summary must be at most 500 characters",
-                ));
+            if let Some(summary) = outcome_summary.as_deref() {
+                if summary.chars().count() > 500 {
+                    return Err(MutationError::InvalidMutation(
+                        "toolcall.status outcome_summary must be at most 500 characters",
+                    ));
+                }
             }
             Ok(EventBinding::EntityRevision(
                 parse_event_resource_id(tool_call_id)?,
@@ -1004,12 +1004,12 @@ fn parse_event_payload(
                 revision,
                 "approval.requested revision must be at least one",
             )?;
-            if let Some(purpose) = purpose.0.as_deref()
-                && (purpose.trim().is_empty() || purpose.chars().count() > 400)
-            {
-                return Err(MutationError::InvalidMutation(
-                    "approval.requested purpose must be non-blank and at most 400 characters",
-                ));
+            if let Some(purpose) = purpose.0.as_deref() {
+                if purpose.trim().is_empty() || purpose.chars().count() > 400 {
+                    return Err(MutationError::InvalidMutation(
+                        "approval.requested purpose must be non-blank and at most 400 characters",
+                    ));
+                }
             }
             Ok(EventBinding::EntityRevision(
                 parse_event_resource_id(approval_id)?,
@@ -1243,12 +1243,12 @@ fn parse_event_payload(
                     "disclosure.resolved published_contribution_id must match the contract identifier pattern",
                 )?;
             }
-            if let Some(reason) = invalidation_reason.as_deref()
-                && reason.chars().count() > 200
-            {
-                return Err(MutationError::InvalidMutation(
-                    "disclosure.resolved invalidation_reason must be at most 200 characters",
-                ));
+            if let Some(reason) = invalidation_reason.as_deref() {
+                if reason.chars().count() > 200 {
+                    return Err(MutationError::InvalidMutation(
+                        "disclosure.resolved invalidation_reason must be at most 200 characters",
+                    ));
+                }
             }
             let coherent = match status {
                 DisclosureResolvedEventStatus::Approved => {
