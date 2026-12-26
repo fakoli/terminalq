@@ -2569,6 +2569,11 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: VIGIL raised a risk note and dropped it.",
         "DISSENT: VIGIL flagged breach risk, but no longer objects.",
         "DISSENT: VIGIL raised a risk note; unlike MARA, all specialists agree.",
+        // Round 6 F01 & F04 regressions:
+        "DISSENT: VIGIL raised a risk note, and without hesitation retracted it.",
+        "DISSENT: VIGIL did not agree and retracted it.",
+        "DISSENT: VIGIL raised a risk note; VIGIL and MARA agree.",
+        "DISSENT: VIGIL raised a risk note; MARA and VIGIL agree.",
     ] {
         let bypass_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
             &json!({
@@ -2596,8 +2601,8 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         );
     }
 
-    // F01 (Round 5): Valid multi-sentence financial dissent prose mentioning "dropped",
-    // "agreement", "does not agree", "did not retract", or "no longer rising" must PASS!
+    // F01 (Round 5) & F02/F04 (Round 6): Valid multi-sentence financial dissent prose
+    // and separate-specialist agreement must PASS cleanly!
     for valid_financial_dissent in [
         "DISSENT: VIGIL warned of AAPL concentration risk. AAPL shares dropped at open.",
         "DISSENT: VIGIL raised a risk warning. VIGIL does not agree with the cap.",
@@ -2605,6 +2610,11 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: VIGIL raised a risk note, but did not retract it.",
         "DISSENT: VIGIL flagged breach risk, while inflation is no longer rising.",
         "DISSENT: VIGIL raised a risk note; not all specialists agree.",
+        // Round 6 F02 & F04 regressions:
+        "DISSENT: VIGIL warned of AAPL concentration risk. Investors abandoned the stock.",
+        "DISSENT: VIGIL warned of AAPL concentration risk. Management withdrew guidance.",
+        "DISSENT: VIGIL flagged breach risk, while the Fed is no longer trimming rates.",
+        "DISSENT: VIGIL raised a risk note and MARA later agreed.",
     ] {
         let valid_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
             &json!({
