@@ -11,6 +11,7 @@ pub mod bot_runs;
 pub mod deletion_journal;
 pub mod disclosures;
 pub mod dispatch;
+pub mod encrypted_backup;
 pub mod events;
 pub mod idempotency;
 pub mod membership;
