@@ -43,9 +43,9 @@ use terminalq_store::membership::{
     AcceptInvitationCommand, AuthorizedParticipant, CreateInvitationCommand,
     MAX_INVITATION_EXPIRES_IN_HOURS, MIN_INVITATION_EXPIRES_IN_HOURS, MembershipStore,
     MembershipStoreError, RemoveMemberCommand, RevokeInvitationCommand, UpdateMemberCommand,
-    is_valid_invitation_code, is_valid_membership_identifier,
+    is_valid_invitation_code,
 };
-use terminalq_store::room_lifecycle::RoomConflictCode;
+use terminalq_store::room_lifecycle::{RoomConflictCode, is_contract_identifier};
 
 const ROOM_MEMBERS_PATH: &str = "/api/v1/rooms/{room_id}/members";
 const ROOM_MEMBER_ITEM_PATH: &str = "/api/v1/rooms/{room_id}/members/{principal_id}";
@@ -642,7 +642,7 @@ fn build_create_invitation_command(
 ) -> Result<CreateInvitationCommand, Vec<ProblemFieldError>> {
     let mut errors = Vec::new();
 
-    let invitee_principal_id = if is_valid_membership_identifier(&request.invitee_principal_id) {
+    let invitee_principal_id = if is_contract_identifier(&request.invitee_principal_id) {
         match PrincipalId::parse(request.invitee_principal_id) {
             Ok(id) => Some(id),
             Err(_) => {
@@ -900,7 +900,7 @@ fn parse_room_sub_path(
         }
     };
     let instance = format!("/api/v1/rooms/{raw_room_id}/{sub}");
-    if instance.len() > MAX_INSTANCE_BYTES || !is_valid_membership_identifier(&raw_room_id) {
+    if instance.len() > MAX_INSTANCE_BYTES || !is_contract_identifier(&raw_room_id) {
         return Err(routes::validation(
             &fallback,
             "room_id",
@@ -942,7 +942,7 @@ fn parse_room_member_path(
             "Room identifier is invalid.",
         ));
     };
-    if !is_valid_membership_identifier(&raw_principal_id) {
+    if !is_contract_identifier(&raw_principal_id) {
         let fallback = safe_truncated_instance(
             format!("/api/v1/rooms/{raw_room_id}/members"),
             FALLBACK_MEMBERS_INSTANCE,
@@ -995,7 +995,7 @@ fn parse_room_invitation_revoke_path(
             "Room identifier is invalid.",
         ));
     };
-    if !is_valid_membership_identifier(&raw_invitation_id) {
+    if !is_contract_identifier(&raw_invitation_id) {
         return Err(routes::validation(
             fallback,
             "invitation_id",
@@ -1036,7 +1036,7 @@ fn parse_invitation_path(
             ));
         }
     };
-    if !is_valid_membership_identifier(&raw_id) {
+    if !is_contract_identifier(&raw_id) {
         return Err(routes::validation(
             &fallback,
             "invitation_id",
@@ -1102,14 +1102,9 @@ fn parse_remove_member_query(query: Option<&str>, instance: &str) -> Result<Opti
                 "expected_roster_revision must be a non-negative integer.",
             ));
         }
-        let parsed = value.parse::<u64>().map_err(|_| {
-            routes::validation(
-                instance,
-                "expected_roster_revision",
-                "out_of_range",
-                "expected_roster_revision exceeds supported integer range.",
-            )
-        })?;
+        // Match ExpectedRevision::AboveU64.unmatchable_guard() so out-of-range
+        // non-negative integer guards consistently map to 409 stale_roster_revision.
+        let parsed = value.parse::<u64>().unwrap_or(u64::MAX);
         expected = Some(parsed);
     }
     Ok(expected)
@@ -1185,7 +1180,7 @@ fn safe_membership_request_instance(path: &str) -> String {
         let first = segments.next().unwrap_or("");
         let second = segments.next();
         let third = segments.next();
-        if third.is_none() && is_valid_membership_identifier(first) {
+        if third.is_none() && is_contract_identifier(first) {
             return match second {
                 None => safe_truncated_instance(
                     format!("/api/v1/invitations/{first}"),
@@ -1210,7 +1205,7 @@ fn safe_membership_request_instance(path: &str) -> String {
                         FALLBACK_MEMBERS_INSTANCE,
                     );
                 }
-                [room, "members", principal] if is_valid_membership_identifier(principal) => {
+                [room, "members", principal] if is_contract_identifier(principal) => {
                     return safe_truncated_instance(
                         format!("/api/v1/rooms/{room}/members/{principal}"),
                         FALLBACK_MEMBERS_INSTANCE,
@@ -1222,7 +1217,7 @@ fn safe_membership_request_instance(path: &str) -> String {
                         "/api/v1/rooms/_/invitations",
                     );
                 }
-                [room, "invitations", inv, "revoke"] if is_valid_membership_identifier(inv) => {
+                [room, "invitations", inv, "revoke"] if is_contract_identifier(inv) => {
                     return safe_truncated_instance(
                         format!("/api/v1/rooms/{room}/invitations/{inv}/revoke"),
                         "/api/v1/rooms/_/invitations/_/revoke",

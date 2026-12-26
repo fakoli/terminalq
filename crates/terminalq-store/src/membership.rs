@@ -11,7 +11,7 @@
 use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record, load_record};
 use crate::room_lifecycle::{
     BotCapabilityDisclosureRecord, RoomConflictCode, RoomMemberRecord, RoomValidationError,
-    UnreadCountsRecord, is_contract_identifier,
+    UnreadCountsRecord,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use sqlx::{SqliteConnection, SqlitePool, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
-use terminalq_domain::ids::{IdempotencyKey, Revision};
+use terminalq_domain::ids::IdempotencyKey;
 use terminalq_domain::membership::{
     BotCapabilityDisclosure, HistoryBoundary, HistoryBoundaryMode, InvitationId,
     MAX_CONTEXT_SUMMARY_LEN, RoomAction, RoomInvitation, RoomInvitationStatus, RoomMember,
@@ -435,7 +435,7 @@ impl MembershipStore {
 
         let fingerprint = fingerprint_update_member(&command);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state =
+        let (state, _owner_display_name) =
             load_room_for_owner_mutation(&mut tx, &command.room_id, &command.actor_principal_id)
                 .await?;
 
@@ -465,14 +465,16 @@ impl MembershipStore {
                         code: RoomConflictCode::RoomExpired,
                     });
                 }
-                if let Some(stored_json) =
-                    load_receipt_json(&mut tx, &command.room_id, &existing.resource_id).await?
-                {
-                    let member: RoomMemberRecord = serde_json::from_str(&stored_json)
-                        .map_err(|_| MembershipStoreError::CorruptData("corrupt member receipt"))?;
-                    tx.commit().await?;
-                    return Ok(member);
-                }
+                let stored_json =
+                    load_receipt_json(&mut tx, &command.room_id, &existing.resource_id)
+                        .await?
+                        .ok_or(MembershipStoreError::CorruptData(
+                            "missing idempotency receipt",
+                        ))?;
+                let member: RoomMemberRecord = serde_json::from_str(&stored_json)
+                    .map_err(|_| MembershipStoreError::CorruptData("corrupt member receipt"))?;
+                tx.commit().await?;
+                return Ok(member);
             }
         }
 
@@ -525,6 +527,14 @@ impl MembershipStore {
             }
         }
 
+        if target_is_owner && command.history_visible_from_seq.is_some_and(|seq| seq > 0) {
+            return Err(validation_error(
+                "history_visible_from_seq",
+                "owner_history_immutable",
+                "Room owner history visibility cannot be restricted above sequence 0.",
+            ));
+        }
+
         let next_role = command
             .room_role
             .map(|r| r.as_str().to_owned())
@@ -536,16 +546,7 @@ impl MembershipStore {
 
         if target_is_bot {
             let next_role_enum = parse_room_role(&next_role)?;
-            let current_requested: Vec<String> = match target.requested_capabilities_json.as_deref()
-            {
-                Some(raw) => serde_json::from_str(raw).map_err(|_| {
-                    MembershipStoreError::CorruptData("invalid requested_capabilities_json")
-                })?,
-                None => DEFAULT_BOT_MEMBER_CAPABILITIES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-            };
+            // Fail closed: NULL or empty effective_permissions_json never expands to requested capabilities.
             let current_effective: Vec<String> = match target.effective_permissions_json.as_deref()
             {
                 Some(raw) => serde_json::from_str(raw).map_err(|_| {
@@ -554,11 +555,7 @@ impl MembershipStore {
                 None => Vec::new(),
             };
             let adjusted_effective = if command.room_role.is_some() {
-                narrow_bot_effective_permissions(
-                    next_role_enum,
-                    &current_requested,
-                    &current_effective,
-                )
+                narrow_bot_effective_permissions(next_role_enum, &current_effective)
             } else {
                 current_effective
             };
@@ -693,7 +690,7 @@ impl MembershipStore {
     ) -> Result<RoomMemberRemovalResultRecord, MembershipStoreError> {
         let now_epoch = parse_utc_epoch_secs(&command.now)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state =
+        let (state, _) =
             load_room_for_owner_mutation(&mut tx, &command.room_id, &command.actor_principal_id)
                 .await?;
         ensure_room_mutable(&state, now_epoch)?;
@@ -792,31 +789,31 @@ impl MembershipStore {
                 .ok_or(MembershipStoreError::CorruptData(
                     "roster_revision overflow",
                 ))?;
-        if state.coordinator_principal_id.as_deref() == Some(command.target_principal_id.as_str()) {
-            let next_policy_revision =
-                state
-                    .policy_revision
-                    .checked_add(1)
-                    .ok_or(MembershipStoreError::CorruptData(
-                        "policy_revision overflow",
-                    ))?;
-            sqlx::query(
-                "UPDATE room_settings SET \
+        let cleared_coordinator_policy_rev =
+            if state.coordinator_principal_id.as_deref()
+                == Some(command.target_principal_id.as_str())
+            {
+                let next_policy_revision = state.policy_revision.checked_add(1).ok_or(
+                    MembershipStoreError::CorruptData("policy_revision overflow"),
+                )?;
+                sqlx::query(
+                    "UPDATE room_settings SET \
                      reply_policy_mode = 'explicit_only', \
                      coordinator_principal_id = NULL, \
                      policy_revision = ?, \
                      roster_revision = ?, \
                      updated_at = ? \
                  WHERE room_id = ?",
-            )
-            .bind(next_policy_revision as i64)
-            .bind(next_roster_revision as i64)
-            .bind(&command.now)
-            .bind(command.room_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
+                )
+                .bind(next_policy_revision as i64)
+                .bind(next_roster_revision as i64)
+                .bind(&command.now)
+                .bind(command.room_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+                Some(next_policy_revision)
+            } else {
+                sqlx::query(
                 "UPDATE room_settings SET roster_revision = ?, updated_at = ? WHERE room_id = ?",
             )
             .bind(next_roster_revision as i64)
@@ -824,7 +821,8 @@ impl MembershipStore {
             .bind(command.room_id.as_str())
             .execute(&mut *tx)
             .await?;
-        }
+                None
+            };
 
         // Advance room revision once for the atomic removal, emitting ordered durable events.
         let mut incremented_room_rev = false;
@@ -929,6 +927,43 @@ impl MembershipStore {
                 Some(&command.actor_principal_id),
                 &command.now,
                 &payload,
+            )
+            .await?;
+        }
+
+        if let Some(new_policy_rev) = cleared_coordinator_policy_rev {
+            let (rev, seq) =
+                advance_room_head(&mut tx, &command.room_id, !incremented_room_rev).await?;
+            incremented_room_rev = true;
+            ensure_room_scoped_resource(
+                &mut tx,
+                &command.room_id,
+                command.room_id.as_str(),
+                &command.now,
+            )
+            .await?;
+            let room_updated_payload = serde_json::json!({
+                "room_id": command.room_id.as_str(),
+                "revision": rev,
+                "room_kind": state.room_kind.as_str(),
+                "room_status": state.room_status.as_str(),
+                "policy_revision": new_policy_rev,
+                "roster_revision": next_roster_revision,
+                "title": state.title,
+                "purpose": state.purpose,
+                "expires_at": state.expires_at,
+            });
+            append_durable_event(
+                &mut tx,
+                &command.room_id,
+                seq,
+                "room.updated",
+                command.room_id.as_str(),
+                rev,
+                "mutation",
+                Some(&command.actor_principal_id),
+                &command.now,
+                &room_updated_payload,
             )
             .await?;
         }
@@ -1075,14 +1110,12 @@ impl MembershipStore {
                         "History visibility start sequence exceeds supported integer range.",
                     ));
                 }
-                if let Some(through_seq) = command.history_visible_through_seq {
-                    if through_seq > i64::MAX as u64 || through_seq < from_seq {
-                        errors.push(RoomValidationError::new(
-                            "history_visible_through_seq",
-                            "invalid_range",
-                            "History visibility end sequence must be >= start sequence.",
-                        ));
-                    }
+                if command.history_visible_through_seq.is_some() {
+                    errors.push(RoomValidationError::new(
+                        "history_visible_through_seq",
+                        "unsupported",
+                        "Upper history sequence bounds are not supported on room memberships.",
+                    ));
                 }
             }
         }
@@ -1116,7 +1149,7 @@ impl MembershipStore {
 
         let fingerprint = fingerprint_create_invitation(&command, expires_in_hours);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state =
+        let (state, owner_display_name) =
             load_room_for_owner_mutation(&mut tx, &command.room_id, &command.actor_principal_id)
                 .await?;
 
@@ -1255,18 +1288,8 @@ impl MembershipStore {
                 .map_err(|_| MembershipStoreError::CorruptData("future_only boundary overflow"))?,
             HistoryBoundaryMode::ExplicitRange => {
                 let from_seq = command.history_visible_from_seq.unwrap_or(0);
-                let summary = match command.history_visible_through_seq {
-                    Some(through) => {
-                        format!("Explicit room history from sequence {from_seq} through {through}")
-                    }
-                    None => format!("Explicit room history starting from sequence {from_seq}"),
-                };
-                HistoryBoundary::explicit_range(
-                    from_seq,
-                    command.history_visible_through_seq,
-                    summary,
-                )
-                .map_err(|_| {
+                let summary = format!("Explicit room history starting from sequence {from_seq}");
+                HistoryBoundary::explicit_range(from_seq, None, summary).map_err(|_| {
                     validation_error(
                         "history_visible_from_seq",
                         "invalid_range",
@@ -1276,8 +1299,9 @@ impl MembershipStore {
             }
         };
 
-        let expires_at_dt =
-            parse_utc_datetime(&command.now)? + ChronoDuration::hours(i64::from(expires_in_hours));
+        let expires_at_dt = parse_utc_datetime(&command.now)?
+            .checked_add_signed(ChronoDuration::hours(i64::from(expires_in_hours)))
+            .ok_or(MembershipStoreError::CorruptData("expires_at overflow"))?;
         let expires_at = expires_at_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
         let expires_at_epoch = u64::try_from(expires_at_dt.timestamp())
             .map_err(|_| MembershipStoreError::CorruptData("negative expires_at timestamp"))?;
@@ -1306,16 +1330,11 @@ impl MembershipStore {
         )
         .await?;
 
-        // Validate all invariants through the pure domain aggregate before persisting.
-        let owner_principal_row: String =
-            sqlx::query_scalar("SELECT display_name FROM principals WHERE id = ?")
-                .bind(command.actor_principal_id.as_str())
-                .fetch_one(&mut *tx)
-                .await?;
+        // Validate domain invariants before persisting using the already-loaded owner display name.
         let owner_principal = Principal::new(
             command.actor_principal_id.clone(),
             PrincipalKind::Human,
-            owner_principal_row,
+            owner_display_name,
         )
         .map_err(|_| MembershipStoreError::CorruptData("invalid owner principal"))?;
         let owner_member = RoomMember::new(
@@ -1345,25 +1364,12 @@ impl MembershipStore {
             now_epoch,
             expires_at_epoch,
         )
-        .map_err(|err| match err {
-            terminalq_domain::membership::MembershipError::SharedHumanRoomsDisabled => {
-                MembershipStoreError::Forbidden
-            }
-            terminalq_domain::membership::MembershipError::RoomReadOnly => {
-                MembershipStoreError::Conflict {
-                    code: RoomConflictCode::RoomReadOnly,
-                }
-            }
-            terminalq_domain::membership::MembershipError::RoomExpired => {
-                MembershipStoreError::Conflict {
-                    code: RoomConflictCode::RoomExpired,
-                }
-            }
-            _ => validation_error(
+        .map_err(|_| {
+            validation_error(
                 "$body",
                 "invalid_invitation",
                 "Invitation parameters violate room membership policy.",
-            ),
+            )
         })?;
 
         let bot_disclosure_json = bot_disclosure_record
@@ -1482,7 +1488,7 @@ impl MembershipStore {
         let fingerprint = fingerprint_revoke_invitation(&command, reason.as_deref());
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let state =
+        let (state, _) =
             load_room_for_owner_mutation(&mut tx, &command.room_id, &command.actor_principal_id)
                 .await?;
 
@@ -1780,15 +1786,15 @@ impl MembershipStore {
                     code: RoomConflictCode::RoomExpired,
                 });
             }
-            if let Some(stored_json) =
-                load_receipt_json(&mut tx, &room_id, &existing.resource_id).await?
-            {
-                let result: RoomInvitationAcceptResultRecord =
-                    serde_json::from_str(&stored_json)
-                        .map_err(|_| MembershipStoreError::CorruptData("corrupt accept receipt"))?;
-                tx.commit().await?;
-                return Ok(result);
-            }
+            let stored_json = load_receipt_json(&mut tx, &room_id, &existing.resource_id)
+                .await?
+                .ok_or(MembershipStoreError::CorruptData(
+                    "missing idempotency receipt",
+                ))?;
+            let result: RoomInvitationAcceptResultRecord = serde_json::from_str(&stored_json)
+                .map_err(|_| MembershipStoreError::CorruptData("corrupt accept receipt"))?;
+            tx.commit().await?;
+            return Ok(result);
         }
 
         // Enforce D001 launch sharing flag on human invitation acceptance too.
@@ -1844,13 +1850,9 @@ impl MembershipStore {
             row.history_visible_from_seq,
             "negative history_visible_from_seq",
         )?;
-        let recorded_through_seq = row
-            .history_visible_through_seq
-            .map(|s| non_neg_u64(s, "negative history_visible_through_seq"))
-            .transpose()?;
 
-        // For future-only invitations, ensure visibility also excludes any messages or
-        // artifacts committed between invitation issuance and acceptance.
+        // For future-only invitations, ensure visibility excludes all messages,
+        // artifacts, and non-content durable events committed between issuance and acceptance.
         let max_content_seq: i64 = sqlx::query_scalar(
             "SELECT MAX(seq) FROM ( \
                  SELECT COALESCE(MAX(room_seq), 0) AS seq FROM room_messages WHERE room_id = ? \
@@ -1864,18 +1866,21 @@ impl MembershipStore {
         .await?;
         let effective_from_seq = match history_mode {
             HistoryBoundaryMode::FutureOnly => {
-                let next_after_content = non_neg_u64(max_content_seq, "negative room_seq")?
+                let prior_ceiling = state
+                    .last_event_sequence
+                    .max(non_neg_u64(max_content_seq, "negative room_seq")?);
+                let next_after_prior = prior_ceiling
                     .checked_add(1)
                     .ok_or(MembershipStoreError::CorruptData("room_seq overflow"))?;
-                recorded_from_seq.max(next_after_content)
+                recorded_from_seq.max(next_after_prior)
             }
             HistoryBoundaryMode::ExplicitRange => recorded_from_seq,
         };
 
-        let recorded_boundary = build_domain_boundary(
+        let effective_boundary = build_domain_boundary(
             history_mode,
-            recorded_from_seq,
-            recorded_through_seq,
+            effective_from_seq,
+            None,
             &row.history_boundary_summary,
         )?;
         let bot_disclosure_record: Option<BotCapabilityDisclosureRecord> = row
@@ -1899,67 +1904,22 @@ impl MembershipStore {
             .transpose()
             .map_err(|_| MembershipStoreError::CorruptData("invalid stored bot disclosure"))?;
 
-        // Validate acceptance via pure domain aggregate.
-        let owner_name: String =
-            sqlx::query_scalar("SELECT display_name FROM principals WHERE id = ?")
-                .bind(&row.invited_by_principal_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let owner_principal = Principal::new(
-            PrincipalId::parse(row.invited_by_principal_id.clone())
-                .map_err(|_| MembershipStoreError::CorruptData("invalid inviter id"))?,
-            PrincipalKind::Human,
-            owner_name,
-        )
-        .map_err(|_| MembershipStoreError::CorruptData("invalid inviter principal"))?;
-        let owner_member = RoomMember::new(
-            &owner_principal,
-            derive_member_handle(&row.invited_by_principal_id),
-            RoomMembershipRole::Owner,
-            RoomMemberStatus::Active,
-            HistoryBoundary::explicit_range(0, None, "Owner full history")
-                .map_err(|_| MembershipStoreError::CorruptData("owner boundary invalid"))?,
-            None,
-        )
-        .map_err(|_| MembershipStoreError::CorruptData("invalid owner member"))?;
-        let created_epoch = parse_utc_epoch_secs(&row.created_at)?;
-        let domain_inv = RoomInvitation::issue(
-            command.invitation_id.clone(),
-            room_id.clone(),
-            &owner_member,
-            state.room_status,
-            effective_sharing,
-            command.actor_principal_id.clone(),
-            expected_kind,
-            derive_member_handle(command.actor_principal_id.as_str()),
-            role,
-            recorded_boundary.clone(),
-            row.included_context_summary.clone(),
-            domain_disclosure,
-            row.owner_confirmed_disclosure != 0,
-            created_epoch,
-            expires_epoch,
-        )
-        .map_err(|_| MembershipStoreError::CorruptData("stored invitation invalid"))?;
-
+        // Validate admitted member role/disclosure/boundary invariants via domain model.
         let acceptor_principal = Principal::new(
             command.actor_principal_id.clone(),
             actor_kind,
             actor_display_name.clone(),
         )
         .map_err(|_| MembershipStoreError::CorruptData("invalid acceptor principal"))?;
-        let (_accepted_inv, _admitted_member) = domain_inv
-            .accept(
-                &acceptor_principal,
-                state.room_status,
-                effective_sharing,
-                role,
-                &recorded_boundary,
-                now_epoch,
-            )
-            .map_err(|_| MembershipStoreError::Conflict {
-                code: RoomConflictCode::InvitationUnavailable,
-            })?;
+        let _validated_member = RoomMember::new(
+            &acceptor_principal,
+            derive_member_handle(command.actor_principal_id.as_str()),
+            role,
+            RoomMemberStatus::Active,
+            effective_boundary,
+            domain_disclosure,
+        )
+        .map_err(|_| MembershipStoreError::CorruptData("invalid admitted room member"))?;
 
         let next_inv_revision =
             row.revision
@@ -2304,37 +2264,43 @@ impl MembershipStore {
         .bind(actor_principal_id.as_str())
         .fetch_one(&mut *conn)
         .await?;
+        let last_read_u64 = non_neg_u64(last_read_seq, "negative last_read_seq")?;
         let visible_from = auth.history_boundary.visible_from_seq();
-        let min_unread_seq = non_neg_u64(last_read_seq, "negative last_read_seq")?
-            .saturating_add(1)
-            .max(visible_from);
-
-        let rows: Vec<(i64, String, String)> = sqlx::query_as(
-            "SELECT room_seq, author_principal_id, addressed_principal_ids_json \
-             FROM room_messages \
-             WHERE room_id = ? AND room_seq >= ? \
-             ORDER BY room_seq ASC",
-        )
-        .bind(room_id.as_str())
-        .bind(min_unread_seq as i64)
-        .fetch_all(&mut *conn)
-        .await?;
+        let min_unread_i64 = last_read_u64
+            .checked_add(1)
+            .map(|next| next.max(visible_from))
+            .and_then(|seq| i64::try_from(seq).ok());
 
         let mut unread_replies = 0_u64;
         let mut unread_mentions = 0_u64;
-        for (seq_i64, author_id, addressed_json) in rows {
-            let seq = non_neg_u64(seq_i64, "negative room_seq")?;
-            if !auth.history_boundary.permits_seq(seq) {
-                continue;
-            }
-            if author_id != actor_principal_id.as_str() {
+        if let Some(min_seq_i64) = min_unread_i64 {
+            let rows: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT room_seq, author_principal_id, addressed_principal_ids_json \
+                 FROM room_messages \
+                 WHERE room_id = ? AND room_seq >= ? \
+                 ORDER BY room_seq ASC",
+            )
+            .bind(room_id.as_str())
+            .bind(min_seq_i64)
+            .fetch_all(&mut *conn)
+            .await?;
+
+            for (seq_i64, author_id, addressed_json) in rows {
+                let seq = non_neg_u64(seq_i64, "negative room_seq")?;
+                if seq <= last_read_u64 || !auth.history_boundary.permits_seq(seq) {
+                    continue;
+                }
+                if author_id == actor_principal_id.as_str() {
+                    continue;
+                }
                 unread_replies = unread_replies.saturating_add(1);
-            }
-            let addressed: Vec<String> = serde_json::from_str(&addressed_json).map_err(|_| {
-                MembershipStoreError::CorruptData("invalid addressed_principal_ids_json")
-            })?;
-            if addressed.iter().any(|id| id == actor_principal_id.as_str()) {
-                unread_mentions = unread_mentions.saturating_add(1);
+                let addressed: Vec<String> =
+                    serde_json::from_str(&addressed_json).map_err(|_| {
+                        MembershipStoreError::CorruptData("invalid addressed_principal_ids_json")
+                    })?;
+                if addressed.iter().any(|id| id == actor_principal_id.as_str()) {
+                    unread_mentions = unread_mentions.saturating_add(1);
+                }
             }
         }
 
@@ -2435,9 +2401,13 @@ impl MembershipStore {
         )
         .await?;
 
-        let floor_seq = after_seq
-            .saturating_add(1)
-            .max(auth.history_boundary.visible_from_seq());
+        let Some(floor_seq_i64) = after_seq
+            .checked_add(1)
+            .map(|next| next.max(auth.history_boundary.visible_from_seq()))
+            .and_then(|seq| i64::try_from(seq).ok())
+        else {
+            return Ok(Vec::new());
+        };
         let rows: Vec<DurableEventQueryRow> = sqlx::query_as(
             "SELECT event_id, room_id, room_sequence, event_type, entity_id, \
                     entity_revision, occurred_at, payload_json \
@@ -2446,22 +2416,24 @@ impl MembershipStore {
              ORDER BY room_sequence ASC",
         )
         .bind(room_id.as_str())
-        .bind(floor_seq as i64)
+        .bind(floor_seq_i64)
         .fetch_all(&mut *conn)
         .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let seq = non_neg_u64(row.room_sequence, "negative room_sequence")?;
-            if !auth.history_boundary.permits_seq(seq) {
+            if seq <= after_seq || !auth.history_boundary.permits_seq(seq) {
                 continue;
             }
+            let contract_entity_id =
+                project_contract_entity_id(&row.event_type, &row.entity_id, &row.payload_json)?;
             out.push(HistoryBoundedEventRecord {
                 event_id: row.event_id,
                 room_id: row.room_id,
                 room_seq: seq,
                 event_type: row.event_type,
-                entity_id: row.entity_id,
+                entity_id: contract_entity_id,
                 entity_revision: non_neg_u64(row.entity_revision, "negative entity_revision")?,
                 occurred_at: row.occurred_at,
                 payload_json: row.payload_json,
@@ -2649,6 +2621,17 @@ struct CancelledTurnInfo {
     missing_count: usize,
 }
 
+#[derive(sqlx::FromRow)]
+struct ActiveV5RunRow {
+    run_id: String,
+    turn_id: String,
+    bot_principal_id: String,
+    initiating_principal_id: String,
+    parent_run_id: Option<String>,
+    revision: i64,
+    execution_generation: i64,
+}
+
 struct CancelledRoomRunInfo {
     run_id: String,
     turn_id: String,
@@ -2716,18 +2699,20 @@ async fn load_room_for_owner_mutation(
     tx: &mut Transaction<'_, sqlx::Sqlite>,
     room_id: &RoomId,
     actor_principal_id: &PrincipalId,
-) -> Result<LoadedRoomState, MembershipStoreError> {
+) -> Result<(LoadedRoomState, String), MembershipStoreError> {
     let state = load_room_state_tx(tx, room_id).await?;
-    let actor_kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
-        .bind(actor_principal_id.as_str())
-        .fetch_optional(&mut **tx)
-        .await?;
-    if actor_kind.as_deref() != Some("human")
-        || state.owner_principal_id != actor_principal_id.as_str()
-    {
+    let actor_row: Option<(String, String)> =
+        sqlx::query_as("SELECT kind, display_name FROM principals WHERE id = ?")
+            .bind(actor_principal_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((actor_kind, display_name)) = actor_row else {
+        return Err(MembershipStoreError::Forbidden);
+    };
+    if actor_kind != "human" || state.owner_principal_id != actor_principal_id.as_str() {
         return Err(MembershipStoreError::Forbidden);
     }
-    Ok(state)
+    Ok((state, display_name))
 }
 
 async fn ensure_active_member_for_read(
@@ -3189,22 +3174,36 @@ async fn resolve_bot_disclosure_tx(
             declared
         };
 
-        let grant_row: Option<String> = sqlx::query_scalar(
-            "SELECT granted_capabilities_json FROM bot_room_grants WHERE room_id = ? AND bot_id = ?",
+        let grant_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT granted_capabilities_json, denied_capabilities_json \
+             FROM bot_room_grants WHERE room_id = ? AND bot_id = ?",
         )
         .bind(room_id.as_str())
         .bind(&bot.bot_id)
         .fetch_optional(&mut *conn)
         .await?;
 
+        // Fail closed: an explicit bot_room_grants row with `[]` stays empty, and
+        // `denied_capabilities_json` is always subtracted from granted capabilities.
         let base_effective: Vec<String> = match grant_row {
-            Some(raw) => serde_json::from_str(&raw).map_err(|_| {
-                MembershipStoreError::CorruptData("invalid granted_capabilities_json")
-            })?,
+            Some((granted_raw, denied_raw)) => {
+                let granted: Vec<String> = serde_json::from_str(&granted_raw).map_err(|_| {
+                    MembershipStoreError::CorruptData("invalid granted_capabilities_json")
+                })?;
+                let denied: BTreeSet<String> = serde_json::from_str::<Vec<String>>(&denied_raw)
+                    .map_err(|_| {
+                        MembershipStoreError::CorruptData("invalid denied_capabilities_json")
+                    })?
+                    .into_iter()
+                    .collect();
+                granted
+                    .into_iter()
+                    .filter(|cap| !denied.contains(cap))
+                    .collect()
+            }
             None => requested_capabilities.clone(),
         };
-        let effective_permissions =
-            narrow_bot_effective_permissions(room_role, &requested_capabilities, &base_effective);
+        let effective_permissions = narrow_bot_effective_permissions(room_role, &base_effective);
 
         let destination_label = extract_processing_destination(
             &bot.processing_policy_json,
@@ -3264,40 +3263,26 @@ fn extract_processing_destination(
     fallback.chars().take(160).collect()
 }
 
+/// Narrows a bot's effective permissions for `role` without ever expanding empty
+/// grants back to `requested_capabilities` or default viewer capabilities.
 fn narrow_bot_effective_permissions(
     role: RoomMembershipRole,
-    requested: &[String],
     base_effective: &[String],
 ) -> Vec<String> {
-    let source = if base_effective.is_empty() {
-        requested
-    } else {
-        base_effective
-    };
     match role {
-        RoomMembershipRole::Viewer => {
-            let filtered: Vec<String> = source
-                .iter()
-                .filter(|cap| {
-                    let lower = cap.to_ascii_lowercase();
-                    !lower.contains("dispatch")
-                        && !lower.contains("post")
-                        && !lower.contains("write")
-                        && !lower.contains("handoff")
-                        && !lower.contains("publish")
-                })
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                DEFAULT_BOT_VIEWER_CAPABILITIES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
-            } else {
-                filtered
-            }
-        }
-        RoomMembershipRole::Member | RoomMembershipRole::Owner => source.to_vec(),
+        RoomMembershipRole::Viewer => base_effective
+            .iter()
+            .filter(|cap| {
+                let lower = cap.to_ascii_lowercase();
+                !lower.contains("dispatch")
+                    && !lower.contains("post")
+                    && !lower.contains("write")
+                    && !lower.contains("handoff")
+                    && !lower.contains("publish")
+            })
+            .cloned()
+            .collect(),
+        RoomMembershipRole::Member | RoomMembershipRole::Owner => base_effective.to_vec(),
     }
 }
 
@@ -3524,53 +3509,96 @@ async fn cancel_participant_work_tx(
         });
     }
 
-    // 5. Cancel active v5 runtime bot_runs by or for the removed participant or cancelled turns.
-    let runtime_runs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT run_id, turn_id FROM bot_runs \
-         WHERE room_id = ? \
-           AND status IN ('queued', 'running', 'awaiting_approval') \
-           AND (bot_principal_id = ? OR initiating_principal_id = ?)",
+    // 5. Cancel active v5 runtime bot_runs by or for the removed participant, inside
+    //    cancelled/partial turns, or descending via parent_run_id handoff chains, and
+    //    record bot.run.updated event info for any v5 runs not already emitted via room_bot_runs.
+    let active_v5_runs: Vec<ActiveV5RunRow> = sqlx::query_as(
+        "SELECT run_id, turn_id, bot_principal_id, initiating_principal_id, \
+                parent_run_id, revision, execution_generation \
+         FROM bot_runs \
+         WHERE room_id = ? AND status IN ('queued', 'running', 'awaiting_approval') \
+         ORDER BY run_id ASC",
     )
     .bind(room_id_str)
-    .bind(target_str)
-    .bind(target_str)
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut runtime_run_ids: BTreeSet<String> =
-        runtime_runs.into_iter().map(|(run_id, _)| run_id).collect();
-    for turn_id in &cancelled_turn_set {
-        let extra: Vec<String> = sqlx::query_scalar(
-            "SELECT run_id FROM bot_runs \
-             WHERE room_id = ? AND turn_id = ? \
-               AND status IN ('queued', 'running', 'awaiting_approval')",
-        )
-        .bind(room_id_str)
-        .bind(turn_id)
-        .fetch_all(&mut *conn)
-        .await?;
-        runtime_run_ids.extend(extra);
+    let mut cancelled_v5_run_set: BTreeSet<String> = BTreeSet::new();
+    for row in &active_v5_runs {
+        if row.bot_principal_id == target_str
+            || row.initiating_principal_id == target_str
+            || cancelled_turn_set.contains(&row.turn_id)
+            || partial_turn_set.contains(&row.turn_id)
+            || cancelled_room_run_set.contains(&row.run_id)
+        {
+            cancelled_v5_run_set.insert(row.run_id.clone());
+        }
     }
 
-    for run_id in &runtime_run_ids {
+    // Cascade to child v5 runs whose parent_run_id is cancelled in either run table.
+    loop {
+        let mut added = false;
+        for row in &active_v5_runs {
+            if !cancelled_v5_run_set.contains(&row.run_id)
+                && row.parent_run_id.as_deref().is_some_and(|parent| {
+                    cancelled_v5_run_set.contains(parent) || cancelled_room_run_set.contains(parent)
+                })
+            {
+                cancelled_v5_run_set.insert(row.run_id.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    for row in &active_v5_runs {
+        if !cancelled_v5_run_set.contains(&row.run_id) {
+            continue;
+        }
+        let new_rev = row
+            .revision
+            .checked_add(1)
+            .ok_or(MembershipStoreError::CorruptData(
+                "v5 run revision overflow",
+            ))?;
+        let new_gen =
+            row.execution_generation
+                .checked_add(1)
+                .ok_or(MembershipStoreError::CorruptData(
+                    "v5 run execution_generation overflow",
+                ))?;
         sqlx::query(
             "UPDATE bot_runs SET \
                  status = 'cancelled', \
-                 revision = revision + 1, \
-                 execution_generation = execution_generation + 1, \
+                 revision = ?, \
+                 execution_generation = ?, \
                  completion_outcome = 'cancelled', \
                  completed_at = ?, \
                  updated_at = ? \
              WHERE run_id = ? AND room_id = ? \
                AND status IN ('queued', 'running', 'awaiting_approval')",
         )
+        .bind(new_rev)
+        .bind(new_gen)
         .bind(now)
         .bind(now)
-        .bind(run_id)
+        .bind(&row.run_id)
         .bind(room_id_str)
         .execute(&mut *conn)
         .await?;
-        all_cancelled_run_ids.insert(run_id.clone());
+
+        let newly_inserted = all_cancelled_run_ids.insert(row.run_id.clone());
+        if newly_inserted {
+            cancelled_room_runs.push(CancelledRoomRunInfo {
+                run_id: row.run_id.clone(),
+                turn_id: row.turn_id.clone(),
+                bot_principal_id: row.bot_principal_id.clone(),
+                new_revision: new_rev,
+                new_execution_generation: new_gen,
+            });
+        }
     }
 
     // 6. Cancel approvals, tool calls and leases associated with the participant or cancelled runs.
@@ -3941,11 +3969,17 @@ async fn ensure_room_scoped_resource(
     Ok(())
 }
 
-/// Ensures an entity identifier satisfies `durable_events(entity_id, room_id)` FK.
+/// Ensures an entity identifier satisfies the immutable v1
+/// `durable_events(entity_id, room_id) REFERENCES resources(id, room_id)` FK
+/// under `PRAGMA foreign_keys = ON`.
 ///
-/// Uses `preferred_entity_id` whenever it is unoccupied or already scoped to
-/// `room_id`; falls back to `room_id` if a multi-room principal is already
-/// registered under another room in the globally-unique `resources` table.
+/// Uses `preferred_entity_id` directly whenever it is unoccupied or already
+/// scoped to `room_id`. Because `0001_initial.sql` declares `resources(id)` as a
+/// globally-unique primary key (and `T205` is strictly scoped without schema
+/// migrations), a principal who joins a second room cannot hold a second
+/// `resources(principal_id, room_b)` row; in that case the storage FK uses the
+/// room's resource row while [`project_contract_entity_id`] projects the exact
+/// `contracts/events.yaml` `entity_id == payload.principal_id` on replay reads.
 async fn ensure_event_entity_resource(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
@@ -3971,6 +4005,29 @@ async fn ensure_event_entity_resource(
             Ok(room_id.as_str().to_owned())
         }
     }
+}
+
+/// Projects the authoritative `contracts/events.yaml` `entity_id` for replay
+/// reads, ensuring `member.joined` and `member.removed` always surface
+/// `payload.principal_id` even for multi-room principals stored under the
+/// immutable v1 `resources(id PRIMARY KEY)` FK constraint.
+fn project_contract_entity_id(
+    event_type: &str,
+    stored_entity_id: &str,
+    payload_json: &str,
+) -> Result<String, MembershipStoreError> {
+    if matches!(event_type, "member.joined" | "member.removed") {
+        let payload: serde_json::Value = serde_json::from_str(payload_json)
+            .map_err(|_| MembershipStoreError::CorruptData("invalid durable event payload"))?;
+        let principal_id = payload
+            .get("principal_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(MembershipStoreError::CorruptData(
+                "membership event missing principal_id",
+            ))?;
+        return Ok(principal_id.to_owned());
+    }
+    Ok(stored_entity_id.to_owned())
 }
 
 async fn advance_room_head(
@@ -4559,11 +4616,3 @@ pub fn is_valid_invitation_code(value: &str) -> bool {
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
-
-/// Validates a contract identifier using the shared store rule.
-pub fn is_valid_membership_identifier(value: &str) -> bool {
-    is_contract_identifier(value)
-}
-
-#[allow(dead_code)]
-fn _assert_revision_type(_: Revision) {}

@@ -1000,16 +1000,18 @@ async fn multi_principal_viewer_boundaries_403_writes_and_atomic_removal_over_ht
     .await
     .expect("seed member run");
 
-    // Stale expected_roster_revision on DELETE fails closed with 409 stale_roster_revision.
-    let (status, headers, body) = api_json(
-        &harness.app,
-        Method::DELETE,
-        &format!("/api/v1/rooms/{room_id}/members/prn_member_human?expected_roster_revision=0"),
-        &harness.owner_cookie,
-        None,
-    )
-    .await;
-    assert_room_conflict_problem(status, &headers, &body, "stale_roster_revision");
+    // Stale expected_roster_revision on DELETE (including > u64::MAX) fails closed with 409 stale_roster_revision.
+    for bad_rev in ["0", "99999999999999999999999999999"] {
+        let (status, headers, body) = api_json(
+            &harness.app,
+            Method::DELETE,
+            &format!("/api/v1/rooms/{room_id}/members/prn_member_human?expected_roster_revision={bad_rev}"),
+            &harness.owner_cookie,
+            None,
+        )
+        .await;
+        assert_room_conflict_problem(status, &headers, &body, "stale_roster_revision");
+    }
 
     // Valid DELETE removes participant, cancels work atomically, commits member.removed,
     // denies subsequent reads, and preserves prior authorship.

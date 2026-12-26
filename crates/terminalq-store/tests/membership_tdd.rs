@@ -1325,4 +1325,435 @@ async fn multi_room_membership_update_idempotency_and_archived_readonly_invarian
             code: RoomConflictCode::RoomReadOnly
         }
     ));
+
+    // Verify F3: multi-room replay projects exact `contracts/events.yaml`
+    // `entity_id == payload.principal_id` for Room B too.
+    let room_b_events = store
+        .list_visible_replay_events(&pid("prn_owner_human"), &room_b, 0, "2026-01-10T10:06:00Z")
+        .await
+        .expect("list Room B replay events");
+    let joined_b = room_b_events
+        .iter()
+        .find(|evt| evt.event_type == "member.joined")
+        .expect("Room B member.joined event");
+    assert_eq!(joined_b.entity_id, "prn_viewer_human");
+}
+
+#[tokio::test]
+async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_history_invariants() {
+    let fixture = open_fixture("review_r1_fixes").await;
+    let t0 = "2026-01-10T10:00:00Z";
+    let room_id = create_test_room(&fixture.lifecycle, "Hardened Desk", "idem_r1_room", t0).await;
+    let store = MembershipStore::new(fixture.pool.clone()).with_shared_human_rooms_enabled(true);
+
+    // Seed registered bots with explicit bot_room_grants:
+    // - `prn_quill_bot`: granted=["room.read","room.dispatch","handoff.request"], denied=["handoff.request"] (F2)
+    // - `prn_vigil_bot`: granted=[] (explicit empty grant must fail closed to [], F1)
+    sqlx::raw_sql(
+        "INSERT INTO bots (bot_id, principal_id, operator_principal_id, status, current_version, revision, created_at, updated_at) VALUES
+             ('bot_quill', 'prn_quill_bot', 'prn_owner_human', 'active', 1, 1, '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z'),
+             ('bot_vigil', 'prn_vigil_bot', 'prn_owner_human', 'active', 1, 1, '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z');
+         INSERT INTO bot_versions (
+             bot_id, version, operator_principal_id, display_name, role, instructions,
+             instructions_summary, instructions_digest, harness_id, model_provider_alias,
+             model_id, declared_capabilities_json, required_tools_json,
+             supported_output_types_json, processing_policy_json, default_destination_kind,
+             paid_api_disabled_in_v1, created_at
+         ) VALUES
+             ('bot_quill', 1, 'prn_owner_human', 'QUILL', 'Filings', 'Read calmly.', 'Filings',
+              '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+              'synthetic_harness', 'local_synthetic', 'synth-v1',
+              '[\"room.read\",\"room.dispatch\",\"handoff.request\"]', '[]', '[\"dispatch\"]',
+              '{\"destination_label\":\"local-quill\"}', 'local', 1, '2026-01-10T09:00:00Z'),
+             ('bot_vigil', 1, 'prn_owner_human', 'VIGIL', 'Risk', 'Check risk.', 'Risk',
+              'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+              'synthetic_harness', 'local_synthetic', 'synth-v1',
+              '[\"room.read\",\"room.dispatch\"]', '[]', '[\"dispatch\"]',
+              '{\"destination_label\":\"local-vigil\"}', 'local', 1, '2026-01-10T09:00:00Z');",
+    )
+    .execute(&fixture.pool)
+    .await
+    .expect("seed registered bots");
+
+    sqlx::query(
+        "INSERT INTO bot_room_grants ( \
+             room_id, bot_id, policy_revision, granted_capabilities_json, denied_capabilities_json, \
+             allowed_tool_ids_json, effective_processing_policy_json, \
+             personal_resource_access_granted, private_publish_permission_granted, \
+             granted_by_principal_id, updated_at \
+         ) VALUES \
+             (?, 'bot_quill', 0, '[\"room.read\",\"room.dispatch\",\"handoff.request\"]', '[\"handoff.request\"]', \
+              '[]', '{}', 0, 0, 'prn_owner_human', ?), \
+             (?, 'bot_vigil', 0, '[]', '[]', \
+              '[]', '{}', 0, 0, 'prn_owner_human', ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(t0)
+    .bind(room_id.as_str())
+    .bind(t0)
+    .execute(&fixture.pool)
+    .await
+    .expect("seed bot_room_grants");
+
+    // F2: denied_capabilities_json subtracts `handoff.request`.
+    let quill_inv = store
+        .create_invitation(CreateInvitationCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            invitee_principal_id: pid("prn_quill_bot"),
+            invitee_kind: PrincipalKind::Bot,
+            room_role: RoomMembershipRole::Member,
+            history_mode: HistoryBoundaryMode::ExplicitRange,
+            history_visible_from_seq: Some(0),
+            history_visible_through_seq: None,
+            expires_in_hours: Some(24),
+            confirm_bot_disclosure: Some(true),
+            expected_roster_revision: None,
+            idempotency_key: idem("idem_f2_quill"),
+            now: t0.to_owned(),
+        })
+        .await
+        .expect("invite quill");
+    assert_eq!(
+        quill_inv
+            .bot_disclosure
+            .as_ref()
+            .expect("disc")
+            .effective_permissions,
+        vec!["room.read", "room.dispatch"]
+    );
+
+    // F1: explicit empty `granted_capabilities_json = '[]'` stays `[]`, even for Member and Viewer!
+    let vigil_inv = store
+        .create_invitation(CreateInvitationCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            invitee_principal_id: pid("prn_vigil_bot"),
+            invitee_kind: PrincipalKind::Bot,
+            room_role: RoomMembershipRole::Viewer,
+            history_mode: HistoryBoundaryMode::ExplicitRange,
+            history_visible_from_seq: Some(0),
+            history_visible_through_seq: None,
+            expires_in_hours: Some(24),
+            confirm_bot_disclosure: Some(true),
+            expected_roster_revision: None,
+            idempotency_key: idem("idem_f1_vigil"),
+            now: t0.to_owned(),
+        })
+        .await
+        .expect("invite vigil with empty grant");
+    assert!(
+        vigil_inv
+            .bot_disclosure
+            .as_ref()
+            .expect("disc")
+            .effective_permissions
+            .is_empty(),
+        "explicit empty grant must fail closed to [] even for Viewer"
+    );
+
+    // Admit VIGIL, then update its role to Member — must NOT expand [] to requested_capabilities (F1).
+    let vigil_inv_id =
+        terminalq_domain::membership::InvitationId::parse(&vigil_inv.invitation_id).expect("id");
+    let vigil_acc = store
+        .accept_invitation(AcceptInvitationCommand {
+            invitation_id: vigil_inv_id,
+            actor_principal_id: pid("prn_vigil_bot"),
+            confirm_role_and_boundary: true,
+            invitation_code: Some(vigil_inv.invitation_code),
+            idempotency_key: idem("idem_f1_vigil_acc"),
+            now: "2026-01-10T10:01:00Z".to_owned(),
+        })
+        .await
+        .expect("accept vigil");
+    let updated_vigil = store
+        .update_member(UpdateMemberCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            target_principal_id: pid("prn_vigil_bot"),
+            room_role: Some(RoomMembershipRole::Member),
+            history_visible_from_seq: None,
+            expected_roster_revision: vigil_acc.roster_revision,
+            idempotency_key: Some(idem("idem_f1_upd_vigil")),
+            now: "2026-01-10T10:02:00Z".to_owned(),
+        })
+        .await
+        .expect("update vigil role");
+    assert!(
+        updated_vigil
+            .bot_disclosure
+            .as_ref()
+            .expect("disc")
+            .effective_permissions
+            .is_empty(),
+        "updating bot role with empty effective_permissions must fail closed to []"
+    );
+
+    // F6: missing idempotency receipt fails closed with CorruptData instead of re-mutating.
+    sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
+        .bind(room_id.as_str())
+        .execute(&fixture.pool)
+        .await
+        .expect("simulate missing receipt");
+    let missing_rcpt_err = store
+        .update_member(UpdateMemberCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            target_principal_id: pid("prn_vigil_bot"),
+            room_role: Some(RoomMembershipRole::Member),
+            history_visible_from_seq: None,
+            expected_roster_revision: vigil_acc.roster_revision,
+            idempotency_key: Some(idem("idem_f1_upd_vigil")),
+            now: "2026-01-10T10:02:05Z".to_owned(),
+        })
+        .await
+        .expect_err("missing receipt must fail closed");
+    assert!(matches!(
+        missing_rcpt_err,
+        MembershipStoreError::CorruptData(_)
+    ));
+
+    // F11: cannot raise room owner's history_visible_from_seq above 0.
+    let owner_hist_err = store
+        .update_member(UpdateMemberCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            target_principal_id: pid("prn_owner_human"),
+            room_role: None,
+            history_visible_from_seq: Some(5),
+            expected_roster_revision: vigil_acc.roster_revision + 1,
+            idempotency_key: None,
+            now: "2026-01-10T10:02:10Z".to_owned(),
+        })
+        .await
+        .expect_err("owner history cannot be restricted above 0");
+    assert!(matches!(
+        owner_hist_err,
+        MembershipStoreError::Validation(_)
+    ));
+
+    // F9: unsupported history_visible_through_seq rejected at creation.
+    let upper_err = store
+        .create_invitation(CreateInvitationCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            invitee_principal_id: pid("prn_viewer_human"),
+            invitee_kind: PrincipalKind::Human,
+            room_role: RoomMembershipRole::Viewer,
+            history_mode: HistoryBoundaryMode::ExplicitRange,
+            history_visible_from_seq: Some(1),
+            history_visible_through_seq: Some(10),
+            expires_in_hours: Some(24),
+            confirm_bot_disclosure: None,
+            expected_roster_revision: None,
+            idempotency_key: idem("idem_f9_upper"),
+            now: "2026-01-10T10:02:15Z".to_owned(),
+        })
+        .await
+        .expect_err("unsupported upper history bound must fail validation");
+    assert!(matches!(upper_err, MembershipStoreError::Validation(_)));
+
+    // F4 & F5: after_seq >= i64::MAX returns empty replay; last_read_seq == i64::MAX returns 0 unreads;
+    // self-authored mention does not count toward unread_mentions.
+    seed_message(
+        &fixture.pool,
+        &room_id,
+        "ctb_self_mention",
+        5,
+        1,
+        "prn_owner_human",
+        "Self note mentioning myself",
+        "Self note",
+        None,
+        None,
+        "[\"prn_owner_human\"]",
+        "2026-01-10T10:03:00Z",
+    )
+    .await;
+    let self_unreads = store
+        .compute_bounded_unread_counts(&pid("prn_owner_human"), &room_id, "2026-01-10T10:03:10Z")
+        .await
+        .expect("self unread counts");
+    assert_eq!(self_unreads.unread_replies, 0);
+    assert_eq!(self_unreads.unread_mentions, 0);
+
+    sqlx::query(
+        "INSERT INTO room_read_states (room_id, principal_id, last_read_seq, updated_at) \
+         VALUES (?, 'prn_owner_human', ?, '2026-01-10T10:03:11Z')",
+    )
+    .bind(room_id.as_str())
+    .bind(i64::MAX)
+    .execute(&fixture.pool)
+    .await
+    .expect("seed max last_read_seq");
+    let max_unreads = store
+        .compute_bounded_unread_counts(&pid("prn_owner_human"), &room_id, "2026-01-10T10:03:12Z")
+        .await
+        .expect("max unread counts must not wrap negative");
+    assert_eq!(max_unreads.unread_replies, 0);
+    assert_eq!(max_unreads.unread_mentions, 0);
+
+    assert!(
+        store
+            .list_visible_replay_events(
+                &pid("prn_owner_human"),
+                &room_id,
+                i64::MAX as u64,
+                "2026-01-10T10:03:12Z"
+            )
+            .await
+            .expect("i64::MAX replay must return empty")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_visible_replay_events(
+                &pid("prn_owner_human"),
+                &room_id,
+                u64::MAX,
+                "2026-01-10T10:03:12Z"
+            )
+            .await
+            .expect("u64::MAX replay must return empty")
+            .is_empty()
+    );
+
+    // F10: future_only acceptance advances past non-content durable events committed between invite and accept.
+    let viewer_inv = store
+        .create_invitation(CreateInvitationCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            invitee_principal_id: pid("prn_viewer_human"),
+            invitee_kind: PrincipalKind::Human,
+            room_role: RoomMembershipRole::Viewer,
+            history_mode: HistoryBoundaryMode::FutureOnly,
+            history_visible_from_seq: None,
+            history_visible_through_seq: None,
+            expires_in_hours: Some(24),
+            confirm_bot_disclosure: None,
+            expected_roster_revision: None,
+            idempotency_key: idem("idem_f10_viewer_inv"),
+            now: "2026-01-10T10:04:00Z".to_owned(),
+        })
+        .await
+        .expect("create future_only viewer inv");
+    // Emit an intervening non-content event (update vigil history_visible_from_seq).
+    store
+        .update_member(UpdateMemberCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            target_principal_id: pid("prn_vigil_bot"),
+            room_role: None,
+            history_visible_from_seq: Some(1),
+            expected_roster_revision: vigil_acc.roster_revision + 1,
+            idempotency_key: None,
+            now: "2026-01-10T10:04:30Z".to_owned(),
+        })
+        .await
+        .expect("intervening non-content room.updated");
+    let last_seq_before_accept: i64 =
+        sqlx::query_scalar("SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?")
+            .bind(room_id.as_str())
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("read last_event_sequence");
+    let viewer_inv_id =
+        terminalq_domain::membership::InvitationId::parse(&viewer_inv.invitation_id).expect("id");
+    let viewer_acc = store
+        .accept_invitation(AcceptInvitationCommand {
+            invitation_id: viewer_inv_id,
+            actor_principal_id: pid("prn_viewer_human"),
+            confirm_role_and_boundary: true,
+            invitation_code: Some(viewer_inv.invitation_code),
+            idempotency_key: idem("idem_f10_viewer_acc"),
+            now: "2026-01-10T10:05:00Z".to_owned(),
+        })
+        .await
+        .expect("accept viewer after intervening event");
+    assert!(
+        viewer_acc.member.history_visible_from_seq > last_seq_before_accept as u64,
+        "future_only acceptance must exclude intervening non-content events"
+    );
+
+    // F7 & F8: removing coordinator bot emits `room.updated` AND cascades v5 `bot_runs`
+    // parent->child chains with `bot.run.updated` events!
+    sqlx::query(
+        "UPDATE room_settings SET reply_policy_mode = 'coordinator_opt_in', \
+             coordinator_principal_id = 'prn_vigil_bot' WHERE room_id = ?",
+    )
+    .bind(room_id.as_str())
+    .execute(&fixture.pool)
+    .await
+    .expect("set coordinator bot");
+
+    sqlx::query(
+        "INSERT INTO bot_runs ( \
+             run_id, turn_id, room_id, bot_id, bot_version, bot_principal_id, \
+             initiating_principal_id, parent_run_id, root_run_id, status, revision, \
+             execution_generation, execution_mode, selected_harness_id, selected_model_id, \
+             destination_kind, destination_json, remaining_time_ms, remaining_tokens, \
+             remaining_tool_calls, remaining_handoffs, created_at, updated_at \
+         ) VALUES \
+             ('run_v5_parent', 'trn_v5_1', ?, 'bot_vigil', 1, 'prn_vigil_bot', \
+              'prn_owner_human', NULL, 'run_v5_parent', 'running', 1, 1, 'synthetic', \
+              'synthetic_harness', 'synth-v1', 'local', '{}', 60000, 32000, 16, 2, \
+              '2026-01-10T10:05:10Z', '2026-01-10T10:05:10Z'), \
+             ('run_v5_child', 'trn_v5_1', ?, 'bot_quill', 1, 'prn_quill_bot', \
+              'prn_owner_human', 'run_v5_parent', 'run_v5_parent', 'queued', 1, 1, 'synthetic', \
+              'synthetic_harness', 'synth-v1', 'local', '{}', 60000, 32000, 16, 1, \
+              '2026-01-10T10:05:11Z', '2026-01-10T10:05:11Z')",
+    )
+    .bind(room_id.as_str())
+    .bind(room_id.as_str())
+    .execute(&fixture.pool)
+    .await
+    .expect("seed v5 parent + child bot_runs");
+
+    let rem = store
+        .remove_member(RemoveMemberCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            target_principal_id: pid("prn_vigil_bot"),
+            expected_roster_revision: None,
+            now: "2026-01-10T10:06:00Z".to_owned(),
+        })
+        .await
+        .expect("remove coordinator bot");
+    assert_eq!(rem.cancelled_run_ids, vec!["run_v5_child", "run_v5_parent"]);
+
+    // Verify both v5 runs cancelled with bumped execution_generation AND durable events committed.
+    let v5_states: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT run_id, status, execution_generation FROM bot_runs \
+         WHERE room_id = ? ORDER BY run_id ASC",
+    )
+    .bind(room_id.as_str())
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("read v5 bot_runs");
+    assert_eq!(
+        v5_states,
+        vec![
+            ("run_v5_child".to_owned(), "cancelled".to_owned(), 2),
+            ("run_v5_parent".to_owned(), "cancelled".to_owned(), 2),
+        ]
+    );
+
+    let emitted_types: Vec<String> = sqlx::query_scalar(
+        "SELECT event_type FROM durable_events \
+         WHERE room_id = ? AND occurred_at = '2026-01-10T10:06:00Z' \
+         ORDER BY room_sequence ASC",
+    )
+    .bind(room_id.as_str())
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("read removal events");
+    assert_eq!(
+        emitted_types,
+        vec![
+            "bot.run.updated",
+            "bot.run.updated",
+            "room.updated",
+            "member.removed"
+        ]
+    );
 }
