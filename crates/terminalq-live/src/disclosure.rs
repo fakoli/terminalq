@@ -1508,6 +1508,21 @@ pub struct LiveBriefingVersion {
     pub pending_disclosure: Option<PendingDisclosureRequirement>,
 }
 
+/// Auth-partitioned provenance record for one fresh live observation observed
+/// in a prior completed briefing version.
+///
+/// Keyed by `evidence_id`, the full 5-tuple [`AdapterCacheKey`]
+/// `(principal_id, service_binding_id, policy_version, provider_id, canonical_query)`,
+/// and `retrieved_at` so cross-partition re-briefings (different principal,
+/// binding, policy version, provider, or query in the same room) never falsely
+/// claim `CacheHit` reuse from another authorization partition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ObservedFetchRecord {
+    pub evidence_id: String,
+    pub cache_key: AdapterCacheKey,
+    pub retrieved_at: DateTime<Utc>,
+}
+
 /// Append-only history of versioned live Night Wire briefings for one room.
 ///
 /// Re-briefing on a mandate change supersedes the prior `Current` version
@@ -1516,8 +1531,8 @@ pub struct LiveBriefingVersion {
 pub struct LiveBriefingHistory {
     room_id: String,
     versions: Vec<LiveBriefingVersion>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    observed_fetches: HashMap<String, DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    observed_fetches: BTreeSet<ObservedFetchRecord>,
 }
 
 impl LiveBriefingHistory {
@@ -1526,28 +1541,26 @@ impl LiveBriefingHistory {
         Self {
             room_id: room_id.as_str().to_string(),
             versions: Vec::new(),
-            observed_fetches: HashMap::new(),
+            observed_fetches: BTreeSet::new(),
         }
     }
 
-    /// Returns the map of `evidence_id -> retrieved_at` timestamps observed in
-    /// prior completed versions of this briefing history, used to prove
-    /// positive prior-fetch provenance before promoting a reused envelope to
-    /// `CacheHit` during mandate re-briefing.
-    pub fn observed_fetches(&self) -> &HashMap<String, DateTime<Utc>> {
+    /// Returns the deterministic sorted set of auth-partitioned
+    /// [`ObservedFetchRecord`] entries observed in prior completed versions of
+    /// this briefing history, used to prove positive same-partition prior-fetch
+    /// provenance before promoting a reused envelope to `CacheHit`.
+    pub fn observed_fetches(&self) -> &BTreeSet<ObservedFetchRecord> {
         &self.observed_fetches
     }
 
-    /// Records the `(evidence_id, retrieved_at)` timestamps of fresh envelopes
-    /// observed in a completed briefing version for subsequent re-briefing
-    /// provenance verification.
+    /// Records the verified fresh auth-partitioned [`ObservedFetchRecord`]
+    /// entries observed in a completed briefing version for subsequent
+    /// re-briefing provenance verification.
     pub fn record_observed_fetches(
         &mut self,
-        fetches: impl IntoIterator<Item = (String, DateTime<Utc>)>,
+        fetches: impl IntoIterator<Item = ObservedFetchRecord>,
     ) {
-        for (evidence_id, retrieved_at) in fetches {
-            self.observed_fetches.insert(evidence_id, retrieved_at);
-        }
+        self.observed_fetches.extend(fetches);
     }
 
     pub fn room_id(&self) -> &str {
@@ -1622,31 +1635,37 @@ impl LiveBriefingHistory {
 }
 
 /// Re-validates cached [`EvidenceEnvelope`] items against `ctx.now`, provider
-/// cache TTLs, provider freshness windows, prior-fetch provenance, and
-/// auth-partitioned cache revocation keys before reuse during live mandate
-/// re-briefing (PRD R011 / R012).
+/// cache TTLs, provider freshness windows, same-partition prior-fetch
+/// provenance, and auth-partitioned cache revocation keys before reuse during
+/// live mandate re-briefing (PRD R011 / R012).
 ///
 /// - Pre-existing `EvidenceCacheStatus::CacheHit` envelopes (e.g., served by
 ///   `AuthPartitionedCache`) are verified against partition key validity,
 ///   revocation state, `freshness_window`, and `cache_ttl`.
 /// - `EvidenceCacheStatus::LiveFetch` envelopes are promoted to `CacheHit` ONLY
-///   when `prior_observed_fetches` proves positive prior-fetch provenance: the
-///   exact `(evidence_id, retrieved_at)` was observed in a prior completed
-///   version of the briefing history AND `env.retrieved_at < ctx.now`. Brand-new
-///   `LiveFetch` envelopes (whether on v1 or newly refetched on v2+) preserve
-///   `LiveFetch` provenance and are never falsely reported as `CacheHit`.
+///   when `prior_observed_fetches` proves positive same-partition prior-fetch
+///   provenance: an exact [`ObservedFetchRecord`] matching `evidence_id`, the
+///   full 5-tuple [`AdapterCacheKey`]
+///   `(principal_id, service_binding_id, policy_version, provider_id, canonical_query)`,
+///   and `retrieved_at` was recorded in a prior completed version AND
+///   `env.retrieved_at < ctx.now`. Brand-new or cross-partition `LiveFetch`
+///   envelopes preserve `LiveFetch` provenance and are never falsely reported as
+///   `CacheHit`.
 /// - Any envelope (including a pre-existing `CacheHit`) whose observation age
 ///   exceeds `freshness_window` or whose cache age exceeds `cache_ttl` is
 ///   downgraded (`Stale` / `StaleCache`) and excluded from fresh cache reuse.
+/// - Returns the verified fresh, non-`StaleCache` [`ObservedFetchRecord`]
+///   entries from this batch so callers can record them into
+///   [`LiveBriefingHistory::record_observed_fetches`] after completion.
 pub fn validate_and_mark_reusable_envelopes<T>(
     envelopes: &mut [EvidenceEnvelope<T>],
     cache_ttl: Duration,
     freshness_window: Duration,
-    prior_observed_fetches: Option<&HashMap<String, DateTime<Utc>>>,
+    prior_observed_fetches: Option<&BTreeSet<ObservedFetchRecord>>,
     barrier: &DisclosureBarrier,
     ctx: &LiveAccessContext,
-) -> Result<Vec<String>, ReauthorizationDenied> {
-    let mut reusable = Vec::new();
+) -> Result<Vec<ObservedFetchRecord>, ReauthorizationDenied> {
+    let mut verified_fresh_records = Vec::new();
     let max_cache_age_secs = cache_ttl.as_secs();
     let max_obs_age_secs = freshness_window.as_secs();
 
@@ -1729,18 +1748,26 @@ pub fn validate_and_mark_reusable_envelopes<T>(
             continue;
         }
 
-        if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
-            reusable.push(env.evidence_id.clone());
-        } else if let Some(prior_fetches) = prior_observed_fetches {
-            let matches_prior_fetch = prior_fetches.get(&env.evidence_id).is_some_and(|prior_ts| {
-                *prior_ts == env.retrieved_at && env.retrieved_at < ctx.now
-            });
-            if matches_prior_fetch {
-                env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
-                reusable.push(env.evidence_id.clone());
+        if env.cache_status == crate::adapters::EvidenceCacheStatus::StaleCache {
+            continue;
+        }
+
+        let record = ObservedFetchRecord {
+            evidence_id: env.evidence_id.clone(),
+            cache_key: key,
+            retrieved_at: env.retrieved_at,
+        };
+
+        if env.cache_status == crate::adapters::EvidenceCacheStatus::LiveFetch {
+            if let Some(prior_fetches) = prior_observed_fetches {
+                if env.retrieved_at < ctx.now && prior_fetches.contains(&record) {
+                    env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
+                }
             }
         }
+
+        verified_fresh_records.push(record);
     }
 
-    Ok(reusable)
+    Ok(verified_fresh_records)
 }

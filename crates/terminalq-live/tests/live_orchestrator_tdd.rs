@@ -1664,6 +1664,39 @@ async fn live_versioned_mandate_rebriefing_reuses_fresh_cached_envelopes_and_pre
         "genuinely prior-fetched FRED envelope from v1 IS reused as CacheHit"
     );
 
+    // F01 (Round 4): Cross-partition re-briefing (policy_version 1 -> 2 in the same room)
+    // must NOT promote v1's LiveFetch envelopes to CacheHit, and serialized history JSON
+    // must remain deterministic (`BTreeSet<ObservedFetchRecord>`).
+    let mut req_v2_cross_partition = default_request(now_v2, active);
+    req_v2_cross_partition.observations = sample_observations(now_v1);
+    req_v2_cross_partition.policy_version = 2;
+    req_v2_cross_partition.turn_id = TurnId::parse("turn_live_02_cross_part").unwrap();
+    let res_cross_part = orchestrator
+        .rebrief_for_mandate(&mut fresh_fetch_hist, req_v2_cross_partition, active)
+        .await
+        .expect("cross-partition v2 re-briefing succeeds with LiveFetch preserved");
+    assert!(
+        res_cross_part.reused_cached_evidence_ids.is_empty(),
+        "cross-partition policy_version bump must NOT promote prior partition LiveFetch to CacheHit"
+    );
+    assert!(serde_json::to_string(&fresh_fetch_hist).is_ok());
+
+    // F01 (Round 4): StaleCache envelopes must NEVER be recorded into observed_fetches!
+    let mut stale_cache_hist = LiveBriefingHistory::new(&room_id);
+    let mut req_stale_cache = default_request(now_v1, balanced);
+    req_stale_cache.observations.quotes[0].cache_status = EvidenceCacheStatus::StaleCache;
+    let _ = orchestrator
+        .rebrief_for_mandate(&mut stale_cache_hist, req_stale_cache, balanced)
+        .await
+        .expect("v1 with StaleCache quote succeeds");
+    assert!(
+        !stale_cache_hist
+            .observed_fetches()
+            .iter()
+            .any(|rec| rec.evidence_id == "ev_quote_aapl_primary"),
+        "StaleCache envelopes must not be recorded into observed_fetches"
+    );
+
     // History preserves v1 verbatim (Superseded) and links v2 -> supersedes v1!
     assert_eq!(history.all_versions().len(), 2);
     let v1 = history.version(1).expect("v1 preserved");
@@ -2513,11 +2546,48 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         validate_lede_draft(
             &multi_dissent_lines_lede,
             &auth,
-            &[vigil_dissent, mara_dissent]
+            &[vigil_dissent.clone(), mara_dissent]
         )
         .passed,
         "multiple DISSENT: lines must be preserved so both VIGIL and MARA are acknowledged"
     );
+
+    // F02 (Round 4): Symmetric negation across ALL 8 markers (challenge, disagree, trim,
+    // breach, risk, etc.) AND split retraction clauses ("..., but retracted it.") must
+    // fail SuppressedDissent!
+    for bypass_text in [
+        "DISSENT: VIGIL does not challenge the cap.",
+        "DISSENT: VIGIL does not disagree.",
+        "DISSENT: VIGIL recommends no trim.",
+        "DISSENT: VIGIL noted zero breach risk.",
+        "DISSENT: VIGIL raised a risk note, but retracted it.",
+        "DISSENT: VIGIL raised a risk note; however VIGIL later concurred.",
+    ] {
+        let bypass_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+            &json!({
+                "summary": "AAPL is $200.00.",
+                "observations": ["AAPL is $200.00."],
+                "interpretations": [bypass_text],
+                "citations": ["ev_quote_aapl_primary"]
+            }),
+            false,
+            None,
+        )
+        .unwrap();
+        let bypass_rep =
+            validate_lede_draft(&bypass_lede, &auth, std::slice::from_ref(&vigil_dissent));
+        assert!(
+            bypass_rep.discrepancies.iter().any(|d| matches!(
+                d,
+                GroundingDiscrepancy::SuppressedDissent {
+                    dissenting_agent: NightWireAgent::Vigil,
+                    ..
+                }
+            )),
+            "expected SuppressedDissent for `{bypass_text}`, got {:?}",
+            bypass_rep.discrepancies
+        );
+    }
 
     // 7. F17: Mixed-case vault marker `VLT_Example_01` is redacted from repair prompts and recovers!
     let vault_server = LoopbackAnvilReplayServer::start(Arc::new(|agent, attempt, _req| {

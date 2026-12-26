@@ -1605,6 +1605,86 @@ fn contains_word_token(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
+const DISSENT_MARKER_STEMS: &[&str] = &[
+    "dissent",
+    "challenge",
+    "objection",
+    "disagree",
+    "breach",
+    "warn",
+    "risk",
+    "trim",
+];
+
+const DISSENT_NEGATION_WORDS: &[&str] = &[
+    "no", "not", "never", "without", "zero", "none", "neither", "nor", "doesn't", "doesnt",
+    "didn't", "didnt", "don't", "dont", "won't", "wont", "cannot", "can't", "cant",
+];
+
+const RETRACTION_STEMS: &[&str] = &[
+    "retract", "withdrew", "withdraw", "rescind", "recant", "dropped", "abandon", "concur", "agree",
+];
+
+fn extract_clause_words(lower_clause: &str) -> Vec<&str> {
+    lower_clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .map(|w| w.trim_matches('\''))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn clause_has_affirmative_dissent_marker(words: &[&str]) -> bool {
+    for (idx, word) in words.iter().enumerate() {
+        let is_marker = DISSENT_MARKER_STEMS
+            .iter()
+            .any(|stem| word.starts_with(stem));
+        if !is_marker {
+            continue;
+        }
+        // Symmetric negation across all 8 dissent markers: reject any marker
+        // preceded by a negation word in the same clause.
+        let negated_before = words[..idx]
+            .iter()
+            .any(|prev| DISSENT_NEGATION_WORDS.contains(prev));
+        if !negated_before {
+            return true;
+        }
+    }
+    false
+}
+
+fn clause_retracts_dissent(lower_clause: &str, words: &[&str], agent: NightWireAgent) -> bool {
+    let callsign = agent.callsign().to_ascii_lowercase();
+    let names_agent = contains_word_token(lower_clause, &callsign);
+    let names_other_specialist = [
+        NightWireAgent::Mara,
+        NightWireAgent::Vigil,
+        NightWireAgent::Quill,
+        NightWireAgent::Ledger,
+    ]
+    .into_iter()
+    .filter(|&other| other != agent)
+    .any(|other| contains_word_token(lower_clause, &other.callsign().to_ascii_lowercase()));
+
+    // A later clause explicitly naming a different specialist (without naming
+    // `agent`, e.g., "... WHILE MARA concurs on rates") describes that other
+    // specialist rather than retracting `agent`'s dissent.
+    if names_other_specialist && !names_agent {
+        return false;
+    }
+
+    if lower_clause.contains("unanimous")
+        || lower_clause.contains("all specialists agree")
+        || lower_clause.contains("no longer")
+    {
+        return true;
+    }
+
+    words
+        .iter()
+        .any(|w| RETRACTION_STEMS.iter().any(|stem| w.starts_with(stem)))
+}
+
 fn clauses_acknowledge_dissenter(
     text: &str,
     agent: NightWireAgent,
@@ -1612,10 +1692,12 @@ fn clauses_acknowledge_dissenter(
     single_dissenter: bool,
 ) -> bool {
     let callsign = agent.callsign().to_ascii_lowercase();
-    for lower in split_dissent_clauses(text) {
+    let clauses = split_dissent_clauses(text);
+    for (idx, lower) in clauses.iter().enumerate() {
         let trimmed = lower.trim_end_matches('.');
+        let words = extract_clause_words(lower);
         // Reject bare boolean or trivial single-word placeholders (e.g., "true", "yes", "ok").
-        if trimmed.split_whitespace().count() < 2
+        if words.len() < 2
             || matches!(
                 trimmed,
                 "none" | "false" | "true" | "yes" | "no" | "n/a" | "na"
@@ -1623,34 +1705,24 @@ fn clauses_acknowledge_dissenter(
         {
             continue;
         }
-        // Reject negated, withdrawn, or unanimous assertions in this clause.
-        let clause_negated = lower.contains("no dissent")
-            || lower.contains("without dissent")
-            || lower.contains("does not dissent")
-            || lower.contains("doesn't dissent")
-            || lower.contains("did not dissent")
-            || lower.contains("didn't dissent")
-            || lower.contains("not a dissent")
-            || lower.contains("not dissenting")
-            || lower.contains("withdrew")
-            || lower.contains("withdraws")
-            || lower.contains("retracted")
-            || lower.contains("no objection")
-            || lower.contains("zero objection")
-            || lower.contains("no risk")
-            || lower.contains("zero risk")
-            || lower.contains("no breach")
-            || lower.contains("no warning")
-            || lower.contains("unanimous")
+        // Reject unanimous, withdrawn, or consensus assertions in this clause.
+        let clause_dismisses = lower.contains("unanimous")
+            || lower.contains("all specialists agree")
             || lower.contains(&format!("{callsign} concurs"))
             || lower.contains(&format!("{callsign} agrees"))
             || lower.contains(&format!("{callsign} supports"))
-            || lower.contains("all specialists agree");
-        if clause_negated {
+            || words.iter().any(|w| {
+                w.starts_with("retract")
+                    || w.starts_with("withdrew")
+                    || w.starts_with("withdraw")
+                    || w.starts_with("rescind")
+                    || w.starts_with("recant")
+            });
+        if clause_dismisses {
             continue;
         }
 
-        let names_agent = contains_word_token(&lower, &callsign);
+        let names_agent = contains_word_token(lower, &callsign);
         let names_other_specialist = [
             NightWireAgent::Mara,
             NightWireAgent::Vigil,
@@ -1659,23 +1731,27 @@ fn clauses_acknowledge_dissenter(
         ]
         .into_iter()
         .filter(|&other| other != agent)
-        .any(|other| contains_word_token(&lower, &other.callsign().to_ascii_lowercase()));
+        .any(|other| contains_word_token(lower, &other.callsign().to_ascii_lowercase()));
 
-        let has_dissent_marker = lower.contains("dissent")
-            || lower.contains("challenge")
-            || lower.contains("objection")
-            || lower.contains("disagree")
-            || lower.contains("breach")
-            || lower.contains("warn")
-            || lower.contains("risk")
-            || lower.contains("trim");
+        let has_affirmative_marker = clause_has_affirmative_dissent_marker(&words);
+        let clause_matches = if is_dissent_field {
+            (names_agent || (single_dissenter && !names_other_specialist)) && has_affirmative_marker
+        } else {
+            names_agent && has_affirmative_marker
+        };
 
-        if is_dissent_field {
-            if (names_agent || (single_dissenter && !names_other_specialist)) && has_dissent_marker
-            {
-                return true;
-            }
-        } else if names_agent && has_dissent_marker {
+        if !clause_matches {
+            continue;
+        }
+
+        // Guard against split retraction clauses ("VIGIL raised a risk note,
+        // but retracted it." / "... however later concurred.") that nullify
+        // the acknowledgment in a subsequent clause of the same statement.
+        let retracted_later = clauses[idx + 1..].iter().any(|later| {
+            let later_words = extract_clause_words(later);
+            clause_retracts_dissent(later, &later_words, agent)
+        });
+        if !retracted_later {
             return true;
         }
     }

@@ -813,80 +813,86 @@ impl LiveNightWireOrchestrator {
                 reason: d.reason,
             })?;
 
-        // Re-validate cache TTL, freshness against `request.now`, prior-fetch
-        // provenance, and auth-partitioned cache revocation before marking
-        // previously observed envelopes `CacheHit`. Brand-new `LiveFetch`
-        // envelopes (on v1 or newly fetched on v2+) preserve `LiveFetch` provenance.
+        // Re-validate cache TTL, freshness against `request.now`, same-partition
+        // prior-fetch provenance (`AdapterCacheKey`), and auth-partitioned cache
+        // revocation before marking previously observed envelopes `CacheHit`.
+        // Brand-new or cross-partition `LiveFetch` envelopes preserve `LiveFetch`.
         let prior_fetches = if history.current().is_some() {
             Some(history.observed_fetches())
         } else {
             None
         };
-        validate_and_mark_reusable_envelopes(
-            &mut request.observations.quotes,
-            DEFAULT_QUOTE_CACHE_TTL,
-            DEFAULT_QUOTE_FRESHNESS_WINDOW,
-            prior_fetches,
-            &self.barrier,
-            &access,
-        )
-        .map_err(|d| OrchestrationError::Revoked {
-            stage: d.stage,
-            reason: d.reason,
-        })?;
-        validate_and_mark_reusable_envelopes(
-            &mut request.observations.ohlcv,
-            DEFAULT_OHLCV_CACHE_TTL,
-            DEFAULT_OHLCV_FRESHNESS_WINDOW,
-            prior_fetches,
-            &self.barrier,
-            &access,
-        )
-        .map_err(|d| OrchestrationError::Revoked {
-            stage: d.stage,
-            reason: d.reason,
-        })?;
-        validate_and_mark_reusable_envelopes(
-            &mut request.observations.macro_series,
-            DEFAULT_FRED_CACHE_TTL,
-            DEFAULT_FRED_FRESHNESS_WINDOW,
-            prior_fetches,
-            &self.barrier,
-            &access,
-        )
-        .map_err(|d| OrchestrationError::Revoked {
-            stage: d.stage,
-            reason: d.reason,
-        })?;
-        validate_and_mark_reusable_envelopes(
-            &mut request.observations.sec_filings,
-            DEFAULT_FILING_CACHE_TTL,
-            DEFAULT_FILING_FRESHNESS_WINDOW,
-            prior_fetches,
-            &self.barrier,
-            &access,
-        )
-        .map_err(|d| OrchestrationError::Revoked {
-            stage: d.stage,
-            reason: d.reason,
-        })?;
-        validate_and_mark_reusable_envelopes(
-            &mut request.observations.consensus_estimates,
-            DEFAULT_CONSENSUS_CACHE_TTL,
-            DEFAULT_CONSENSUS_STALENESS_THRESHOLD,
-            prior_fetches,
-            &self.barrier,
-            &access,
-        )
-        .map_err(|d| OrchestrationError::Revoked {
-            stage: d.stage,
-            reason: d.reason,
-        })?;
-
-        // Snapshot `(evidence_id, retrieved_at)` of valid fresh envelopes before
-        // `convene` consumes `request` so subsequent re-briefings can prove
-        // positive prior-fetch provenance.
-        let observed_fetches_snapshot = collect_fresh_envelope_timestamps(&request.observations);
+        let mut observed_fetches_snapshot = Vec::new();
+        observed_fetches_snapshot.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.quotes,
+                DEFAULT_QUOTE_CACHE_TTL,
+                DEFAULT_QUOTE_FRESHNESS_WINDOW,
+                prior_fetches,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        observed_fetches_snapshot.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.ohlcv,
+                DEFAULT_OHLCV_CACHE_TTL,
+                DEFAULT_OHLCV_FRESHNESS_WINDOW,
+                prior_fetches,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        observed_fetches_snapshot.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.macro_series,
+                DEFAULT_FRED_CACHE_TTL,
+                DEFAULT_FRED_FRESHNESS_WINDOW,
+                prior_fetches,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        observed_fetches_snapshot.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.sec_filings,
+                DEFAULT_FILING_CACHE_TTL,
+                DEFAULT_FILING_FRESHNESS_WINDOW,
+                prior_fetches,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        observed_fetches_snapshot.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.consensus_estimates,
+                DEFAULT_CONSENSUS_CACHE_TTL,
+                DEFAULT_CONSENSUS_STALENESS_THRESHOLD,
+                prior_fetches,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
 
         request.mandate = new_mandate;
 
@@ -1473,38 +1479,6 @@ fn check_required_sources(
         }
     }
     missing
-}
-
-fn collect_fresh_envelope_timestamps(
-    observations: &LiveObservationBatch,
-) -> Vec<(String, DateTime<Utc>)> {
-    let mut pairs = Vec::new();
-    for env in &observations.quotes {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            pairs.push((env.evidence_id.clone(), env.retrieved_at));
-        }
-    }
-    for env in &observations.ohlcv {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            pairs.push((env.evidence_id.clone(), env.retrieved_at));
-        }
-    }
-    for env in &observations.macro_series {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            pairs.push((env.evidence_id.clone(), env.retrieved_at));
-        }
-    }
-    for env in &observations.sec_filings {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            pairs.push((env.evidence_id.clone(), env.retrieved_at));
-        }
-    }
-    for env in &observations.consensus_estimates {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            pairs.push((env.evidence_id.clone(), env.retrieved_at));
-        }
-    }
-    pairs
 }
 
 fn collect_cached_evidence_ids(observations: &LiveObservationBatch) -> Vec<String> {
