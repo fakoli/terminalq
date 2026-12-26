@@ -1,0 +1,62 @@
+{
+  "fixture_id": "provider_outage_503",
+  "description": "Recorded offline HTTP fault responses for 503 outages, 429 rate-limit exhaustion, and slow-drip deadline timeouts.",
+  "reference_now": "2026-12-22T22:00:00Z",
+  "stale_fallback_now": "2026-12-22T22:03:00Z",
+  "redaction_markers": [
+    "fake_provider_secret_503_marker",
+    "fake_bearer_token_429_marker",
+    "fake_fred_api_key_slow_drip"
+  ],
+  "market_quotes_503": {
+    "status_line": "503 Service Unavailable",
+    "headers": [
+      ["Content-Type", "application/json"],
+      ["Retry-After", "0"]
+    ],
+    "body": "{\"error\":\"upstream_unavailable\",\"detail\":\"quote backend offline; leaked=fake_provider_secret_503_marker\"}"
+  },
+  "fred_503": {
+    "status_line": "503 Service Unavailable",
+    "headers": [
+      ["Content-Type", "application/json"]
+    ],
+    "body": "{\"error\":\"fred_outage\",\"detail\":\"macro series backend offline; api_key=fake_provider_secret_503_marker\"}"
+  },
+  "sec_edgar_503": {
+    "status_line": "503 Service Unavailable",
+    "headers": [
+      ["Content-Type", "application/json"]
+    ],
+    "body": "{\"error\":\"edgar_maintenance\",\"detail\":\"sec upstream 503; secret=fake_provider_secret_503_marker\"}"
+  },
+  "rate_limit_429": {
+    "status_line": "429 Too Many Requests",
+    "headers": [
+      ["Content-Type", "application/json"],
+      ["Retry-After", "0"]
+    ],
+    "body": "{\"error\":\"rate_limited\",\"detail\":\"quota exceeded for fake_bearer_token_429_marker\"}"
+  },
+  "slow_drip_timeout": {
+    "status_line": "200 OK",
+    "delay_ms": 350,
+    "client_deadline_ms": 120,
+    "quote_body": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"price\":200.0,\"observation_time\":\"2026-12-22T21:58:00Z\"}",
+    "fred_body": "{\"series_id\":\"DGS10\",\"units\":\"Percent\",\"frequency\":\"Daily\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"observations\":[{\"date\":\"2026-12-22\",\"value\":\"4.32\"}]}",
+    "sec_body": "{\"symbol\":\"AAPL\",\"cik\":\"0000320193\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"filings\":[]}"
+  },
+  "baseline_fresh_quote": {
+    "symbol": "AAPL",
+    "currency": "USD",
+    "price": 200.0,
+    "previous_close": 196.0,
+    "day_open": 197.5,
+    "day_high": 201.0,
+    "day_low": 196.5,
+    "volume": 42000000,
+    "exchange": "NASDAQ",
+    "market_state": "REGULAR",
+    "observation_time": "2026-12-22T21:58:00Z"
+  }
+}
