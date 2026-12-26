@@ -23,7 +23,8 @@ use terminalq_domain::bot::{
     RoomBotGrants,
 };
 use terminalq_domain::bot_run::{
-    BotRunId, BotRunState, BudgetUsage, CancellationScope, ExecutionGeneration, TurnBudget, TurnId,
+    BotRunError, BotRunId, BotRunState, BudgetDimension, BudgetUsage, CancellationScope,
+    ExecutionGeneration, TurnBudget, TurnId,
 };
 use terminalq_domain::identity::{Principal, PrincipalId};
 use terminalq_domain::ids::{EventId, Revision};
@@ -1184,20 +1185,41 @@ impl RunExecutor {
                             break;
                         }
 
-                        // Enforce turn token and time budgets before each attempt.
-                        if cumulative_usage.tokens_used >= request.budget.remaining_tokens() {
+                        // Enforce turn token, time, and tool-call budgets before each attempt
+                        // and subtract cumulative usage from `effective_budget` before dispatch.
+                        let effective_budget = assembled.effective_budget;
+                        if cumulative_usage.tokens_used >= effective_budget.remaining_tokens() {
                             terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
                                 code: "budget_exceeded".to_owned(),
                                 detail: "token budget exhausted before harness dispatch".to_owned(),
                             });
                             break;
                         }
-                        if cumulative_usage.elapsed_ms >= request.budget.remaining_time_ms() {
+                        if cumulative_usage.elapsed_ms >= effective_budget.remaining_time_ms() {
                             terminal_failure = Some(RunTerminalFailure::TimedOut {
-                                budget_ms: request.budget.remaining_time_ms(),
+                                budget_ms: effective_budget.remaining_time_ms(),
                             });
                             break;
                         }
+                        let remaining_budget = match effective_budget.consume(cumulative_usage) {
+                            Ok(budget) => budget,
+                            Err(BotRunError::BudgetExhausted {
+                                dimension: BudgetDimension::TimeMs,
+                                ..
+                            }) => {
+                                terminal_failure = Some(RunTerminalFailure::TimedOut {
+                                    budget_ms: effective_budget.remaining_time_ms(),
+                                });
+                                break;
+                            }
+                            Err(err) => {
+                                terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
+                                    code: "budget_exceeded".to_owned(),
+                                    detail: err.to_string(),
+                                });
+                                break;
+                            }
+                        };
 
                         let mut harness_req: HarnessExecutionRequest = assembled
                             .to_harness_request(
@@ -1208,13 +1230,11 @@ impl RunExecutor {
                                 request.restrictions.clone(),
                                 request.expected_output_type,
                             );
+                        harness_req.budget = remaining_budget;
                         if let Some(feedback) = &correction_feedback {
                             let max_prompt_bytes =
                                 assembled.receipt.byte_budget.min(DEFAULT_MAX_PROMPT_BYTES);
-                            let remaining_turn_tokens = request
-                                .budget
-                                .remaining_tokens()
-                                .saturating_sub(cumulative_usage.tokens_used);
+                            let remaining_turn_tokens = remaining_budget.remaining_tokens();
                             let max_prompt_tokens =
                                 assembled.receipt.token_budget.min(remaining_turn_tokens);
                             if let Err(failure) = append_fenced_validation_retry(
@@ -1254,6 +1274,16 @@ impl RunExecutor {
                         }
                         let outcome = handle.outcome.wait().await;
 
+                        cumulative_usage.elapsed_ms = cumulative_usage
+                            .elapsed_ms
+                            .saturating_add(outcome.usage.elapsed_ms);
+                        cumulative_usage.tokens_used = cumulative_usage
+                            .tokens_used
+                            .saturating_add(outcome.usage.tokens_used);
+                        cumulative_usage.tool_calls_used = cumulative_usage
+                            .tool_calls_used
+                            .saturating_add(outcome.usage.tool_calls_used);
+
                         if let Err(sub_err) = outcome.validate_no_silent_substitution() {
                             terminal_failure = Some(RunTerminalFailure::UnavailableSelection {
                                 code: "silent_substitution_detected".to_owned(),
@@ -1269,30 +1299,20 @@ impl RunExecutor {
                             actual_model_id = Some(model.model_id().to_owned());
                         }
 
-                        cumulative_usage.elapsed_ms = cumulative_usage
-                            .elapsed_ms
-                            .saturating_add(outcome.usage.elapsed_ms);
-                        cumulative_usage.tokens_used = cumulative_usage
-                            .tokens_used
-                            .saturating_add(outcome.usage.tokens_used);
-                        cumulative_usage.tool_calls_used = cumulative_usage
-                            .tool_calls_used
-                            .saturating_add(outcome.usage.tool_calls_used);
-
-                        if cumulative_usage.tokens_used > request.budget.remaining_tokens() {
+                        if cumulative_usage.tokens_used > effective_budget.remaining_tokens() {
                             terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
                                 code: "budget_exceeded".to_owned(),
                                 detail: format!(
                                     "run consumed {} tokens, exceeding budget {}",
                                     cumulative_usage.tokens_used,
-                                    request.budget.remaining_tokens()
+                                    effective_budget.remaining_tokens()
                                 ),
                             });
                             break;
                         }
-                        if cumulative_usage.elapsed_ms > request.budget.remaining_time_ms() {
+                        if cumulative_usage.elapsed_ms > effective_budget.remaining_time_ms() {
                             terminal_failure = Some(RunTerminalFailure::TimedOut {
-                                budget_ms: request.budget.remaining_time_ms(),
+                                budget_ms: effective_budget.remaining_time_ms(),
                             });
                             break;
                         }

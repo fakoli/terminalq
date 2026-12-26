@@ -36,7 +36,7 @@ pub use local_anvil::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEALTH_TIMEOUT, DEFAULT_LOCAL_ANVIL_HARNESS_ID,
     DEFAULT_LOCAL_ANVIL_HARNESS_VERSION, DEFAULT_MAX_PROMPT_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
     DEFAULT_MAX_RESPONSE_HEADER_BYTES, DEFAULT_REQUEST_TIMEOUT, LocalAnvilAdapter,
-    LocalAnvilConfig, LocalAnvilConfigError, structured_output_schema,
+    LocalAnvilConfig, LocalAnvilConfigError, estimate_chat_prompt_tokens, structured_output_schema,
 };
 pub use registry::{
     AdapterStatus, ConformanceCheckResult, ConformanceReport, DispatchError, HarnessRegistry,

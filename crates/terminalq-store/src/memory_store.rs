@@ -1067,9 +1067,15 @@ impl MemoryStore {
         let policy_rev = Revision::new(owner_policy_version)
             .map_err(|_| MemoryStoreError::CorruptData("invalid policy_version"))?;
 
-        // Step 1: Fetch candidate rows (pure set membership when FTS5 `q` is set;
+        // Step 1: Fetch caller-scoped candidate rows (pure set membership when FTS5 `q` is set;
         // zero BM25 computation happens on the shared `memories_fts` table).
-        let candidates = load_memory_candidates(&mut conn, fts_expr.as_deref(), &filter).await?;
+        let candidates = load_memory_candidates(
+            &mut conn,
+            caller.initiating_user_id(),
+            fts_expr.as_deref(),
+            &filter,
+        )
+        .await?;
 
         // Step 2: Strict pre-ranking authorization via PolicyService and domain invariants.
         let mut room_cache: BTreeMap<String, Option<LoadedRoomBundle>> = BTreeMap::new();
@@ -2596,7 +2602,7 @@ impl MemoryStore {
             });
         };
 
-        // Step 1: Pure token-membership candidate lookup (NO BM25 on shared index).
+        // Step 1: Caller-scoped pure token-membership candidate lookup (NO BM25 on shared index).
         let list_filter = ListMemoriesFilter {
             scope: req.scope,
             room_id: req.room_id.clone(),
@@ -2610,7 +2616,13 @@ impl MemoryStore {
             now: now_iso.clone(),
             timestamp_epoch_ms: req.timestamp_epoch_ms,
         };
-        let candidates = load_memory_candidates(&mut tx, Some(&fts_expr), &list_filter).await?;
+        let candidates = load_memory_candidates(
+            &mut tx,
+            caller.initiating_user_id(),
+            Some(&fts_expr),
+            &list_filter,
+        )
+        .await?;
 
         // Step 2: Strict pre-ranking PolicyService authorization.
         let consuming_bot_id = caller
@@ -2652,8 +2664,11 @@ impl MemoryStore {
             let recall_record = authorize_memory_recall(&self.policy, caller, &item, ctx);
             if recall_record.outcome == PolicyOutcome::Allow {
                 authorized_rows.push((row, item));
-            } else {
-                // Record content-free denied recall audit entry.
+            } else if recall_record.denial_reason
+                != Some(PolicyDenialReason::CrossPrincipalAccessDenied)
+            {
+                // Record content-free denied recall audit entry only for
+                // authorized-scope denials (never cross-principal leaks).
                 let recall_id = allocate_unique_recall_id(
                     &mut tx,
                     item.memory_id().as_str(),
@@ -3021,9 +3036,11 @@ async fn begin_immediate(
 
 async fn load_memory_candidates(
     conn: &mut SqliteConnection,
+    caller_principal_id: &PrincipalId,
     fts_expr: Option<&str>,
     filter: &ListMemoriesFilter,
 ) -> Result<Vec<MemoryRow>, MemoryStoreError> {
+    let caller_str = caller_principal_id.as_str();
     let scope_str = filter.scope.map(MemoryScope::as_str);
     let room_str = filter.room_id.as_ref().map(RoomId::as_str);
     let bot_str = filter.bot_id.as_ref().map(BotId::as_str);
@@ -3034,6 +3051,9 @@ async fn load_memory_candidates(
     let rows = if let Some(expr) = fts_expr {
         // Token-membership candidate lookup only; NO BM25 score is computed on
         // the shared `memories_fts` table so unauthorized rows never distort ranking.
+        // Scope strictly in SQL to memories owned by the caller or non-restricted
+        // room-scoped memories in rooms where the caller is the room owner or an
+        // active member before any post-filtering or denied-audit counting.
         sqlx::query(
             "SELECT m.memory_rowid, m.memory_id, m.owner_principal_id, m.subject, m.content,
                     m.scope, m.visibility, m.author_principal_id, m.origin_evidence_ref,
@@ -3045,6 +3065,33 @@ async fn load_memory_candidates(
              JOIN memories_fts AS f ON f.rowid = m.memory_rowid
              WHERE memories_fts MATCH ?
                AND m.status NOT IN ('forgetting', 'forgotten')
+               AND m.visibility <> 'deleted'
+               AND (
+                   m.owner_principal_id = ?
+                   OR (
+                       m.room_id IS NOT NULL
+                       AND m.scope IN ('room_shared', 'room_bot')
+                       AND m.visibility <> 'restricted'
+                       AND (
+                           EXISTS (
+                               SELECT 1
+                               FROM rooms AS r
+                               WHERE r.id = m.room_id
+                                 AND r.owner_principal_id = ?
+                           )
+                           OR EXISTS (
+                               SELECT 1
+                               FROM room_members AS rm
+                               LEFT JOIN room_member_details AS rmd
+                                 ON rmd.room_id = rm.room_id
+                                AND rmd.principal_id = rm.principal_id
+                               WHERE rm.room_id = m.room_id
+                                 AND rm.principal_id = ?
+                                 AND (rmd.status IS NULL OR rmd.status = 'active')
+                           )
+                       )
+                   )
+               )
                AND (? IS NULL OR m.scope = ?)
                AND (? IS NULL OR m.room_id = ?)
                AND (? IS NULL OR m.bot_id = ?)
@@ -3052,6 +3099,9 @@ async fn load_memory_candidates(
              ORDER BY m.memory_rowid ASC",
         )
         .bind(expr)
+        .bind(caller_str)
+        .bind(caller_str)
+        .bind(caller_str)
         .bind(scope_str)
         .bind(scope_str)
         .bind(room_str)
@@ -3072,12 +3122,42 @@ async fn load_memory_candidates(
                     m.recall_count, m.expires_at, m.created_at, m.updated_at
              FROM memories AS m
              WHERE m.status NOT IN ('forgetting', 'forgotten')
+               AND m.visibility <> 'deleted'
+               AND (
+                   m.owner_principal_id = ?
+                   OR (
+                       m.room_id IS NOT NULL
+                       AND m.scope IN ('room_shared', 'room_bot')
+                       AND m.visibility <> 'restricted'
+                       AND (
+                           EXISTS (
+                               SELECT 1
+                               FROM rooms AS r
+                               WHERE r.id = m.room_id
+                                 AND r.owner_principal_id = ?
+                           )
+                           OR EXISTS (
+                               SELECT 1
+                               FROM room_members AS rm
+                               LEFT JOIN room_member_details AS rmd
+                                 ON rmd.room_id = rm.room_id
+                                AND rmd.principal_id = rm.principal_id
+                               WHERE rm.room_id = m.room_id
+                                 AND rm.principal_id = ?
+                                 AND (rmd.status IS NULL OR rmd.status = 'active')
+                           )
+                       )
+                   )
+               )
                AND (? IS NULL OR m.scope = ?)
                AND (? IS NULL OR m.room_id = ?)
                AND (? IS NULL OR m.bot_id = ?)
                AND (? IS NULL OR m.confirmation_status = ?)
              ORDER BY m.updated_at DESC, m.memory_id ASC",
         )
+        .bind(caller_str)
+        .bind(caller_str)
+        .bind(caller_str)
         .bind(scope_str)
         .bind(scope_str)
         .bind(room_str)
