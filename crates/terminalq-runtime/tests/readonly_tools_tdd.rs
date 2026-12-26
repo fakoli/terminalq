@@ -15,14 +15,15 @@ use terminalq_domain::ids::Revision;
 use terminalq_domain::policy::ServiceScope;
 use terminalq_finance::{HoldingInput, demo_holdings};
 use terminalq_runtime::tools::{
-    CacheStatus, ConfidenceInfo, DocumentRecord, EvidenceEnvelope, EvidenceId, EvidenceSourceKind,
-    EvidenceValidationError, EvidenceVisibility, ExecutionMode, INITIAL_READONLY_TOOL_VERSION,
-    InMemoryDocumentProvider, ManifestDispatchError, ManifestRegistryError, NetworkEgressPolicy,
-    ReadOnlyToolSuite, SourceReference, StaticPortfolioProvider, TOOL_ID_DETERMINISTIC_CALCULATE,
+    CacheStatus, CalculationId, ConfidenceInfo, DocumentRecord, EvidenceEnvelope, EvidenceId,
+    EvidenceSourceKind, EvidenceValidationError, EvidenceVisibility, ExecutionMode,
+    INITIAL_READONLY_TOOL_VERSION, InMemoryDocumentProvider, MAX_FORMULA_SUMMARY_LEN,
+    ManifestDispatchError, ManifestRegistryError, NetworkEgressPolicy, ReadOnlyToolSuite,
+    SourceReference, StaticPortfolioProvider, TOOL_ID_DETERMINISTIC_CALCULATE,
     TOOL_ID_DOCUMENT_RETRIEVE, TOOL_ID_PORTFOLIO_INSPECT, ToolCallId, ToolEffectClass,
     ToolExecutionError, ToolHandler, ToolInvocationRequest, ToolManifest, ToolManifestKey,
-    ToolManifestRegistry, ToolManifestSpec, ToolManifestStatus, ToolResourceLimits,
-    deterministic_calculate_manifest_spec, document_retrieve_manifest_spec,
+    ToolManifestRegistry, ToolManifestSpec, ToolManifestStatus, ToolProviderError,
+    ToolResourceLimits, deterministic_calculate_manifest_spec, document_retrieve_manifest_spec,
     portfolio_inspect_manifest_spec, register_initial_readonly_manifests,
 };
 
@@ -1015,10 +1016,15 @@ fn dispatcher_fails_closed_on_output_schema_violation_oversize_and_missing_linea
             ),
         )
         .expect_err("derived calculation without calculation_lineage must fail closed");
-    assert!(matches!(
-        lineage_err,
-        ToolExecutionError::EnvelopeInvalid { .. }
-    ));
+    match lineage_err {
+        ToolExecutionError::EnvelopeInvalid { reason, .. } => {
+            assert!(
+                reason.contains("calculation_lineage"),
+                "expected missing calculation_lineage error, got: {reason}"
+            );
+        }
+        other => panic!("expected EnvelopeInvalid for missing lineage, got: {other:?}"),
+    }
 
     // 5d. Sensitive marker in warning fails closed.
     let key_secret = ToolManifestKey::parse("probe_secret_warn", "1.0.0").unwrap();
@@ -1054,10 +1060,15 @@ fn dispatcher_fails_closed_on_output_schema_violation_oversize_and_missing_linea
             ),
         )
         .expect_err("sensitive warning text must fail closed");
-    assert!(matches!(
-        secret_err,
-        ToolExecutionError::EnvelopeInvalid { .. }
-    ));
+    match secret_err {
+        ToolExecutionError::EnvelopeInvalid { reason, .. } => {
+            assert!(
+                reason.contains("credential or secret marker"),
+                "expected sensitive warning error, got: {reason}"
+            );
+        }
+        other => panic!("expected EnvelopeInvalid for sensitive warning, got: {other:?}"),
+    }
 }
 
 #[test]
@@ -1124,4 +1135,293 @@ fn evidence_envelope_enforces_causality_confidence_bounds_safe_locators_and_reda
     assert_eq!(env.call_id.as_str(), "tc_redact_1");
     assert_eq!(env.tool_version.as_str(), INITIAL_READONLY_TOOL_VERSION);
     assert!(env.to_metadata().revoked);
+
+    // Failed redaction leaves envelope completely unchanged (F9).
+    let mut invalid_env = suite
+        .execute(
+            &registry,
+            &invocation(
+                "tc_redact_2",
+                "ev_redact_2",
+                TOOL_ID_DOCUMENT_RETRIEVE,
+                INITIAL_READONLY_TOOL_VERSION,
+                ExecutionMode::Synthetic,
+                json!({ "document_id": "doc_filing_aapl_q4" }),
+            ),
+        )
+        .expect("document_retrieve succeeds");
+    let snapshot_before = invalid_env.clone();
+    invalid_env
+        .redact_after_revocation("   ")
+        .expect_err("blank redaction reason must fail");
+    assert_eq!(invalid_env, snapshot_before);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Round 1 hardening regressions (F1-F8, F14)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_document_causality_rejects_mixed_past_and_future_documents() {
+    let operator = human_operator();
+    let mut registry = ToolManifestRegistry::new();
+    register_initial_readonly_manifests(&mut registry, &operator, T0).unwrap();
+
+    let past_excerpt = "Past AAPL note observed before retrieval.";
+    let future_excerpt = "Future AAPL note observed after retrieval.";
+    let mixed_docs = Arc::new(InMemoryDocumentProvider::new(
+        [
+            DocumentRecord {
+                document_id: "doc_past".to_owned(),
+                title: "AAPL Past Note".to_owned(),
+                source_name: "Synthetic index".to_owned(),
+                source_kind: EvidenceSourceKind::Document,
+                locator: "synthetic://documents/doc_past".to_owned(),
+                excerpt: past_excerpt.to_owned(),
+                content_digest: DocumentRecord::digest_excerpt(past_excerpt),
+                observation_time: "2026-12-25T20:00:00Z".to_owned(),
+                visibility: EvidenceVisibility::Room,
+                revoked: false,
+            },
+            DocumentRecord {
+                document_id: "doc_future".to_owned(),
+                title: "AAPL Future Note".to_owned(),
+                source_name: "Synthetic index".to_owned(),
+                source_kind: EvidenceSourceKind::Document,
+                locator: "synthetic://documents/doc_future".to_owned(),
+                excerpt: future_excerpt.to_owned(),
+                content_digest: DocumentRecord::digest_excerpt(future_excerpt),
+                observation_time: "2026-12-26T00:09:00Z".to_owned(),
+                visibility: EvidenceVisibility::Room,
+                revoked: false,
+            },
+        ],
+        CacheStatus::LiveFetch,
+        EvidenceVisibility::PrivateOwner,
+    ));
+    let suite = ReadOnlyToolSuite::with_initial_tools(mixed_docs, sample_portfolio());
+
+    let req = invocation(
+        "tc_mixed_future",
+        "ev_mixed_future",
+        TOOL_ID_DOCUMENT_RETRIEVE,
+        INITIAL_READONLY_TOOL_VERSION,
+        ExecutionMode::Synthetic,
+        json!({ "query": "AAPL", "max_results": 5 }),
+    );
+    let err = suite
+        .execute(&registry, &req)
+        .expect_err("any future-dated document must fail causality check");
+    assert!(matches!(
+        err,
+        ToolExecutionError::ProviderFailed {
+            error: ToolProviderError::InvalidData { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn megacap_cluster_bounds_formula_summary_and_long_call_ids_never_collide() {
+    let (registry, suite, _, _) = setup_approved_suite();
+    let holdings_json = serde_json::to_value(demo_holdings()).unwrap();
+
+    // 30 distinct 16-char symbols (F2): schema-valid and must stay <= MAX_FORMULA_SUMMARY_LEN.
+    let many_symbols: Vec<String> = (1..=30).map(|i| format!("SYM{:013}", i)).collect();
+    let req = invocation(
+        "tc_many_syms_1",
+        "ev_many_syms_1",
+        TOOL_ID_DETERMINISTIC_CALCULATE,
+        INITIAL_READONLY_TOOL_VERSION,
+        ExecutionMode::Synthetic,
+        json!({
+            "operation": "megacap_cluster",
+            "input_evidence_ids": ["ev_port_1"],
+            "as_of": "2026-12-25T22:00:00Z",
+            "currency": "USD",
+            "holdings": holdings_json,
+            "cluster_symbols": many_symbols
+        }),
+    );
+    let env = suite
+        .execute(&registry, &req)
+        .expect("30-symbol megacap_cluster must succeed within formula_summary cap");
+    let lineage = env.calculation_lineage.as_ref().unwrap();
+    assert!(lineage.formula_summary.chars().count() <= MAX_FORMULA_SUMMARY_LEN);
+    assert!(lineage.formula_summary.contains("(30 total)"));
+
+    // Two distinct 126-byte ToolCallIds with identical inputs must produce distinct CalculationIds (F14).
+    let long_id_a = format!("tc_{}a", "x".repeat(122));
+    let long_id_b = format!("tc_{}b", "x".repeat(122));
+    assert_eq!(long_id_a.len(), 126);
+    assert_eq!(long_id_b.len(), 126);
+
+    let input = json!({
+        "operation": "move_approximation",
+        "input_evidence_ids": ["ev_port_1"],
+        "as_of": "2026-12-25T22:00:00Z",
+        "pts_tenths": 71,
+        "total_value_cents": 12_189_005
+    });
+    let env_a = suite
+        .execute(
+            &registry,
+            &invocation(
+                &long_id_a,
+                "ev_long_a",
+                TOOL_ID_DETERMINISTIC_CALCULATE,
+                INITIAL_READONLY_TOOL_VERSION,
+                ExecutionMode::Synthetic,
+                input.clone(),
+            ),
+        )
+        .expect("long call id A succeeds");
+    let env_b = suite
+        .execute(
+            &registry,
+            &invocation(
+                &long_id_b,
+                "ev_long_b",
+                TOOL_ID_DETERMINISTIC_CALCULATE,
+                INITIAL_READONLY_TOOL_VERSION,
+                ExecutionMode::Synthetic,
+                input,
+            ),
+        )
+        .expect("long call id B succeeds");
+    assert_ne!(
+        env_a.calculation_lineage.as_ref().unwrap().calculation_id,
+        env_b.calculation_lineage.as_ref().unwrap().calculation_id
+    );
+
+    // Out-of-i64-range integer fails schema validation at exact field path (F7).
+    let overflow_val: u64 = (i64::MAX as u64) + 1;
+    let overflow_req = invocation(
+        "tc_overflow_i64",
+        "ev_overflow_i64",
+        TOOL_ID_DETERMINISTIC_CALCULATE,
+        INITIAL_READONLY_TOOL_VERSION,
+        ExecutionMode::Synthetic,
+        json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_port_1"],
+            "as_of": "2026-12-25T22:00:00Z",
+            "pts_tenths": overflow_val,
+            "total_value_cents": 12_189_005
+        }),
+    );
+    match suite.execute(&registry, &overflow_req) {
+        Err(ToolExecutionError::InputSchemaViolation { error, .. }) => {
+            assert_eq!(error.path, "$.pts_tenths");
+        }
+        other => panic!("expected localized InputSchemaViolation at $.pts_tenths, got: {other:?}"),
+    }
+}
+
+#[test]
+fn sanitization_state_machine_openapi_ids_and_schema_keyword_allowlist_fail_closed() {
+    let operator = human_operator();
+    let bot = bot_principal();
+    let mut registry = ToolManifestRegistry::new();
+
+    // F3: Second URL with embedded userinfo rejected in source locators & manifest text.
+    assert!(matches!(
+        SourceReference::new(
+            "https://example.test/ok https://alice:pw@evil.test/secret",
+            "Multi-URL ref",
+            EvidenceSourceKind::Document,
+            None,
+        ),
+        Err(EvidenceValidationError::UnsafeOrInvalidText { .. })
+    ));
+
+    // F6: OpenAPI Identifier grammar enforced on ToolCallId, EvidenceId, CalculationId.
+    for bad in ["abc", "tc_", "a_.", "_abc", "TC_1", "a-b_1"] {
+        assert!(
+            ToolCallId::parse(bad).is_err(),
+            "ToolCallId should reject {bad}"
+        );
+        assert!(
+            EvidenceId::parse(bad).is_err(),
+            "EvidenceId should reject {bad}"
+        );
+        assert!(
+            CalculationId::parse(bad).is_err(),
+            "CalculationId should reject {bad}"
+        );
+    }
+    assert!(ToolCallId::parse("tc_001").is_ok());
+    assert!(EvidenceId::parse("ev_doc.1-a").is_ok());
+    assert!(CalculationId::parse("calc_01").is_ok());
+
+    // F8: Unsupported JSON Schema keywords (`pattern`, `$ref`) fail closed at registration.
+    let mut unsupported_kw = document_retrieve_manifest_spec();
+    unsupported_kw.input_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "document_id": { "type": "string", "pattern": "^doc_" }
+        }
+    });
+    assert!(matches!(
+        registry.register_approved(&operator, unsupported_kw, T0),
+        Err(ManifestRegistryError::InvalidSchema {
+            schema_kind: "input_schema",
+            ..
+        })
+    ));
+
+    // F5: Disabling a PendingApproval manifest fails closed without bricking approval.
+    let key =
+        ToolManifestKey::parse(TOOL_ID_DOCUMENT_RETRIEVE, INITIAL_READONLY_TOOL_VERSION).unwrap();
+    let staged = registry
+        .register_unapproved(&bot, document_retrieve_manifest_spec(), T0)
+        .unwrap();
+    assert_eq!(
+        registry.disable(&operator, &key, staged.revision(), "rejecting staged", T1),
+        Err(ManifestRegistryError::InvalidStatusTransition {
+            key: key.clone(),
+            from: ToolManifestStatus::PendingApproval,
+            to: ToolManifestStatus::Disabled,
+        })
+    );
+    // Staged manifest can still be cleanly approved afterward.
+    let approved = registry
+        .approve(&operator, &key, staged.revision(), T1)
+        .expect("staged manifest remains approvable");
+
+    // F4: disable() rejects personal paths, URL userinfo and control chars in disabled_reason.
+    assert!(matches!(
+        registry.disable(
+            &operator,
+            &key,
+            approved.revision(),
+            "see /home/alice/notes.txt",
+            T2,
+        ),
+        Err(ManifestRegistryError::InvalidField {
+            field: "disabled_reason",
+            ..
+        })
+    ));
+    assert!(matches!(
+        registry.disable(
+            &operator,
+            &key,
+            approved.revision(),
+            "https://example.test/ok https://u:p@example.test/bad",
+            T2,
+        ),
+        Err(ManifestRegistryError::InvalidField {
+            field: "disabled_reason",
+            ..
+        })
+    ));
+    assert!(matches!(
+        registry.disable(&operator, &key, approved.revision(), "line1\nline2", T2),
+        Err(ManifestRegistryError::InvalidField {
+            field: "disabled_reason",
+            ..
+        })
+    ));
 }

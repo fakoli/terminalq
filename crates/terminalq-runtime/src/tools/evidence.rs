@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use terminalq_domain::approval::CanonicalArgsDigest;
@@ -13,7 +14,7 @@ use terminalq_domain::policy::contains_sensitive_marker;
 
 use crate::tools::manifest::{
     SemanticVersion, ToolEffectClass, contains_personal_path_or_userinfo,
-    validate_canonical_utc_timestamp, validate_runtime_slug,
+    validate_canonical_utc_timestamp, validate_openapi_identifier,
 };
 
 /// Maximum character length of a source locator (`contracts/openapi.yaml`).
@@ -45,7 +46,7 @@ pub struct ToolCallId(String);
 impl ToolCallId {
     pub fn parse(value: impl AsRef<str>) -> Result<Self, EvidenceValidationError> {
         let value = value.as_ref();
-        if !validate_runtime_slug(value) {
+        if !validate_openapi_identifier(value) {
             return Err(EvidenceValidationError::InvalidIdentifier {
                 field: "tool_call_id",
                 value: value.to_owned(),
@@ -83,7 +84,7 @@ pub struct EvidenceId(String);
 impl EvidenceId {
     pub fn parse(value: impl AsRef<str>) -> Result<Self, EvidenceValidationError> {
         let value = value.as_ref();
-        if !validate_runtime_slug(value) {
+        if !validate_openapi_identifier(value) {
             return Err(EvidenceValidationError::InvalidIdentifier {
                 field: "evidence_id",
                 value: value.to_owned(),
@@ -121,7 +122,7 @@ pub struct CalculationId(String);
 impl CalculationId {
     pub fn parse(value: impl AsRef<str>) -> Result<Self, EvidenceValidationError> {
         let value = value.as_ref();
-        if !validate_runtime_slug(value) {
+        if !validate_openapi_identifier(value) {
             return Err(EvidenceValidationError::InvalidIdentifier {
                 field: "calculation_id",
                 value: value.to_owned(),
@@ -376,6 +377,12 @@ impl CalculationLineage {
     }
 
     pub fn validate(&self) -> Result<(), EvidenceValidationError> {
+        self.validate_and_parse_computed_at().map(|_| ())
+    }
+
+    pub(crate) fn validate_and_parse_computed_at(
+        &self,
+    ) -> Result<DateTime<Utc>, EvidenceValidationError> {
         validate_safe_text(
             "calculation_lineage.calculation_name",
             &self.calculation_name,
@@ -407,8 +414,7 @@ impl CalculationLineage {
                 field: "calculation_lineage.computed_at",
                 reason,
             }
-        })?;
-        Ok(())
+        })
     }
 
     /// Serializes to the exact `CalculationLineage` OpenAPI JSON schema.
@@ -540,14 +546,7 @@ impl EvidenceEnvelope {
         }
 
         if let Some(lineage) = &self.calculation_lineage {
-            lineage.validate()?;
-            let computed =
-                validate_canonical_utc_timestamp(&lineage.computed_at).map_err(|reason| {
-                    EvidenceValidationError::InvalidTimestamp {
-                        field: "calculation_lineage.computed_at",
-                        reason,
-                    }
-                })?;
+            let computed = lineage.validate_and_parse_computed_at()?;
             if observed > computed {
                 return Err(EvidenceValidationError::ObservationAfterRetrieval {
                     observation_time: self.observation_time.clone(),
@@ -594,17 +593,21 @@ impl EvidenceEnvelope {
 
     /// Redacts sensitive payload data after source revocation while preserving
     /// immutable call, version, timestamp and lineage provenance for audits.
+    ///
+    /// Validation runs against a staged copy so a failed validation leaves
+    /// `self` unchanged.
     pub fn redact_after_revocation(
         &mut self,
         reason: impl Into<String>,
     ) -> Result<(), EvidenceValidationError> {
-        let reason = reason.into();
-        validate_safe_text("redacted_reason", &reason, MAX_REDACTED_REASON_LEN)?;
-        self.revoked = true;
-        self.visibility = EvidenceVisibility::RedactedAfterRevocation;
-        self.redacted_reason = Some(reason);
-        self.output = json!({ "redacted": true });
-        self.validate()
+        let mut staged = self.clone();
+        staged.revoked = true;
+        staged.visibility = EvidenceVisibility::RedactedAfterRevocation;
+        staged.redacted_reason = Some(reason.into());
+        staged.output = json!({ "redacted": true });
+        staged.validate()?;
+        *self = staged;
+        Ok(())
     }
 }
 

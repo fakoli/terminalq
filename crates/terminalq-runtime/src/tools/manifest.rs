@@ -201,6 +201,36 @@ pub(crate) fn validate_runtime_slug(value: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Validates an OpenAPI `Identifier` matching `^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$`
+/// with bounded length `<= 128` ASCII bytes (`contracts/openapi.yaml`).
+pub(crate) fn validate_openapi_identifier(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_RUNTIME_SLUG_LEN {
+        return false;
+    }
+    let Some((prefix, body)) = value.split_once('_') else {
+        return false;
+    };
+    let Some((&p_first, p_rest)) = prefix.as_bytes().split_first() else {
+        return false;
+    };
+    if !p_first.is_ascii_lowercase()
+        || !p_rest
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some((&b_first, b_rest)) = body.as_bytes().split_first() else {
+        return false;
+    };
+    if !(b_first.is_ascii_lowercase() || b_first.is_ascii_digit()) {
+        return false;
+    }
+    b_rest
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Validates a canonical RFC 3339 UTC timestamp ending in `Z`.
 pub(crate) fn validate_canonical_utc_timestamp(value: &str) -> Result<DateTime<Utc>, String> {
     let bytes = value.as_bytes();
@@ -245,8 +275,12 @@ pub(crate) fn contains_personal_path_or_userinfo(value: &str) -> bool {
     {
         return true;
     }
-    if let Some((_, rest)) = value.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    for (idx, _) in value.match_indices("://") {
+        let rest = &value[idx + 3..];
+        let authority = rest
+            .split(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or("");
         if authority.contains('@') {
             return true;
         }
@@ -1003,8 +1037,15 @@ impl ToolManifestRegistry {
                 actual: entry.revision,
             });
         }
-        if entry.approved_by.is_some() || entry.status != ToolManifestStatus::PendingApproval {
+        if entry.approved_by.is_some() {
             return Err(ManifestRegistryError::ManifestAlreadyApproved { key: key.clone() });
+        }
+        if entry.status != ToolManifestStatus::PendingApproval {
+            return Err(ManifestRegistryError::InvalidStatusTransition {
+                key: key.clone(),
+                from: entry.status,
+                to: ToolManifestStatus::Enabled,
+            });
         }
 
         let next_revision =
@@ -1042,17 +1083,7 @@ impl ToolManifestRegistry {
         if reason.trim().is_empty() {
             return Err(ManifestRegistryError::BlankDisableReason);
         }
-        if reason.chars().count() > MAX_DISABLE_REASON_LEN {
-            return Err(ManifestRegistryError::InvalidField {
-                field: "disabled_reason",
-                reason: format!("must not exceed {MAX_DISABLE_REASON_LEN} characters"),
-            });
-        }
-        if contains_sensitive_marker(&reason) {
-            return Err(ManifestRegistryError::SensitiveTextRejected {
-                field: "disabled_reason",
-            });
-        }
+        validate_bounded_text("disabled_reason", &reason, MAX_DISABLE_REASON_LEN)?;
 
         let entry = self
             .manifests
@@ -1065,7 +1096,7 @@ impl ToolManifestRegistry {
                 actual: entry.revision,
             });
         }
-        if entry.status == ToolManifestStatus::Disabled {
+        if entry.status != ToolManifestStatus::Enabled {
             return Err(ManifestRegistryError::InvalidStatusTransition {
                 key: key.clone(),
                 from: entry.status,
@@ -1424,6 +1455,33 @@ pub fn validate_root_tool_schema(schema: &Value) -> Result<(), SchemaValidationE
     validate_schema_node(schema, "$", 0)
 }
 
+const SUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "const",
+    "enum",
+    "required",
+    "properties",
+    "additionalProperties",
+    "minProperties",
+    "maxProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minLength",
+    "maxLength",
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "anyOf",
+    "allOf",
+    "oneOf",
+    "title",
+    "description",
+];
+
 fn validate_schema_node(
     schema: &Value,
     path: &str,
@@ -1438,6 +1496,26 @@ fn validate_schema_node(
     let obj = schema
         .as_object()
         .ok_or_else(|| SchemaValidationError::new(path, "schema node must be a JSON object"))?;
+
+    for key in obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYWORDS.contains(&key.as_str()) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("unsupported JSON schema keyword '{key}'"),
+            ));
+        }
+    }
+
+    for doc_key in ["title", "description"] {
+        if let Some(val) = obj.get(doc_key)
+            && !val.is_string()
+        {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("{doc_key} must be a string"),
+            ));
+        }
+    }
 
     if let Some(ty) = obj.get("type") {
         match ty {
@@ -1623,19 +1701,27 @@ fn validate_f64_pair(
     path: &str,
 ) -> Result<(), SchemaValidationError> {
     let min_val = match obj.get(min_key) {
-        Some(v) => Some(v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-            SchemaValidationError::new(path, format!("{min_key} must be a finite number"))
-        })?),
+        Some(v) => Some(
+            v.as_number()
+                .filter(|n| n.as_f64().is_some_and(f64::is_finite))
+                .ok_or_else(|| {
+                    SchemaValidationError::new(path, format!("{min_key} must be a finite number"))
+                })?,
+        ),
         None => None,
     };
     let max_val = match obj.get(max_key) {
-        Some(v) => Some(v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| {
-            SchemaValidationError::new(path, format!("{max_key} must be a finite number"))
-        })?),
+        Some(v) => Some(
+            v.as_number()
+                .filter(|n| n.as_f64().is_some_and(f64::is_finite))
+                .ok_or_else(|| {
+                    SchemaValidationError::new(path, format!("{max_key} must be a finite number"))
+                })?,
+        ),
         None => None,
     };
     if let (Some(min_v), Some(max_v)) = (min_val, max_val)
-        && min_v > max_v
+        && compare_json_numbers(min_v, max_v) == Some(std::cmp::Ordering::Greater)
     {
         return Err(SchemaValidationError::new(
             path,
@@ -1811,10 +1897,8 @@ fn validate_object_instance(
                         ),
                     ));
                 }
-                Some(Value::Object(_)) => {
-                    if let Some(add_schema) = additional {
-                        validate_instance_node(add_schema, value, &child_path, depth + 1)?;
-                    }
+                Some(add_schema @ Value::Object(_)) => {
+                    validate_instance_node(add_schema, value, &child_path, depth + 1)?;
                 }
                 _ => {}
             }

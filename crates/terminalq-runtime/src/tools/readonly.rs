@@ -19,16 +19,16 @@ use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::Principal;
 use terminalq_domain::policy::ServiceScope;
 use terminalq_finance::{
-    DEMO_MEGACAP_SYMBOLS, FinanceError, HoldingInput, RiskBand, TargetMix, compute_megacap_cluster,
-    compute_portfolio_drift, demo_holdings, evaluate_cap_policy, format_approx_usd_50,
-    round_move_dollars_50, value_portfolio,
+    DEMO_MEGACAP_SYMBOLS, FinanceError, HoldingInput, RiskBand, TargetMix, ValuedPortfolio,
+    compute_megacap_cluster, compute_portfolio_drift, demo_holdings, evaluate_cap_policy,
+    format_approx_usd_50, round_move_dollars_50, value_portfolio,
 };
 
 use crate::harness::synthetic::sha256_canonical_json;
 use crate::tools::evidence::{
     CacheStatus, CalculationId, CalculationLineage, ConfidenceInfo, EvidenceEnvelope, EvidenceId,
     EvidenceSourceKind, EvidenceValidationError, EvidenceVisibility, ExecutionMode,
-    SourceReference, ToolCallId,
+    MAX_FORMULA_SUMMARY_LEN, SourceReference, ToolCallId,
 };
 use crate::tools::manifest::{
     ManifestDispatchError, ManifestRegistryError, SchemaValidationError, ToolEffectClass,
@@ -390,6 +390,9 @@ impl ToolHandler for DocumentRetrieveTool {
             include_excerpt: parsed.include_excerpt.unwrap_or(true),
         };
 
+        let retrieved_dt = validate_canonical_utc_timestamp(&request.retrieved_at)
+            .map_err(|reason| ToolExecutionError::InvalidTimestamp { reason })?;
+
         let result =
             self.provider
                 .retrieve(&query)
@@ -421,6 +424,17 @@ impl ToolHandler for DocumentRetrieveTool {
                         error: ToolProviderError::InvalidData { reason },
                     }
                 })?;
+            if obs_dt > retrieved_dt {
+                return Err(ToolExecutionError::ProviderFailed {
+                    tool_id: manifest.tool_id().clone(),
+                    error: ToolProviderError::InvalidData {
+                        reason: format!(
+                            "document '{}' observation_time ({}) is later than retrieved_at ({})",
+                            doc.document_id, doc.observation_time, request.retrieved_at
+                        ),
+                    },
+                });
+            }
             match &earliest_observation {
                 Some((current, _)) if obs_dt >= *current => {}
                 _ => earliest_observation = Some((obs_dt, doc.observation_time.clone())),
@@ -863,45 +877,14 @@ impl ToolHandler for DeterministicCalculateTool {
 
         let (result_value, formula_summary) = match parsed.operation {
             DeterministicCalculationOperation::PortfolioValuation => {
-                let holdings = parsed.holdings.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "holdings are required for portfolio_valuation".to_owned(),
-                    }
-                })?;
-                let currency = parsed.currency.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "currency is required for portfolio_valuation".to_owned(),
-                    }
-                })?;
-                let valued = value_portfolio(&parsed.as_of, currency, holdings)
-                    .map_err(|err| map_finance_err(op_name, err))?;
-                let value = serde_json::to_value(&valued).map_err(|err| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: err.to_string(),
-                    }
-                })?;
+                let valued = value_input_portfolio(&parsed, op_name)?;
                 (
-                    value,
+                    serialize_calc_result(op_name, &valued)?,
                     "terminalq_finance::value_portfolio (exact integer-cent totals & 1-dp weights)"
                         .to_owned(),
                 )
             }
             DeterministicCalculationOperation::CapPolicyCheck => {
-                let holdings = parsed.holdings.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "holdings are required for cap_policy_check".to_owned(),
-                    }
-                })?;
-                let currency = parsed.currency.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "currency is required for cap_policy_check".to_owned(),
-                    }
-                })?;
                 let band_raw = parsed.risk_band.as_deref().ok_or_else(|| {
                     ToolExecutionError::CalculationFailed {
                         operation: op_name.to_owned(),
@@ -910,18 +893,11 @@ impl ToolHandler for DeterministicCalculateTool {
                 })?;
                 let risk_band =
                     RiskBand::from_str(band_raw).map_err(|err| map_finance_err(op_name, err))?;
-                let valued = value_portfolio(&parsed.as_of, currency, holdings)
-                    .map_err(|err| map_finance_err(op_name, err))?;
+                let valued = value_input_portfolio(&parsed, op_name)?;
                 let evaluation = evaluate_cap_policy(&valued, risk_band)
                     .map_err(|err| map_finance_err(op_name, err))?;
-                let value = serde_json::to_value(&evaluation).map_err(|err| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: err.to_string(),
-                    }
-                })?;
                 (
-                    value,
+                    serialize_calc_result(op_name, &evaluation)?,
                     format!(
                         "terminalq_finance::evaluate_cap_policy(risk_band={}, cap={}%, cap_eligible=single_name_equity)",
                         risk_band.value(),
@@ -930,43 +906,23 @@ impl ToolHandler for DeterministicCalculateTool {
                 )
             }
             DeterministicCalculationOperation::PortfolioDrift => {
-                let holdings = parsed.holdings.as_deref().ok_or_else(|| {
+                let target_raw = parsed.target_mix.as_ref().ok_or_else(|| {
                     ToolExecutionError::CalculationFailed {
                         operation: op_name.to_owned(),
-                        reason: "holdings are required for portfolio_drift".to_owned(),
+                        reason: "target_mix is required for portfolio_drift".to_owned(),
                     }
                 })?;
-                let currency = parsed.currency.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "currency is required for portfolio_drift".to_owned(),
-                    }
-                })?;
-                let target_raw =
-                    parsed
-                        .target_mix
-                        .ok_or_else(|| ToolExecutionError::CalculationFailed {
-                            operation: op_name.to_owned(),
-                            reason: "target_mix is required for portfolio_drift".to_owned(),
-                        })?;
                 let target_mix = TargetMix::new(
                     target_raw.equity_pct,
                     target_raw.fixed_income_pct,
                     target_raw.cash_pct,
                 )
                 .map_err(|err| map_finance_err(op_name, err))?;
-                let valued = value_portfolio(&parsed.as_of, currency, holdings)
-                    .map_err(|err| map_finance_err(op_name, err))?;
+                let valued = value_input_portfolio(&parsed, op_name)?;
                 let drift = compute_portfolio_drift(&valued, target_mix)
                     .map_err(|err| map_finance_err(op_name, err))?;
-                let value = serde_json::to_value(&drift).map_err(|err| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: err.to_string(),
-                    }
-                })?;
                 (
-                    value,
+                    serialize_calc_result(op_name, &drift)?,
                     format!(
                         "terminalq_finance::compute_portfolio_drift(target={}eq/{}fi/{}cash, $50-rounded transfer)",
                         target_mix.equity_pct, target_mix.fixed_income_pct, target_mix.cash_pct
@@ -974,40 +930,19 @@ impl ToolHandler for DeterministicCalculateTool {
                 )
             }
             DeterministicCalculationOperation::MegacapCluster => {
-                let holdings = parsed.holdings.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "holdings are required for megacap_cluster".to_owned(),
-                    }
-                })?;
-                let currency = parsed.currency.as_deref().ok_or_else(|| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: "currency is required for megacap_cluster".to_owned(),
-                    }
-                })?;
-                let valued = value_portfolio(&parsed.as_of, currency, holdings)
-                    .map_err(|err| map_finance_err(op_name, err))?;
-                let symbols_owned: Vec<String> = parsed.cluster_symbols.unwrap_or_else(|| {
-                    DEMO_MEGACAP_SYMBOLS
-                        .iter()
-                        .map(|sym| (*sym).to_owned())
-                        .collect()
-                });
+                let valued = value_input_portfolio(&parsed, op_name)?;
+                let symbols_owned: Vec<String> =
+                    parsed.cluster_symbols.clone().unwrap_or_else(|| {
+                        DEMO_MEGACAP_SYMBOLS
+                            .iter()
+                            .map(|sym| (*sym).to_owned())
+                            .collect()
+                    });
                 let symbol_refs: Vec<&str> = symbols_owned.iter().map(String::as_str).collect();
                 let cluster = compute_megacap_cluster(&valued, &symbol_refs);
-                let value = serde_json::to_value(&cluster).map_err(|err| {
-                    ToolExecutionError::CalculationFailed {
-                        operation: op_name.to_owned(),
-                        reason: err.to_string(),
-                    }
-                })?;
                 (
-                    value,
-                    format!(
-                        "terminalq_finance::compute_megacap_cluster(symbols=[{}])",
-                        symbol_refs.join(",")
-                    ),
+                    serialize_calc_result(op_name, &cluster)?,
+                    format_megacap_formula_summary(&symbol_refs),
                 )
             }
             DeterministicCalculationOperation::MoveApproximation => {
@@ -1186,6 +1121,65 @@ fn validate_operation_fields(
     Ok(())
 }
 
+fn value_input_portfolio(
+    parsed: &DeterministicCalculateInput,
+    op_name: &str,
+) -> Result<ValuedPortfolio, ToolExecutionError> {
+    let holdings =
+        parsed
+            .holdings
+            .as_deref()
+            .ok_or_else(|| ToolExecutionError::CalculationFailed {
+                operation: op_name.to_owned(),
+                reason: format!("holdings are required for {op_name}"),
+            })?;
+    let currency =
+        parsed
+            .currency
+            .as_deref()
+            .ok_or_else(|| ToolExecutionError::CalculationFailed {
+                operation: op_name.to_owned(),
+                reason: format!("currency is required for {op_name}"),
+            })?;
+    value_portfolio(&parsed.as_of, currency, holdings).map_err(|err| map_finance_err(op_name, err))
+}
+
+fn serialize_calc_result<T: Serialize>(
+    op_name: &str,
+    value: &T,
+) -> Result<Value, ToolExecutionError> {
+    serde_json::to_value(value).map_err(|err| ToolExecutionError::CalculationFailed {
+        operation: op_name.to_owned(),
+        reason: err.to_string(),
+    })
+}
+
+fn format_megacap_formula_summary(symbols: &[&str]) -> String {
+    const PREFIX: &str = "terminalq_finance::compute_megacap_cluster(symbols=[";
+    const SUFFIX: &str = "])";
+    let full = format!("{PREFIX}{}{SUFFIX}", symbols.join(","));
+    if full.chars().count() <= MAX_FORMULA_SUMMARY_LEN {
+        return full;
+    }
+
+    let tail = format!(",... ({} total){SUFFIX}", symbols.len());
+    let budget = MAX_FORMULA_SUMMARY_LEN
+        .saturating_sub(PREFIX.chars().count())
+        .saturating_sub(tail.chars().count());
+    let mut rendered = String::new();
+    for sym in symbols {
+        let sep_len = if rendered.is_empty() { 0 } else { 1 };
+        if rendered.chars().count() + sep_len + sym.chars().count() > budget {
+            break;
+        }
+        if !rendered.is_empty() {
+            rendered.push(',');
+        }
+        rendered.push_str(sym);
+    }
+    format!("{PREFIX}{rendered}{tail}")
+}
+
 fn map_finance_err(operation: &str, err: FinanceError) -> ToolExecutionError {
     ToolExecutionError::CalculationFailed {
         operation: operation.to_owned(),
@@ -1201,7 +1195,8 @@ fn build_calculation_id(
     let candidate = if preferred.len() <= 128 {
         preferred
     } else {
-        format!("calc_{}", &digest.as_str()[..24])
+        let combined = sha256_canonical_json(&json!([call_id.as_str(), digest.as_str()]));
+        format!("calc_{}_{}", &call_id.as_str()[..48], &combined[..24])
     };
     CalculationId::parse(candidate).map_err(|err| ToolExecutionError::EnvelopeInvalid {
         key: ToolManifestKey::parse(
@@ -1421,10 +1416,10 @@ pub fn deterministic_calculate_manifest_spec() -> ToolManifestSpec {
                 "type": "string",
                 "enum": ["single_name_equity", "broad_market_etf", "fixed_income_etf", "cash"]
             },
-            "shares": { "type": ["integer", "null"], "minimum": 0 },
-            "market_value_cents": { "type": "integer", "minimum": 0 },
-            "last_price_cents": { "type": ["integer", "null"], "minimum": 0 },
-            "change_bps": { "type": ["integer", "null"] }
+            "shares": { "type": ["integer", "null"], "minimum": 0, "maximum": u64::MAX },
+            "market_value_cents": { "type": "integer", "minimum": 0, "maximum": i64::MAX },
+            "last_price_cents": { "type": ["integer", "null"], "minimum": 0, "maximum": i64::MAX },
+            "change_bps": { "type": ["integer", "null"], "minimum": i64::MIN, "maximum": i64::MAX }
         }
     });
 
@@ -1494,8 +1489,8 @@ pub fn deterministic_calculate_manifest_spec() -> ToolManifestSpec {
                     "uniqueItems": true,
                     "items": { "type": "string", "minLength": 1, "maxLength": 16 }
                 },
-                "pts_tenths": { "type": "integer" },
-                "total_value_cents": { "type": "integer", "minimum": 1 }
+                "pts_tenths": { "type": "integer", "minimum": i64::MIN, "maximum": i64::MAX },
+                "total_value_cents": { "type": "integer", "minimum": 1, "maximum": i64::MAX }
             },
             "oneOf": [
                 {
