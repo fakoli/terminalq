@@ -5,6 +5,7 @@ import {
   IDENTIFIER_PATTERN,
   UTF8_ENCODER,
   createApiClient,
+  hasAllowedKeys,
   hasExactKeys,
   hasJsonObjectWithoutDuplicateKeys,
   hasMediaType,
@@ -101,7 +102,7 @@ const ROOM_CONFLICT_DETAIL = "The room operation could not be completed because 
 const ROOM_CONFLICT_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
 const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
 const MAX_PROBLEM_INSTANCE_LENGTH = 240;
-const INVITATION_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const INVITATION_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 const MAX_ROOM_PAYLOAD_BYTES = 1_000_000;
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 
@@ -148,12 +149,12 @@ export interface RoomsApiClient {
     roomId: Identifier,
     request: RoomRenewRequest,
     signal?: AbortSignal,
-  ): Promise<RoomLifecycleResult>;
+  ): Promise<RoomDetail>;
   promoteRoom(
     roomId: Identifier,
     request: RoomPromoteRequest,
     signal?: AbortSignal,
-  ): Promise<RoomLifecycleResult>;
+  ): Promise<RoomDetail>;
   getRoomTombstone(roomId: Identifier, signal?: AbortSignal): Promise<RoomTombstone>;
   listMembers(roomId: Identifier, signal?: AbortSignal): Promise<RoomMemberList>;
   updateMember(
@@ -416,18 +417,33 @@ function isRoomExecutionLimitsShape(value: unknown): value is RoomExecutionLimit
 function isTemporaryRoomRetentionShape(value: unknown): value is TemporaryRoomRetention {
   return (
     isRecord(value) &&
-    isSafeIntegerAtLeast(value.ttl_hours, 1) &&
+    hasExactKeys(value, [
+      "ttl_hours",
+      "purge_within_minutes",
+      "durable_memory_enabled",
+      "backup_excluded",
+      "tombstone_retained",
+      "retention_notice",
+    ]) &&
+    isSafeIntInRange(value.ttl_hours, 1, 168) &&
     isSafeIntInRange(value.purge_within_minutes, 1, 60) &&
     typeof value.durable_memory_enabled === "boolean" &&
     typeof value.backup_excluded === "boolean" &&
     value.tombstone_retained === true &&
-    typeof value.retention_notice === "string"
+    typeof value.retention_notice === "string" &&
+    value.retention_notice.length >= 1 &&
+    value.retention_notice.length <= 500
   );
 }
 
 function isRoomReadStateShape(value: unknown): value is RoomReadState {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["room_id", "principal_id", "last_read_seq", "unread_counts", "revision", "updated_at"],
+      ["reading_position_contribution_id"],
+    ) &&
     isIdentifier(value.room_id) &&
     isIdentifier(value.principal_id) &&
     isSafeIntegerAtLeast(value.last_read_seq, 0) &&
@@ -444,6 +460,11 @@ function isRoomReadStateShape(value: unknown): value is RoomReadState {
 function isRoomCoreDescriptorShape(value: unknown): value is RoomCoreDescriptor {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["room_id", "title", "profile", "owner_principal_id", "revision", "created_at"],
+      ["room_role", "purpose"],
+    ) &&
     isIdentifier(value.room_id) &&
     typeof value.title === "string" &&
     value.title.trim().length > 0 &&
@@ -463,6 +484,21 @@ function isRoomCoreDescriptorShape(value: unknown): value is RoomCoreDescriptor 
 function isRoomPolicyShape(value: unknown): value is RoomPolicy {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "room_kind",
+        "room_status",
+        "reply_policy",
+        "execution_limits",
+        "policy_revision",
+        "roster_revision",
+        "durable_memory_enabled",
+        "backup_excluded",
+        "shared_human_rooms_enabled",
+      ],
+      ["expires_at", "archived_at", "temporary_retention"],
+    ) &&
     (value.room_kind === "persistent" || value.room_kind === "temporary") &&
     (value.room_status === "active" ||
       value.room_status === "archived" ||
@@ -484,6 +520,14 @@ function isRoomPolicyShape(value: unknown): value is RoomPolicy {
 function isBotCapabilityDisclosureShape(value: unknown): value is BotCapabilityDisclosure {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "operator_name",
+      "processing_destination",
+      "requested_capabilities",
+      "effective_permissions",
+      "personal_resource_access_granted",
+      "private_publish_permission_granted",
+    ]) &&
     typeof value.operator_name === "string" &&
     value.operator_name.trim().length > 0 &&
     typeof value.processing_destination === "string" &&
@@ -498,6 +542,11 @@ function isBotCapabilityDisclosureShape(value: unknown): value is BotCapabilityD
 function isHistoryBoundaryShape(value: unknown): value is HistoryBoundary {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["mode", "visible_from_seq", "summary"],
+      ["visible_through_seq"],
+    ) &&
     (value.mode === "future_only" || value.mode === "explicit_range") &&
     isSafeIntegerAtLeast(value.visible_from_seq, 0) &&
     (value.visible_through_seq === undefined ||
@@ -508,32 +557,81 @@ function isHistoryBoundaryShape(value: unknown): value is HistoryBoundary {
 }
 
 function isRoomMemberShape(value: unknown): value is RoomMember {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      [
+        "principal_id",
+        "kind",
+        "display_name",
+        "room_role",
+        "status",
+        "history_visible_from_seq",
+        "joined_at",
+      ],
+      [
+        "handle",
+        "removed_at",
+        "specialty",
+        "availability_status",
+        "availability_label",
+        "bot_disclosure",
+      ],
+    )
+  ) {
+    return false;
+  }
+  if (
+    !isIdentifier(value.principal_id) ||
+    (value.kind !== "human" && value.kind !== "bot") ||
+    typeof value.display_name !== "string" ||
+    value.display_name.trim().length === 0 ||
+    (value.handle !== undefined && typeof value.handle !== "string") ||
+    (value.room_role !== "owner" && value.room_role !== "member" && value.room_role !== "viewer") ||
+    (value.status !== "active" && value.status !== "invited" && value.status !== "removed") ||
+    !isSafeIntegerAtLeast(value.history_visible_from_seq, 0) ||
+    typeof value.joined_at !== "string" ||
+    !isUtcTimestamp(value.joined_at) ||
+    !isNullableUtcTimestamp(value.removed_at) ||
+    (value.specialty !== undefined && value.specialty !== null && typeof value.specialty !== "string")
+  ) {
+    return false;
+  }
+  if (value.kind === "bot") {
+    if (value.room_role === "owner") {
+      return false;
+    }
+    if (!isBotCapabilityDisclosureShape(value.bot_disclosure)) {
+      return false;
+    }
+    if (
+      value.availability_status !== undefined &&
+      !isBotAvailabilityStatusValue(value.availability_status)
+    ) {
+      return false;
+    }
+    if (
+      value.availability_label !== undefined &&
+      value.availability_label !== null &&
+      typeof value.availability_label !== "string"
+    ) {
+      return false;
+    }
+    return true;
+  }
+  // Human members must not carry bot-only disclosure or availability fields.
   return (
-    isRecord(value) &&
-    isIdentifier(value.principal_id) &&
-    (value.kind === "human" || value.kind === "bot") &&
-    typeof value.display_name === "string" &&
-    value.display_name.trim().length > 0 &&
-    (value.handle === undefined || typeof value.handle === "string") &&
-    (value.room_role === "owner" || value.room_role === "member" || value.room_role === "viewer") &&
-    (value.status === "active" || value.status === "invited" || value.status === "removed") &&
-    isSafeIntegerAtLeast(value.history_visible_from_seq, 0) &&
-    typeof value.joined_at === "string" &&
-    isUtcTimestamp(value.joined_at) &&
-    isNullableUtcTimestamp(value.removed_at) &&
-    (value.specialty === undefined || value.specialty === null || typeof value.specialty === "string") &&
-    (value.availability_status === undefined ||
-      isBotAvailabilityStatusValue(value.availability_status)) &&
-    (value.availability_label === undefined ||
-      value.availability_label === null ||
-      typeof value.availability_label === "string") &&
-    (value.bot_disclosure === undefined || isBotCapabilityDisclosureShape(value.bot_disclosure))
+    value.bot_disclosure === undefined &&
+    value.availability_status === undefined &&
+    value.availability_label === undefined
   );
 }
 
 function isRoomDetailShape(value: unknown): value is RoomDetail {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["room", "policy", "members", "watermark", "unread", "updated_at"]) &&
     isRoomCoreDescriptorShape(value.room) &&
     isRoomPolicyShape(value.policy) &&
     Array.isArray(value.members) &&
@@ -548,6 +646,14 @@ function isRoomDetailShape(value: unknown): value is RoomDetail {
 function isRoomLifecycleResultShape(value: unknown): value is RoomLifecycleResult {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "room",
+      "policy",
+      "cancelled_turn_ids",
+      "cancelled_run_ids",
+      "revoked_invitation_ids",
+      "occurred_at",
+    ]) &&
     isRoomCoreDescriptorShape(value.room) &&
     isRoomPolicyShape(value.policy) &&
     isIdentifierArray(value.cancelled_turn_ids) &&
@@ -561,6 +667,7 @@ function isRoomLifecycleResultShape(value: unknown): value is RoomLifecycleResul
 function isRoomTombstoneShape(value: unknown): value is RoomTombstone {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["room_id", "expired_at", "purged_at", "policy_reason"]) &&
     isIdentifier(value.room_id) &&
     typeof value.expired_at === "string" &&
     isUtcTimestamp(value.expired_at) &&
@@ -573,6 +680,7 @@ function isRoomTombstoneShape(value: unknown): value is RoomTombstone {
 function isRoomMemberListShape(value: unknown): value is RoomMemberList {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["room_id", "roster_revision", "members"]) &&
     isIdentifier(value.room_id) &&
     isSafeIntegerAtLeast(value.roster_revision, 0) &&
     Array.isArray(value.members) &&
@@ -583,6 +691,17 @@ function isRoomMemberListShape(value: unknown): value is RoomMemberList {
 function isRoomMemberRemovalResultShape(value: unknown): value is RoomMemberRemovalResult {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "room_id",
+      "principal_id",
+      "removed",
+      "roster_revision",
+      "room_revision",
+      "cancelled_turn_ids",
+      "cancelled_run_ids",
+      "authorship_retained",
+      "removed_at",
+    ]) &&
     isIdentifier(value.room_id) &&
     isIdentifier(value.principal_id) &&
     typeof value.removed === "boolean" &&
@@ -597,39 +716,74 @@ function isRoomMemberRemovalResultShape(value: unknown): value is RoomMemberRemo
 }
 
 function isRoomInvitationShape(value: unknown): value is RoomInvitation {
-  return (
-    isRecord(value) &&
-    isIdentifier(value.invitation_id) &&
-    isIdentifier(value.room_id) &&
-    typeof value.room_title === "string" &&
-    value.room_title.trim().length > 0 &&
-    typeof value.invitation_code === "string" &&
-    INVITATION_CODE_PATTERN.test(value.invitation_code) &&
-    isIdentifier(value.invitee_principal_id) &&
-    (value.invitee_kind === "human" || value.invitee_kind === "bot") &&
-    typeof value.invitee_display_name === "string" &&
-    isIdentifier(value.invited_by_principal_id) &&
-    (value.room_role === "member" || value.room_role === "viewer") &&
-    (value.status === "pending" ||
-      value.status === "accepted" ||
-      value.status === "revoked" ||
-      value.status === "expired") &&
-    isSafeIntegerAtLeast(value.revision, 1) &&
-    isHistoryBoundaryShape(value.history_boundary) &&
-    typeof value.included_context_summary === "string" &&
-    (value.bot_disclosure === undefined || isBotCapabilityDisclosureShape(value.bot_disclosure)) &&
-    typeof value.owner_confirmed_disclosure === "boolean" &&
-    typeof value.created_at === "string" &&
-    isUtcTimestamp(value.created_at) &&
-    typeof value.expires_at === "string" &&
-    isUtcTimestamp(value.expires_at) &&
-    isNullableUtcTimestamp(value.resolved_at)
-  );
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      [
+        "invitation_id",
+        "room_id",
+        "room_title",
+        "invitation_code",
+        "invitee_principal_id",
+        "invitee_kind",
+        "invitee_display_name",
+        "invited_by_principal_id",
+        "room_role",
+        "status",
+        "revision",
+        "history_boundary",
+        "included_context_summary",
+        "owner_confirmed_disclosure",
+        "created_at",
+        "expires_at",
+      ],
+      ["bot_disclosure", "resolved_at"],
+    )
+  ) {
+    return false;
+  }
+  if (
+    !isIdentifier(value.invitation_id) ||
+    !isIdentifier(value.room_id) ||
+    typeof value.room_title !== "string" ||
+    value.room_title.trim().length === 0 ||
+    typeof value.invitation_code !== "string" ||
+    !INVITATION_CODE_PATTERN.test(value.invitation_code) ||
+    !isIdentifier(value.invitee_principal_id) ||
+    (value.invitee_kind !== "human" && value.invitee_kind !== "bot") ||
+    typeof value.invitee_display_name !== "string" ||
+    !isIdentifier(value.invited_by_principal_id) ||
+    (value.room_role !== "member" && value.room_role !== "viewer") ||
+    (value.status !== "pending" &&
+      value.status !== "accepted" &&
+      value.status !== "revoked" &&
+      value.status !== "expired") ||
+    !isSafeIntegerAtLeast(value.revision, 1) ||
+    !isHistoryBoundaryShape(value.history_boundary) ||
+    typeof value.included_context_summary !== "string" ||
+    typeof value.owner_confirmed_disclosure !== "boolean" ||
+    typeof value.created_at !== "string" ||
+    !isUtcTimestamp(value.created_at) ||
+    typeof value.expires_at !== "string" ||
+    !isUtcTimestamp(value.expires_at) ||
+    !isNullableUtcTimestamp(value.resolved_at)
+  ) {
+    return false;
+  }
+  if (value.invitee_kind === "bot") {
+    return (
+      value.owner_confirmed_disclosure === true &&
+      isBotCapabilityDisclosureShape(value.bot_disclosure)
+    );
+  }
+  return value.bot_disclosure === undefined;
 }
 
 function isRoomInvitationListShape(value: unknown): value is RoomInvitationList {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["room_id", "invitations"]) &&
     isIdentifier(value.room_id) &&
     Array.isArray(value.invitations) &&
     value.invitations.every(isRoomInvitationShape)
@@ -639,6 +793,16 @@ function isRoomInvitationListShape(value: unknown): value is RoomInvitationList 
 function isRoomInvitationPreviewShape(value: unknown): value is RoomInvitationPreview {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "invitation",
+        "personal_resource_access_granted",
+        "private_publish_permission_granted",
+        "can_accept",
+      ],
+      ["unavailable_reason"],
+    ) &&
     isRoomInvitationShape(value.invitation) &&
     value.personal_resource_access_granted === false &&
     value.private_publish_permission_granted === false &&
@@ -652,6 +816,13 @@ function isRoomInvitationPreviewShape(value: unknown): value is RoomInvitationPr
 function isRoomInvitationAcceptResultShape(value: unknown): value is RoomInvitationAcceptResult {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "invitation",
+      "member",
+      "room_id",
+      "roster_revision",
+      "room_revision",
+    ]) &&
     isRoomInvitationShape(value.invitation) &&
     isRoomMemberShape(value.member) &&
     isIdentifier(value.room_id) &&
@@ -824,11 +995,7 @@ export function createRoomsApiClient(options: ApiClientOptions = {}): RoomsApiCl
 
     async renewRoom(roomId, body, signal) {
       const id = assertIdentifier(roomId, "room identifier");
-      return requestJson(
-        `rooms/${id}/renew`,
-        { method: "POST", body, signal },
-        isRoomLifecycleResultShape,
-      );
+      return requestJson(`rooms/${id}/renew`, { method: "POST", body, signal }, isRoomDetailShape);
     },
 
     async promoteRoom(roomId, body, signal) {
@@ -836,7 +1003,7 @@ export function createRoomsApiClient(options: ApiClientOptions = {}): RoomsApiCl
       return requestJson(
         `rooms/${id}/promote`,
         { method: "POST", body, signal },
-        isRoomLifecycleResultShape,
+        isRoomDetailShape,
       );
     },
 

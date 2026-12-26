@@ -503,6 +503,7 @@ export function RoomCreateDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const keyCounterRef = useRef(0);
   const pendingKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const submitGenRef = useRef(0);
 
   const [title, setTitle] = useState("");
   const [purpose, setPurpose] = useState("");
@@ -528,12 +529,14 @@ export function RoomCreateDialog({
   useEffect(() => {
     if (!open) {
       pendingKeyRef.current = null;
+      submitGenRef.current += 1;
       return;
     }
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setLocalError(null);
     pendingKeyRef.current = null;
+    submitGenRef.current += 1;
 
     if (mode === "promote") {
       setConfirmPromotion(false);
@@ -612,6 +615,7 @@ export function RoomCreateDialog({
       selectedPreset?.preset_id ?? null,
     ]);
     const idempotencyKey = resolveStableIdempotencyKey("idem_room_create", signature);
+    const submitGen = (submitGenRef.current += 1);
 
     const request = buildRoomCreatePayload({
       title: trimmedTitle,
@@ -622,13 +626,18 @@ export function RoomCreateDialog({
       idempotencyKey,
     });
 
-    void Promise.resolve(onCreateRoom?.(request))
-      .then(() => {
-        pendingKeyRef.current = null;
-      })
-      .catch((err: unknown) => {
-        setLocalError(err instanceof Error ? err.message : "Failed to create room.");
-      });
+    void (async () => {
+      try {
+        await onCreateRoom?.(request);
+        if (pendingKeyRef.current?.key === idempotencyKey) {
+          pendingKeyRef.current = null;
+        }
+      } catch (err: unknown) {
+        if (submitGenRef.current === submitGen) {
+          setLocalError(err instanceof Error ? err.message : "Failed to create room.");
+        }
+      }
+    })();
   };
 
   const handlePromoteSubmit = (event: FormEvent<HTMLElement>) => {
@@ -650,6 +659,7 @@ export function RoomCreateDialog({
       enableDurableMemory,
     ]);
     const idempotencyKey = resolveStableIdempotencyKey("idem_room_promote", signature);
+    const submitGen = (submitGenRef.current += 1);
 
     const request: RoomPromotePayload = {
       confirm_promotion: true,
@@ -658,13 +668,18 @@ export function RoomCreateDialog({
       idempotency_key: idempotencyKey,
     };
 
-    void Promise.resolve(onPromoteRoom?.(promotionTarget.room_id, request))
-      .then(() => {
-        pendingKeyRef.current = null;
-      })
-      .catch((err: unknown) => {
-        setLocalError(err instanceof Error ? err.message : "Failed to promote room.");
-      });
+    void (async () => {
+      try {
+        await onPromoteRoom?.(promotionTarget.room_id, request);
+        if (pendingKeyRef.current?.key === idempotencyKey) {
+          pendingKeyRef.current = null;
+        }
+      } catch (err: unknown) {
+        if (submitGenRef.current === submitGen) {
+          setLocalError(err instanceof Error ? err.message : "Failed to promote room.");
+        }
+      }
+    })();
   };
 
   return (

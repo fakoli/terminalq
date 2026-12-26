@@ -101,6 +101,14 @@ const MEMBERS_FIXTURE: readonly RoomMember[] = [
     specialty: "filings and market context",
     availability_status: "working",
     availability_label: "Working on Q4 filings",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read", "room.dispatch"],
+      effective_permissions: ["room.read", "room.dispatch"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
   },
   {
     principal_id: "prn_risk_bot",
@@ -115,6 +123,14 @@ const MEMBERS_FIXTURE: readonly RoomMember[] = [
     specialty: "mandate and concentration review",
     availability_status: "available",
     availability_label: "Available for risk checks",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read", "room.dispatch"],
+      effective_permissions: ["room.read", "room.dispatch"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
   },
   {
     principal_id: "prn_approval_bot",
@@ -129,6 +145,14 @@ const MEMBERS_FIXTURE: readonly RoomMember[] = [
     specialty: "ledger verification",
     availability_status: "awaiting_approval",
     availability_label: "Awaiting approval for portfolio read",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read", "portfolio.inspect"],
+      effective_permissions: ["room.read"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
   },
   {
     principal_id: "prn_paused_bot",
@@ -143,6 +167,14 @@ const MEMBERS_FIXTURE: readonly RoomMember[] = [
     specialty: "macro context",
     availability_status: "paused",
     availability_label: "Paused by room owner",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read"],
+      effective_permissions: ["room.read"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
   },
 ];
 
@@ -353,6 +385,78 @@ describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
     expect(detail.room.room_id).toBe("room_night_wire");
     expect(presence.durable).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("accepts HTTP 200 RoomDetail from renewRoom and promoteRoom and rejects invalid bot invitations", async () => {
+    const promotedDetail = makeRoomDetail({
+      ...ROOM_B,
+      room_kind: "persistent",
+      expires_at: null,
+      revision: 3,
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/renew") || url.endsWith("/promote")) {
+        return new Response(JSON.stringify(promotedDetail), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/invitations")) {
+        return new Response(
+          JSON.stringify({
+            invitation_id: "inv_bad_bot",
+            room_id: "room_night_wire",
+            room_title: "Night Wire",
+            invitation_code: "bad.code",
+            invitee_principal_id: "prn_wire_bot",
+            invitee_kind: "bot",
+            invitee_display_name: "Desk Wire",
+            invited_by_principal_id: "prn_owner_human",
+            room_role: "member",
+            status: "pending",
+            revision: 1,
+            history_boundary: {
+              mode: "future_only",
+              visible_from_seq: 10,
+              summary: "Future only",
+            },
+            included_context_summary: "Future only",
+            owner_confirmed_disclosure: false,
+            created_at: "2026-01-15T14:00:00Z",
+            expires_at: "2026-01-16T14:00:00Z",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const client = createRoomsApiClient({ fetchImplementation: fetchMock });
+    const renewed = await client.renewRoom("room_temp_scratch", {
+      extend_hours: 24,
+      expected_revision: 2,
+    });
+    const promoted = await client.promoteRoom("room_temp_scratch", {
+      confirm_promotion: true,
+      expected_revision: 2,
+    });
+    expect(renewed.room.room_id).toBe("room_temp_scratch");
+    expect(promoted.policy.room_kind).toBe("persistent");
+
+    await expect(
+      client.createInvitation("room_night_wire", {
+        invitee_principal_id: "prn_wire_bot",
+        invitee_kind: "bot",
+        room_role: "member",
+        history_mode: "future_only",
+        confirm_bot_disclosure: true,
+        idempotency_key: "idem_inv_bad",
+      }),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
   it("parses HTTP 409 RoomConflictProblem into RoomConflictProblemError and rejects invalid IDs or payloads", async () => {
@@ -994,5 +1098,51 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
 
     expect(onCreateInvitation).not.toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).toContain("non-negative sequence number");
+  });
+
+  it("invalidates bot disclosure confirmation when botCandidates is replaced while open", () => {
+    const botB: InvitableBotCandidate = {
+      principal_id: "prn_other_bot",
+      display_name: "External Bot",
+      disclosure: {
+        operator_name: "External Operator",
+        processing_destination: "remote-region-x",
+        requested_capabilities: ["room.read"],
+        effective_permissions: ["room.read"],
+        personal_resource_access_granted: false,
+        private_publish_permission_granted: false,
+      },
+    };
+
+    const { rerender } = render(
+      <RoomInviteDialog
+        open
+        mode="create"
+        roomTitle="Night Wire"
+        botCandidates={BOT_CANDIDATES}
+        onClose={vi.fn()}
+        onCreateInvitation={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("PARTICIPANT TYPE"), {
+      target: { value: "bot" },
+    });
+    fireEvent.click(screen.getByTestId("confirm-bot-disclosure-checkbox"));
+    expect((screen.getByTestId("create-invite-submit") as HTMLButtonElement).disabled).toBe(false);
+
+    rerender(
+      <RoomInviteDialog
+        open
+        mode="create"
+        roomTitle="Night Wire"
+        botCandidates={[botB]}
+        onClose={vi.fn()}
+        onCreateInvitation={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("bot-disclosure-operator").textContent).toBe("External Operator");
+    expect((screen.getByTestId("create-invite-submit") as HTMLButtonElement).disabled).toBe(true);
   });
 });

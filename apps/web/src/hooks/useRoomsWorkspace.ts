@@ -106,11 +106,11 @@ export interface RoomsWorkspaceState {
   readonly promoteRoom: (
     roomId: Identifier,
     request: RoomPromoteRequest,
-  ) => Promise<RoomLifecycleResult>;
+  ) => Promise<RoomDetail>;
   readonly renewRoom: (
     roomId: Identifier,
     request: RoomRenewRequest,
-  ) => Promise<RoomLifecycleResult>;
+  ) => Promise<RoomDetail>;
   readonly archiveRoom: (
     roomId: Identifier,
     request: RoomArchiveRequest,
@@ -217,6 +217,7 @@ export function useRoomsWorkspace({
   const defaultClientRef = useRef<RoomsApiClient | null>(null);
   const resolvedClient = roomsClient ?? (defaultClientRef.current ??= createRoomsApiClient());
 
+  const [ownerPrincipalId, setOwnerPrincipalId] = useState<Identifier | null>(principalId);
   const [rooms, setRooms] = useState<readonly RoomSummary[]>(() =>
     principalId ? initialRooms : [],
   );
@@ -263,6 +264,7 @@ export function useRoomsWorkspace({
       return;
     }
     prevPrincipalIdRef.current = principalId;
+    setOwnerPrincipalId(principalId);
     setRooms(principalId && !autoLoad ? initialRooms : []);
     setActiveRoomId(
       principalId && !autoLoad ? pickInitialRoomId(initialRooms, initialActiveRoomId) : null,
@@ -282,6 +284,8 @@ export function useRoomsWorkspace({
       if (!capturedPrincipal) {
         return;
       }
+      const key = scopeKey(capturedPrincipal, roomId);
+      const capturedDraftVersion = draftEditVersionRef.current[key] ?? 0;
 
       const [detailResult, draftResult, presenceResult] = await Promise.allSettled([
         resolvedClient.getRoom(roomId, signal),
@@ -297,7 +301,6 @@ export function useRoomsWorkspace({
         const detail = detailResult.value;
         setRoomDetailsById((prev) => ({ ...prev, [roomId]: detail }));
         setUnreadByRoomId((prev) => ({ ...prev, [roomId]: detail.unread.unread_counts }));
-        const key = scopeKey(capturedPrincipal, roomId);
         setReadingPositionsByScopeKey((prev) => {
           const existing = prev[key];
           const nextLastReadSeq = Math.max(existing?.lastReadSeq ?? 0, detail.unread.last_read_seq);
@@ -316,11 +319,17 @@ export function useRoomsWorkspace({
         });
       }
 
-      if (draftResult.status === "fulfilled" && draftResult.value.draft) {
+      if (
+        draftResult.status === "fulfilled" &&
+        draftResult.value.draft &&
+        (draftEditVersionRef.current[key] ?? 0) === capturedDraftVersion
+      ) {
         const serverDraft = draftResult.value.draft;
-        const key = scopeKey(capturedPrincipal, roomId);
         setDraftsByScopeKey((prev) => {
-          if (prev[key]?.dirty) {
+          if (
+            prev[key]?.dirty ||
+            (draftEditVersionRef.current[key] ?? 0) !== capturedDraftVersion
+          ) {
             return prev;
           }
           return {
@@ -838,28 +847,56 @@ export function useRoomsWorkspace({
     );
   }, []);
 
+  const applyRoomDetailUpdate = useCallback((detail: RoomDetail) => {
+    setRoomDetailsById((prev) => ({
+      ...prev,
+      [detail.room.room_id]: detail,
+    }));
+    setUnreadByRoomId((prev) => ({
+      ...prev,
+      [detail.room.room_id]: detail.unread.unread_counts,
+    }));
+    setRooms((prev) =>
+      prev.map((room) =>
+        room.room_id === detail.room.room_id
+          ? {
+              ...room,
+              title: detail.room.title,
+              revision: detail.room.revision,
+              room_kind: detail.policy.room_kind,
+              room_status: detail.policy.room_status,
+              expires_at: detail.policy.expires_at ?? null,
+              archived_at: detail.policy.archived_at ?? null,
+              unread_counts: detail.unread.unread_counts,
+              updated_at: detail.updated_at,
+            }
+          : room,
+      ),
+    );
+  }, []);
+
   const promoteRoom = useCallback(
-    async (roomId: Identifier, request: RoomPromoteRequest): Promise<RoomLifecycleResult> => {
+    async (roomId: Identifier, request: RoomPromoteRequest): Promise<RoomDetail> => {
       const capturedPrincipal = principalIdRef.current;
-      const result = await resolvedClient.promoteRoom(roomId, request);
+      const detail = await resolvedClient.promoteRoom(roomId, request);
       if (principalIdRef.current === capturedPrincipal) {
-        applyLifecycleUpdate(result);
+        applyRoomDetailUpdate(detail);
       }
-      return result;
+      return detail;
     },
-    [applyLifecycleUpdate, resolvedClient],
+    [applyRoomDetailUpdate, resolvedClient],
   );
 
   const renewRoom = useCallback(
-    async (roomId: Identifier, request: RoomRenewRequest): Promise<RoomLifecycleResult> => {
+    async (roomId: Identifier, request: RoomRenewRequest): Promise<RoomDetail> => {
       const capturedPrincipal = principalIdRef.current;
-      const result = await resolvedClient.renewRoom(roomId, request);
+      const detail = await resolvedClient.renewRoom(roomId, request);
       if (principalIdRef.current === capturedPrincipal) {
-        applyLifecycleUpdate(result);
+        applyRoomDetailUpdate(detail);
       }
-      return result;
+      return detail;
     },
-    [applyLifecycleUpdate, resolvedClient],
+    [applyRoomDetailUpdate, resolvedClient],
   );
 
   const archiveRoom = useCallback(
@@ -983,52 +1020,80 @@ export function useRoomsWorkspace({
     [resolvedClient],
   );
 
-  const activeRoomDetail = activeRoomId ? (roomDetailsById[activeRoomId] ?? null) : null;
+  const isCurrentPrincipal = ownerPrincipalId === principalId;
+  const scopedRooms = isCurrentPrincipal
+    ? rooms
+    : principalId && !autoLoad
+      ? initialRooms
+      : [];
+  const scopedActiveRoomId = isCurrentPrincipal
+    ? activeRoomId
+    : principalId && !autoLoad
+      ? pickInitialRoomId(initialRooms, initialActiveRoomId)
+      : null;
+  const scopedRoomDetailsById = isCurrentPrincipal ? roomDetailsById : {};
+  const scopedPresenceByRoomId = isCurrentPrincipal ? presenceByRoomId : {};
+  const scopedInvitationsByRoomId = isCurrentPrincipal ? invitationsByRoomId : {};
+  const scopedError = isCurrentPrincipal ? error : null;
+  const scopedAnnouncement = isCurrentPrincipal ? announcement : null;
+  const scopedLoading = isCurrentPrincipal ? loading : Boolean(principalId) && autoLoad;
+
+  const activeRoomDetail = scopedActiveRoomId
+    ? (scopedRoomDetailsById[scopedActiveRoomId] ?? null)
+    : null;
   const activeMembers = activeRoomDetail?.members ?? [];
-  const activeDraft = activeRoomId
-    ? (draftsByScopeKey[scopeKey(principalId, activeRoomId)] ?? EMPTY_DRAFT)
+  const activeDraft = scopedActiveRoomId
+    ? (draftsByScopeKey[scopeKey(principalId, scopedActiveRoomId)] ?? EMPTY_DRAFT)
     : EMPTY_DRAFT;
-  const activeReadingPosition = activeRoomId
-    ? (readingPositionsByScopeKey[scopeKey(principalId, activeRoomId)] ?? EMPTY_READING_POSITION)
+  const activeReadingPosition = scopedActiveRoomId
+    ? (readingPositionsByScopeKey[scopeKey(principalId, scopedActiveRoomId)] ??
+      EMPTY_READING_POSITION)
     : EMPTY_READING_POSITION;
-  const activePresence = activeRoomId ? (presenceByRoomId[activeRoomId] ?? null) : null;
+  const activePresence = scopedActiveRoomId
+    ? (scopedPresenceByRoomId[scopedActiveRoomId] ?? null)
+    : null;
 
   const hasUnsentDraftByRoomId = useMemo(() => {
     const map: Record<string, boolean> = {};
-    for (const room of rooms) {
+    for (const room of scopedRooms) {
       const draft = draftsByScopeKey[scopeKey(principalId, room.room_id)];
       map[room.room_id] = Boolean(draft && draft.body.trim().length > 0);
     }
     return map;
-  }, [draftsByScopeKey, principalId, rooms]);
+  }, [draftsByScopeKey, principalId, scopedRooms]);
 
   const normalizedUnreadByRoomId = useMemo(() => {
     const map: Record<string, UnreadCounts> = {};
-    for (const room of rooms) {
-      map[room.room_id] = unreadByRoomId[room.room_id] ?? room.unread_counts ?? ZERO_UNREAD;
+    for (const room of scopedRooms) {
+      map[room.room_id] =
+        (isCurrentPrincipal ? unreadByRoomId[room.room_id] : undefined) ??
+        room.unread_counts ??
+        ZERO_UNREAD;
     }
-    for (const [roomId, counts] of Object.entries(unreadByRoomId)) {
-      map[roomId] = counts;
+    if (isCurrentPrincipal) {
+      for (const [roomId, counts] of Object.entries(unreadByRoomId)) {
+        map[roomId] = counts;
+      }
     }
     return map;
-  }, [rooms, unreadByRoomId]);
+  }, [isCurrentPrincipal, scopedRooms, unreadByRoomId]);
 
   return {
-    rooms,
-    activeRoomId,
+    rooms: scopedRooms,
+    activeRoomId: scopedActiveRoomId,
     activeRoomDetail,
     activeMembers,
     activeDraft,
     activeReadingPosition,
     activePresence,
-    roomDetailsById,
+    roomDetailsById: scopedRoomDetailsById,
     unreadByRoomId: normalizedUnreadByRoomId,
-    presenceByRoomId,
-    invitationsByRoomId,
+    presenceByRoomId: scopedPresenceByRoomId,
+    invitationsByRoomId: scopedInvitationsByRoomId,
     hasUnsentDraftByRoomId,
-    loading,
-    error,
-    announcement,
+    loading: scopedLoading,
+    error: scopedError,
+    announcement: scopedAnnouncement,
     selectRoom,
     refreshRooms,
     refreshActiveRoom,

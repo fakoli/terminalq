@@ -196,6 +196,19 @@ function makeIdempotencyKey(prefix: string, counter: number): string {
   return `${prefix}_${Date.now()}_${counter}`;
 }
 
+function botDisclosureSignature(candidate: InvitableBotCandidate | null): string | null {
+  if (!candidate) {
+    return null;
+  }
+  return JSON.stringify([
+    candidate.principal_id,
+    candidate.disclosure.operator_name,
+    candidate.disclosure.processing_destination,
+    candidate.disclosure.requested_capabilities,
+    candidate.disclosure.effective_permissions,
+  ]);
+}
+
 function buildInviteCreatePayload(params: {
   readonly targetPrincipal: string;
   readonly inviteeKind: "human" | "bot";
@@ -663,6 +676,7 @@ export function RoomInviteDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const keyCounterRef = useRef(0);
   const pendingKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const submitGenRef = useRef(0);
 
   const [inviteeKind, setInviteeKind] = useState<"human" | "bot">("human");
   const [inviteePrincipalId, setInviteePrincipalId] = useState("");
@@ -672,7 +686,7 @@ export function RoomInviteDialog({
   const [roomRole, setRoomRole] = useState<"member" | "viewer">("viewer");
   const [historyMode, setHistoryMode] = useState<"future_only" | "explicit_range">("future_only");
   const [historyFromSeq, setHistoryFromSeq] = useState<string>("0");
-  const [confirmBotDisclosure, setConfirmBotDisclosure] = useState(false);
+  const [confirmedBotSignature, setConfirmedBotSignature] = useState<string | null>(null);
 
   const [confirmAcceptTerms, setConfirmAcceptTerms] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -691,14 +705,16 @@ export function RoomInviteDialog({
   useEffect(() => {
     if (!open) {
       pendingKeyRef.current = null;
+      submitGenRef.current += 1;
       return;
     }
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setLocalError(null);
     setConfirmAcceptTerms(false);
-    setConfirmBotDisclosure(false);
+    setConfirmedBotSignature(null);
     pendingKeyRef.current = null;
+    submitGenRef.current += 1;
 
     if (mode === "accept") {
       acceptCheckboxRef.current?.focus();
@@ -729,7 +745,7 @@ export function RoomInviteDialog({
   useEffect(() => {
     if (botCandidates.length === 0) {
       setInviteeKind((current) => (current === "bot" ? "human" : current));
-      setConfirmBotDisclosure(false);
+      setConfirmedBotSignature(null);
     }
   }, [botCandidates.length]);
 
@@ -737,6 +753,8 @@ export function RoomInviteDialog({
     botCandidates.find((candidate) => candidate.principal_id === selectedBotId) ??
     botCandidates[0] ??
     null;
+
+  const selectedBotSignature = botDisclosureSignature(selectedBot);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape") {
@@ -747,12 +765,16 @@ export function RoomInviteDialog({
 
   const handleInviteeKindChange = (nextKind: "human" | "bot") => {
     setInviteeKind(nextKind);
-    setConfirmBotDisclosure(false);
+    setConfirmedBotSignature(null);
   };
 
   const handleSelectedBotIdChange = (nextId: string) => {
     setSelectedBotId(nextId);
-    setConfirmBotDisclosure(false);
+    setConfirmedBotSignature(null);
+  };
+
+  const handleConfirmBotDisclosureChange = (checked: boolean) => {
+    setConfirmedBotSignature(checked ? selectedBotSignature : null);
   };
 
   const resolveStableIdempotencyKey = (prefix: string, signature: string): string => {
@@ -785,14 +807,16 @@ export function RoomInviteDialog({
         return;
       }
       const parsed = Number(trimmedSeq);
-      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      if (!Number.isSafeInteger(parsed)) {
         setLocalError("Enter a valid non-negative sequence number for the history boundary.");
         return;
       }
       parsedFromSeq = parsed;
     }
 
-    if (inviteeKind === "bot" && !confirmBotDisclosure) {
+    const isDisclosureConfirmed =
+      selectedBotSignature !== null && confirmedBotSignature === selectedBotSignature;
+    if (inviteeKind === "bot" && !isDisclosureConfirmed) {
       setLocalError(
         "Confirm the bot operator, processing destination, capabilities, and room permissions before inviting.",
       );
@@ -810,6 +834,7 @@ export function RoomInviteDialog({
       rosterRevision ?? null,
     ]);
     const idempotencyKey = resolveStableIdempotencyKey("idem_invite_create", signature);
+    const submitGen = (submitGenRef.current += 1);
 
     const request = buildInviteCreatePayload({
       targetPrincipal,
@@ -821,13 +846,18 @@ export function RoomInviteDialog({
       idempotencyKey,
     });
 
-    void Promise.resolve(onCreateInvitation?.(request))
-      .then(() => {
-        pendingKeyRef.current = null;
-      })
-      .catch((err: unknown) => {
-        setLocalError(err instanceof Error ? err.message : "Failed to send invitation.");
-      });
+    void (async () => {
+      try {
+        await onCreateInvitation?.(request);
+        if (pendingKeyRef.current?.key === idempotencyKey) {
+          pendingKeyRef.current = null;
+        }
+      } catch (err: unknown) {
+        if (submitGenRef.current === submitGen) {
+          setLocalError(err instanceof Error ? err.message : "Failed to send invitation.");
+        }
+      }
+    })();
   };
 
   const handleAcceptSubmit = (event: FormEvent<HTMLElement>) => {
@@ -848,6 +878,7 @@ export function RoomInviteDialog({
       preview.invitation.invitation_code,
     ]);
     const idempotencyKey = resolveStableIdempotencyKey("idem_invite_accept", signature);
+    const submitGen = (submitGenRef.current += 1);
 
     const request: InviteAcceptPayload = {
       confirm_role_and_boundary: true,
@@ -855,13 +886,18 @@ export function RoomInviteDialog({
       idempotency_key: idempotencyKey,
     };
 
-    void Promise.resolve(onAcceptInvitation?.(preview.invitation.invitation_id, request))
-      .then(() => {
-        pendingKeyRef.current = null;
-      })
-      .catch((err: unknown) => {
-        setLocalError(err instanceof Error ? err.message : "Failed to accept invitation.");
-      });
+    void (async () => {
+      try {
+        await onAcceptInvitation?.(preview.invitation.invitation_id, request);
+        if (pendingKeyRef.current?.key === idempotencyKey) {
+          pendingKeyRef.current = null;
+        }
+      } catch (err: unknown) {
+        if (submitGenRef.current === submitGen) {
+          setLocalError(err instanceof Error ? err.message : "Failed to accept invitation.");
+        }
+      }
+    })();
   };
 
   return (
@@ -882,7 +918,9 @@ export function RoomInviteDialog({
       roomRole={roomRole}
       historyMode={historyMode}
       historyFromSeq={historyFromSeq}
-      confirmBotDisclosure={confirmBotDisclosure}
+      confirmBotDisclosure={
+        selectedBotSignature !== null && confirmedBotSignature === selectedBotSignature
+      }
       confirmAcceptTerms={confirmAcceptTerms}
       onInviteeKindChange={handleInviteeKindChange}
       onInviteePrincipalIdChange={setInviteePrincipalId}
@@ -890,7 +928,7 @@ export function RoomInviteDialog({
       onRoomRoleChange={setRoomRole}
       onHistoryModeChange={setHistoryMode}
       onHistoryFromSeqChange={setHistoryFromSeq}
-      onConfirmBotDisclosureChange={setConfirmBotDisclosure}
+      onConfirmBotDisclosureChange={handleConfirmBotDisclosureChange}
       onConfirmAcceptTermsChange={setConfirmAcceptTerms}
       onInitialFocusElement={handleInitialFocusElement}
       onAcceptCheckboxElement={handleAcceptCheckboxElement}
