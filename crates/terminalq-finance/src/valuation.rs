@@ -49,21 +49,41 @@ impl AssetClass {
     }
 }
 
+/// Scale factor (`10^8`) used for exact integer rounding when valuing fractional
+/// share quantities against integer minor-unit prices.
+const FRACTIONAL_SHARE_SCALE: i128 = 100_000_000;
+
 /// Raw holding input provided to the valuation engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HoldingInput {
     pub symbol: String,
     pub name: String,
     pub asset_class: AssetClass,
-    pub shares: Option<u64>,
+    /// Exact non-negative share quantity (supports fractional shares such as `12.3456`).
+    pub shares: Option<f64>,
     pub market_value_cents: i64,
     pub last_price_cents: Option<i64>,
     /// Daily price change in basis points (1 bp = 0.01%, e.g. `84` => `+0.84%`).
     pub change_bps: Option<i64>,
+    /// Optional cost basis in the portfolio base currency's minor units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis_cents: Option<i64>,
+    /// Original holding ISO 4217 currency code prior to FX normalization (`None` when matching portfolio base).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_currency: Option<String>,
+    /// Original holding market value in `source_currency` prior to FX normalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_market_value: Option<f64>,
+    /// Deterministic FX multiplier applied to normalize `source_market_value` into the portfolio base currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_applied: Option<f64>,
+    /// Observation date (`YYYY-MM-DD`) of the FX rate applied during normalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_as_of: Option<String>,
 }
 
 impl HoldingInput {
-    /// Constructs a priced equity or ETF holding from share count and quote cents.
+    /// Constructs a priced equity or ETF holding from whole share count and quote minor units.
     pub fn from_shares_and_price(
         symbol: impl Into<String>,
         name: impl Into<String>,
@@ -92,10 +112,72 @@ impl HoldingInput {
             symbol,
             name: name.into(),
             asset_class,
-            shares: Some(shares),
+            shares: Some(shares as f64),
             market_value_cents,
             last_price_cents: Some(last_price_cents),
             change_bps,
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
+        })
+    }
+
+    /// Constructs a priced equity or ETF holding from a fractional share quantity
+    /// (such as `12.3456`) and quote minor units without truncating shares.
+    pub fn from_fractional_shares_and_price(
+        symbol: impl Into<String>,
+        name: impl Into<String>,
+        asset_class: AssetClass,
+        shares: f64,
+        last_price_cents: i64,
+        change_bps: Option<i64>,
+    ) -> Result<Self, FinanceError> {
+        let symbol = symbol.into();
+        if !shares.is_finite() || shares < 0.0 {
+            return Err(FinanceError::InvalidShares {
+                symbol,
+                shares: shares.to_string(),
+            });
+        }
+        if last_price_cents < 0 {
+            return Err(FinanceError::NegativePrice {
+                symbol,
+                price_cents: last_price_cents,
+            });
+        }
+        let canonical_shares = if shares == 0.0 { 0.0 } else { shares };
+        let scaled_shares_f64 = (canonical_shares * (FRACTIONAL_SHARE_SCALE as f64)).round();
+        if !scaled_shares_f64.is_finite() || scaled_shares_f64 >= (i128::MAX as f64) {
+            return Err(FinanceError::ArithmeticOverflow {
+                context: "fractional share scaling",
+            });
+        }
+        let scaled_shares = scaled_shares_f64 as i128;
+        let numerator = scaled_shares
+            .checked_mul(i128::from(last_price_cents))
+            .ok_or(FinanceError::ArithmeticOverflow {
+                context: "fractional position market value",
+            })?;
+        let rounded = div_round_half_away_from_zero(numerator, FRACTIONAL_SHARE_SCALE);
+        let market_value_cents =
+            i64::try_from(rounded).map_err(|_| FinanceError::ArithmeticOverflow {
+                context: "fractional position market value i64",
+            })?;
+        Ok(Self {
+            symbol,
+            name: name.into(),
+            asset_class,
+            shares: Some(canonical_shares),
+            market_value_cents,
+            last_price_cents: Some(last_price_cents),
+            change_bps,
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         })
     }
 
@@ -114,6 +196,11 @@ impl HoldingInput {
             market_value_cents,
             last_price_cents: None,
             change_bps: None,
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         }
     }
 
@@ -127,6 +214,11 @@ impl HoldingInput {
             market_value_cents,
             last_price_cents: None,
             change_bps: None,
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         }
     }
 }
@@ -138,6 +230,8 @@ pub struct ValuedHolding {
     pub name: String,
     pub asset_class: AssetClass,
     pub cap_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<f64>,
     pub market_value_cents: i64,
     pub market_value: f64,
     pub market_value_display: String,
@@ -150,6 +244,18 @@ pub struct ValuedHolding {
     pub change_bps: Option<i64>,
     pub change_pct: Option<f64>,
     pub change_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis_cents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_market_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_as_of: Option<String>,
     pub flags: Vec<String>,
 }
 
@@ -228,6 +334,102 @@ pub fn round_move_dollars_50(pts_tenths: i64, total_cents: i64) -> Result<u64, F
 pub fn format_approx_usd_50(pts_tenths: i64, total_cents: i64) -> Result<String, FinanceError> {
     let dollars = round_move_dollars_50(pts_tenths, total_cents)?;
     Ok(format!("≈{NBSP}{}", format_usd_whole(dollars)))
+}
+
+/// Returns the ISO 4217 minor-unit decimal exponent (`0` for zero-decimal
+/// currencies such as `JPY` and `KRW`; `2` for standard two-decimal currencies).
+pub fn currency_minor_unit_exponent(currency: &str) -> u32 {
+    match currency.trim().to_ascii_uppercase().as_str() {
+        "JPY" | "KRW" => 0,
+        _ => 2,
+    }
+}
+
+/// Returns the minor-unit scale factor (`1` for zero-decimal currencies such as
+/// `JPY`, `100` for two-decimal currencies such as `USD`/`EUR`/`GBP`).
+pub fn currency_minor_unit_scale(currency: &str) -> u64 {
+    match currency_minor_unit_exponent(currency) {
+        0 => 1,
+        2 => 100,
+        exp => 10u64.pow(exp),
+    }
+}
+
+/// Converts integer minor units into a floating-point major currency value
+/// using the currency's ISO 4217 minor-unit exponent (`0` for `JPY`, `2` for `USD`).
+#[inline]
+pub fn minor_units_to_f64(minor_units: i64, currency: &str) -> f64 {
+    let scale = currency_minor_unit_scale(currency) as f64;
+    (minor_units as f64) / scale
+}
+
+/// Formats integer minor units with the appropriate currency symbol and decimal
+/// precision (`USD` -> `"$121,890.05"`, `EUR` -> `"€1,000.00"`, `GBP` -> `"£1,000.00"`,
+/// `JPY` -> `"¥150,000"` without 100× scaling distortion).
+pub fn format_currency_minor_units(minor_units: i64, currency: &str) -> String {
+    let code = currency.trim().to_ascii_uppercase();
+    let exponent = currency_minor_unit_exponent(&code);
+    let negative = minor_units < 0;
+    let abs = minor_units.unsigned_abs();
+    let formatted_amount = if exponent == 0 {
+        format_with_commas(abs)
+    } else {
+        let scale = 10u64.pow(exponent);
+        let whole = abs / scale;
+        let frac = abs % scale;
+        let width = exponent as usize;
+        format!("{}.{frac:0width$}", format_with_commas(whole))
+    };
+
+    let prefix = match code.as_str() {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        "JPY" => "¥",
+        "KRW" => "₩",
+        "CAD" => "CA$",
+        "AUD" => "A$",
+        _ => "",
+    };
+
+    if prefix.is_empty() {
+        if negative {
+            format!("{MINUS_SIGN}{code} {formatted_amount}")
+        } else {
+            format!("{code} {formatted_amount}")
+        }
+    } else if negative {
+        format!("{MINUS_SIGN}{prefix}{formatted_amount}")
+    } else {
+        format!("{prefix}{formatted_amount}")
+    }
+}
+
+/// Formats an optional quote price in currency minor units (`None` -> `"—"`,
+/// `Some(22418)` in `USD` -> `"224.18"`, `Some(15000)` in `JPY` -> `"15,000"`).
+pub fn format_price_minor_units(price_minor_units: Option<i64>, currency: &str) -> String {
+    match price_minor_units {
+        None => EM_DASH.to_string(),
+        Some(units) => {
+            let exponent = currency_minor_unit_exponent(currency);
+            let negative = units < 0;
+            let abs = units.unsigned_abs();
+            let formatted = if exponent == 0 {
+                format_with_commas(abs)
+            } else {
+                let scale = 10u64.pow(exponent);
+                let whole = abs / scale;
+                let frac = abs % scale;
+                let width = exponent as usize;
+                format!("{}.{frac:0width$}", format_with_commas(whole))
+            };
+            if negative {
+                format!("{MINUS_SIGN}{formatted}")
+            } else {
+                formatted
+            }
+        }
+    }
 }
 
 /// Formats integer cents as USD with thousands separators and 2 decimal places (`"$121,890.05"`).
@@ -331,6 +533,7 @@ pub fn value_portfolio(
         return Err(FinanceError::EmptyBook);
     }
 
+    let currency = currency.into();
     let mut total_cents: i64 = 0;
     let mut seen_symbols: HashSet<&str> = HashSet::with_capacity(inputs.len());
     for item in inputs {
@@ -338,6 +541,14 @@ pub fn value_portfolio(
             return Err(FinanceError::DuplicateSymbol {
                 symbol: item.symbol.clone(),
             });
+        }
+        if let Some(shares) = item.shares {
+            if !shares.is_finite() || shares < 0.0 {
+                return Err(FinanceError::InvalidShares {
+                    symbol: item.symbol.clone(),
+                    shares: shares.to_string(),
+                });
+            }
         }
         if item.market_value_cents < 0 {
             return Err(FinanceError::NegativePositionValue {
@@ -350,6 +561,30 @@ pub fn value_portfolio(
                 return Err(FinanceError::NegativePrice {
                     symbol: item.symbol.clone(),
                     price_cents: price,
+                });
+            }
+        }
+        if let Some(cost_basis) = item.cost_basis_cents {
+            if cost_basis < 0 {
+                return Err(FinanceError::NegativeCostBasis {
+                    symbol: item.symbol.clone(),
+                    cost_basis_cents: cost_basis,
+                });
+            }
+        }
+        if let Some(source_mv) = item.source_market_value {
+            if !source_mv.is_finite() || source_mv < 0.0 {
+                return Err(FinanceError::InvalidFxProvenance {
+                    symbol: item.symbol.clone(),
+                    reason: "source_market_value must be finite and non-negative",
+                });
+            }
+        }
+        if let Some(fx_rate) = item.fx_rate_applied {
+            if !fx_rate.is_finite() || fx_rate <= 0.0 {
+                return Err(FinanceError::InvalidFxProvenance {
+                    symbol: item.symbol.clone(),
+                    reason: "fx_rate_applied must be finite and strictly positive",
                 });
             }
         }
@@ -375,33 +610,51 @@ pub fn value_portfolio(
             },
         )?;
 
+        let canonical_shares = item.shares.map(|s| if s == 0.0 { 0.0 } else { s });
+        let canonical_source_mv = item
+            .source_market_value
+            .map(|v| if v == 0.0 { 0.0 } else { v });
+
         holdings.push(ValuedHolding {
             symbol: item.symbol.clone(),
             name: item.name.clone(),
             asset_class: item.asset_class,
             cap_eligible: item.asset_class.cap_eligible(),
+            shares: canonical_shares,
             market_value_cents: item.market_value_cents,
-            market_value: cents_to_f64(item.market_value_cents),
-            market_value_display: format_usd_cents(item.market_value_cents),
+            market_value: minor_units_to_f64(item.market_value_cents, &currency),
+            market_value_display: format_currency_minor_units(item.market_value_cents, &currency),
             weight_tenths_pct,
             weight_pct: tenths_to_f64(weight_tenths_pct),
             weight_display: format_tenths_pct(weight_tenths_pct),
             last_price_cents: item.last_price_cents,
-            last_price: item.last_price_cents.map(cents_to_f64),
-            last_display: format_price_cents(item.last_price_cents),
+            last_price: item
+                .last_price_cents
+                .map(|p| minor_units_to_f64(p, &currency)),
+            last_display: format_price_minor_units(item.last_price_cents, &currency),
             change_bps: item.change_bps,
             change_pct: item.change_bps.map(bps_to_f64),
             change_display: format_change_bps(item.change_bps),
+            cost_basis_cents: item.cost_basis_cents,
+            cost_basis: item
+                .cost_basis_cents
+                .map(|cb| minor_units_to_f64(cb, &currency)),
+            source_currency: item.source_currency.clone(),
+            source_market_value: canonical_source_mv,
+            fx_rate_applied: item.fx_rate_applied,
+            fx_as_of: item.fx_as_of.clone(),
             flags: Vec::new(),
         });
     }
 
+    let total_value = minor_units_to_f64(total_cents, &currency);
+    let total_value_display = format_currency_minor_units(total_cents, &currency);
     Ok(ValuedPortfolio {
         as_of: as_of.into(),
-        currency: currency.into(),
+        currency,
         total_value_cents: total_cents,
-        total_value: cents_to_f64(total_cents),
-        total_value_display: format_usd_cents(total_cents),
+        total_value,
+        total_value_display,
         weight_sum_tenths_pct,
         weight_sum_pct: tenths_to_f64(weight_sum_tenths_pct),
         holdings,
@@ -415,55 +668,85 @@ pub fn demo_holdings() -> Vec<HoldingInput> {
             symbol: "AAPL".to_string(),
             name: "Apple Inc.".to_string(),
             asset_class: AssetClass::SingleNameEquity,
-            shares: Some(120),
+            shares: Some(120.0),
             market_value_cents: 2_690_160,
             last_price_cents: Some(22_418),
             change_bps: Some(84),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput {
             symbol: "MSFT".to_string(),
             name: "Microsoft Corp.".to_string(),
             asset_class: AssetClass::SingleNameEquity,
-            shares: Some(44),
+            shares: Some(44.0),
             market_value_cents: 1_815_220,
             last_price_cents: Some(41_255),
             change_bps: Some(-42),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput {
             symbol: "VTI".to_string(),
             name: "Vanguard Total Stock Market ETF".to_string(),
             asset_class: AssetClass::BroadMarketEtf,
-            shares: Some(180),
+            shares: Some(180.0),
             market_value_cents: 5_169_600,
             last_price_cents: Some(28_720),
             change_bps: Some(31),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput {
             symbol: "NVDA".to_string(),
             name: "NVIDIA Corp.".to_string(),
             asset_class: AssetClass::SingleNameEquity,
-            shares: Some(55),
+            shares: Some(55.0),
             market_value_cents: 981_200,
             last_price_cents: Some(17_840),
             change_bps: Some(192),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput {
             symbol: "VXUS".to_string(),
             name: "Vanguard Total International Stock ETF".to_string(),
             asset_class: AssetClass::BroadMarketEtf,
-            shares: Some(110),
+            shares: Some(110.0),
             market_value_cents: 705_100,
             last_price_cents: Some(6_410),
             change_bps: Some(-18),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput {
             symbol: "BND".to_string(),
             name: "Vanguard Total Bond Market ETF".to_string(),
             asset_class: AssetClass::FixedIncomeEtf,
-            shares: Some(85),
+            shares: Some(85.0),
             market_value_cents: 627_725,
             last_price_cents: Some(7_385),
             change_bps: Some(6),
+            cost_basis_cents: None,
+            source_currency: None,
+            source_market_value: None,
+            fx_rate_applied: None,
+            fx_as_of: None,
         },
         HoldingInput::cash(200_000),
     ]
@@ -473,11 +756,6 @@ pub fn demo_holdings() -> Vec<HoldingInput> {
 pub fn value_demo_book() -> ValuedPortfolio {
     value_portfolio("2026-12-22T21:00:00Z", "USD", &demo_holdings())
         .expect("canonical demo book must always be valid")
-}
-
-#[inline]
-pub(crate) fn cents_to_f64(cents: i64) -> f64 {
-    (cents as f64) / 100.0
 }
 
 #[inline]

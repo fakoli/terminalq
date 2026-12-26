@@ -10,6 +10,7 @@ pub mod adapters;
 pub mod cache;
 pub mod conflict_ledger;
 pub mod disclosure;
+pub mod fx;
 pub mod grounding;
 pub mod http_client;
 pub mod live_smoke;
@@ -55,6 +56,13 @@ pub use disclosure::{
     checked_disclosure_payload_summary, compute_disclosure_content_sha256,
     validate_and_mark_reusable_envelopes,
 };
+pub use fx::{
+    DEFAULT_FRED_FX_OBSERVATIONS_PATH, DEFAULT_SYNTHETIC_FX_AS_OF, FRED_FX_SERIES,
+    FredFxQuoteConvention, FredFxRateProvider, FredFxSeriesSpec, FredSeriesFetcher, FxError,
+    FxQuote, FxRateProvider, InMemoryFredFixtureFetcher, SUPPORTED_FX_CURRENCIES,
+    StaticSyntheticFxProvider, fred_fx_series_for_currency, is_supported_fx_currency,
+    parse_fred_fx_observations_json,
+};
 pub use grounding::{
     AuthorizedNumericFact, ExtractedNumericToken, GroundingAuthority, GroundingDiscrepancy,
     GroundingError, GroundingReport, MAX_REPAIR_RETRIES, NUMERIC_MATCH_TOLERANCE, NumericUnit,
@@ -85,10 +93,11 @@ pub use orchestrator::{
     PARALLEL_SPECIALISTS, detect_stripped_paid_api_env_names, sanitized_live_env_vars,
 };
 pub use portfolio_ingest::{
-    IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidatedPortfolioBook,
-    ValidatedTargetMix, ValidationIssue, ingest_portfolio_file, ingest_target_mix_file,
-    parse_portfolio_csv, parse_portfolio_json, parse_rfc4180_csv, parse_target_mix_csv,
-    parse_target_mix_json, read_bounded_utf8_file,
+    IngestError, PortfolioImportedHolding, PortfolioIngestFormat, PortfolioIngestOptions,
+    ValidatedPortfolioBook, ValidatedTargetMix, ValidationIssue, ingest_portfolio_file,
+    ingest_portfolio_file_with_fx, ingest_target_mix_file, parse_portfolio_csv,
+    parse_portfolio_csv_with_fx, parse_portfolio_json, parse_portfolio_json_with_fx,
+    parse_rfc4180_csv, parse_target_mix_csv, parse_target_mix_json, read_bounded_utf8_file,
 };
 pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,

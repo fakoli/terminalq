@@ -46,6 +46,21 @@ pub enum FinanceError {
     #[error("holding {symbol} has negative last price ({price_cents} cents)")]
     NegativePrice { symbol: String, price_cents: i64 },
 
+    #[error("holding {symbol} has negative cost basis ({cost_basis_cents} minor units)")]
+    NegativeCostBasis {
+        symbol: String,
+        cost_basis_cents: i64,
+    },
+
+    #[error("holding {symbol} has invalid share quantity ({shares})")]
+    InvalidShares { symbol: String, shares: String },
+
+    #[error("holding {symbol} has invalid FX provenance: {reason}")]
+    InvalidFxProvenance {
+        symbol: String,
+        reason: &'static str,
+    },
+
     #[error("duplicate holding symbol in portfolio book: {symbol}")]
     DuplicateSymbol { symbol: String },
 
@@ -129,8 +144,9 @@ pub use scenarios::{
     resolve_prompt, resolve_scenario,
 };
 pub use valuation::{
-    AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, demo_holdings, format_approx_usd_50,
-    format_change_bps, format_price_cents, format_signed_pts, format_tenths_pct,
-    format_unsigned_pts, format_usd_cents, format_usd_whole, round_move_dollars_50,
-    round_weight_tenths_pct, value_demo_book, value_portfolio,
+    AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, currency_minor_unit_exponent,
+    currency_minor_unit_scale, demo_holdings, format_approx_usd_50, format_change_bps,
+    format_currency_minor_units, format_price_cents, format_price_minor_units, format_signed_pts,
+    format_tenths_pct, format_unsigned_pts, format_usd_cents, format_usd_whole, minor_units_to_f64,
+    round_move_dollars_50, round_weight_tenths_pct, value_demo_book, value_portfolio,
 };
