@@ -2552,16 +2552,23 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "multiple DISSENT: lines must be preserved so both VIGIL and MARA are acknowledged"
     );
 
-    // F02 (Round 4): Symmetric negation across ALL 8 markers (challenge, disagree, trim,
-    // breach, risk, etc.) AND split retraction clauses ("..., but retracted it.") must
-    // fail SuppressedDissent!
+    // F02 (Round 4 & Round 5): Symmetric negation across ALL 8 markers (including be/have
+    // contractions), same-clause retractions ("and abandoned it", "and VIGIL later concurred",
+    // "and dropped it"), split retraction clauses ("..., but retracted it.", "no longer objects"),
+    // and room-wide consensus even when naming another specialist must fail SuppressedDissent!
     for bypass_text in [
         "DISSENT: VIGIL does not challenge the cap.",
+        "DISSENT: VIGIL isn't challenging the cap.",
         "DISSENT: VIGIL does not disagree.",
         "DISSENT: VIGIL recommends no trim.",
         "DISSENT: VIGIL noted zero breach risk.",
         "DISSENT: VIGIL raised a risk note, but retracted it.",
         "DISSENT: VIGIL raised a risk note; however VIGIL later concurred.",
+        "DISSENT: VIGIL raised a risk note and abandoned it.",
+        "DISSENT: VIGIL raised a risk note and VIGIL later concurred.",
+        "DISSENT: VIGIL raised a risk note and dropped it.",
+        "DISSENT: VIGIL flagged breach risk, but no longer objects.",
+        "DISSENT: VIGIL raised a risk note; unlike MARA, all specialists agree.",
     ] {
         let bypass_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
             &json!({
@@ -2586,6 +2593,36 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
             )),
             "expected SuppressedDissent for `{bypass_text}`, got {:?}",
             bypass_rep.discrepancies
+        );
+    }
+
+    // F01 (Round 5): Valid multi-sentence financial dissent prose mentioning "dropped",
+    // "agreement", "does not agree", "did not retract", or "no longer rising" must PASS!
+    for valid_financial_dissent in [
+        "DISSENT: VIGIL warned of AAPL concentration risk. AAPL shares dropped at open.",
+        "DISSENT: VIGIL raised a risk warning. VIGIL does not agree with the cap.",
+        "DISSENT: VIGIL flagged a breach. The client agreement caps AAPL.",
+        "DISSENT: VIGIL raised a risk note, but did not retract it.",
+        "DISSENT: VIGIL flagged breach risk, while inflation is no longer rising.",
+        "DISSENT: VIGIL raised a risk note; not all specialists agree.",
+    ] {
+        let valid_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+            &json!({
+                "summary": "AAPL is $200.00.",
+                "observations": ["AAPL is $200.00."],
+                "interpretations": [valid_financial_dissent],
+                "citations": ["ev_quote_aapl_primary"]
+            }),
+            false,
+            None,
+        )
+        .unwrap();
+        let valid_rep =
+            validate_lede_draft(&valid_lede, &auth, std::slice::from_ref(&vigil_dissent));
+        assert!(
+            valid_rep.passed,
+            "valid financial dissent `{valid_financial_dissent}` must pass, got {:?}",
+            valid_rep.discrepancies
         );
     }
 

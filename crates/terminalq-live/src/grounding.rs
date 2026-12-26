@@ -1618,11 +1618,52 @@ const DISSENT_MARKER_STEMS: &[&str] = &[
 
 const DISSENT_NEGATION_WORDS: &[&str] = &[
     "no", "not", "never", "without", "zero", "none", "neither", "nor", "doesn't", "doesnt",
-    "didn't", "didnt", "don't", "dont", "won't", "wont", "cannot", "can't", "cant",
+    "didn't", "didnt", "don't", "dont", "won't", "wont", "cannot", "can't", "cant", "isn't",
+    "isnt", "wasn't", "wasnt", "aren't", "arent", "weren't", "werent", "hasn't", "hasnt",
+    "haven't", "havent", "hadn't", "hadnt",
 ];
 
-const RETRACTION_STEMS: &[&str] = &[
-    "retract", "withdrew", "withdraw", "rescind", "recant", "dropped", "abandon", "concur", "agree",
+const EXPLICIT_RETRACTION_STEMS: &[&str] = &[
+    "retract", "withdrew", "withdraw", "rescind", "recant", "abandon",
+];
+
+const DROPPED_DISSENT_OBJECT_STEMS: &[&str] = &[
+    "dissent",
+    "objection",
+    "challenge",
+    "warning",
+    "concern",
+    "claim",
+    "risk",
+    "note",
+];
+
+const NO_LONGER_DISSENT_VERB_STEMS: &[&str] = &[
+    "dissent",
+    "object",
+    "challenge",
+    "disagree",
+    "warn",
+    "flag",
+    "oppose",
+    "trim",
+];
+
+const CONCUR_OR_AGREE_WORDS: &[&str] = &[
+    "concur",
+    "concurs",
+    "concurred",
+    "concurring",
+    "agree",
+    "agrees",
+    "agreed",
+];
+
+const SPECIALIST_AGENTS: [NightWireAgent; 4] = [
+    NightWireAgent::Mara,
+    NightWireAgent::Vigil,
+    NightWireAgent::Quill,
+    NightWireAgent::Ledger,
 ];
 
 fn extract_clause_words(lower_clause: &str) -> Vec<&str> {
@@ -1631,6 +1672,29 @@ fn extract_clause_words(lower_clause: &str) -> Vec<&str> {
         .map(|w| w.trim_matches('\''))
         .filter(|w| !w.is_empty())
         .collect()
+}
+
+fn is_negated_before_window(words: &[&str], idx: usize, window: usize) -> bool {
+    words[idx.saturating_sub(window)..idx]
+        .iter()
+        .any(|prev| DISSENT_NEGATION_WORDS.contains(prev))
+}
+
+fn is_other_specialist_word(word: &str, agent: NightWireAgent) -> bool {
+    SPECIALIST_AGENTS
+        .into_iter()
+        .filter(|&other| other != agent)
+        .any(|other| word.eq_ignore_ascii_case(other.callsign()))
+}
+
+fn specialist_mentions(lower_clause: &str, agent: NightWireAgent) -> (bool, bool) {
+    let callsign = agent.callsign().to_ascii_lowercase();
+    let names_agent = contains_word_token(lower_clause, &callsign);
+    let names_other_specialist = SPECIALIST_AGENTS
+        .into_iter()
+        .filter(|&other| other != agent)
+        .any(|other| contains_word_token(lower_clause, &other.callsign().to_ascii_lowercase()));
+    (names_agent, names_other_specialist)
 }
 
 fn clause_has_affirmative_dissent_marker(words: &[&str]) -> bool {
@@ -1653,36 +1717,103 @@ fn clause_has_affirmative_dissent_marker(words: &[&str]) -> bool {
     false
 }
 
-fn clause_retracts_dissent(lower_clause: &str, words: &[&str], agent: NightWireAgent) -> bool {
-    let callsign = agent.callsign().to_ascii_lowercase();
-    let names_agent = contains_word_token(lower_clause, &callsign);
-    let names_other_specialist = [
-        NightWireAgent::Mara,
-        NightWireAgent::Vigil,
-        NightWireAgent::Quill,
-        NightWireAgent::Ledger,
-    ]
-    .into_iter()
-    .filter(|&other| other != agent)
-    .any(|other| contains_word_token(lower_clause, &other.callsign().to_ascii_lowercase()));
+/// Shared, negation-aware, dissent-scoped dismissal/retraction predicate used
+/// symmetrically for BOTH the matching clause itself and any subsequent clause
+/// in the same statement.
+fn clause_dismisses_or_retracts(lower_clause: &str, words: &[&str], agent: NightWireAgent) -> bool {
+    // 1. Evaluate room-wide consensus FIRST (before other-specialist scoping)
+    //    so clauses like "unlike MARA, all specialists agree" cannot bypass
+    //    room-wide consensus detection, while guarding against negation
+    //    ("not unanimous", "not all specialists agree").
+    for (i, &w) in words.iter().enumerate() {
+        if (w == "unanimous" || w == "unanimously") && !is_negated_before_window(words, i, 4) {
+            return true;
+        }
+        if w == "all"
+            && words.get(i + 1) == Some(&"specialists")
+            && !is_negated_before_window(words, i, 3)
+        {
+            let consensus_verb = (i + 2..words.len().min(i + 5)).any(|j| {
+                (CONCUR_OR_AGREE_WORDS.contains(&words[j]) || words[j] == "support")
+                    && !is_negated_before_window(words, j, 3)
+            });
+            if consensus_verb {
+                return true;
+            }
+        }
+    }
 
-    // A later clause explicitly naming a different specialist (without naming
-    // `agent`, e.g., "... WHILE MARA concurs on rates") describes that other
-    // specialist rather than retracting `agent`'s dissent.
+    // 2. A clause exclusively naming another specialist (without naming `agent`,
+    //    e.g., "... WHILE MARA concurs on rates") describes that other specialist
+    //    rather than dismissing/retracting `agent`'s dissent.
+    let (names_agent, names_other_specialist) = specialist_mentions(lower_clause, agent);
     if names_other_specialist && !names_agent {
         return false;
     }
 
-    if lower_clause.contains("unanimous")
-        || lower_clause.contains("all specialists agree")
-        || lower_clause.contains("no longer")
-    {
-        return true;
+    for (i, &w) in words.iter().enumerate() {
+        // 3. Explicit un-negated retraction verbs (symmetric across same-clause
+        //    "and abandoned it" and split-clause ", but retracted it", while
+        //    allowing negated forms like "did not retract it").
+        if EXPLICIT_RETRACTION_STEMS
+            .iter()
+            .any(|stem| w.starts_with(stem))
+            && !is_negated_before_window(words, i, 4)
+        {
+            return true;
+        }
+
+        // 4. Dissent-scoped "dropped" (e.g., "dropped it", "dropped its objection"),
+        //    avoiding false positives on financial prose like "revenue dropped 5%".
+        if w == "dropped" && !is_negated_before_window(words, i, 4) {
+            let scoped_object = match words.get(i + 1).copied() {
+                Some("it") => true,
+                Some(next)
+                    if DROPPED_DISSENT_OBJECT_STEMS
+                        .iter()
+                        .any(|stem| next.starts_with(stem)) =>
+                {
+                    true
+                }
+                Some("the" | "its" | "their" | "his" | "her" | "this" | "that") => {
+                    words[i + 2..words.len().min(i + 5)].iter().any(|obj| {
+                        DROPPED_DISSENT_OBJECT_STEMS
+                            .iter()
+                            .any(|stem| obj.starts_with(stem))
+                    })
+                }
+                _ => false,
+            };
+            if scoped_object {
+                return true;
+            }
+        }
+
+        // 5. Dissent-scoped "no longer" (e.g., "no longer dissents/objects"),
+        //    avoiding false positives like "inflation is no longer rising".
+        if w == "no" && words.get(i + 1) == Some(&"longer") {
+            let scoped_verb = words[i + 2..words.len().min(i + 5)].iter().any(|verb| {
+                NO_LONGER_DISSENT_VERB_STEMS
+                    .iter()
+                    .any(|stem| verb.starts_with(stem))
+            });
+            if scoped_verb {
+                return true;
+            }
+        }
+
+        // 6. Whole-word agreement/concurrence verbs (excluding nouns such as
+        //    "agreement"), guarded against negation ("does not agree") and
+        //    against another specialist being the immediate subject ("MARA concurs").
+        if CONCUR_OR_AGREE_WORDS.contains(&w)
+            && !is_negated_before_window(words, i, 4)
+            && !(i > 0 && is_other_specialist_word(words[i - 1], agent))
+        {
+            return true;
+        }
     }
 
-    words
-        .iter()
-        .any(|w| RETRACTION_STEMS.iter().any(|stem| w.starts_with(stem)))
+    false
 }
 
 fn clauses_acknowledge_dissenter(
@@ -1691,48 +1822,19 @@ fn clauses_acknowledge_dissenter(
     is_dissent_field: bool,
     single_dissenter: bool,
 ) -> bool {
-    let callsign = agent.callsign().to_ascii_lowercase();
     let clauses = split_dissent_clauses(text);
     for (idx, lower) in clauses.iter().enumerate() {
-        let trimmed = lower.trim_end_matches('.');
         let words = extract_clause_words(lower);
         // Reject bare boolean or trivial single-word placeholders (e.g., "true", "yes", "ok").
-        if words.len() < 2
-            || matches!(
-                trimmed,
-                "none" | "false" | "true" | "yes" | "no" | "n/a" | "na"
-            )
-        {
+        if words.len() < 2 {
             continue;
         }
-        // Reject unanimous, withdrawn, or consensus assertions in this clause.
-        let clause_dismisses = lower.contains("unanimous")
-            || lower.contains("all specialists agree")
-            || lower.contains(&format!("{callsign} concurs"))
-            || lower.contains(&format!("{callsign} agrees"))
-            || lower.contains(&format!("{callsign} supports"))
-            || words.iter().any(|w| {
-                w.starts_with("retract")
-                    || w.starts_with("withdrew")
-                    || w.starts_with("withdraw")
-                    || w.starts_with("rescind")
-                    || w.starts_with("recant")
-            });
-        if clause_dismisses {
+        // Reject unanimous, withdrawn, retracted, or consensus assertions in this clause.
+        if clause_dismisses_or_retracts(lower, &words, agent) {
             continue;
         }
 
-        let names_agent = contains_word_token(lower, &callsign);
-        let names_other_specialist = [
-            NightWireAgent::Mara,
-            NightWireAgent::Vigil,
-            NightWireAgent::Quill,
-            NightWireAgent::Ledger,
-        ]
-        .into_iter()
-        .filter(|&other| other != agent)
-        .any(|other| contains_word_token(lower, &other.callsign().to_ascii_lowercase()));
-
+        let (names_agent, names_other_specialist) = specialist_mentions(lower, agent);
         let has_affirmative_marker = clause_has_affirmative_dissent_marker(&words);
         let clause_matches = if is_dissent_field {
             (names_agent || (single_dissenter && !names_other_specialist)) && has_affirmative_marker
@@ -1745,11 +1847,11 @@ fn clauses_acknowledge_dissenter(
         }
 
         // Guard against split retraction clauses ("VIGIL raised a risk note,
-        // but retracted it." / "... however later concurred.") that nullify
-        // the acknowledgment in a subsequent clause of the same statement.
+        // but retracted it." / "... unlike MARA, all specialists agree.") that
+        // nullify the acknowledgment in a subsequent clause of the same statement.
         let retracted_later = clauses[idx + 1..].iter().any(|later| {
             let later_words = extract_clause_words(later);
-            clause_retracts_dissent(later, &later_words, agent)
+            clause_dismisses_or_retracts(later, &later_words, agent)
         });
         if !retracted_later {
             return true;
