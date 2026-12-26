@@ -8,14 +8,17 @@
 
 pub mod adapters;
 pub mod clock;
+pub mod credential_broker;
 pub mod fixture;
 pub mod harness;
 pub mod ids;
 pub mod night_wire;
 pub mod night_wire_desk;
 pub mod night_wire_mandate;
+pub mod os_keyring;
 pub mod submission;
 pub mod synthetic;
+pub mod synthetic_vault;
 
 /// Short identifier of the runtime crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-runtime";
