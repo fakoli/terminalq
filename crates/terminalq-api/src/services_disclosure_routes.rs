@@ -107,6 +107,7 @@ const MAX_IDENTIFIER_LEN: usize = 128;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 100;
 const MAX_SERVICE_IDEMPOTENCY_ENTRIES: usize = 1_024;
+const MAX_TRACKED_PRINCIPALS: usize = 256;
 const SSE_SUBSCRIBER_QUEUE_BOUND: usize = 64;
 const SSE_REPLAY_EVENT_CAP: usize = 10_000;
 const SSE_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
@@ -486,63 +487,70 @@ impl AuthorizedPrivacySseService {
         revoked_event: &PrivacyDurableEvent,
     ) -> usize {
         let mut delivered = 0_usize;
-        if let Ok(envelope) = revoked_event.envelope() {
-            let seq = revoked_event.room_sequence();
-            let privacy_scope = privacy_event_delivery_scope(revoked_event.event_type(), &envelope);
+        let seq = revoked_event.room_sequence();
+        let effective_seq = seq.max(1);
+        let room_key = revoked_event.room_id().as_str().to_owned();
+        let maybe_frame_and_scope = revoked_event.envelope().ok().map(|envelope| {
+            let scope = privacy_event_delivery_scope(revoked_event.event_type(), &envelope);
             let frame = AuthorizedSseFrame {
                 id: Some(seq),
                 event: revoked_event.event_type().to_owned(),
                 data: envelope,
             };
-            let room_key = revoked_event.room_id().as_str().to_owned();
-            if let Ok(mut inner) = self.inner.lock() {
-                let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
-                let entry = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
-                *entry = (*entry).max(seq);
+            (frame, scope)
+        });
+        if let Ok(mut inner) = self.inner.lock() {
+            let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
+            let entry = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
+            *entry = (*entry).max(effective_seq);
 
-                // Deliver strictly to owner_principal_id (when payload owner also matches)
-                // and signal non-owner subscribers in the affected room to reset without
-                // exposing the owner's private service.revoked payload.
-                let mut other_principals = Vec::new();
-                inner.subscribers.retain(|_, sub| {
-                    if sub.room_id != room_key {
-                        return true;
-                    }
-                    let is_authorized_owner = match &privacy_scope {
-                        PrivacyEventDeliveryScope::OwnerOnly(required_owner) => {
-                            required_owner.as_deref() == Some(owner_principal_id.as_str())
-                                && sub.principal_id == owner_principal_id.as_str()
-                        }
-                        PrivacyEventDeliveryScope::RoomMembers => {
-                            sub.principal_id == owner_principal_id.as_str()
-                        }
-                    };
-                    if !is_authorized_owner {
-                        sub.reset_signal
-                            .store(RESET_AUTH_CHANGED, Ordering::Release);
-                        other_principals.push(sub.principal_id.clone());
-                        return false;
-                    }
-                    match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
-                        Ok(()) => {
-                            delivered += 1;
-                            true
-                        }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            sub.reset_signal
-                                .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
-                            false
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    }
-                });
-                for other in other_principals {
-                    let entry = inner
-                        .auth_change_watermarks
-                        .entry((room_key.clone(), other))
-                        .or_insert(0);
-                    *entry = (*entry).max(seq);
+            // Unconditionally record revocation watermark and signal non-owner
+            // subscribers in the affected room to reset even if envelope
+            // serialization fails; only emit the live frame to the authorized
+            // owner when a valid envelope is present.
+            let mut other_principals = Vec::new();
+            inner.subscribers.retain(|_, sub| {
+                if sub.room_id != room_key {
+                    return true;
                 }
+                let is_owner_principal = sub.principal_id == owner_principal_id.as_str();
+                if !is_owner_principal {
+                    sub.reset_signal
+                        .store(RESET_AUTH_CHANGED, Ordering::Release);
+                    other_principals.push(sub.principal_id.clone());
+                    return false;
+                }
+                let Some((ref frame, ref privacy_scope)) = maybe_frame_and_scope else {
+                    return true;
+                };
+                let payload_authorizes_owner = match privacy_scope {
+                    PrivacyEventDeliveryScope::OwnerOnly(required_owner) => {
+                        required_owner.as_deref() == Some(owner_principal_id.as_str())
+                    }
+                    PrivacyEventDeliveryScope::RoomMembers => true,
+                };
+                if !payload_authorizes_owner {
+                    return true;
+                }
+                match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
+                    Ok(()) => {
+                        delivered += 1;
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        sub.reset_signal
+                            .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            });
+            for other in other_principals {
+                let entry = inner
+                    .auth_change_watermarks
+                    .entry((room_key.clone(), other))
+                    .or_insert(0);
+                *entry = (*entry).max(effective_seq);
             }
         }
         if let Some(ref sink) = self.sse_sink {
@@ -1004,7 +1012,7 @@ fn privacy_event_delivery_scope(
     event_type: &str,
     envelope: &serde_json::Value,
 ) -> PrivacyEventDeliveryScope {
-    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) {
+    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) && event_type != "portfolio.imported" {
         return PrivacyEventDeliveryScope::RoomMembers;
     }
     let owner = envelope
@@ -1047,6 +1055,8 @@ struct PrincipalServiceIdempotencyBucket {
 
 struct BoundedIdempotencyMap {
     per_principal_cap: usize,
+    max_tracked_principals: usize,
+    principal_order: VecDeque<String>,
     principals: HashMap<String, PrincipalServiceIdempotencyBucket>,
     in_flight_locks: HashMap<String, PrincipalServiceInFlightLocks>,
 }
@@ -1061,8 +1071,53 @@ impl BoundedIdempotencyMap {
     fn with_per_principal_cap(cap: usize) -> Self {
         Self {
             per_principal_cap: cap.max(1),
+            max_tracked_principals: MAX_TRACKED_PRINCIPALS,
+            principal_order: VecDeque::new(),
             principals: HashMap::new(),
             in_flight_locks: HashMap::new(),
+        }
+    }
+
+    fn principal_has_active_locks(&self, principal_id: &str) -> bool {
+        self.in_flight_locks
+            .get(principal_id)
+            .is_some_and(|locks| locks.values().any(|lock| Arc::strong_count(lock) > 1))
+    }
+
+    fn touch_principal(&mut self, principal_id: &str) {
+        if let Some(pos) = self.principal_order.iter().position(|p| p == principal_id) {
+            self.principal_order.remove(pos);
+        }
+        self.principal_order.push_back(principal_id.to_owned());
+    }
+
+    fn evict_one_principal_if_full(&mut self, incoming_principal: &str) {
+        if self.principals.contains_key(incoming_principal) {
+            return;
+        }
+        while self.principals.len() >= self.max_tracked_principals {
+            let victim_pos = self
+                .principal_order
+                .iter()
+                .position(|p| {
+                    !self.principal_has_active_locks(p)
+                        && self.principals.get(p).is_none_or(|b| b.entries.is_empty())
+                })
+                .or_else(|| {
+                    self.principal_order
+                        .iter()
+                        .position(|p| !self.principal_has_active_locks(p))
+                })
+                .or_else(|| (!self.principal_order.is_empty()).then_some(0));
+            let Some(pos) = victim_pos else {
+                break;
+            };
+            if let Some(victim) = self.principal_order.remove(pos) {
+                self.principals.remove(&victim);
+                if !self.principal_has_active_locks(&victim) {
+                    self.in_flight_locks.remove(&victim);
+                }
+            }
         }
     }
 
@@ -1072,6 +1127,14 @@ impl BoundedIdempotencyMap {
     }
 
     fn key_lock(&mut self, key: (String, String, String)) -> Arc<tokio::sync::Mutex<()>> {
+        if self.in_flight_locks.len() >= self.max_tracked_principals
+            && !self.in_flight_locks.contains_key(&key.0)
+        {
+            self.in_flight_locks.retain(|_, locks| {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+                !locks.is_empty()
+            });
+        }
         let principal_locks = self.in_flight_locks.entry(key.0).or_default();
         let op_key = (key.1, key.2);
         if principal_locks.len() >= self.per_principal_cap && !principal_locks.contains_key(&op_key)
@@ -1085,7 +1148,26 @@ impl BoundedIdempotencyMap {
         )
     }
 
+    fn prune_idle_lock(&mut self, principal_id: &str, op_key: &ServiceOpKey) {
+        let remove_principal = if let Some(locks) = self.in_flight_locks.get_mut(principal_id) {
+            let remove_op = locks
+                .get(op_key)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1);
+            if remove_op {
+                locks.remove(op_key);
+            }
+            locks.is_empty()
+        } else {
+            false
+        };
+        if remove_principal {
+            self.in_flight_locks.remove(principal_id);
+        }
+    }
+
     fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
+        self.evict_one_principal_if_full(&key.0);
+        self.touch_principal(&key.0);
         let bucket = self.principals.entry(key.0).or_default();
         let op_key = (key.1, key.2);
         if !bucket.entries.contains_key(&op_key) {
@@ -1101,6 +1183,22 @@ impl BoundedIdempotencyMap {
     }
 }
 
+struct ServiceIdempotencyLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    cache: ServiceIdempotencyCache,
+    principal_id: String,
+    op_key: ServiceOpKey,
+}
+
+impl Drop for ServiceIdempotencyLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut map) = self.cache.lock() {
+            map.prune_idle_lock(&self.principal_id, &self.op_key);
+        }
+    }
+}
+
 /// Acquires a per-key async lock for service mutation idempotency so concurrent
 /// retries sharing `(principal_id, operation, idempotency_key)` serialize
 /// cleanly instead of racing past the check-then-act boundary.
@@ -1109,7 +1207,7 @@ async fn acquire_service_idempotency_lock(
     principal_id: &str,
     operation: &str,
     key: &str,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<ServiceIdempotencyLockGuard> {
     let lock = {
         let mut guard = cache.lock().ok()?;
         guard.key_lock((
@@ -1118,7 +1216,13 @@ async fn acquire_service_idempotency_lock(
             key.to_owned(),
         ))
     };
-    Some(lock.lock_owned().await)
+    let owned = lock.lock_owned().await;
+    Some(ServiceIdempotencyLockGuard {
+        guard: Some(owned),
+        cache: Arc::clone(cache),
+        principal_id: principal_id.to_owned(),
+        op_key: (operation.to_owned(), key.to_owned()),
+    })
 }
 
 type ServiceIdempotencyCache = Arc<Mutex<BoundedIdempotencyMap>>;
@@ -1203,6 +1307,22 @@ impl ServicesDisclosureState {
             BoundedIdempotencyMap::with_per_principal_cap(cap),
         ));
         self
+    }
+
+    /// Returns the number of tracked principals in the service idempotency cache.
+    pub fn idempotency_tracked_principals_len(&self) -> usize {
+        self.service_idempotency
+            .lock()
+            .map(|guard| guard.principals.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of non-empty principal lock buckets in the service idempotency cache.
+    pub fn idempotency_in_flight_lock_buckets_len(&self) -> usize {
+        self.service_idempotency
+            .lock()
+            .map(|guard| guard.in_flight_locks.len())
+            .unwrap_or(0)
     }
 
     pub fn service_store(&self) -> &ServiceBindingStore {

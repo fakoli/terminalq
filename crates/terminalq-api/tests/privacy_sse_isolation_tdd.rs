@@ -21,7 +21,8 @@ use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::LiveDependencies;
 use terminalq_api::routes;
 use terminalq_api::runtime_routes::{
-    MAX_IDEMPOTENCY_ENTRIES_PER_PRINCIPAL, RuntimeRoutesState, router as runtime_router,
+    MAX_IDEMPOTENCY_ENTRIES_PER_PRINCIPAL, MAX_TRACKED_PRINCIPALS, RuntimeRoutesState,
+    router as runtime_router,
 };
 use terminalq_api::server::{initialize_services_with_preferences, router_with_auth_and_services};
 use terminalq_api::services_disclosure_routes::{
@@ -43,10 +44,13 @@ use terminalq_store::disclosures::{
     CreateDisclosureProposalRequest, DisclosureAudienceScope, DisclosureStore,
     PRIVACY_DURABLE_EVENT_TYPES,
 };
-use terminalq_store::events::EventStore;
+use terminalq_store::events::{EventStore, ReplayReset};
 use terminalq_store::preferences::PreferenceStore;
-use terminalq_store::service_bindings::ServiceBindingStore;
+use terminalq_store::service_bindings::{
+    ServiceBindingStore, ServiceConnectionStatus, ServiceProviderKind, VaultStatus,
+};
 use terminalq_store::startup::open_local;
+use terminalq_store::tx::CommittedEventPublisher;
 use tower::ServiceExt;
 
 const TEST_HOST: &str = "127.0.0.1:7313";
@@ -1251,6 +1255,418 @@ async fn disclosure_service_idempotency_per_principal_eviction_preserves_other_p
         body_b_conflict["code"],
         json!("conflicting_idempotency_key")
     );
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn sequence_gap_reset_is_never_swallowed_after_privacy_events() {
+    let (home, _config, pool, _prefs) = setup_store("seq-gap-not-swallowed").await;
+    let room_id = "room_seq_gap_reg";
+    let parsed_room = RoomId::parse(room_id).expect("room id");
+    seed_shared_room(&pool, room_id, PRINCIPAL_A_ID, PRINCIPAL_B_ID).await;
+
+    let disclosure_store = DisclosureStore::new(pool.clone(), PolicyMode::Synthetic);
+    let sse = SseService::new(EventStore::new(pool.clone()))
+        .with_disclosure_store(disclosure_store.clone());
+
+    let mut owner_stream = sse
+        .subscribe(
+            &PrincipalId::parse(PRINCIPAL_A_ID).expect("pid a"),
+            &parsed_room,
+            None,
+        )
+        .await
+        .expect("owner subscribe");
+
+    let bot_caller = bot_caller_for_owner(PRINCIPAL_A_ID, "bot_vigil", room_id, "run_seq_gap_01");
+    let proposal = disclosure_store
+        .create_proposal(
+            &bot_caller,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_seq_gap_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_seq_gap_01".to_owned(),
+                destination_room_id: parsed_room.clone(),
+                audience_scope: DisclosureAudienceScope::OwnerOnly,
+                proposed_summary: "Owner privacy event before sequence gap".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                now: "2026-06-01T12:00:00Z".to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create disclosure proposal");
+    assert_eq!(sse.publish_privacy_event(&proposal.event), 1);
+
+    let first = tokio::time::timeout(Duration::from_secs(2), owner_stream.next_frame())
+        .await
+        .expect("privacy frame timeout")
+        .expect("privacy frame");
+    assert_eq!(first.event(), "disclosure.requested");
+
+    // A subsequent SequenceGap reset MUST NOT be swallowed even right after privacy publication.
+    let _ = CommittedEventPublisher::reset_room(&sse, &parsed_room, ReplayReset::SequenceGap);
+    let reset = tokio::time::timeout(Duration::from_secs(2), owner_stream.next_frame())
+        .await
+        .expect("sequence_gap reset timeout")
+        .expect("sequence_gap reset frame");
+    assert_eq!(reset.event(), "reset");
+    assert_eq!(reset.data()["reason"], json!("sequence_gap"));
+    assert!(
+        owner_stream.next_frame().await.is_none(),
+        "sequence_gap reset must terminate stream"
+    );
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn concurrent_revocation_racing_with_subscribe_triggers_authorization_changed_reset() {
+    let (home, _config, pool, _prefs) = setup_store("concurrent-revoke-subscribe").await;
+    let room_id = "room_race_revoke";
+    let parsed_room = RoomId::parse(room_id).expect("room id");
+    seed_shared_room(&pool, room_id, PRINCIPAL_A_ID, PRINCIPAL_B_ID).await;
+
+    let owner_pid = PrincipalId::parse(PRINCIPAL_A_ID).expect("pid a");
+    let other_pid = PrincipalId::parse(PRINCIPAL_B_ID).expect("pid b");
+
+    let disclosure_store = DisclosureStore::new(pool.clone(), PolicyMode::Synthetic);
+    let bot_caller = bot_caller_for_owner(PRINCIPAL_A_ID, "bot_vigil", room_id, "run_race_01");
+    let _seed_prop = disclosure_store
+        .create_proposal(
+            &bot_caller,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_race_seed_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_race_01".to_owned(),
+                destination_room_id: parsed_room.clone(),
+                audience_scope: DisclosureAudienceScope::OwnerOnly,
+                proposed_summary: "Seed event at sequence 1".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                now: "2026-06-01T12:00:00Z".to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("seed proposal");
+
+    // Repeatedly race `subscribe(..., Some("0"))` against `signal_room_revocation(..., 1)`.
+    // Regardless of interleaving (before register, during handoff, or after handoff),
+    // the non-owner MUST receive a terminal `reset(authorization_changed)`.
+    for iter in 0..16 {
+        let sse = SseService::new(EventStore::new(pool.clone()))
+            .with_disclosure_store(disclosure_store.clone());
+        let sse_rev = sse.clone();
+        let room_rev = parsed_room.clone();
+        let owner_rev = owner_pid.clone();
+
+        let (sub_res, _) = tokio::join!(
+            sse.subscribe(&other_pid, &parsed_room, Some("0")),
+            async move {
+                if iter % 2 == 1 {
+                    tokio::task::yield_now().await;
+                }
+                sse_rev.signal_room_revocation(&room_rev, &owner_rev, 1);
+            }
+        );
+        let mut stream = sub_res.expect("subscribe succeeds with stream or reset");
+        let frame = tokio::time::timeout(Duration::from_secs(2), stream.next_frame())
+            .await
+            .expect("reset frame arrives in time")
+            .expect("reset frame present");
+        assert_eq!(
+            frame.event(),
+            "reset",
+            "iteration {iter}: concurrent revocation must emit reset"
+        );
+        assert_eq!(frame.data()["reason"], json!("authorization_changed"));
+        assert!(
+            stream.next_frame().await.is_none(),
+            "iteration {iter}: authorization_changed reset must close stream"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn publish_privacy_event_resets_non_owner_even_when_seq_le_delivery_watermark() {
+    let (home, _config, pool, _prefs) = setup_store("revoke-le-watermark").await;
+    let room_id = "room_wm_revoke";
+    let parsed_room = RoomId::parse(room_id).expect("room id");
+    seed_shared_room(&pool, room_id, PRINCIPAL_A_ID, PRINCIPAL_B_ID).await;
+
+    // Seed a third member whose `history_visible_from_seq` is ahead of the revocation sequence.
+    let late_joiner_id = "prn_late_joiner";
+    sqlx::query(
+        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
+         VALUES (?, 'human', 'Late Joiner', '2026-06-01T10:00:00Z')",
+    )
+    .bind(late_joiner_id)
+    .execute(&pool)
+    .await
+    .expect("seed late joiner");
+    sqlx::query(
+        "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
+         VALUES (?, ?, 'member')",
+    )
+    .bind(room_id)
+    .bind(late_joiner_id)
+    .execute(&pool)
+    .await
+    .expect("seed late joiner membership");
+    sqlx::query(
+        "INSERT OR IGNORE INTO room_member_details
+            (room_id, principal_id, status, history_visible_from_seq, joined_at)
+         VALUES (?, ?, 'active', 10, '2026-06-01T10:00:00Z')",
+    )
+    .bind(room_id)
+    .bind(late_joiner_id)
+    .execute(&pool)
+    .await
+    .expect("seed late joiner detail");
+
+    let owner_pid = PrincipalId::parse(PRINCIPAL_A_ID).expect("pid a");
+    let other_pid = PrincipalId::parse(PRINCIPAL_B_ID).expect("pid b");
+    let late_pid = PrincipalId::parse(late_joiner_id).expect("late pid");
+
+    let disclosure_store = DisclosureStore::new(pool.clone(), PolicyMode::Synthetic);
+    let revoked_event = disclosure_store
+        .append_service_revoked_event(
+            &parsed_room,
+            &owner_pid,
+            "bnd_wm_test_01",
+            ServiceProviderKind::Watchlist,
+            VaultStatus::Revoked,
+            ServiceConnectionStatus::Revoked,
+            1,
+            1,
+            1,
+            0,
+            "2026-06-01T12:00:00Z",
+        )
+        .await
+        .expect("append service.revoked at seq 1");
+    assert_eq!(revoked_event.room_sequence(), 1);
+
+    let sse = SseService::new(EventStore::new(pool.clone()))
+        .with_disclosure_store(disclosure_store.clone());
+
+    // Subscribe both non-owners with `None` cursor:
+    // - `other_stream` has `delivery_watermark == 1` (`seq <= delivery_watermark`)
+    // - `late_stream` has `history_visible_from_seq == 10` (`seq < history_visible_from_seq`)
+    let mut other_stream = sse
+        .subscribe(&other_pid, &parsed_room, None)
+        .await
+        .expect("other subscribe");
+    let mut late_stream = sse
+        .subscribe(&late_pid, &parsed_room, None)
+        .await
+        .expect("late subscribe");
+
+    // Even though seq == 1 <= delivery_watermark AND seq == 1 < history_visible_from_seq,
+    // `notify_service_revoked` MUST still reset both non-owner streams!
+    sse.notify_service_revoked(&owner_pid, &revoked_event);
+
+    let other_frame = tokio::time::timeout(Duration::from_secs(2), other_stream.next_frame())
+        .await
+        .expect("other reset timeout")
+        .expect("other reset frame");
+    assert_eq!(other_frame.event(), "reset");
+    assert_eq!(other_frame.data()["reason"], json!("authorization_changed"));
+    assert!(other_stream.next_frame().await.is_none());
+
+    let late_frame = tokio::time::timeout(Duration::from_secs(2), late_stream.next_frame())
+        .await
+        .expect("late reset timeout")
+        .expect("late reset frame");
+    assert_eq!(late_frame.event(), "reset");
+    assert_eq!(late_frame.data()["reason"], json!("authorization_changed"));
+    assert!(late_stream.next_frame().await.is_none());
+
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn idempotency_maps_prune_empty_in_flight_locks_and_bound_principals_above_256() {
+    let (home, _config, pool, _prefs) = setup_store("bounded-principals-256").await;
+    let total_principals = MAX_TRACKED_PRINCIPALS + 12;
+
+    // Seed 268 distinct owner principals in SQLite.
+    let mut principal_ids: Vec<&'static str> = Vec::with_capacity(total_principals);
+    for i in 0..total_principals {
+        let id: &'static str = Box::leak(format!("prn_scale_{i:04}").into_boxed_str());
+        sqlx::query(
+            "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
+             VALUES (?, 'human', 'Scale Principal', '2026-06-01T10:00:00Z')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("seed scale principal");
+        principal_ids.push(id);
+    }
+
+    // 1. RuntimeRoutesState bounded principal eviction & lock pruning across > 256 principals.
+    let base_runtime_auth =
+        AuthState::from_bootstrap_secret_for_principal(SECRET_A, Mode::Synthetic, principal_a());
+    let shared_runtime = RuntimeRoutesState::new(base_runtime_auth, Some(pool.clone()));
+
+    let mut last_runtime_app = None;
+    let mut last_runtime_cookie = None;
+    for (i, &pid) in principal_ids.iter().enumerate() {
+        let auth = AuthState::from_bootstrap_secret_for_principal(
+            SECRET_A,
+            Mode::Synthetic,
+            SessionPrincipal {
+                principal_id: pid,
+                kind: "human",
+                display_name: "Scale Operator",
+                role: "owner",
+                owner_principal_id: None,
+            },
+        );
+        let app =
+            routes::router(auth.clone()).merge(runtime_router(shared_runtime.with_auth(auth)));
+        let cookie = bootstrap_cookie(&app, SECRET_A).await;
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/bots",
+            &cookie,
+            Some(valid_bot_create_payload(
+                Some(&format!("bot_scale_{i:04}")),
+                &format!("Scale Bot {i}"),
+                &format!("idem-scale-rt-{i:04}"),
+            )),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        if i + 1 == total_principals {
+            last_runtime_app = Some(app);
+            last_runtime_cookie = Some(cookie);
+        }
+    }
+
+    assert!(
+        shared_runtime.idempotency_tracked_principals_len() <= MAX_TRACKED_PRINCIPALS,
+        "runtime idempotency must cap tracked principals at {MAX_TRACKED_PRINCIPALS}, got {}",
+        shared_runtime.idempotency_tracked_principals_len()
+    );
+    assert_eq!(
+        shared_runtime.idempotency_in_flight_lock_buckets_len(),
+        0,
+        "idle runtime in_flight_locks must be pruned completely after requests finish"
+    );
+
+    // Most recent principal's key must still return 409 conflicting_idempotency_key.
+    let last_idx = total_principals - 1;
+    let (st_conflict, _, body_conflict) = send_json(
+        last_runtime_app.as_ref().expect("last runtime app"),
+        Method::POST,
+        "/api/v1/bots",
+        last_runtime_cookie.as_deref().expect("last runtime cookie"),
+        Some(valid_bot_create_payload(
+            Some(&format!("bot_scale_{last_idx:04}")),
+            "Conflicting Scale Bot",
+            &format!("idem-scale-rt-{last_idx:04}"),
+        )),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    assert_eq!(body_conflict["code"], json!("conflicting_idempotency_key"));
+    assert_eq!(shared_runtime.idempotency_in_flight_lock_buckets_len(), 0);
+
+    // 2. ServicesDisclosureState bounded principal eviction & lock pruning across > 256 principals.
+    let base_svc_auth =
+        AuthState::from_bootstrap_secret_for_principal(SECRET_A, Mode::Synthetic, principal_a());
+    let shared_svc = ServicesDisclosureState::new(
+        base_svc_auth,
+        ServiceBindingStore::new(pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    );
+
+    let mut last_svc_app = None;
+    let mut last_svc_cookie = None;
+    for (i, &pid) in principal_ids.iter().enumerate() {
+        let auth = AuthState::from_bootstrap_secret_for_principal(
+            SECRET_A,
+            Mode::Synthetic,
+            SessionPrincipal {
+                principal_id: pid,
+                kind: "human",
+                display_name: "Scale Operator",
+                role: "owner",
+                owner_principal_id: None,
+            },
+        );
+        let app =
+            routes::router(auth.clone()).merge(services_rest_router(shared_svc.with_auth(auth)));
+        let cookie = bootstrap_cookie(&app, SECRET_A).await;
+        let (st, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/me/services",
+            &cookie,
+            Some(json!({
+                "provider": "watchlist",
+                "account_ref": format!("acct_scale_{i:04}"),
+                "account_label": format!("Scale Watchlist {i}"),
+                "granted_scopes": ["watchlist:read"],
+                "vault_ref": format!("vlt_scale_{i:04}"),
+                "idempotency_key": format!("idem-scale-svc-{i:04}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        if i + 1 == total_principals {
+            last_svc_app = Some(app);
+            last_svc_cookie = Some(cookie);
+        }
+    }
+
+    assert!(
+        shared_svc.idempotency_tracked_principals_len() <= MAX_TRACKED_PRINCIPALS,
+        "service idempotency must cap tracked principals at {MAX_TRACKED_PRINCIPALS}, got {}",
+        shared_svc.idempotency_tracked_principals_len()
+    );
+    assert_eq!(
+        shared_svc.idempotency_in_flight_lock_buckets_len(),
+        0,
+        "idle service in_flight_locks must be pruned completely after requests finish"
+    );
+
+    let (st_svc_conflict, _, body_svc_conflict) = send_json(
+        last_svc_app.as_ref().expect("last svc app"),
+        Method::POST,
+        "/api/v1/me/services",
+        last_svc_cookie.as_deref().expect("last svc cookie"),
+        Some(json!({
+            "provider": "watchlist",
+            "account_ref": format!("acct_scale_{last_idx:04}"),
+            "account_label": "Conflicting Scale Watchlist",
+            "granted_scopes": ["watchlist:read"],
+            "vault_ref": format!("vlt_scale_{last_idx:04}"),
+            "idempotency_key": format!("idem-scale-svc-{last_idx:04}")
+        })),
+    )
+    .await;
+    assert_eq!(st_svc_conflict, StatusCode::CONFLICT);
+    assert_eq!(
+        body_svc_conflict["code"],
+        json!("conflicting_idempotency_key")
+    );
+    assert_eq!(shared_svc.idempotency_in_flight_lock_buckets_len(), 0);
 
     let _ = std::fs::remove_dir_all(home);
 }

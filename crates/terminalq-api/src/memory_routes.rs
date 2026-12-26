@@ -73,6 +73,7 @@ const MAX_CORRECTION_REASON_CHARS: usize = 240;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 100;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 1_024;
+const MAX_TRACKED_PRINCIPALS: usize = 256;
 
 // ============================================================================
 // Shared route state & router
@@ -105,6 +106,8 @@ struct PrincipalMemoryIdempotencyBucket {
 
 struct BoundedIdempotencyMap {
     per_principal_cap: usize,
+    max_tracked_principals: usize,
+    principal_order: VecDeque<String>,
     principals: HashMap<String, PrincipalMemoryIdempotencyBucket>,
     in_flight_locks: HashMap<String, PrincipalMemoryInFlightLocks>,
     forgotten_order: VecDeque<String>,
@@ -115,6 +118,8 @@ impl Default for BoundedIdempotencyMap {
     fn default() -> Self {
         Self {
             per_principal_cap: MAX_IDEMPOTENCY_ENTRIES,
+            max_tracked_principals: MAX_TRACKED_PRINCIPALS,
+            principal_order: VecDeque::new(),
             principals: HashMap::new(),
             in_flight_locks: HashMap::new(),
             forgotten_order: VecDeque::new(),
@@ -124,12 +129,63 @@ impl Default for BoundedIdempotencyMap {
 }
 
 impl BoundedIdempotencyMap {
+    fn principal_has_active_locks(&self, principal_id: &str) -> bool {
+        self.in_flight_locks
+            .get(principal_id)
+            .is_some_and(|locks| locks.values().any(|lock| Arc::strong_count(lock) > 1))
+    }
+
+    fn touch_principal(&mut self, principal_id: &str) {
+        if let Some(pos) = self.principal_order.iter().position(|p| p == principal_id) {
+            self.principal_order.remove(pos);
+        }
+        self.principal_order.push_back(principal_id.to_owned());
+    }
+
+    fn evict_one_principal_if_full(&mut self, incoming_principal: &str) {
+        if self.principals.contains_key(incoming_principal) {
+            return;
+        }
+        while self.principals.len() >= self.max_tracked_principals {
+            let victim_pos = self
+                .principal_order
+                .iter()
+                .position(|p| {
+                    !self.principal_has_active_locks(p)
+                        && self.principals.get(p).is_none_or(|b| b.entries.is_empty())
+                })
+                .or_else(|| {
+                    self.principal_order
+                        .iter()
+                        .position(|p| !self.principal_has_active_locks(p))
+                })
+                .or_else(|| (!self.principal_order.is_empty()).then_some(0));
+            let Some(pos) = victim_pos else {
+                break;
+            };
+            if let Some(victim) = self.principal_order.remove(pos) {
+                self.principals.remove(&victim);
+                if !self.principal_has_active_locks(&victim) {
+                    self.in_flight_locks.remove(&victim);
+                }
+            }
+        }
+    }
+
     fn get(&self, key: &(String, String, String)) -> Option<&CachedIdempotencyEntry> {
         let bucket = self.principals.get(&key.0)?;
         bucket.entries.get(&(key.1.clone(), key.2.clone()))
     }
 
     fn key_lock(&mut self, key: (String, String, String)) -> Arc<tokio::sync::Mutex<()>> {
+        if self.in_flight_locks.len() >= self.max_tracked_principals
+            && !self.in_flight_locks.contains_key(&key.0)
+        {
+            self.in_flight_locks.retain(|_, locks| {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+                !locks.is_empty()
+            });
+        }
         let principal_locks = self.in_flight_locks.entry(key.0).or_default();
         let op_key = (key.1, key.2);
         if principal_locks.len() >= self.per_principal_cap && !principal_locks.contains_key(&op_key)
@@ -143,6 +199,23 @@ impl BoundedIdempotencyMap {
         )
     }
 
+    fn prune_idle_lock(&mut self, principal_id: &str, op_key: &MemoryOpKey) {
+        let remove_principal = if let Some(locks) = self.in_flight_locks.get_mut(principal_id) {
+            let remove_op = locks
+                .get(op_key)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1);
+            if remove_op {
+                locks.remove(op_key);
+            }
+            locks.is_empty()
+        } else {
+            false
+        };
+        if remove_principal {
+            self.in_flight_locks.remove(principal_id);
+        }
+    }
+
     fn insert(&mut self, key: (String, String, String), mut entry: CachedIdempotencyEntry) {
         if entry
             .referenced_memory_ids
@@ -151,6 +224,8 @@ impl BoundedIdempotencyMap {
         {
             entry.outcome = CachedIdempotencyOutcome::Forgotten;
         }
+        self.evict_one_principal_if_full(&key.0);
+        self.touch_principal(&key.0);
         let bucket = self.principals.entry(key.0).or_default();
         let op_key = (key.1, key.2);
         if !bucket.entries.contains_key(&op_key) {
@@ -2025,12 +2100,28 @@ fn is_prefixed_identifier(value: &str) -> bool {
 // Idempotency helpers
 // ============================================================================
 
+struct MemoryIdempotencyLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    cache: MemoryIdempotencyCache,
+    principal_id: String,
+    op_key: MemoryOpKey,
+}
+
+impl Drop for MemoryIdempotencyLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut map) = self.cache.lock() {
+            map.prune_idle_lock(&self.principal_id, &self.op_key);
+        }
+    }
+}
+
 async fn acquire_idempotency_lock(
     cache: &MemoryIdempotencyCache,
     principal_id: &str,
     operation: &str,
     key: &str,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<MemoryIdempotencyLockGuard> {
     let lock = {
         let mut guard = cache.lock().ok()?;
         guard.key_lock((
@@ -2039,7 +2130,13 @@ async fn acquire_idempotency_lock(
             key.to_owned(),
         ))
     };
-    Some(lock.lock_owned().await)
+    let owned = lock.lock_owned().await;
+    Some(MemoryIdempotencyLockGuard {
+        guard: Some(owned),
+        cache: Arc::clone(cache),
+        principal_id: principal_id.to_owned(),
+        op_key: (operation.to_owned(), key.to_owned()),
+    })
 }
 
 fn check_idempotency(
@@ -2400,5 +2497,32 @@ mod tests {
         )
         .expect("replayed tombstone must respond");
         assert_eq!(replayed.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn memory_idempotency_bounds_principals_and_prunes_idle_locks() {
+        let cache: MemoryIdempotencyCache = Arc::new(Mutex::new(BoundedIdempotencyMap::default()));
+        for i in 0..(MAX_TRACKED_PRINCIPALS + 10) {
+            let pid = format!("prn_mem_scale_{i:04}");
+            let key = format!("idem_mem_{i:04}");
+            {
+                let _lock = acquire_idempotency_lock(&cache, &pid, "memory_create", &key)
+                    .await
+                    .expect("acquire lock");
+                store_idempotency(
+                    &cache,
+                    &pid,
+                    "memory_create",
+                    &key,
+                    [i as u8; 32],
+                    vec![],
+                    StatusCode::CREATED,
+                    serde_json::json!({ "ok": true }),
+                );
+            }
+        }
+        let guard = cache.lock().expect("lock cache");
+        assert!(guard.principals.len() <= MAX_TRACKED_PRINCIPALS);
+        assert_eq!(guard.in_flight_locks.len(), 0);
     }
 }
