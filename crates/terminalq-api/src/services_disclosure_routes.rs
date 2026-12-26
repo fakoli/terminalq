@@ -321,10 +321,19 @@ const RESET_NONE: u8 = 0;
 const RESET_AUTH_CHANGED: u8 = 1;
 const RESET_QUEUE_OVERFLOW: u8 = 2;
 
+#[derive(Debug, Clone)]
+enum SubscriberMessage {
+    Frame(AuthorizedSseFrame),
+    /// Advances a non-owner subscriber's store sequence cursor across an
+    /// owner-private durable event without emitting any frame or causing a
+    /// spurious sequence-gap / authorization-changed reset.
+    SkipPrivateSeq(i64),
+}
+
 struct AuthorizedSubscriber {
     room_id: String,
     principal_id: String,
-    sender: mpsc::Sender<AuthorizedSseFrame>,
+    sender: mpsc::Sender<SubscriberMessage>,
     reset_signal: Arc<AtomicU8>,
 }
 
@@ -346,9 +355,11 @@ struct AuthorizedSseHubInner {
 ///   replay (no client-side filtering; non-owners never observe another user's
 ///   `service.revoked`, `disclosure.requested`, `disclosure.resolved`,
 ///   `memory.updated` or `deletion.progressed` events).
-/// - Contiguous per-stream `room_seq`: when a non-owner's stream would cross a
-///   hidden owner-private sequence, the server emits `reset (reason:
-///   authorization_changed)` rather than emitting a non-contiguous `room_seq` gap.
+/// - Non-owner streams skip owner-private events cleanly without entering an
+///   inescapable `reset(authorization_changed)` loop on omitted `Last-Event-ID`
+///   or normal live delivery, while genuine revocation boundaries (`service.revoked`
+///   or room-permission tightening) still emit `reset (reason: authorization_changed)`
+///   to live non-owners and stale `Last-Event-ID` replays.
 /// - Heartbeats (`contracts/events.yaml#heartbeat`), replay count/byte limits
 ///   with explicit `reset (reason: replay_expired)` on truncation, durable
 ///   revocation watermarks across restarts/offline members, and expired
@@ -388,16 +399,23 @@ impl AuthorizedPrivacySseService {
         self
     }
 
+    pub fn heartbeat_interval(&self) -> Duration {
+        self.heartbeat_interval
+    }
+
     /// Publishes a committed durable event strictly to authorized live
     /// subscribers of `event.room_id()`. Privacy events with
-    /// `payload.owner_principal_id` are delivered ONLY to that owner.
+    /// `payload.owner_principal_id` are delivered ONLY to that owner; non-owner
+    /// subscribers advance their internal store sequence cursor without ever
+    /// seeing the private payload.
     pub fn publish_authorized(&self, event: &PrivacyDurableEvent) -> usize {
         let Ok(envelope) = event.envelope() else {
             return 0;
         };
+        let seq = event.room_sequence();
         let owner_only = extract_privacy_event_owner(event.event_type(), &envelope);
         let frame = AuthorizedSseFrame {
-            id: Some(event.room_sequence()),
+            id: Some(seq),
             event: event.event_type().to_owned(),
             data: envelope,
         };
@@ -412,10 +430,18 @@ impl AuthorizedPrivacySseService {
             }
             if let Some(required_owner) = owner_only.as_deref() {
                 if sub.principal_id != required_owner {
-                    return true;
+                    return match sub.sender.try_send(SubscriberMessage::SkipPrivateSeq(seq)) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            sub.reset_signal
+                                .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                            false
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    };
                 }
             }
-            match sub.sender.try_send(frame.clone()) {
+            match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
                 Ok(()) => {
                     delivered += 1;
                     true
@@ -542,49 +568,10 @@ impl AuthorizedPrivacySseService {
             None => None,
         };
 
-        // Combine in-memory authorization-change watermark with durable SQLite
-        // `service.revoked` watermark so offline room members and restarts never
-        // miss a revocation boundary. Only emit reset(authorization_changed) when
-        // the client presents a stale Last-Event-ID strictly below the watermark
-        // (omitted Last-Event-ID follows contracts/events.yaml missing_cursor_rule).
-        let in_mem_watermark = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| AuthorizedSseError::Unavailable)?;
-            inner
-                .auth_change_watermarks
-                .get(&(
-                    room_id.as_str().to_owned(),
-                    principal_id.as_str().to_owned(),
-                ))
-                .copied()
-        };
-        let durable_watermark = self
-            .disclosure_store
-            .durable_service_revoked_watermark(room_id)
-            .await
-            .map_err(|_| AuthorizedSseError::Unavailable)?;
-        let effective_auth_watermark = match (in_mem_watermark, durable_watermark) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let (Some(seq), Some(watermark)) = (cursor_seq, effective_auth_watermark) {
-            if seq < watermark {
-                return Ok(AuthorizedSseStream::terminal_reset(
-                    room_id.clone(),
-                    "authorization_changed",
-                    self.heartbeat_interval,
-                    Arc::clone(&self.clock),
-                ));
-            }
-        }
-
-        // Register subscriber before replaying so live events emitted during
-        // replay are not missed.
-        let (sub_id, receiver, reset_signal) = {
+        // Register subscriber and snapshot in-memory auth watermark under one
+        // lock BEFORE reading durable watermarks/replay so concurrent
+        // `notify_service_revoked` calls cannot slip between check and subscribe.
+        let (sub_id, receiver, reset_signal, in_mem_watermark) = {
             let mut inner = self
                 .inner
                 .lock()
@@ -592,6 +579,13 @@ impl AuthorizedPrivacySseService {
             if inner.subscribers.len() >= SSE_SUBSCRIBER_CAP {
                 return Err(AuthorizedSseError::Unavailable);
             }
+            let in_mem = inner
+                .auth_change_watermarks
+                .get(&(
+                    room_id.as_str().to_owned(),
+                    principal_id.as_str().to_owned(),
+                ))
+                .copied();
             let (sender, receiver) = mpsc::channel(SSE_SUBSCRIBER_QUEUE_BOUND);
             let reset_signal = Arc::new(AtomicU8::new(RESET_NONE));
             let id = inner.next_id;
@@ -605,8 +599,37 @@ impl AuthorizedPrivacySseService {
                     reset_signal: Arc::clone(&reset_signal),
                 },
             );
-            (id, receiver, reset_signal)
+            (id, receiver, reset_signal, in_mem)
         };
+
+        let durable_watermark = match self
+            .disclosure_store
+            .durable_service_revoked_watermark(room_id)
+            .await
+        {
+            Ok(w) => w,
+            Err(_) => {
+                self.unregister(sub_id);
+                return Err(AuthorizedSseError::Unavailable);
+            }
+        };
+        let effective_auth_watermark = match (in_mem_watermark, durable_watermark) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let (Some(seq), Some(watermark)) = (cursor_seq, effective_auth_watermark) {
+            if seq < watermark {
+                self.unregister(sub_id);
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    "authorization_changed",
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
+                ));
+            }
+        }
 
         let after_seq = match cursor {
             Some(ReplayCursor::Sequence(s)) => s,
@@ -648,12 +671,20 @@ impl AuthorizedPrivacySseService {
 
         let mut initial_frames = VecDeque::new();
         let mut replay_bytes = 0_usize;
-        let mut last_delivered_seq = cursor_seq.unwrap_or(0);
-        let mut saw_hidden_private_event = false;
-        let mut expected_next_seq = last_delivered_seq.saturating_add(1);
+        let mut last_seen_store_seq = cursor_seq.unwrap_or(0);
+        let mut expected_store_seq = last_seen_store_seq.saturating_add(1);
 
         for event in replayed_events {
             let seq = event.room_sequence();
+            if seq != expected_store_seq {
+                self.unregister(sub_id);
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    "sequence_gap",
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
+                ));
+            }
             let Ok(envelope) = event.envelope() else {
                 self.unregister(sub_id);
                 return Ok(AuthorizedSseStream::terminal_reset(
@@ -664,28 +695,15 @@ impl AuthorizedPrivacySseService {
                 ));
             };
             // Strict server-side per-principal authorization filter:
-            // non-owners NEVER receive another principal's private events.
+            // non-owners NEVER receive another principal's private events,
+            // while remaining subscribed without spurious reset loops.
             if let Some(required_owner) = extract_privacy_event_owner(event.event_type(), &envelope)
             {
                 if required_owner != principal_id.as_str() {
-                    saw_hidden_private_event = true;
+                    last_seen_store_seq = seq;
+                    expected_store_seq = seq.saturating_add(1);
                     continue;
                 }
-            }
-            // Enforce contracts/events.yaml sequence_gap_rule: never emit a
-            // non-contiguous room_seq gap across skipped owner-private events.
-            if saw_hidden_private_event || (last_delivered_seq > 0 && seq != expected_next_seq) {
-                self.unregister(sub_id);
-                return Ok(AuthorizedSseStream::terminal_reset(
-                    room_id.clone(),
-                    if saw_hidden_private_event {
-                        "authorization_changed"
-                    } else {
-                        "sequence_gap"
-                    },
-                    self.heartbeat_interval,
-                    Arc::clone(&self.clock),
-                ));
             }
             let frame = AuthorizedSseFrame {
                 id: Some(seq),
@@ -702,8 +720,8 @@ impl AuthorizedPrivacySseService {
                     Arc::clone(&self.clock),
                 ));
             }
-            last_delivered_seq = seq;
-            expected_next_seq = seq.saturating_add(1);
+            last_seen_store_seq = seq;
+            expected_store_seq = seq.saturating_add(1);
             initial_frames.push_back(frame);
         }
 
@@ -712,7 +730,7 @@ impl AuthorizedPrivacySseService {
             initial: initial_frames,
             close_after_initial: false,
             closed: false,
-            last_delivered_seq,
+            last_seen_store_seq,
             receiver: Some(receiver),
             reset_signal,
             sub_id: Some(sub_id),
@@ -745,8 +763,8 @@ pub struct AuthorizedSseStream {
     initial: VecDeque<AuthorizedSseFrame>,
     close_after_initial: bool,
     closed: bool,
-    last_delivered_seq: i64,
-    receiver: Option<mpsc::Receiver<AuthorizedSseFrame>>,
+    last_seen_store_seq: i64,
+    receiver: Option<mpsc::Receiver<SubscriberMessage>>,
     reset_signal: Arc<AtomicU8>,
     sub_id: Option<u64>,
     hub: Option<Arc<Mutex<AuthorizedSseHubInner>>>,
@@ -767,7 +785,7 @@ impl AuthorizedSseStream {
             room_id,
             close_after_initial: true,
             closed: false,
-            last_delivered_seq: 0,
+            last_seen_store_seq: 0,
             receiver: None,
             reset_signal: Arc::new(AtomicU8::new(RESET_NONE)),
             sub_id: None,
@@ -809,25 +827,29 @@ impl AuthorizedSseStream {
                     self.next_heartbeat = Instant::now() + self.heartbeat_interval;
                     return Some(AuthorizedSseFrame::heartbeat(&self.room_id, (self.clock)()));
                 }
-                maybe_frame = rx.recv() => {
-                    match maybe_frame {
-                        Some(frame) => {
+                maybe_msg = rx.recv() => {
+                    match maybe_msg {
+                        Some(SubscriberMessage::SkipPrivateSeq(seq)) => {
+                            if seq > self.last_seen_store_seq {
+                                self.last_seen_store_seq = seq;
+                            }
+                            continue;
+                        }
+                        Some(SubscriberMessage::Frame(frame)) => {
                             if let Some(seq) = frame.id {
-                                if seq <= self.last_delivered_seq {
+                                if seq <= self.last_seen_store_seq {
                                     continue;
                                 }
-                                // Never expose a non-contiguous room_seq gap across hidden
-                                // owner-private events; emit reset(authorization_changed).
-                                if self.last_delivered_seq > 0
-                                    && seq != self.last_delivered_seq.saturating_add(1)
+                                if self.last_seen_store_seq > 0
+                                    && seq != self.last_seen_store_seq.saturating_add(1)
                                 {
                                     self.close();
                                     return Some(AuthorizedSseFrame::reset(
                                         &self.room_id,
-                                        "authorization_changed",
+                                        "sequence_gap",
                                     ));
                                 }
-                                self.last_delivered_seq = seq;
+                                self.last_seen_store_seq = seq;
                             }
                             return Some(frame);
                         }
@@ -906,11 +928,26 @@ struct CachedIdempotencyEntry {
 struct BoundedIdempotencyMap {
     order: VecDeque<(String, String, String)>,
     entries: HashMap<(String, String, String), CachedIdempotencyEntry>,
+    in_flight_locks: HashMap<(String, String, String), Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl BoundedIdempotencyMap {
     fn get(&self, key: &(String, String, String)) -> Option<&CachedIdempotencyEntry> {
         self.entries.get(key)
+    }
+
+    fn key_lock(&mut self, key: (String, String, String)) -> Arc<tokio::sync::Mutex<()>> {
+        if self.in_flight_locks.len() >= MAX_SERVICE_IDEMPOTENCY_ENTRIES
+            && !self.in_flight_locks.contains_key(&key)
+        {
+            self.in_flight_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            self.in_flight_locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
@@ -924,6 +961,26 @@ impl BoundedIdempotencyMap {
         }
         self.entries.insert(key, entry);
     }
+}
+
+/// Acquires a per-key async lock for service mutation idempotency so concurrent
+/// retries sharing `(principal_id, operation, idempotency_key)` serialize
+/// cleanly instead of racing past the check-then-act boundary.
+async fn acquire_service_idempotency_lock(
+    cache: &ServiceIdempotencyCache,
+    principal_id: &str,
+    operation: &str,
+    key: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = {
+        let mut guard = cache.lock().ok()?;
+        guard.key_lock((
+            principal_id.to_owned(),
+            operation.to_owned(),
+            key.to_owned(),
+        ))
+    };
+    Some(lock.lock_owned().await)
 }
 
 type ServiceIdempotencyCache = Arc<Mutex<BoundedIdempotencyMap>>;
@@ -961,12 +1018,12 @@ impl ServicesDisclosureState {
         }
     }
 
-    /// Overrides the wall clock for deterministic expiry and revocation tests.
+    /// Overrides the wall clock for deterministic expiry and revocation tests
+    /// without resetting any configured SSE heartbeat interval.
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
-        self.sse = self
-            .sse
-            .with_heartbeat_timing(SSE_HEARTBEAT_INTERVAL, Arc::clone(&clock));
+        let interval = self.sse.heartbeat_interval();
+        self.sse = self.sse.with_heartbeat_timing(interval, Arc::clone(&clock));
         self.clock = clock;
         self
     }
@@ -1404,6 +1461,18 @@ async fn connect_service(
     }
 
     let fingerprint = fingerprint_service_connect(&req);
+    let _idem_guard = match req.idempotency_key.as_deref() {
+        Some(key) => {
+            acquire_service_idempotency_lock(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_connect",
+                key,
+            )
+            .await
+        }
+        None => None,
+    };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached_resp) = check_service_idempotency(
             &state.service_idempotency,
@@ -1451,14 +1520,17 @@ async fn connect_service(
 
     // Register binding on RevocationBus so immediate <=1s revocation propagates.
     if let Ok(account_ref) = AccountRef::parse(&binding.account_ref) {
-        let _ = state
+        match state
             .revocation_bus
             .register_service_binding(ServiceBindingRegistration {
                 binding_id: binding.binding_id.clone(),
                 owner_principal_id: caller.initiating_user_id().clone(),
                 account_ref,
                 policy_version: binding.policy_version,
-            });
+            }) {
+            Ok(_) | Err(RevocationError::DuplicateIdentifier { .. }) => {}
+            Err(_) => return routes::internal_problem(ME_SERVICES_PATH),
+        }
     }
 
     if let Some(key) = req.idempotency_key.as_deref() {
@@ -1598,6 +1670,18 @@ async fn update_service(
     }
 
     let fingerprint = fingerprint_service_update(&binding_id, &req);
+    let _idem_guard = match req.idempotency_key.as_deref() {
+        Some(key) => {
+            acquire_service_idempotency_lock(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_update",
+                key,
+            )
+            .await
+        }
+        None => None,
+    };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached_resp) = check_service_idempotency(
             &state.service_idempotency,
@@ -1843,6 +1927,18 @@ async fn revoke_service(
     }
 
     let fingerprint = fingerprint_service_revoke(&binding_id, &req);
+    let _idem_guard = match req.idempotency_key.as_deref() {
+        Some(key) => {
+            acquire_service_idempotency_lock(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_revoke",
+                key,
+            )
+            .await
+        }
+        None => None,
+    };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached_resp) = check_service_idempotency(
             &state.service_idempotency,

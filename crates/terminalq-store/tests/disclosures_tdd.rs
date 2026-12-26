@@ -1358,6 +1358,46 @@ async fn round1_regression_store_invariants_f01_f03_f06_f08_f09_f11_f12() {
             .unwrap();
     assert_eq!(conf_count_after_fail, 0);
 
+    // S1: Seed a mandate, a turn triggered by the unconfirmed message `ctb_atom_drop`,
+    // and a `room_rebrief_links` row referencing that turn so atomic promotion MUST
+    // delete `room_rebrief_links` before `room_turns` without hitting FK RESTRICT.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO room_mandate_versions (
+             artifact_id, room_id, version, revision, status, risk_band, summary,
+             created_by_principal_id, created_at
+         ) VALUES (
+             'art_mnd_01', '{}', 1, 1, 'current', 'moderate', 'Base mandate',
+             'prn_owner_human', '2026-01-15T14:10:00Z'
+         );
+         INSERT INTO room_turns (
+             turn_id, room_id, revision, initiator_principal_id,
+             trigger_contribution_id, root_contribution_id, status,
+             input_cutoff_seq, policy_revision, roster_revision, mandate_version_id,
+             planned_bot_principal_ids_json, max_bot_replies, max_handoff_hops,
+             max_runs, max_tool_calls, token_budget, run_timeout_seconds,
+             created_at, updated_at, settled_at
+         ) VALUES (
+             'trn_rebrief_01', '{}', 1, 'prn_owner_human',
+             'ctb_atom_drop', 'ctb_atom_drop', 'complete',
+             3, 1, 1, 'art_mnd_01',
+             '[]', 1, 1, 1, 0, 1024, 15,
+             '2026-01-15T14:11:00Z', '2026-01-15T14:11:00Z', '2026-01-15T14:11:00Z'
+         );
+         INSERT INTO room_rebrief_links (
+             rebrief_id, room_id, source_briefing_artifact_id, mandate_artifact_id,
+             turn_id, created_by_principal_id, created_at
+         ) VALUES (
+             'rbr_link_01', '{}', 'art_brief_01', 'art_mnd_01',
+             'trn_rebrief_01', 'prn_owner_human', '2026-01-15T14:11:00Z'
+         );",
+        temp_room.as_str(),
+        temp_room.as_str(),
+        temp_room.as_str(),
+    ))
+    .execute(&env.pool)
+    .await
+    .expect("seed rebrief link referencing unconfirmed message turn");
+
     // Valid atomic promotion succeeds, prunes unconfirmed, advances owner_policy_version, and replays idempotently.
     let promo_key = IdempotencyKey::parse("atom-promo-0001").unwrap();
     let ok_promote = env
@@ -1667,6 +1707,123 @@ async fn round1_regression_store_invariants_f01_f03_f06_f08_f09_f11_f12() {
         dup_id,
         Err(DisclosureStoreError::Conflict {
             code: PrivacyConflictCode::ConflictingIdempotencyKey,
+            ..
+        })
+    ));
+
+    // B1 (Store): Approving an `owner_only` disclosure MUST NOT emit a room-visible
+    // `contribution.created` durable event (prevents plaintext summary leak over SSE).
+    let owner_only_prop = env
+        .disclosure_store
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_b1_owner_only".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_b1_01".to_owned(),
+                destination_room_id: active_room.clone(),
+                audience_scope: DisclosureAudienceScope::OwnerOnly,
+                proposed_summary: "OWNER_ONLY_CONFIDENTIAL_SUMMARY_B1".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T18:00:00Z".to_owned(),
+                now: "2026-01-15T14:27:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_489_020_000,
+            },
+        )
+        .await
+        .unwrap();
+    let approved_owner_only = env
+        .disclosure_store
+        .decide_proposal(
+            &owner,
+            "dsc_b1_owner_only",
+            DecideDisclosureRequest {
+                decision: DisclosureDecisionKind::ApproveOnce,
+                expected_revision: Revision::new(1).unwrap(),
+                expected_content_sha256: owner_only_prop.proposal.content_sha256,
+                expected_destination_room_id: active_room.clone(),
+                expected_audience_scope: DisclosureAudienceScope::OwnerOnly,
+                expected_policy_version: owner_only_prop.proposal.policy_version,
+                acknowledge_non_recallable: Some(true),
+                note: None,
+                idempotency_key: None,
+                now: "2026-01-15T14:28:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_489_080_000,
+            },
+        )
+        .await
+        .expect("approve owner_only proposal");
+    assert!(
+        approved_owner_only.published_message_event.is_none(),
+        "owner_only disclosure must never emit a room-visible contribution.created durable event"
+    );
+    assert_eq!(
+        approved_owner_only.event.event_type(),
+        "disclosure.resolved"
+    );
+    let leaked_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM durable_events WHERE room_id = ? AND payload_json LIKE '%OWNER_ONLY_CONFIDENTIAL_SUMMARY_B1%'",
+    )
+    .bind(active_room.as_str())
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked_events, 0);
+
+    // S2 (Store): Revising a pending proposal with destination_room_id: None MUST STILL
+    // fail closed if its existing destination room has since been archived.
+    let s2_room = create_room(&env, RoomKind::Persistent, "reg-s2-arch-0001", now).await;
+    env.disclosure_store
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_s2_0001".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_s2_01".to_owned(),
+                destination_room_id: s2_room.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "Before archive".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T18:00:00Z".to_owned(),
+                now: "2026-01-15T14:29:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_489_140_000,
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE room_settings SET room_status = 'archived', archived_at = ? WHERE room_id = ?",
+    )
+    .bind("2026-01-15T14:30:00Z")
+    .bind(s2_room.as_str())
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let revise_archived_same_room = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &owner,
+            "dsc_s2_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_s2_0002".to_owned(),
+                proposed_summary: Some("After archive".to_owned()),
+                destination_room_id: None,
+                audience_scope: None,
+                now: "2026-01-15T14:31:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_489_260_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        revise_archived_same_room,
+        Err(DisclosureStoreError::Conflict {
+            code: PrivacyConflictCode::PolicyChanged,
             ..
         })
     ));

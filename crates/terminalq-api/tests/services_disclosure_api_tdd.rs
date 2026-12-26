@@ -1886,6 +1886,7 @@ async fn round1_regression_api_security_sse_idempotency_and_composition_f01_to_f
         )
         .await
         .unwrap();
+    h.state.sse().publish_authorized(&dsc_f09.event);
     // Advance clock to 14:20:00Z (past 14:10:00Z expiry).
     h.clock_epoch.store(
         DateTime::parse_from_rfc3339("2026-01-15T14:20:00Z")
@@ -1929,22 +1930,22 @@ async fn round1_regression_api_security_sse_idempotency_and_composition_f01_to_f
     assert_eq!(exp_sse_frame.event, "disclosure.resolved");
     assert_eq!(exp_sse_frame.data["payload"]["status"], json!("expired"));
 
-    // F10: When a non-owner live stream crosses hidden owner-private events and sees a later room-visible
-    // event with a room_seq gap, it MUST emit reset(authorization_changed) instead of exposing a gap!
-    let dsc_gap = h
+    // B1 (API/SSE): Approving an `owner_only` disclosure MUST NOT broadcast `contribution.created`
+    // or leak `proposed_summary` to non-owner live subscribers OR omitted-cursor replays!
+    let dsc_owner_only = h
         .state
         .disclosure_store()
         .create_proposal(
             &vigil,
             CreateDisclosureProposalRequest {
-                disclosure_id: "dsc_f10_gap_01".to_owned(),
+                disclosure_id: "dsc_b1_owner_only_api".to_owned(),
                 requester_bot_id: "bot_vigil".to_owned(),
                 requester_display_name: "VIGIL".to_owned(),
                 source_binding_id: None,
-                source_run_id: "run_f10_gap_01".to_owned(),
+                source_run_id: "run_b1_api_01".to_owned(),
                 destination_room_id: room1_id.clone(),
-                audience_scope: DisclosureAudienceScope::RoomMembers,
-                proposed_summary: "Gap trigger".to_owned(),
+                audience_scope: DisclosureAudienceScope::OwnerOnly,
+                proposed_summary: "TOP_SECRET_OWNER_ONLY_HOLDING".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
                 expires_at: "2026-01-15T18:00:00Z".to_owned(),
@@ -1954,31 +1955,139 @@ async fn round1_regression_api_security_sse_idempotency_and_composition_f01_to_f
         )
         .await
         .unwrap();
-    let (st, _, _) = send_json(
+    h.state.sse().publish_authorized(&dsc_owner_only.event);
+
+    let (st, _, owner_only_res) = send_json(
         &h.app,
         Method::POST,
-        "/api/v1/me/disclosures/dsc_f10_gap_01/decide",
+        "/api/v1/me/disclosures/dsc_b1_owner_only_api/decide",
         Some(&h.owner_cookie),
         Some(json!({
             "decision": "approve_once",
             "expected_revision": 1,
-            "expected_content_sha256": dsc_gap.proposal.content_sha256,
+            "expected_content_sha256": dsc_owner_only.proposal.content_sha256,
             "expected_destination_room_id": room1,
-            "expected_audience_scope": "room_members",
-            "expected_policy_version": dsc_gap.proposal.policy_version,
+            "expected_audience_scope": "owner_only",
+            "expected_policy_version": dsc_owner_only.proposal.policy_version,
             "acknowledge_non_recallable": true
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let member_gap_frame = member_live
-        .next_frame()
-        .await
-        .expect("member receives reset across hidden owner-private sequence gap");
-    assert_eq!(member_gap_frame.event, "reset");
-    assert_eq!(
-        member_gap_frame.data["reason"],
-        json!("authorization_changed")
+    assert!(
+        owner_only_res["published_contribution_id"]
+            .as_str()
+            .is_some()
     );
-    assert!(member_live.next_frame().await.is_none());
+
+    // B2 (Live): Now create + approve a room-visible `room_members` disclosure.
+    // `member_live` MUST cleanly skip the preceding owner-private events (`disclosure.requested`,
+    // `disclosure.resolved`) without any spurious `reset(authorization_changed)`, NEVER see
+    // `"TOP_SECRET_OWNER_ONLY_HOLDING"`, and receive ONLY the room-visible `contribution.created`!
+    let dsc_visible = h
+        .state
+        .disclosure_store()
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_b2_visible_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_b2_vis_01".to_owned(),
+                destination_room_id: room1_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "Public room synthesis after private events".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T18:00:00Z".to_owned(),
+                now: "2026-01-15T14:21:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_660_000,
+            },
+        )
+        .await
+        .unwrap();
+    h.state.sse().publish_authorized(&dsc_visible.event);
+
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_b2_visible_01/decide",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": dsc_visible.proposal.content_sha256,
+            "expected_destination_room_id": room1,
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": dsc_visible.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let member_next_frame =
+        tokio::time::timeout(std::time::Duration::from_secs(2), member_live.next_frame())
+            .await
+            .expect("member received room-visible event without hang")
+            .expect("member stream stayed open across hidden owner-private events");
+    assert_eq!(member_next_frame.event, "contribution.created");
+    assert_eq!(
+        member_next_frame.data["payload"]["summary"],
+        json!("Public room synthesis after private events")
+    );
+    assert!(
+        !member_next_frame
+            .encode()
+            .contains("TOP_SECRET_OWNER_ONLY_HOLDING")
+    );
+
+    // B2 + B1 (Omitted Last-Event-ID replay for NON-OWNER):
+    // Non-owner connecting with `Last-Event-ID: None` after owner-private events (`service.revoked`,
+    // `disclosure.requested`, `disclosure.resolved`) followed by room-visible `contribution.created`
+    // MUST NOT enter a `reset(authorization_changed)` loop, MUST NEVER see owner-private events or
+    // `TOP_SECRET_OWNER_ONLY_HOLDING`, and MUST stay live and emit a heartbeat!
+    let mut member_fresh = fast_hb_sse
+        .subscribe(&other_pid, &room1_id, None, "2026-01-15T14:21:00Z")
+        .await
+        .expect("non-owner fresh subscribe without Last-Event-ID");
+    let mut member_saw_visible_contribution = false;
+    let mut member_saw_heartbeat = false;
+    for _ in 0..16 {
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(2), member_fresh.next_frame())
+                .await
+                .expect("member fresh frame arrived")
+                .expect("member fresh stream stayed open");
+        assert_ne!(
+            frame.event, "reset",
+            "non-owner fresh subscribe without Last-Event-ID must not hit a reset loop"
+        );
+        assert_ne!(frame.event, "service.revoked");
+        assert_ne!(frame.event, "disclosure.requested");
+        assert_ne!(frame.event, "disclosure.resolved");
+        assert!(
+            !frame.encode().contains("TOP_SECRET_OWNER_ONLY_HOLDING"),
+            "owner_only summary must never leak on replay"
+        );
+        if frame.event == "contribution.created"
+            && frame.data["payload"]["summary"]
+                == json!("Public room synthesis after private events")
+        {
+            member_saw_visible_contribution = true;
+        }
+        if frame.event == "heartbeat" {
+            member_saw_heartbeat = true;
+            break;
+        }
+    }
+    assert!(
+        member_saw_visible_contribution,
+        "non-owner fresh replay must receive room-visible contributions"
+    );
+    assert!(
+        member_saw_heartbeat,
+        "non-owner fresh stream must stay open and emit heartbeat"
+    );
 }

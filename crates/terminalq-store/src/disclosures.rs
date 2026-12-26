@@ -68,7 +68,7 @@ const MAX_LIST_LIMIT: usize = 100;
 
 const OP_DISCLOSURE_DECIDE: &str = "disclosure_decide";
 const OP_ROOM_PRIVACY_POLICY_UPDATE: &str = "room_privacy_policy_update";
-const OP_ROOM_PROMOTE: &str = "room_promote";
+const OP_ROOM_PROMOTE: &str = "roomPromote";
 
 const VALID_MEMORY_SCOPES: [&str; 4] = ["user_private", "user_bot", "room_shared", "room_bot"];
 
@@ -1270,35 +1270,33 @@ impl DisclosureStore {
             .unwrap_or_else(|| existing.proposed_summary.clone());
         let next_sha = compute_content_sha256(&next_summary);
         let next_dest_room_id = match req.destination_room_id {
-            Some(rid) => {
-                let room = load_room_meta(&mut tx, &rid)
-                    .await?
-                    .ok_or(DisclosureStoreError::NotFound)?;
-                ensure_principal_room_member(
-                    &mut tx,
-                    &rid,
-                    owner_id,
-                    self.policy.mode(),
-                    req.timestamp_epoch_ms,
-                )
-                .await?;
-                if is_room_meta_expired(&room, now_dt)? {
-                    let _ = tx.rollback().await;
-                    return Err(DisclosureStoreError::RoomExpired);
-                }
-                if room.room_status == "archived" {
-                    let _ = tx.rollback().await;
-                    return Err(DisclosureStoreError::conflict(
-                        PrivacyConflictCode::PolicyChanged,
-                        "archived rooms cannot receive revised disclosure proposals",
-                    ));
-                }
-                rid
-            }
+            Some(rid) => rid,
             None => RoomId::parse(existing.destination_room_id.clone()).map_err(|_| {
                 DisclosureStoreError::CorruptData("stored destination_room_id invalid")
             })?,
         };
+        let room = load_room_meta(&mut tx, &next_dest_room_id)
+            .await?
+            .ok_or(DisclosureStoreError::NotFound)?;
+        ensure_principal_room_member(
+            &mut tx,
+            &next_dest_room_id,
+            owner_id,
+            self.policy.mode(),
+            req.timestamp_epoch_ms,
+        )
+        .await?;
+        if is_room_meta_expired(&room, now_dt)? {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::RoomExpired);
+        }
+        if room.room_status == "archived" {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "archived rooms cannot receive revised disclosure proposals",
+            ));
+        }
         let next_audience = req.audience_scope.unwrap_or(existing.audience_scope);
         let invalidated_rev = existing
             .revision
@@ -1818,7 +1816,7 @@ impl DisclosureStore {
 
         let (next_status, published_ctb_id, published_msg_seq, ack_int) = match req.decision {
             DisclosureDecisionKind::ApproveOnce => {
-                let (ctb_id, msg_seq) = publish_approved_disclosure_message(
+                let (ctb_id, msg_seq_opt) = publish_approved_disclosure_message(
                     &mut tx,
                     &dest_room_id,
                     &owner_id,
@@ -1826,12 +1824,7 @@ impl DisclosureStore {
                     &req.now,
                 )
                 .await?;
-                (
-                    DisclosureStatus::Approved,
-                    Some(ctb_id),
-                    Some(msg_seq),
-                    1_i64,
-                )
+                (DisclosureStatus::Approved, Some(ctb_id), msg_seq_opt, 1_i64)
             }
             DisclosureDecisionKind::Deny => (
                 DisclosureStatus::Denied,
@@ -2205,7 +2198,7 @@ impl DisclosureStore {
                     .fetch_optional(&mut *tx)
                     .await?;
                     let (r, s) = existing_head.unwrap_or((1, 1));
-                    (r.max(1) as u64, s.max(1))
+                    (u64::try_from(r.max(1)).unwrap_or(1), s.max(1))
                 }
             };
             record_idempotency(
@@ -3664,7 +3657,7 @@ async fn publish_approved_disclosure_message(
     owner_id: &PrincipalId,
     proposal: &DisclosureProposal,
     now: &str,
-) -> Result<(String, i64), DisclosureStoreError> {
+) -> Result<(String, Option<i64>), DisclosureStoreError> {
     let requester_row: Option<(String, String)> =
         sqlx::query_as("SELECT kind, display_name FROM principals WHERE id = ?")
             .bind(&proposal.requester_bot_id)
@@ -3702,34 +3695,51 @@ async fn publish_approved_disclosure_message(
         "Approved disclosure from {}",
         proposal.requester_display_name
     );
-    let contribution_payload = serde_json::json!({
-        "contribution_id": contribution_id,
-        "order": order_u64,
-        "author": {
-            "principal_id": author_principal_id,
-            "kind": author_kind,
-            "display_name": author_display_name,
-        },
-        "contribution_kind": "synthesis",
-        "title": title,
-        "summary": proposal.proposed_summary,
-        "status": "filed",
-    });
 
-    // Emit a dedicated durable `contribution.created` event so room_messages.room_seq
-    // matches its own room-visible event and NEVER collides with `disclosure.resolved`.
-    let msg_seq = append_privacy_durable_event(
-        tx,
-        room_id,
-        &contribution_id,
-        1,
-        "contribution.created",
-        "mutation",
-        Some(owner_id),
-        now,
-        &contribution_payload,
-    )
-    .await?;
+    // OwnerOnly disclosures MUST NOT emit a room-visible `contribution.created`
+    // durable event containing `proposed_summary`, which would otherwise broadcast
+    // private text to non-owner room members over live SSE or replay. Only
+    // RoomMembers / RoomAllParticipants disclosures emit `contribution.created`.
+    let (msg_seq, published_event_seq) = match proposal.audience_scope {
+        DisclosureAudienceScope::OwnerOnly => {
+            let latest_seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(room_sequence), 0) FROM durable_events WHERE room_id = ?",
+            )
+            .bind(room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            let owner_seq = latest_seq.saturating_add(1).max(1);
+            (owner_seq, None)
+        }
+        DisclosureAudienceScope::RoomMembers | DisclosureAudienceScope::RoomAllParticipants => {
+            let contribution_payload = serde_json::json!({
+                "contribution_id": contribution_id,
+                "order": order_u64,
+                "author": {
+                    "principal_id": author_principal_id,
+                    "kind": author_kind,
+                    "display_name": author_display_name,
+                },
+                "contribution_kind": "synthesis",
+                "title": title,
+                "summary": proposal.proposed_summary,
+                "status": "filed",
+            });
+            let seq = append_privacy_durable_event(
+                tx,
+                room_id,
+                &contribution_id,
+                1,
+                "contribution.created",
+                "mutation",
+                Some(owner_id),
+                now,
+                &contribution_payload,
+            )
+            .await?;
+            (seq, Some(seq))
+        }
+    };
 
     let audience_json = match proposal.audience_scope {
         DisclosureAudienceScope::OwnerOnly => serde_json::json!([owner_id.as_str()]).to_string(),
@@ -3759,7 +3769,7 @@ async fn publish_approved_disclosure_message(
     .execute(&mut *tx)
     .await?;
 
-    Ok((contribution_id, msg_seq))
+    Ok((contribution_id, published_event_seq))
 }
 
 async fn invalidate_pending_room_disclosures(
@@ -3886,9 +3896,36 @@ async fn prune_unconfirmed_room_messages(
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "DELETE FROM room_handoffs
-             WHERE room_id = ? AND (originating_message_id = ? OR result_contribution_id = ?)",
+            "DELETE FROM room_rebrief_links
+             WHERE room_id = ?
+               AND turn_id IN (
+                   SELECT turn_id FROM room_turns
+                   WHERE room_id = ?
+                     AND (trigger_contribution_id = ? OR root_contribution_id = ?)
+               )",
         )
+        .bind(room_id.as_str())
+        .bind(room_id.as_str())
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM room_handoffs
+             WHERE room_id = ?
+               AND (
+                   originating_message_id = ?
+                   OR result_contribution_id = ?
+                   OR turn_id IN (
+                       SELECT turn_id FROM room_turns
+                       WHERE room_id = ?
+                         AND (trigger_contribution_id = ? OR root_contribution_id = ?)
+                   )
+               )",
+        )
+        .bind(room_id.as_str())
+        .bind(id)
+        .bind(id)
         .bind(room_id.as_str())
         .bind(id)
         .bind(id)
