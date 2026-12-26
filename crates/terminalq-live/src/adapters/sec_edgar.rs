@@ -686,7 +686,7 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
                 reason: "relative filing locator must be a root-relative path without network-path prefix or backslashes",
             });
         }
-        if trimmed.contains('?') || trimmed.contains('@') || looks_like_secret_value(trimmed) {
+        if trimmed.contains('?') || trimmed.contains('@') || path_or_fragment_has_secret(trimmed) {
             return Err(SecEdgarParseError::SchemaDrift {
                 reason: "relative filing locator must not contain query parameters or credentials",
             });
@@ -713,7 +713,33 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
             });
         }
     }
+    if path_or_fragment_has_secret(parsed.path())
+        || parsed.fragment().is_some_and(path_or_fragment_has_secret)
+    {
+        return Err(SecEdgarParseError::SchemaDrift {
+            reason: "filing locator path or fragment must not contain credential tokens",
+        });
+    }
     Ok(trimmed.to_string())
+}
+
+/// Checks path segments and fragment components for credential-shaped tokens
+/// or sensitive `key=value` pairs.
+fn path_or_fragment_has_secret(value: &str) -> bool {
+    for segment in value.split(['/', '#', '&']) {
+        if segment.is_empty() {
+            continue;
+        }
+        if looks_like_secret_value(segment) {
+            return true;
+        }
+        if let Some((k, v)) = segment.split_once('=') {
+            if is_sensitive_param_name(k) || looks_like_secret_value(v) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn validate_fiscal_period(raw: &str) -> Result<String, SecEdgarAdapterError> {

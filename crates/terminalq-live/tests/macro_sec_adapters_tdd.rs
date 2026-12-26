@@ -1008,6 +1008,63 @@ fn sec_edgar_closed_schema_parser_rejects_drift_and_credentialed_locators() {
         SecEdgarParseError::SchemaDrift { .. }
     ));
 
+    // Relative filing locator embedding a secret-shaped path segment or credential fragment rejected.
+    let err_rel_secret = parse_sec_filings_json(
+        r#"{
+            "symbol": "AAPL",
+            "cik": "320193",
+            "observation_time": "2026-12-20T21:30:00Z",
+            "filings": [
+                {
+                    "accession_number": "0000320193-25-000121",
+                    "form_type": "10-K",
+                    "filing_date": "2026-11-01",
+                    "document_locator": "/Archives/edgar/sk-live123456",
+                    "sections": []
+                }
+            ]
+        }"#,
+        "AAPL",
+        &SecFormType::ALL,
+        now,
+    )
+    .expect_err("secret-shaped relative path segment rejected");
+    assert!(matches!(
+        err_rel_secret,
+        SecEdgarParseError::SchemaDrift { .. }
+    ));
+
+    let err_rel_frag = parse_sec_filings_json(
+        r#"{
+            "symbol": "AAPL",
+            "cik": "320193",
+            "observation_time": "2026-12-20T21:30:00Z",
+            "filings": [
+                {
+                    "accession_number": "0000320193-25-000121",
+                    "form_type": "10-K",
+                    "filing_date": "2026-11-01",
+                    "sections": [
+                        {
+                            "section_id": "revenue",
+                            "title": "Revenue",
+                            "page": 10,
+                            "locator": "/Archives/aapl.htm#api_key=secret123"
+                        }
+                    ]
+                }
+            ]
+        }"#,
+        "AAPL",
+        &SecFormType::ALL,
+        now,
+    )
+    .expect_err("credential fragment in relative section locator rejected");
+    assert!(matches!(
+        err_rel_frag,
+        SecEdgarParseError::SchemaDrift { .. }
+    ));
+
     // Unsupported form type rejected.
     let err_form = parse_sec_filings_json(
         r#"{
