@@ -984,6 +984,11 @@ async fn run_timeouts_enforce_60s_default_d007_and_wall_clock_bounds() {
     assert_eq!(settled2.status, RoomTurnStatus::Failed.as_str());
     assert_eq!(settled2.missing_contributions.len(), 1);
     assert_eq!(settled2.missing_contributions[0].reason, "timed_out");
+    assert!(
+        settled2.budget_usage.elapsed_ms < 5_000,
+        "wall_timeout_override should record actual elapsed_ms rather than flooring to 60s: {}",
+        settled2.budget_usage.elapsed_ms
+    );
 }
 
 // ============================================================================
@@ -1285,4 +1290,198 @@ async fn coordinator_synthesis_waits_for_contributors_and_refuses_to_fabricate_v
         .expect("replies for m1");
     assert_eq!(replies_a.len(), 3);
     assert_eq!(replies_a[2].kind, BotContributionKind::Synthesis.as_str());
+}
+
+// ============================================================================
+// Test 6: Concurrent drains racing on auto coordinator synthesis never abort
+//         with StaleRevision (F1 regression)
+// ============================================================================
+
+#[tokio::test]
+async fn concurrent_drains_handle_coordinator_enqueue_race_cleanly() {
+    let fixture = open_fixture("concurrent_coord_race").await;
+    let clock = Arc::new(ManualSchedulerClock::from_rfc3339("2026-01-15T15:00:00Z").unwrap());
+    let mara_principal = Principal::new(pid("prn_mara_bot"), PrincipalKind::Bot, "MARA")
+        .expect("valid mara principal");
+    let room_id = create_room(
+        &fixture,
+        "Race Desk",
+        &["prn_quill_bot", "prn_vigil_bot", "prn_mara_bot"],
+        RoomKind::Persistent,
+        Some(
+            RoomReplyPolicy::coordinator_opt_in(&mara_principal, true, true)
+                .expect("valid coordinator policy"),
+        ),
+        "idem_race_room",
+        &clock.now_rfc3339(),
+    )
+    .await;
+
+    let msg = post_msg(
+        &fixture,
+        &room_id,
+        "Run both specialists with racing drains.",
+        &["prn_quill_bot", "prn_vigil_bot"],
+        "idem_race_msg",
+        &clock.now_rfc3339(),
+    )
+    .await;
+    let turn_id = msg.turn.as_ref().unwrap().turn_id.clone();
+
+    let sched_a = TurnScheduler::new(
+        fixture.turns.clone(),
+        RevocationBus::new(),
+        Arc::new(ScriptedBotCatalog::default()),
+    )
+    .with_clock(clock.clone());
+    let sched_b = TurnScheduler::new(
+        fixture.turns.clone(),
+        RevocationBus::new(),
+        Arc::new(ScriptedBotCatalog::default()),
+    )
+    .with_clock(clock.clone());
+
+    let (res_a, res_b) = tokio::join!(sched_a.drive_room(&room_id), sched_b.drive_room(&room_id));
+    res_a.expect("first concurrent drain must not abort on StaleRevision");
+    res_b.expect("second concurrent drain must not abort on StaleRevision");
+
+    let settled = fixture
+        .turns
+        .get_turn(
+            &pid("prn_owner_human"),
+            &room_id,
+            &turn_id,
+            &clock.now_rfc3339(),
+        )
+        .await
+        .expect("load settled turn");
+    assert_eq!(settled.status, RoomTurnStatus::Complete.as_str());
+    assert!(settled.coordinator_synthesis_contribution_id.is_some());
+}
+
+// ============================================================================
+// Test 7: Panicking worker drains sibling runs cleanly and unblocks future
+//         FIFO turns in SQLite (F2 regression)
+// ============================================================================
+
+struct PanickingQuillExecutor {
+    panic_turn_id: String,
+    barrier: Arc<Barrier>,
+}
+
+impl ScheduledBotExecutor for PanickingQuillExecutor {
+    fn execute(
+        &self,
+        ctx: IsolatedRunContext,
+        _lifecycle: RunLifecycleHandle,
+    ) -> BoxedExecutionFuture {
+        let should_panic =
+            ctx.bot_principal_id.as_str() == "prn_quill_bot" && ctx.turn_id == self.panic_turn_id;
+        let barrier = Arc::clone(&self.barrier);
+        Box::pin(async move {
+            if should_panic {
+                barrier.wait().await;
+                panic!("simulated worker crash in QUILL");
+            }
+            if ctx.bot_principal_id.as_str() == "prn_vigil_bot" {
+                barrier.wait().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            BotExecutionOutcome::Publish(BotReplyDraft::dispatch(
+                format!("{} OK", ctx.bot_display_name),
+                format!("{} completed cleanly", ctx.bot_display_name),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn worker_panic_drains_siblings_cleans_sqlite_state_and_unblocks_next_fifo_turn() {
+    let fixture = open_fixture("panic_cleanup").await;
+    let clock = Arc::new(ManualSchedulerClock::from_rfc3339("2026-01-15T16:00:00Z").unwrap());
+    let room_id = create_room(
+        &fixture,
+        "Panic Recovery Desk",
+        &["prn_quill_bot", "prn_vigil_bot"],
+        RoomKind::Persistent,
+        None,
+        "idem_panic_room",
+        &clock.now_rfc3339(),
+    )
+    .await;
+
+    // Turn 1 runs QUILL (panics) and VIGIL (sibling that must still complete cleanly).
+    let m1 = post_msg(
+        &fixture,
+        &room_id,
+        "Turn 1 with panicking QUILL and healthy VIGIL",
+        &["prn_quill_bot", "prn_vigil_bot"],
+        "idem_panic_m1",
+        &clock.now_rfc3339(),
+    )
+    .await;
+    let turn1_id = m1.turn.as_ref().unwrap().turn_id.clone();
+
+    // Turn 2 is queued behind Turn 1 for QUILL; it must NOT stay wedged after Turn 1 panics!
+    clock.advance(Duration::from_secs(1));
+    let m2 = post_msg(
+        &fixture,
+        &room_id,
+        "Turn 2 queued behind panicking QUILL",
+        &["prn_quill_bot"],
+        "idem_panic_m2",
+        &clock.now_rfc3339(),
+    )
+    .await;
+    let turn2_id = m2.turn.as_ref().unwrap().turn_id.clone();
+
+    let scheduler = TurnScheduler::new(
+        fixture.turns.clone(),
+        RevocationBus::new(),
+        Arc::new(PanickingQuillExecutor {
+            panic_turn_id: turn1_id.clone(),
+            barrier: Arc::new(Barrier::new(2)),
+        }),
+    )
+    .with_clock(clock.clone());
+
+    let first_drain = scheduler.drive_room(&room_id).await;
+    assert!(
+        first_drain.is_err(),
+        "drain should surface the worker panic after cleaning up siblings"
+    );
+
+    // Sibling VIGIL must have completed cleanly and Turn 1 settled as `partial`
+    // (NOT left with wedged `running` rows in SQLite!).
+    let turn1 = fixture
+        .turns
+        .get_turn(
+            &pid("prn_owner_human"),
+            &room_id,
+            &turn1_id,
+            &clock.now_rfc3339(),
+        )
+        .await
+        .expect("load turn1");
+    assert_eq!(turn1.status, RoomTurnStatus::Partial.as_str());
+    assert_eq!(turn1.missing_contributions.len(), 1);
+    assert_eq!(turn1.missing_contributions[0].principal_id, "prn_quill_bot");
+    assert_eq!(turn1.missing_contributions[0].reason, "failed");
+
+    // Subsequent drain must pick up Turn 2 for QUILL immediately (proving SQLite slot is unblocked!).
+    scheduler
+        .drive_room(&room_id)
+        .await
+        .expect("subsequent drain runs queued Turn 2 cleanly");
+    let turn2 = fixture
+        .turns
+        .get_turn(
+            &pid("prn_owner_human"),
+            &room_id,
+            &turn2_id,
+            &clock.now_rfc3339(),
+        )
+        .await
+        .expect("load turn2");
+    assert_eq!(turn2.status, RoomTurnStatus::Complete.as_str());
 }

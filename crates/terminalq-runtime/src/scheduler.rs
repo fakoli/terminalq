@@ -19,7 +19,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use terminalq_domain::addressing::ContributionId;
 use terminalq_domain::bot::BotId;
 use terminalq_domain::identity::PrincipalId;
@@ -684,55 +684,128 @@ impl TurnScheduler {
         room_filter: Option<&RoomId>,
     ) -> Result<SchedulerDrainReport, SchedulerError> {
         let mut join_set: JoinSet<Result<RunTaskSummary, SchedulerError>> = JoinSet::new();
+        let mut in_flight_tasks: BTreeMap<tokio::task::Id, (RoomId, String, String)> =
+            BTreeMap::new();
         let mut executed_run_ids = Vec::new();
         let mut settled_turn_ids = BTreeSet::new();
+        let mut first_error: Option<SchedulerError> = None;
 
         loop {
-            // 1. Check active turns that may already have all planned runs terminal
-            //    (e.g. enqueue coordinator synthesis or settle immediately).
-            self.advance_ready_turns(room_filter, &mut settled_turn_ids)
-                .await?;
-
-            // 2. Dispatch FIFO-head runs for every idle `(room_id, bot_principal_id)`
-            //    whose run is eligible to execute now.
-            let spawned_now = self
-                .dispatch_eligible_heads(room_filter, &mut join_set, &mut settled_turn_ids)
-                .await?;
-
-            // If a turn settled or coordinator run was enqueued without spawning,
-            // loop once more before checking termination.
-            if spawned_now == 0 && join_set.is_empty() {
-                // One final check in case terminating an unauthorized head run
-                // unblocked a coordinator or another FIFO entry.
-                let had_progress = self
+            if first_error.is_none() {
+                // 1. Check active turns that may already have all planned runs terminal
+                //    (e.g. enqueue coordinator synthesis or settle immediately).
+                if let Err(err) = self
                     .advance_ready_turns(room_filter, &mut settled_turn_ids)
-                    .await?;
-                if had_progress {
-                    continue;
+                    .await
+                {
+                    first_error = Some(err);
                 }
-                break;
             }
 
-            if !join_set.is_empty() {
+            let spawned_now = if first_error.is_none() {
+                // 2. Dispatch FIFO-head runs for every idle `(room_id, bot_principal_id)`
+                //    whose run is eligible to execute now.
+                match self
+                    .dispatch_eligible_heads(
+                        room_filter,
+                        &mut join_set,
+                        &mut in_flight_tasks,
+                        &mut settled_turn_ids,
+                    )
+                    .await
+                {
+                    Ok(count) => count,
+                    Err(err) => {
+                        first_error = Some(err);
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+
+            if join_set.is_empty() {
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+                if spawned_now == 0 {
+                    // One final check in case terminating an unauthorized head run
+                    // unblocked a coordinator or another FIFO entry.
+                    let had_progress = self
+                        .advance_ready_turns(room_filter, &mut settled_turn_ids)
+                        .await?;
+                    if had_progress {
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+
+            // Always drain all remaining in-flight tasks before returning any error so
+            // sibling bot runs finish cleanly instead of being aborted mid-flight with
+            // wedged SQLite `running`/`awaiting_approval` rows.
+            let join_outcome = if first_error.is_none() {
                 tokio::select! {
-                    maybe_result = join_set.join_next() => {
-                        if let Some(join_outcome) = maybe_result {
-                            let summary = join_outcome
-                                .map_err(|err| SchedulerError::TaskJoin(err.to_string()))??;
-                            if summary.executed {
-                                executed_run_ids.push(summary.run_id);
-                            }
-                            self.advance_turn_after_run(
+                    maybe_result = join_set.join_next_with_id() => maybe_result,
+                    _ = self.wakeup.notified() => None,
+                }
+            } else {
+                join_set.join_next_with_id().await
+            };
+
+            if let Some(outcome) = join_outcome {
+                match outcome {
+                    Ok((task_id, Ok(summary))) => {
+                        in_flight_tasks.remove(&task_id);
+                        if summary.executed {
+                            executed_run_ids.push(summary.run_id);
+                        }
+                        if let Err(err) = self
+                            .advance_turn_after_run(
                                 &summary.room_id,
                                 &summary.turn_id,
                                 &mut settled_turn_ids,
                             )
-                            .await?;
+                            .await
+                        {
+                            first_error.get_or_insert(err);
                         }
                     }
-                    _ = self.wakeup.notified() => {
-                        // New turns or approvals arrived; loop immediately to
-                        // dispatch any idle bots/rooms concurrently.
+                    Ok((task_id, Err(err))) => {
+                        if let Some((room_id, turn_id, run_id)) = in_flight_tasks.remove(&task_id) {
+                            let _ = self
+                                .terminate_queued_run_on_denial(
+                                    &room_id,
+                                    &run_id,
+                                    RoomBotRunStatus::Failed,
+                                    MissingContributionReason::Failed,
+                                    format!("bot run terminated after scheduler error: {err}"),
+                                )
+                                .await;
+                            let _ = self
+                                .advance_turn_after_run(&room_id, &turn_id, &mut settled_turn_ids)
+                                .await;
+                        }
+                        first_error.get_or_insert(err);
+                    }
+                    Err(join_err) => {
+                        let task_id = join_err.id();
+                        if let Some((room_id, turn_id, run_id)) = in_flight_tasks.remove(&task_id) {
+                            let _ = self
+                                .terminate_queued_run_on_denial(
+                                    &room_id,
+                                    &run_id,
+                                    RoomBotRunStatus::Failed,
+                                    MissingContributionReason::Failed,
+                                    format!("bot worker panicked: {join_err}"),
+                                )
+                                .await;
+                            let _ = self
+                                .advance_turn_after_run(&room_id, &turn_id, &mut settled_turn_ids)
+                                .await;
+                        }
+                        first_error.get_or_insert(SchedulerError::TaskJoin(join_err.to_string()));
                     }
                 }
             }
@@ -748,6 +821,7 @@ impl TurnScheduler {
         &self,
         room_filter: Option<&RoomId>,
         join_set: &mut JoinSet<Result<RunTaskSummary, SchedulerError>>,
+        in_flight_tasks: &mut BTreeMap<tokio::task::Id, (RoomId, String, String)>,
         settled_turn_ids: &mut BTreeSet<String>,
     ) -> Result<usize, SchedulerError> {
         let heads = self.store.list_fifo_head_queued_runs(room_filter).await?;
@@ -832,8 +906,11 @@ impl TurnScheduler {
             let run_id = head.run_id.clone();
             let turn_id = head.turn_id.clone();
             let exec_gen = head.execution_generation;
+            let meta_room_id = room_id.clone();
+            let meta_turn_id = turn_id.clone();
+            let meta_run_id = run_id.clone();
 
-            join_set.spawn(async move {
+            let abort_handle = join_set.spawn(async move {
                 let _slot_guard = SlotGuard {
                     slots: Arc::clone(&scheduler.active_slots),
                     key: slot_key,
@@ -842,6 +919,7 @@ impl TurnScheduler {
                     .execute_single_run(room_id, turn_id, run_id, exec_gen, is_coord_synth)
                     .await
             });
+            in_flight_tasks.insert(abort_handle.id(), (meta_room_id, meta_turn_id, meta_run_id));
             spawned += 1;
         }
 
@@ -1069,6 +1147,8 @@ impl TurnScheduler {
             .config
             .wall_timeout_override
             .unwrap_or_else(|| Duration::from_secs(run_timeout_seconds));
+        let wall_start = Instant::now();
+        let mut wall_timeout_fired = false;
         let outcome = match tokio::time::timeout(
             effective_timeout,
             self.executor.execute(run_ctx, lifecycle),
@@ -1076,14 +1156,23 @@ impl TurnScheduler {
         .await
         {
             Ok(outcome) => outcome,
-            Err(_) => BotExecutionOutcome::TimedOut {
-                detail: format!(
-                    "bot run exceeded {}s execution timeout",
-                    run_timeout_seconds
-                ),
-            },
+            Err(_) => {
+                wall_timeout_fired = true;
+                let detail = match self.config.wall_timeout_override {
+                    Some(override_dur) => format!(
+                        "bot run exceeded {}ms execution timeout",
+                        override_dur.as_millis()
+                    ),
+                    None => format!(
+                        "bot run exceeded {}s execution timeout",
+                        run_timeout_seconds
+                    ),
+                };
+                BotExecutionOutcome::TimedOut { detail }
+            }
         };
 
+        let wall_elapsed_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let finish_now_dt = self.clock.now_utc();
         let finish_now = finish_now_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
         let logical_elapsed_ms = elapsed_millis_between(&start_now, &finish_now).unwrap_or(0);
@@ -1262,6 +1351,19 @@ impl TurnScheduler {
                 .await?;
             }
             BotExecutionOutcome::TimedOut { detail } => {
+                let recorded_elapsed_ms = if wall_timeout_fired {
+                    if let Some(override_dur) = self.config.wall_timeout_override {
+                        let override_ms =
+                            u64::try_from(override_dur.as_millis()).unwrap_or(u64::MAX);
+                        logical_elapsed_ms.max(wall_elapsed_ms).max(override_ms)
+                    } else {
+                        logical_elapsed_ms
+                            .max(wall_elapsed_ms)
+                            .max(run_timeout_seconds.saturating_mul(1_000))
+                    }
+                } else {
+                    logical_elapsed_ms.max(wall_elapsed_ms)
+                };
                 self.terminate_active_run_safely(
                     &room_id,
                     &run_id,
@@ -1271,7 +1373,7 @@ impl TurnScheduler {
                     detail,
                     0,
                     0,
-                    logical_elapsed_ms.max(run_timeout_seconds.saturating_mul(1_000)),
+                    recorded_elapsed_ms,
                 )
                 .await?;
             }
@@ -1383,9 +1485,16 @@ impl TurnScheduler {
                     })
                     .await
                 {
-                    Ok(_) => return Ok(true),
+                    Ok(_)
+                    | Err(TurnStoreError::Conflict {
+                        code: RoomConflictCode::StaleRevision,
+                        ..
+                    }) => return Ok(true),
                     Err(TurnStoreError::AuthorizationDenied { .. })
-                    | Err(TurnStoreError::Conflict { .. }) => {
+                    | Err(TurnStoreError::Conflict {
+                        code: RoomConflictCode::BudgetExceeded,
+                        ..
+                    }) => {
                         // Coordinator is unavailable/removed or budget capped;
                         // proceed to settle the turn with contributor results.
                     }
@@ -1395,16 +1504,29 @@ impl TurnScheduler {
         }
 
         // All runs (including any coordinator synthesis run) are terminal -> settle!
-        let settled = self
+        match self
             .store
             .settle_turn(SettleTurnCommand {
                 room_id: room_id.clone(),
                 turn_id: turn_id.to_owned(),
                 now,
             })
-            .await?;
-        settled_turn_ids.insert(settled.turn_id);
-        Ok(true)
+            .await
+        {
+            Ok(settled) => {
+                settled_turn_ids.insert(settled.turn_id);
+                Ok(true)
+            }
+            Err(TurnStoreError::Conflict {
+                code: RoomConflictCode::StaleRevision,
+                ..
+            }) => {
+                // Another concurrent drain enqueued a run right before settlement;
+                // loop again so the newly enqueued work can be dispatched.
+                Ok(true)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     async fn terminate_queued_run_on_denial(
