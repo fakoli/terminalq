@@ -12,6 +12,7 @@ pub mod conflict_ledger;
 pub mod disclosure;
 pub mod grounding;
 pub mod http_client;
+pub mod live_smoke;
 pub mod orchestrator;
 pub mod portfolio_ingest;
 pub mod portfolio_store;
@@ -65,6 +66,17 @@ pub use http_client::{
     HttpClientConfig, HttpConfigError, HttpTransportError, QueryParam, ReadOnlyMethod,
     ReadOnlyRequest, RequestHeader, canonicalize_sanitized_query, format_sanitized_query,
     sanitize_url_locator, validate_request_url,
+};
+pub use live_smoke::{
+    DEFAULT_UNVERIFIED_LIVE_CAPABILITIES, LIVE_OPT_IN_ENV_VAR, LIVE_OPT_IN_REQUIRED_VALUE,
+    LIVE_SMOKE_CAPABILITY, LIVE_SMOKE_CONTRACT_ID, LIVE_SMOKE_COST_LABEL, LIVE_SMOKE_DATA_SCOPE,
+    LIVE_SMOKE_DESTINATION_NAME, LIVE_SMOKE_RECEIPT_KIND, LIVE_SMOKE_RECEIPT_SCHEMA_VERSION,
+    LiveNightWireOptIn, LiveSmokeAuthorization, LiveSmokeAuthorizationField,
+    LiveSmokeAuthorizationSummary, LiveSmokeCostAuthorization, LiveSmokeError,
+    LiveSmokeEvidenceReceipt, LiveSmokeExecutionSummary, LiveSmokeGate, LiveSmokeGroundingSummary,
+    LiveSmokeModelIdentity, LiveSmokeRedactionSummary, LiveSmokeRunConfig,
+    ValidatedLiveSmokeAuthorization, build_smoke_observation_batch, canonical_json_sha256,
+    run_live_night_wire_smoke, verify_receipt_redaction, write_receipt_atomic,
 };
 pub use orchestrator::{
     AgentFailureDiagnostic, DEFAULT_LIVE_AGENT_TIMEOUT, DEFAULT_LIVE_AGENT_TOKEN_BUDGET,
