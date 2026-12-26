@@ -469,6 +469,7 @@ export function TurnActivityBar({
             <HandoffCard
               key={handoff.handoff_id}
               handoff={handoff}
+              idPrefix={`turn-${turn.turn_id}`}
               participantsById={participantsById}
               onSelectMessage={onSelectMessage}
               onSelectResult={onSelectResult}

@@ -29,6 +29,7 @@ export interface HandoffCardData {
 export interface HandoffCardProps {
   readonly handoff: HandoffCardData;
   readonly participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>;
+  readonly idPrefix?: string;
   readonly onSelectMessage?: (contributionId: string) => void;
   readonly onSelectResult?: (contributionId: string) => void;
 }
@@ -143,7 +144,10 @@ function resolvePrincipalLabel(
   principalId: string,
   participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>,
 ): string {
-  const found = participantsById?.[principalId];
+  const found =
+    participantsById && Object.hasOwn(participantsById, principalId)
+      ? participantsById[principalId]
+      : undefined;
   if (!found) {
     return principalId;
   }
@@ -153,11 +157,12 @@ function resolvePrincipalLabel(
 export function HandoffCard({
   handoff,
   participantsById,
+  idPrefix,
   onSelectMessage,
   onSelectResult,
 }: HandoffCardProps) {
   const isRejected = handoff.status === "rejected" || Boolean(handoff.rejection_reason);
-  const headingId = `handoff-heading-${handoff.handoff_id}`;
+  const headingId = `${idPrefix ? `${idPrefix}-` : ""}handoff-heading-${handoff.handoff_id}`;
   const requesterLabel = resolvePrincipalLabel(handoff.requester_principal_id, participantsById);
   const targetLabel = resolvePrincipalLabel(handoff.target_principal_id, participantsById);
   const statusWords = formatHandoffStatus(handoff.status);

@@ -71,9 +71,9 @@ export interface ComposerPreviewData {
   readonly roster_revision: number;
   readonly policy_revision: number;
   readonly addressing_mode: ComposerAddressingMode;
-  readonly audience: readonly ComposerResolvedRecipient[];
-  readonly responders: readonly ComposerResolvedRecipient[];
-  readonly ambiguous_mentions: readonly string[];
+  readonly audience: ComposerResolvedRecipient[];
+  readonly responders: ComposerResolvedRecipient[];
+  readonly ambiguous_mentions: string[];
   readonly broadcast_bound_exceeded: boolean;
   readonly display_filter_ignored: true;
   readonly estimated_bot_runs: number;
@@ -84,9 +84,27 @@ export interface ComposerMessageCreated {
   readonly contribution: {
     readonly contribution_id: string;
     readonly room_id: string;
+    readonly order: number;
+    readonly author: {
+      readonly principal_id: string;
+      readonly kind: "human" | "bot";
+      readonly display_name: string;
+      readonly handle?: string;
+    };
+    readonly kind: "message" | "dispatch" | "synthesis";
+    readonly title: string;
+    readonly summary: string;
     readonly body: string;
+    readonly status: "filing" | "filed" | "superseded";
+    readonly revision: number;
+    readonly created_at: string;
+    readonly evidence_ids: string[];
   };
   readonly room_revision: number;
+  readonly watermark: {
+    readonly event_seq: number;
+    readonly captured_at: string;
+  };
   readonly idempotent_replay: boolean;
 }
 
@@ -109,7 +127,6 @@ export interface RoomComposerViewProps {
   readonly allowBroadcast: boolean;
   readonly maxBotReplies: number;
   readonly activeBots: readonly ComposerMember[];
-  readonly activeMemberCount: number;
   readonly selectedBotIds: readonly string[];
   readonly parentContributionId: string | null;
   readonly parentSummary: ComposerParentSummary | null;
@@ -322,7 +339,6 @@ export function RoomComposerView({
   allowBroadcast,
   maxBotReplies,
   activeBots,
-  activeMemberCount,
   selectedBotIds,
   parentContributionId,
   parentSummary,
@@ -350,10 +366,12 @@ export function RoomComposerView({
   onSubmit,
 }: RoomComposerViewProps) {
   const effectiveParentSummary = preview?.parent_summary ?? parentSummary;
-  const audienceCount = preview?.audience.length ?? activeMemberCount;
-  const visibilityLabel = `Visible to ${audienceCount} ${
-    audienceCount === 1 ? "member" : "members"
-  } in ${roomTitle} (${roomKind === "temporary" ? "temporary room" : "persistent room"})`;
+  const roomKindLabel = roomKind === "temporary" ? "temporary room" : "persistent room";
+  const visibilityLabel = preview
+    ? `Visible to ${preview.audience.length} ${
+        preview.audience.length === 1 ? "member" : "members"
+      } in ${roomTitle} (${roomKindLabel})`
+    : `Visible to room members in ${roomTitle} (${roomKindLabel})`;
   const broadcastResponders = preview?.responders ?? [];
 
   return (
@@ -597,7 +615,7 @@ export function RoomComposerView({
               <input
                 type="checkbox"
                 checked={broadcastConfirmed}
-                disabled={disabled || isReadOnlyRoom || isStale}
+                disabled={disabled || isReadOnlyRoom || loading || !preview || isStale || sending}
                 onChange={(event) => onBroadcastConfirmChange(event.target.checked)}
               />
               <span>
@@ -657,7 +675,8 @@ export function RoomComposerView({
           ref={onTextareaElement}
           style={TEXTAREA_STYLE}
           value={draft}
-          disabled={disabled || isReadOnlyRoom}
+          maxLength={8000}
+          disabled={disabled || isReadOnlyRoom || sending}
           aria-describedby={previewRegionId}
           placeholder="Write a message or mention @handle — Ctrl+Enter to send"
           onChange={(event) => onDraftChange(event.target.value)}
@@ -721,14 +740,13 @@ export function RoomComposer({
     activeDisplayFilterPrincipalIds,
     disabled,
     baseUrl,
-    transport: transport as Parameters<typeof useRoomComposerController>[0]["transport"],
+    transport,
     onMessageSent,
   });
 
   const activeBots = members.filter(
     (member) => member.kind === "bot" && member.status === "active",
   );
-  const activeMemberCount = members.filter((member) => member.status === "active").length;
 
   return (
     <RoomComposerView
@@ -743,7 +761,6 @@ export function RoomComposer({
       allowBroadcast={policy.reply_policy.allow_broadcast}
       maxBotReplies={policy.execution_limits.max_bot_replies_per_message}
       activeBots={activeBots}
-      activeMemberCount={activeMemberCount}
       selectedBotIds={controller.selectedBotIds}
       parentContributionId={parentContributionId}
       parentSummary={parentSummary}

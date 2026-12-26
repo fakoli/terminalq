@@ -67,7 +67,7 @@ export type PreviewInvalidationReason =
   | "roster_and_policy_changed"
   | "ambiguous_mention";
 
-export interface AddressingPreviewTransport {
+export interface AddressingPreviewMessageTransport {
   previewMessage(
     roomId: Identifier,
     request: RoomMessagePreviewRequest,
@@ -78,6 +78,9 @@ export interface AddressingPreviewTransport {
     request: RoomMessageCreateRequest,
     signal?: AbortSignal,
   ): Promise<RoomMessageCreateResult>;
+}
+
+export interface AddressingPreviewTransport extends AddressingPreviewMessageTransport {
   cancelTurn(
     roomId: Identifier,
     turnId: Identifier,
@@ -108,7 +111,8 @@ export interface UseAddressingPreviewOptions {
   readonly enabled?: boolean;
   readonly baseUrl?: string;
   readonly fetchImplementation?: FetchImplementation;
-  readonly transport?: AddressingPreviewTransport;
+  readonly transport?: AddressingPreviewMessageTransport &
+    Partial<Pick<AddressingPreviewTransport, "cancelTurn" | "cancelBranch">>;
 }
 
 export interface AddressingPreviewState {
@@ -372,8 +376,8 @@ function isBotRunShape(value: unknown): value is BotRun {
     isIdentifier(value.bot_principal_id) &&
     typeof value.bot_display_name === "string" &&
     isBotRunStatusValue(value.status) &&
-    isSafeIntegerAtLeast(value.revision, 0) &&
-    isSafeIntegerAtLeast(value.execution_generation, 0) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    isSafeIntegerAtLeast(value.execution_generation, 1) &&
     isSafeIntegerAtLeast(value.hop_depth, 0) &&
     isSafeIntegerAtLeast(value.input_cutoff_seq, 0) &&
     isSafeIntegerAtLeast(value.tool_calls_used, 0) &&
@@ -382,7 +386,7 @@ function isBotRunShape(value: unknown): value is BotRun {
     isUtcTimestamp(value.created_at) &&
     (value.queue_position === undefined ||
       value.queue_position === null ||
-      isSafeIntegerAtLeast(value.queue_position, 0)) &&
+      isSafeIntegerAtLeast(value.queue_position, 1)) &&
     (value.parent_run_id === undefined ||
       value.parent_run_id === null ||
       isIdentifier(value.parent_run_id)) &&
@@ -425,7 +429,7 @@ function isHandoffSummaryShape(value: unknown): value is HandoffSummary {
     typeof value.task === "string" &&
     isIdentifier(value.parent_run_id) &&
     isIdentifier(value.originating_message_id) &&
-    isSafeIntegerAtLeast(value.hop_depth, 0) &&
+    isSafeIntegerAtLeast(value.hop_depth, 1) &&
     (value.status === "accepted" ||
       value.status === "completed" ||
       value.status === "failed" ||
@@ -471,9 +475,9 @@ function isTurnBudgetUsageShape(value: unknown): value is TurnBudgetUsage {
     isSafeIntegerAtLeast(value.tool_calls_used, 0) &&
     isSafeIntegerAtLeast(value.max_tool_calls, 0) &&
     isSafeIntegerAtLeast(value.tokens_used, 0) &&
-    isSafeIntegerAtLeast(value.token_budget, 1) &&
+    isSafeIntegerAtLeast(value.token_budget, 256) &&
     isSafeIntegerAtLeast(value.elapsed_ms, 0) &&
-    isSafeIntegerAtLeast(value.run_timeout_seconds, 1)
+    isSafeIntegerAtLeast(value.run_timeout_seconds, 5)
   );
 }
 
@@ -510,7 +514,7 @@ function isRoomTurnShape(value: unknown): value is RoomTurn {
     ) &&
     isIdentifier(value.turn_id) &&
     isIdentifier(value.room_id) &&
-    isSafeIntegerAtLeast(value.revision, 0) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
     isIdentifier(value.initiator_principal_id) &&
     isIdentifier(value.trigger_contribution_id) &&
     isIdentifier(value.root_contribution_id) &&
@@ -537,19 +541,87 @@ function isRoomTurnShape(value: unknown): value is RoomTurn {
 function isContributionShape(value: unknown): value is RoomContribution {
   return (
     isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "contribution_id",
+        "room_id",
+        "order",
+        "author",
+        "kind",
+        "title",
+        "summary",
+        "body",
+        "status",
+        "revision",
+        "created_at",
+        "evidence_ids",
+      ],
+      [
+        "stance",
+        "linked_contribution_ids",
+        "latency_ms",
+        "latency_display",
+        "dissent",
+        "query",
+        "root_contribution_id",
+        "parent_contribution_id",
+        "audience",
+        "addressed_principal_ids",
+        "turn_id",
+        "bot_run_id",
+        "handoff",
+        "pinned_by_me",
+        "pinned_in_room",
+        "memory_citations",
+      ],
+    ) &&
     isIdentifier(value.contribution_id) &&
     isIdentifier(value.room_id) &&
-    isSafeIntegerAtLeast(value.order, 0) &&
+    isSafeIntegerAtLeast(value.order, 1) &&
     isPrincipalSummaryShape(value.author) &&
     (value.kind === "message" || value.kind === "dispatch" || value.kind === "synthesis") &&
     typeof value.title === "string" &&
     typeof value.summary === "string" &&
     typeof value.body === "string" &&
     (value.status === "filing" || value.status === "filed" || value.status === "superseded") &&
-    isSafeIntegerAtLeast(value.revision, 0) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
     typeof value.created_at === "string" &&
     isUtcTimestamp(value.created_at) &&
-    isIdentifierArray(value.evidence_ids)
+    isIdentifierArray(value.evidence_ids) &&
+    (value.stance === undefined ||
+      value.stance === null ||
+      value.stance === "supports" ||
+      value.stance === "challenges" ||
+      value.stance === "neutral") &&
+    (value.linked_contribution_ids === undefined ||
+      isIdentifierArray(value.linked_contribution_ids)) &&
+    (value.latency_ms === undefined ||
+      value.latency_ms === null ||
+      isSafeIntegerAtLeast(value.latency_ms, 0)) &&
+    (value.latency_display === undefined ||
+      value.latency_display === null ||
+      typeof value.latency_display === "string") &&
+    (value.dissent === undefined || typeof value.dissent === "boolean") &&
+    (value.query === undefined || value.query === null || typeof value.query === "string") &&
+    (value.root_contribution_id === undefined ||
+      value.root_contribution_id === null ||
+      isIdentifier(value.root_contribution_id)) &&
+    (value.parent_contribution_id === undefined ||
+      value.parent_contribution_id === null ||
+      isIdentifier(value.parent_contribution_id)) &&
+    (value.audience === undefined ||
+      (Array.isArray(value.audience) && value.audience.every(isPrincipalSummaryShape))) &&
+    (value.addressed_principal_ids === undefined ||
+      isIdentifierArray(value.addressed_principal_ids)) &&
+    (value.turn_id === undefined || value.turn_id === null || isIdentifier(value.turn_id)) &&
+    (value.bot_run_id === undefined ||
+      value.bot_run_id === null ||
+      isIdentifier(value.bot_run_id)) &&
+    (value.handoff === undefined || isHandoffSummaryShape(value.handoff)) &&
+    (value.pinned_by_me === undefined || typeof value.pinned_by_me === "boolean") &&
+    (value.pinned_in_room === undefined || typeof value.pinned_in_room === "boolean") &&
+    (value.memory_citations === undefined || Array.isArray(value.memory_citations))
   );
 }
 
@@ -582,7 +654,7 @@ function isBotRunCancelResultShape(value: unknown): value is BotRunCancelResult 
     isRoomTurnShape(value.turn) &&
     isIdentifierArray(value.cancelled_run_ids) &&
     isIdentifierArray(value.unaffected_run_ids) &&
-    isSafeIntegerAtLeast(value.invalidated_generation, 0) &&
+    isSafeIntegerAtLeast(value.invalidated_generation, 1) &&
     isSafeIntegerAtLeast(value.room_revision, 0)
   );
 }
@@ -728,29 +800,58 @@ function createDefaultAddressingTransport(
   return {
     async previewMessage(roomId, body, signal) {
       const id = assertIdentifier(roomId, "room identifier");
-      return postJson(
+      const result = await postJson(
         `rooms/${id}/messages/preview`,
         body,
         isRoomMessagePreviewResultShape,
         signal,
       );
+      if (result.room_id !== id) {
+        throw new ApiPayloadError();
+      }
+      return result;
     },
 
     async createMessage(roomId, body, signal) {
       const id = assertIdentifier(roomId, "room identifier");
-      return postJson(`rooms/${id}/messages`, body, isRoomMessageCreateResultShape, signal);
+      const result = await postJson(
+        `rooms/${id}/messages`,
+        body,
+        isRoomMessageCreateResultShape,
+        signal,
+      );
+      if (
+        result.contribution.room_id !== id ||
+        (result.turn !== undefined && result.turn.room_id !== id)
+      ) {
+        throw new ApiPayloadError();
+      }
+      return result;
     },
 
     async cancelTurn(roomId, turnId, body, signal) {
       const rId = assertIdentifier(roomId, "room identifier");
       const tId = assertIdentifier(turnId, "turn identifier");
-      return postJson(`rooms/${rId}/turns/${tId}/cancel`, body, isRoomTurnShape, signal);
+      const result = await postJson(`rooms/${rId}/turns/${tId}/cancel`, body, isRoomTurnShape, signal);
+      if (result.room_id !== rId) {
+        throw new ApiPayloadError();
+      }
+      return result;
     },
 
     async cancelBranch(roomId, runId, body, signal) {
       const rId = assertIdentifier(roomId, "room identifier");
       const bId = assertIdentifier(runId, "run identifier");
-      return postJson(`rooms/${rId}/runs/${bId}/cancel`, body, isBotRunCancelResultShape, signal);
+      const result = await postJson(
+        `rooms/${rId}/runs/${bId}/cancel`,
+        body,
+        isBotRunCancelResultShape,
+        signal,
+      );
+      if (result.turn.room_id !== rId) {
+        throw new ApiPayloadError();
+      }
+      return result;
     },
   };
 }
@@ -765,7 +866,11 @@ function serializeAddressing(addressing: AddressingSelection): string {
 }
 
 function createIdempotencyKey(prefix: string, seq: number): string {
-  return `idem_${prefix}_${seq}_${Date.now().toString(36)}`;
+  const entropy =
+    typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `idem_${prefix}_${seq}_${Date.now().toString(36)}_${entropy}`;
 }
 
 function deriveRevisionInvalidation(
@@ -834,16 +939,21 @@ export function useAddressingPreview({
   const [invalidationReason, setInvalidationReason] = useState<PreviewInvalidationReason | null>(
     null,
   );
-  const [confirmationRequired, setConfirmationRequired] = useState(false);
   const [broadcastConfirmed, setBroadcastConfirmedState] = useState(
     Boolean(addressing.broadcast_confirmed),
   );
 
+  const mountedRef = useRef(true);
+  const roomEpochRef = useRef(0);
   const previewSeqRef = useRef(0);
   const idempotencySeqRef = useRef(0);
   const activeIdempotencyKeyRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const sendAbortControllerRef = useRef<AbortController | null>(null);
   const prevRoomIdRef = useRef<Identifier | null>(roomId);
+  const prevBroadcastRespondersKeyRef = useRef<string>("");
+  const broadcastConfirmedRef = useRef(broadcastConfirmed);
+  broadcastConfirmedRef.current = broadcastConfirmed;
   const prevRevisionsRef = useRef<{ readonly roster: number; readonly policy: number }>({
     roster: rosterRevision,
     policy: policyRevision,
@@ -855,6 +965,16 @@ export function useAddressingPreview({
   );
   displayFilterRef.current = activeDisplayFilterPrincipalIds;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      roomEpochRef.current += 1;
+      abortControllerRef.current?.abort();
+      sendAbortControllerRef.current?.abort();
+    };
+  }, []);
+
   const addressingKey = serializeAddressing(addressing);
 
   // Reset idempotency key when draft content or addressing changes.
@@ -862,31 +982,51 @@ export function useAddressingPreview({
     activeIdempotencyKeyRef.current = null;
   }, [roomId, body, parentContributionId, addressingKey, starterId]);
 
-  // Reset state when switching rooms.
+  // Reset state and abort in-flight requests when switching rooms.
   useEffect(() => {
     if (prevRoomIdRef.current !== roomId) {
       prevRoomIdRef.current = roomId;
+      roomEpochRef.current += 1;
+      abortControllerRef.current?.abort();
+      sendAbortControllerRef.current?.abort();
       prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
+      prevBroadcastRespondersKeyRef.current = "";
       setPreview(null);
+      setLoading(false);
+      setSending(false);
       setError(null);
       setInvalidationReason(null);
-      setConfirmationRequired(false);
       setBroadcastConfirmedState(Boolean(addressing.broadcast_confirmed));
+      broadcastConfirmedRef.current = Boolean(addressing.broadcast_confirmed);
     }
   }, [roomId, rosterRevision, policyRevision, addressing.broadcast_confirmed]);
 
-  // Reset broadcast confirmation whenever addressing mode leaves broadcast.
+  // Reset broadcast confirmation whenever addressing mode leaves broadcast,
+  // or when draft/parent changes while in broadcast mode.
   useEffect(() => {
     if (addressing.mode !== "broadcast") {
       setBroadcastConfirmedState(false);
+      broadcastConfirmedRef.current = false;
+      prevBroadcastRespondersKeyRef.current = "";
+      return;
     }
-  }, [addressing.mode]);
+    setBroadcastConfirmedState(false);
+    broadcastConfirmedRef.current = false;
+  }, [addressing.mode, body, parentContributionId]);
 
   const executePreview = useCallback(
     async (options?: {
       readonly preserveConfirmation?: PreviewInvalidationReason | null;
+      readonly broadcastConfirmedOverride?: boolean;
     }): Promise<RoomMessagePreviewResult | null> => {
-      if (!roomId || !enabled) {
+      if (!roomId || !enabled || body.trim().length === 0) {
+        abortControllerRef.current?.abort();
+        previewSeqRef.current += 1;
+        setPreview(null);
+        setLoading(false);
+        setInvalidationReason((current) =>
+          current === "ambiguous_mention" ? null : current,
+        );
         return null;
       }
 
@@ -894,10 +1034,13 @@ export function useAddressingPreview({
       const controller = new AbortController();
       abortControllerRef.current = controller;
       const requestSeq = ++previewSeqRef.current;
+      const capturedEpoch = roomEpochRef.current;
 
       setLoading(true);
       setError(null);
 
+      const effectiveBroadcastConfirmed =
+        options?.broadcastConfirmedOverride ?? broadcastConfirmedRef.current;
       const filterIds = displayFilterRef.current;
       const requestPayload: RoomMessagePreviewRequest = {
         body,
@@ -910,7 +1053,9 @@ export function useAddressingPreview({
           ...(addressing.mention_handles !== undefined
             ? { mention_handles: [...addressing.mention_handles] }
             : {}),
-          ...(addressing.mode === "broadcast" ? { broadcast_confirmed: broadcastConfirmed } : {}),
+          ...(addressing.mode === "broadcast"
+            ? { broadcast_confirmed: effectiveBroadcastConfirmed }
+            : {}),
         },
         ...(filterIds && filterIds.length > 0
           ? { active_display_filter_principal_ids: [...filterIds] }
@@ -923,35 +1068,59 @@ export function useAddressingPreview({
           requestPayload,
           controller.signal,
         );
-        if (controller.signal.aborted || previewSeqRef.current !== requestSeq) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          roomEpochRef.current !== capturedEpoch ||
+          previewSeqRef.current !== requestSeq
+        ) {
           return null;
         }
         setPreview(result);
 
+        if (result.addressing_mode === "broadcast") {
+          const nextRespondersKey = result.responders
+            .map((r) => r.principal_id)
+            .sort()
+            .join(",");
+          if (
+            prevBroadcastRespondersKeyRef.current !== "" &&
+            prevBroadcastRespondersKeyRef.current !== nextRespondersKey
+          ) {
+            setBroadcastConfirmedState(false);
+            broadcastConfirmedRef.current = false;
+          }
+          prevBroadcastRespondersKeyRef.current = nextRespondersKey;
+        }
+
         if (result.ambiguous_mentions.length > 0) {
           setInvalidationReason("ambiguous_mention");
-          setConfirmationRequired(true);
         } else if (options?.preserveConfirmation) {
           setInvalidationReason(options.preserveConfirmation);
-          setConfirmationRequired(true);
         } else {
           setInvalidationReason((current) =>
             current === "ambiguous_mention" ? null : current,
-          );
-          setConfirmationRequired((current) =>
-            invalidationReason === "ambiguous_mention" ? false : current,
           );
         }
 
         return result;
       } catch (err) {
-        if (controller.signal.aborted || previewSeqRef.current !== requestSeq) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          roomEpochRef.current !== capturedEpoch ||
+          previewSeqRef.current !== requestSeq
+        ) {
           return null;
         }
         setError(err instanceof Error ? err.message : "Failed to preview message addressing");
         return null;
       } finally {
-        if (previewSeqRef.current === requestSeq) {
+        if (
+          mountedRef.current &&
+          roomEpochRef.current === capturedEpoch &&
+          previewSeqRef.current === requestSeq
+        ) {
           setLoading(false);
         }
       }
@@ -964,9 +1133,7 @@ export function useAddressingPreview({
       addressing.mode,
       addressing.selected_principal_ids,
       addressing.mention_handles,
-      broadcastConfirmed,
       resolvedTransport,
-      invalidationReason,
     ],
   );
 
@@ -982,18 +1149,31 @@ export function useAddressingPreview({
     );
     if (revReason && roomId && enabled) {
       prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
-      setInvalidationReason(revReason);
-      setConfirmationRequired(true);
       setBroadcastConfirmedState(false);
-      void executePreview({ preserveConfirmation: revReason });
+      broadcastConfirmedRef.current = false;
+      if (body.trim().length > 0) {
+        setInvalidationReason(revReason);
+        void executePreview({
+          preserveConfirmation: revReason,
+          broadcastConfirmedOverride: false,
+        });
+      }
       return;
     }
     prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
-  }, [rosterRevision, policyRevision, roomId, enabled, executePreview]);
+  }, [rosterRevision, policyRevision, roomId, enabled, body, executePreview]);
 
-  // Fetch preview whenever room, body, parent, or addressing changes.
+  // Fetch preview whenever room, non-empty body, parent, or addressing changes.
   useEffect(() => {
     if (!roomId || !enabled) {
+      return;
+    }
+    if (body.trim().length === 0) {
+      abortControllerRef.current?.abort();
+      previewSeqRef.current += 1;
+      setPreview(null);
+      setLoading(false);
+      setInvalidationReason((current) => (current === "ambiguous_mention" ? null : current));
       return;
     }
     void executePreview();
@@ -1022,8 +1202,7 @@ export function useAddressingPreview({
         )
       : invalidationReason;
 
-  const effectiveConfirmationRequired =
-    confirmationRequired || isStale || hasAmbiguousMentions;
+  const effectiveConfirmationRequired = effectiveInvalidationReason !== null;
 
   const broadcastBlocked =
     addressing.mode === "broadcast" &&
@@ -1045,11 +1224,11 @@ export function useAddressingPreview({
       return;
     }
     setInvalidationReason(null);
-    setConfirmationRequired(false);
   }, [isStale, hasAmbiguousMentions]);
 
   const setBroadcastConfirmed = useCallback((confirmed: boolean) => {
     setBroadcastConfirmedState(confirmed);
+    broadcastConfirmedRef.current = confirmed;
   }, []);
 
   const refreshPreview = useCallback(async (): Promise<RoomMessagePreviewResult | null> => {
@@ -1060,6 +1239,11 @@ export function useAddressingPreview({
     if (!roomId || !preview || !canSend) {
       return null;
     }
+
+    const capturedEpoch = roomEpochRef.current;
+    sendAbortControllerRef.current?.abort();
+    const sendController = new AbortController();
+    sendAbortControllerRef.current = sendController;
 
     setSending(true);
     setError(null);
@@ -1089,37 +1273,66 @@ export function useAddressingPreview({
     };
 
     try {
-      const result = await resolvedTransport.createMessage(roomId, requestPayload);
+      const result = await resolvedTransport.createMessage(
+        roomId,
+        requestPayload,
+        sendController.signal,
+      );
+      if (
+        !mountedRef.current ||
+        sendController.signal.aborted ||
+        roomEpochRef.current !== capturedEpoch
+      ) {
+        return null;
+      }
       activeIdempotencyKeyRef.current = null;
       setBroadcastConfirmedState(false);
+      broadcastConfirmedRef.current = false;
       setInvalidationReason(null);
-      setConfirmationRequired(false);
       return result;
     } catch (err) {
       if (
-        isRoomConflictProblemError(err) &&
-        (err.code === "stale_roster_revision" ||
-          err.code === "stale_policy_revision" ||
-          err.code === "stale_revision")
+        !mountedRef.current ||
+        sendController.signal.aborted ||
+        roomEpochRef.current !== capturedEpoch
       ) {
-        const reason: PreviewInvalidationReason =
-          err.code === "stale_roster_revision"
-            ? "roster_changed"
-            : err.code === "stale_policy_revision"
-              ? "policy_changed"
-              : "roster_and_policy_changed";
-        activeIdempotencyKeyRef.current = null;
-        setInvalidationReason(reason);
-        setConfirmationRequired(true);
-        setBroadcastConfirmedState(false);
-        setError(err.detail);
-        void executePreview({ preserveConfirmation: reason });
         return null;
+      }
+      if (isRoomConflictProblemError(err)) {
+        if (err.code === "conflicting_idempotency_key") {
+          activeIdempotencyKeyRef.current = null;
+          setError(err.detail);
+          return null;
+        }
+        if (
+          err.code === "stale_roster_revision" ||
+          err.code === "stale_policy_revision" ||
+          err.code === "stale_revision"
+        ) {
+          const reason: PreviewInvalidationReason =
+            err.code === "stale_roster_revision"
+              ? "roster_changed"
+              : err.code === "stale_policy_revision"
+                ? "policy_changed"
+                : "roster_and_policy_changed";
+          activeIdempotencyKeyRef.current = null;
+          setInvalidationReason(reason);
+          setBroadcastConfirmedState(false);
+          broadcastConfirmedRef.current = false;
+          setError(err.detail);
+          void executePreview({
+            preserveConfirmation: reason,
+            broadcastConfirmedOverride: false,
+          });
+          return null;
+        }
       }
       setError(err instanceof Error ? err.message : "Failed to send message");
       return null;
     } finally {
-      setSending(false);
+      if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+        setSending(false);
+      }
     }
   }, [
     roomId,
@@ -1141,9 +1354,10 @@ export function useAddressingPreview({
       turnId: Identifier,
       options?: { readonly reason?: string | null; readonly expectedRevision?: number },
     ): Promise<RoomTurn | null> => {
-      if (!roomId) {
+      if (!roomId || !resolvedTransport.cancelTurn) {
         return null;
       }
+      const capturedEpoch = roomEpochRef.current;
       setCancellingTurnId(turnId);
       setError(null);
       idempotencySeqRef.current += 1;
@@ -1155,12 +1369,20 @@ export function useAddressingPreview({
         idempotency_key: createIdempotencyKey("cancel_turn", idempotencySeqRef.current),
       };
       try {
-        return await resolvedTransport.cancelTurn(roomId, turnId, payload);
+        const result = await resolvedTransport.cancelTurn(roomId, turnId, payload);
+        if (!mountedRef.current || roomEpochRef.current !== capturedEpoch) {
+          return null;
+        }
+        return result;
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to cancel turn");
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setError(err instanceof Error ? err.message : "Failed to cancel turn");
+        }
         return null;
       } finally {
-        setCancellingTurnId((current) => (current === turnId ? null : current));
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setCancellingTurnId((current) => (current === turnId ? null : current));
+        }
       }
     },
     [roomId, resolvedTransport],
@@ -1171,9 +1393,10 @@ export function useAddressingPreview({
       runId: Identifier,
       options?: { readonly reason?: string | null; readonly expectedRevision?: number },
     ): Promise<BotRunCancelResult | null> => {
-      if (!roomId) {
+      if (!roomId || !resolvedTransport.cancelBranch) {
         return null;
       }
+      const capturedEpoch = roomEpochRef.current;
       setCancellingRunIds((prev) => {
         const next = new Set(prev);
         next.add(runId);
@@ -1189,16 +1412,24 @@ export function useAddressingPreview({
         idempotency_key: createIdempotencyKey("cancel_run", idempotencySeqRef.current),
       };
       try {
-        return await resolvedTransport.cancelBranch(roomId, runId, payload);
+        const result = await resolvedTransport.cancelBranch(roomId, runId, payload);
+        if (!mountedRef.current || roomEpochRef.current !== capturedEpoch) {
+          return null;
+        }
+        return result;
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to stop branch");
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setError(err instanceof Error ? err.message : "Failed to stop branch");
+        }
         return null;
       } finally {
-        setCancellingRunIds((prev) => {
-          const next = new Set(prev);
-          next.delete(runId);
-          return next;
-        });
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setCancellingRunIds((prev) => {
+            const next = new Set(prev);
+            next.delete(runId);
+            return next;
+          });
+        }
       }
     },
     [roomId, resolvedTransport],
@@ -1254,19 +1485,24 @@ export interface RoomComposerControllerInput {
   readonly activeDisplayFilterPrincipalIds?: readonly string[];
   readonly disabled?: boolean;
   readonly baseUrl?: string;
-  readonly transport?: AddressingPreviewTransport;
+  readonly transport?: AddressingPreviewMessageTransport;
   readonly onMessageSent?: (result: RoomMessageCreateResult) => void;
 }
 
-const COMPOSER_MENTION_PATTERN =
-  /(?:^|[\s([{"'.,;:!?—–-])(@[a-zA-Z][a-zA-Z0-9_-]*)(?!\.[a-zA-Z0-9])/g;
+const COMPOSER_MENTION_CANDIDATE_PATTERN =
+  /(?:^|[\s([{"'.,;:!?—–-])(@[A-Za-z0-9][A-Za-z0-9_.-]*)/g;
+const OPENAPI_MENTION_HANDLE_PATTERN = /^@[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
 function extractComposerMentionHandles(text: string): string[] {
   const seen = new Set<string>();
   const handles: string[] = [];
-  for (const match of text.matchAll(COMPOSER_MENTION_PATTERN)) {
-    const token = match[1];
-    if (!token) {
+  for (const match of text.matchAll(COMPOSER_MENTION_CANDIDATE_PATTERN)) {
+    const raw = match[1];
+    if (!raw) {
+      continue;
+    }
+    const token = raw.replace(/[.,;:!?]+$/, "");
+    if (!OPENAPI_MENTION_HANDLE_PATTERN.test(token)) {
       continue;
     }
     const lower = token.toLowerCase();
@@ -1350,29 +1586,10 @@ export function useRoomComposerController({
     [isControlled, onValueChange],
   );
 
-  const handleStarterClick = useCallback(
-    (starter: RoomComposerControllerStarter) => {
-      if (disabled || isReadOnlyRoom) {
-        return;
-      }
-      updateDraft(starter.prompt);
-      setStarterId(starter.starter_id);
-      if (starter.addressing) {
-        setMode(starter.addressing.mode);
-        setSelectedBotIds(starter.addressing.selected_principal_ids ?? []);
-      }
-      textareaRef.current?.focus();
-    },
-    [disabled, isReadOnlyRoom, updateDraft],
-  );
-
-  const toggleBotSelection = useCallback((principalId: string) => {
-    setSelectedBotIds((prev) =>
-      prev.includes(principalId)
-        ? prev.filter((id) => id !== principalId)
-        : [...prev, principalId],
-    );
-  }, []);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const currentRoomIdRef = useRef(roomId);
+  currentRoomIdRef.current = roomId;
 
   const handleModeChange = useCallback(
     (nextMode: AddressingMode) => {
@@ -1385,14 +1602,50 @@ export function useRoomComposerController({
     [policy.reply_policy.allow_broadcast, previewState],
   );
 
+  const handleStarterClick = useCallback(
+    (starter: RoomComposerControllerStarter) => {
+      if (disabled || isReadOnlyRoom) {
+        return;
+      }
+      previewState.setBroadcastConfirmed(false);
+      updateDraft(starter.prompt);
+      setStarterId(starter.starter_id);
+      if (starter.addressing) {
+        if (
+          starter.addressing.mode === "broadcast" &&
+          !policy.reply_policy.allow_broadcast
+        ) {
+          setMode("default_policy");
+        } else {
+          setMode(starter.addressing.mode);
+        }
+        setSelectedBotIds(starter.addressing.selected_principal_ids ?? []);
+      }
+      textareaRef.current?.focus();
+    },
+    [disabled, isReadOnlyRoom, policy.reply_policy.allow_broadcast, previewState, updateDraft],
+  );
+
+  const toggleBotSelection = useCallback((principalId: string) => {
+    setSelectedBotIds((prev) =>
+      prev.includes(principalId)
+        ? prev.filter((id) => id !== principalId)
+        : [...prev, principalId],
+    );
+  }, []);
+
   const submitCurrentDraft = useCallback(async () => {
     if (disabled || isReadOnlyRoom || !previewState.canSend) {
       return;
     }
+    const capturedRoomId = currentRoomIdRef.current;
+    const capturedDraft = draftRef.current;
     const result = await previewState.sendMessage();
-    if (result) {
-      updateDraft("");
-      setStarterId(null);
+    if (result && currentRoomIdRef.current === capturedRoomId) {
+      if (draftRef.current === capturedDraft) {
+        updateDraft("");
+        setStarterId(null);
+      }
       onMessageSent?.(result);
       textareaRef.current?.focus();
     }

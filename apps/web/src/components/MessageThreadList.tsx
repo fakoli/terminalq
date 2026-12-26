@@ -263,15 +263,28 @@ export function MessageThreadListView({
     replies: (repliesByRoot.get(root.contribution_id) ?? []).sort(compareFilingOrder),
   }));
 
+  const filteredGroups = threadGroups
+    .map((group) => {
+      const visibleReplies =
+        filterSet.size === 0
+          ? group.replies
+          : group.replies.filter((reply) => filterSet.has(reply.author.principal_id));
+      const showRoot =
+        filterSet.size === 0 ||
+        filterSet.has(group.root.author.principal_id) ||
+        visibleReplies.length > 0;
+      return showRoot ? { group, visibleReplies } : null;
+    })
+    .filter(
+      (entry): entry is { readonly group: ThreadGroup; readonly visibleReplies: readonly ThreadContribution[] } =>
+        entry !== null,
+    );
+
   const orderedRenderedIds: string[] = [];
-  for (const group of threadGroups) {
-    if (filterSet.size === 0 || filterSet.has(group.root.author.principal_id)) {
-      orderedRenderedIds.push(group.root.contribution_id);
-    }
-    for (const reply of group.replies) {
-      if (filterSet.size === 0 || filterSet.has(reply.author.principal_id)) {
-        orderedRenderedIds.push(reply.contribution_id);
-      }
+  for (const { group, visibleReplies } of filteredGroups) {
+    orderedRenderedIds.push(group.root.contribution_id);
+    for (const reply of visibleReplies) {
+      orderedRenderedIds.push(reply.contribution_id);
     }
   }
 
@@ -291,10 +304,13 @@ export function MessageThreadListView({
       return null;
     }
 
-    const summary = parentSummariesById[parentId];
+    const summary = Object.hasOwn(parentSummariesById, parentId)
+      ? parentSummariesById[parentId]
+      : undefined;
     const visibleParent = visibleById.get(parentId);
     const isRestricted =
-      Boolean(summary?.restricted_by_history_boundary) || !visibleParent;
+      Boolean(summary?.restricted_by_history_boundary) ||
+      (!visibleParent && !summary && historyVisibleFromSeq > 0);
 
     if (isRestricted) {
       return (
@@ -304,6 +320,22 @@ export function MessageThreadListView({
           data-parent-contribution-id={parentId}
         >
           In reply to earlier message (restricted by history boundary)
+        </div>
+      );
+    }
+
+    if (!visibleParent) {
+      const summaryAuthor = summary?.author?.display_name;
+      const summaryExcerpt = summary?.excerpt ? truncateExcerpt(summary.excerpt) : null;
+      return (
+        <div
+          style={RESTRICTED_PARENT_STYLE}
+          data-parent-restricted="false"
+          data-parent-contribution-id={parentId}
+        >
+          {summaryAuthor
+            ? `In reply to ${summaryAuthor}${summaryExcerpt ? `: ${summaryExcerpt}` : ""}`
+            : "In reply to earlier message (not loaded in current view)"}
         </div>
       );
     }
@@ -586,6 +618,7 @@ export function MessageThreadListView({
         {item.handoff ? (
           <HandoffCard
             handoff={item.handoff}
+            idPrefix={`contrib-${item.contribution_id}`}
             participantsById={participantsById}
             onSelectMessage={focusContribution}
             onSelectResult={focusContribution}
@@ -612,25 +645,12 @@ export function MessageThreadListView({
         </div>
       ) : null}
 
-      {threadGroups.length === 0 ? (
+      {filteredGroups.length === 0 ? (
         <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
           No visible messages in this room yet.
         </p>
       ) : (
-        threadGroups.map((group) => {
-          const visibleReplies =
-            filterSet.size === 0
-              ? group.replies
-              : group.replies.filter((reply) => filterSet.has(reply.author.principal_id));
-          const showRoot =
-            filterSet.size === 0 ||
-            filterSet.has(group.root.author.principal_id) ||
-            visibleReplies.length > 0;
-
-          if (!showRoot) {
-            return null;
-          }
-
+        filteredGroups.map(({ group, visibleReplies }) => {
           const linkedTurns = turnsByTriggerId.get(group.root.contribution_id) ?? [];
 
           return (
@@ -663,9 +683,32 @@ export function MessageThreadListView({
                   aria-label={`Replies to ${group.root.author.display_name}`}
                   data-reply-list-level="1"
                 >
-                  {visibleReplies.map((reply) => (
-                    <li key={reply.contribution_id}>{renderContributionItem(reply, 1)}</li>
-                  ))}
+                  {visibleReplies.map((reply) => {
+                    const replyTurns = turnsByTriggerId.get(reply.contribution_id) ?? [];
+                    return (
+                      <li
+                        key={reply.contribution_id}
+                        style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)" }}
+                      >
+                        {renderContributionItem(reply, 1)}
+                        {replyTurns.map((turn) => (
+                          <TurnActivityBar
+                            key={turn.turn_id}
+                            turn={turn}
+                            canCancel={canCancelTurns}
+                            cancellingTurnId={cancellingTurnId}
+                            cancellingRunIds={cancellingRunIds}
+                            onStopBranch={onStopBranch}
+                            onCancelTurn={onCancelTurn}
+                            showHandoffs={true}
+                            participantsById={participantsById}
+                            onSelectMessage={focusContribution}
+                            onSelectResult={focusContribution}
+                          />
+                        ))}
+                      </li>
+                    );
+                  })}
                 </ol>
               ) : null}
             </div>

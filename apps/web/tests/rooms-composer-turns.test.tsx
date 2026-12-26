@@ -538,20 +538,13 @@ describe("RoomComposer", () => {
       />,
     );
 
-    await waitFor(() => {
-      expect(screen.getByLabelText("Audience preview").textContent).toContain("Desk Owner");
-    });
+    // Must NOT fire empty preview on mount (OpenAPI minLength: 1)
+    expect(transport.previewMessage).not.toHaveBeenCalled();
 
-    // Room visibility shown beside send action
-    const visibility = screen.getByText(/Visible to 4 members in Night Wire \(persistent room\)/i);
-    expect(visibility).toBeTruthy();
-
-    // Separate audience and expected responders previews
-    const audienceSection = screen.getByLabelText("Audience preview");
-    const respondersSection = screen.getByLabelText("Expected responders preview");
-    expect(within(audienceSection).getByText(/Guest Reviewer/)).toBeTruthy();
-    expect(within(respondersSection).getByText(/Quill Research/)).toBeTruthy();
-    expect(within(respondersSection).queryByText(/Guest Reviewer/)).toBeNull();
+    // Neutral room-scope visibility shown beside send action before draft is entered
+    expect(
+      screen.getByText(/Visible to room members in Night Wire \(persistent room\)/i),
+    ).toBeTruthy();
 
     // Wire filter reminder confirms display-only scope
     expect(
@@ -565,6 +558,22 @@ describe("RoomComposer", () => {
     const textarea = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
     expect(textarea.value).toBe("@quill summarize Q4 margin trajectory and key filing risks");
     expect(transport.createMessage).not.toHaveBeenCalled();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Audience preview").textContent).toContain("Desk Owner");
+    });
+
+    // Server-resolved audience count shown beside send action once preview resolves
+    expect(
+      screen.getByText(/Visible to 4 members in Night Wire \(persistent room\)/i),
+    ).toBeTruthy();
+
+    // Separate audience and expected responders previews
+    const audienceSection = screen.getByLabelText("Audience preview");
+    const respondersSection = screen.getByLabelText("Expected responders preview");
+    expect(within(audienceSection).getByText(/Guest Reviewer/)).toBeTruthy();
+    expect(within(respondersSection).getByText(/Quill Research/)).toBeTruthy();
+    expect(within(respondersSection).queryByText(/Guest Reviewer/)).toBeNull();
 
     // User edits populated draft before sending
     fireEvent.change(textarea, {
@@ -881,6 +890,33 @@ describe("MessageThreadList", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/RESTRICTED PARENT TEXT/i)).toBeNull();
+  });
+
+  it("renders TurnActivityBar for turns triggered by level-1 replies and preserves keyboard navigation for reply-matched roots under display filter", () => {
+    const replyTurn = buildTurn("running", {
+      turn_id: "trn_reply_followup",
+      trigger_contribution_id: "ctb_quill_1",
+      root_contribution_id: "ctb_root_1",
+    });
+
+    render(
+      <MessageThreadList
+        contributions={[ROOT_HUMAN, QUILL_DISPATCH, VIGIL_DISSENT_REPLY]}
+        turns={[replyTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+        filterPrincipalIds={["prn_quill_bot"]}
+      />,
+    );
+
+    // Turn triggered by level-1 reply is rendered
+    expect(document.querySelector('[data-turn-id="trn_reply_followup"]')).not.toBeNull();
+
+    // Keyboard ArrowDown from reply-matched human root moves focus to visible reply
+    const rootEl = document.querySelector('[data-contribution-id="ctb_root_1"]') as HTMLElement;
+    const quillEl = document.querySelector('[data-contribution-id="ctb_quill_1"]') as HTMLElement;
+    rootEl.focus();
+    fireEvent.keyDown(rootEl, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(quillEl);
   });
 });
 
