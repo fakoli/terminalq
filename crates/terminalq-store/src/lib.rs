@@ -21,6 +21,7 @@ pub mod room_lifecycle;
 pub mod run_recovery;
 pub mod runtime_audit;
 pub mod runtime_bots;
+pub mod search_pins;
 pub mod service_bindings;
 pub mod startup;
 pub mod tool_calls;
