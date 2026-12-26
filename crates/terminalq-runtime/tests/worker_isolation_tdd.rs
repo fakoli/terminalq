@@ -41,8 +41,8 @@ use terminalq_runtime::tools::{
     ToolManifestKey, ToolManifestRegistry, ToolResourceLimits, ToolWorkerDispatcher,
     WORKER_AUTH_HANDLES_ENV_VAR, WorkerAuthBroker, WorkerAuthError, WorkerAuthHandle,
     WorkerAuthHandleGuard, WorkerAuthLeaseRequest, WorkerCancellationToken, WorkerExecutionSpec,
-    WorkerExecutor, WorkerTerminationReason, compute_canonical_args_digest,
-    filter_container_cli_env, register_initial_readonly_manifests,
+    WorkerExecutor, WorkerTerminationReason, build_container_worker_env,
+    compute_canonical_args_digest, filter_container_cli_env, register_initial_readonly_manifests,
 };
 
 const T0_RFC3339: &str = "2026-01-10T09:00:00Z";
@@ -807,7 +807,114 @@ async fn fail_closed_on_unsupported_platform_missing_cli_unreachable_daemon_and_
         ));
     }
 
-    // Case 4: Attempting to opt out of container isolation fails closed with IsolationRequiredByPolicy.
+    // Case 4: Unreachable daemon (non-zero `info` / Apple `system status`) and probe timeout fail closed.
+    let daemon_down_runner = Arc::new(MockContainerRunner::new(Box::new(|_spec, _cancel| {
+        Ok(ContainerProcessOutcome {
+            exit_code: Some(1),
+            stdout: Vec::new(),
+            stdout_bytes_captured: 0,
+            stderr_bytes_captured: 24,
+            stderr_tail: b"Cannot connect to daemon".to_vec(),
+            output_truncated: false,
+            timed_out: false,
+            cancelled: false,
+            elapsed_ms: 5,
+        })
+    })));
+    let daemon_down_backend = ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+            .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+            .with_workdir_root(&workdir_root.0),
+        daemon_down_runner,
+    );
+    daemon_down_backend.register_tool(doc_key.clone());
+    let daemon_err = daemon_down_backend
+        .execute(
+            sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_daemon_down"),
+            WorkerCancellationToken::new(),
+        )
+        .await
+        .expect_err("unreachable daemon must fail closed");
+    assert!(matches!(
+        daemon_err,
+        IsolationError::IsolationUnavailable {
+            reason: IsolationUnavailableReason::RuntimeDaemonUnavailable,
+            ..
+        }
+    ));
+    assert_eq!(
+        daemon_down_backend.tool_availability(&doc_key),
+        ToolIsolationAvailability::Unavailable {
+            reason: IsolationUnavailableReason::RuntimeDaemonUnavailable
+        }
+    );
+
+    let apple_daemon_down_runner = Arc::new(MockContainerRunner::new(Box::new(|spec, _cancel| {
+        if spec.args == ["--version"] {
+            return Ok(ok_outcome(b"container 0.3.0\n"));
+        }
+        Ok(ContainerProcessOutcome {
+            exit_code: Some(1),
+            stdout: Vec::new(),
+            stdout_bytes_captured: 0,
+            stderr_bytes_captured: 15,
+            stderr_tail: b"service stopped".to_vec(),
+            output_truncated: false,
+            timed_out: false,
+            cancelled: false,
+            elapsed_ms: 4,
+        })
+    })));
+    let apple_down_backend = ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::MacOs)
+            .with_preferred_runtimes(vec![ContainerRuntimeKind::AppleContainer])
+            .with_workdir_root(&workdir_root.0),
+        apple_daemon_down_runner,
+    );
+    let apple_down_err = apple_down_backend
+        .verify_isolation()
+        .await
+        .expect_err("stopped Apple container service must fail closed");
+    assert!(matches!(
+        apple_down_err,
+        IsolationError::IsolationUnavailable {
+            reason: IsolationUnavailableReason::RuntimeDaemonUnavailable,
+            ..
+        }
+    ));
+
+    let probe_timeout_runner = Arc::new(MockContainerRunner::new(Box::new(|_spec, _cancel| {
+        Ok(ContainerProcessOutcome {
+            exit_code: None,
+            stdout: Vec::new(),
+            stdout_bytes_captured: 0,
+            stderr_bytes_captured: 0,
+            stderr_tail: Vec::new(),
+            output_truncated: false,
+            timed_out: true,
+            cancelled: false,
+            elapsed_ms: 5_000,
+        })
+    })));
+    let probe_timeout_backend = ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+            .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+            .with_workdir_root(&workdir_root.0),
+        probe_timeout_runner,
+    );
+    let probe_timeout_err = probe_timeout_backend
+        .verify_isolation()
+        .await
+        .expect_err("probe timeout must fail closed");
+    assert!(matches!(
+        probe_timeout_err,
+        IsolationError::IsolationUnavailable {
+            reason: IsolationUnavailableReason::RuntimeProbeTimedOut,
+            ..
+        }
+    ));
+
+    // Case 5: Attempting to opt out of container isolation fails closed with IsolationRequiredByPolicy.
     let mut opt_out_spec = sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_opt_out");
     opt_out_spec.container_isolation_required = false;
     let never_called = Arc::new(MockContainerRunner::new(Box::new(|_spec, _cancel| {
@@ -859,13 +966,126 @@ async fn unsafe_mounts_env_vars_argv_and_images_fail_closed_before_launch() {
         Err(IsolationError::UnsafeMountConfiguration { .. })
     ));
 
-    // Sensitive host paths (.ssh, .env, docker.sock) and comma injection rejected.
+    // Sensitive host paths (.ssh, .env, docker.sock, non-normalized //etc, macOS /private/etc)
+    // and comma/work-shadowing/duplicate normalized targets rejected.
     assert!(ContainerMountSpec::read_only("/var/run/docker.sock", "/sock").is_err());
+    assert!(ContainerMountSpec::read_only("/private/var/run/docker.sock", "/sock").is_err());
+    assert!(ContainerMountSpec::read_only("/run/containerd/containerd.sock", "/sock").is_err());
+    assert!(ContainerMountSpec::read_only("//etc/passwd", "/cfg").is_err());
+    assert!(ContainerMountSpec::read_only("/private/etc/hosts", "/cfg").is_err());
     assert!(ContainerMountSpec::read_only("/tmp/workspace/.ssh", "/keys").is_err());
     assert!(ContainerMountSpec::read_only("/tmp/workspace/.env", "/cfg").is_err());
     assert!(ContainerMountSpec::read_only("/tmp/dir,readonly=false", "/cfg").is_err());
     assert!(ContainerMountSpec::read_only("/tmp/safe", "/etc/override").is_err());
+    assert!(ContainerMountSpec::read_only("/tmp/safe", "//etc/override").is_err());
     assert!(ContainerMountSpec::read_only("/tmp/safe", "/work").is_err());
+    assert!(ContainerMountSpec::read_only("/tmp/safe", "/work/").is_err());
+    assert!(ContainerMountSpec::read_only("/tmp/safe", "//work").is_err());
+    assert!(ContainerMountSpec::read_only("/tmp/safe", "/work/sub").is_err());
+
+    // Symlink pointing into /etc must fail closed on validation and before launch.
+    #[cfg(unix)]
+    {
+        let symlink_dir = TempDirGuard(unique_test_dir("symlink-escape"));
+        let evil_link = symlink_dir.0.join("etc_link");
+        std::os::unix::fs::symlink("/etc", &evil_link).expect("create symlink to /etc");
+        assert!(
+            ContainerMountSpec::read_only(&evil_link, "/fixtures").is_err(),
+            "symlink to /etc must be rejected via canonicalization"
+        );
+        assert!(
+            ContainerMountSpec::read_only(evil_link.join("hosts"), "/fixtures").is_err(),
+            "ancestor symlink into /etc must be rejected via canonicalization"
+        );
+    }
+
+    // Duplicate container mount targets differing only by trailing/repeated slashes rejected.
+    let ro_a = TempDirGuard(unique_test_dir("dup-mount-a"));
+    let ro_b = TempDirGuard(unique_test_dir("dup-mount-b"));
+    let mut dup_mount_spec = sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_dup_mount");
+    dup_mount_spec
+        .extra_read_only_mounts
+        .push(ContainerMountSpec::read_only(&ro_a.0, "/fixtures").unwrap());
+    dup_mount_spec
+        .extra_read_only_mounts
+        .push(ContainerMountSpec::read_only(&ro_b.0, "/fixtures/").unwrap());
+    assert!(matches!(
+        backend
+            .execute(dup_mount_spec, WorkerCancellationToken::new())
+            .await,
+        Err(IsolationError::UnsafeMountConfiguration { .. })
+    ));
+
+    // Runtime-owned baseline env keys and shell/interpreter injection keys rejected.
+    for forbidden_key in [
+        "TERMINALQ_EXECUTION_MODE",
+        "TERMINALQ_WORKDIR",
+        "TERMINALQ_CALL_ID",
+        "TZ",
+        "PATH",
+        "HOME",
+        "BASH_ENV",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+    ] {
+        let mut spoof_env_spec = sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_spoof_base_env");
+        spoof_env_spec
+            .worker_env
+            .insert(forbidden_key.to_owned(), "override".to_owned());
+        assert!(
+            matches!(
+                backend
+                    .execute(spoof_env_spec, WorkerCancellationToken::new())
+                    .await,
+                Err(IsolationError::UnsafeEnvironmentVariable { .. })
+            ),
+            "key {forbidden_key} must be rejected in worker_env"
+        );
+    }
+
+    // Defense-in-depth: build_container_worker_env preserves authoritative baseline keys even if called directly.
+    let mut direct_spec = sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_direct_env");
+    direct_spec
+        .worker_env
+        .insert("TERMINALQ_EXECUTION_MODE".to_owned(), "live".to_owned());
+    let built_env = build_container_worker_env(&direct_spec);
+    assert_eq!(
+        built_env
+            .get("TERMINALQ_EXECUTION_MODE")
+            .map(String::as_str),
+        Some("synthetic")
+    );
+
+    // workdir_root containing mount option delimiters (',' or ':') fails closed.
+    let ok_probe_runner = Arc::new(MockContainerRunner::new(Box::new(|spec, _cancel| {
+        if spec.args.first().map(String::as_str) == Some("info") {
+            return Ok(ok_outcome(b"27.3.1\n"));
+        }
+        if spec.args == ["run", "--help"] {
+            return Ok(ok_outcome(FULL_HELP_OUTPUT.as_bytes()));
+        }
+        panic!("run must not execute when workdir_root contains mount delimiters");
+    })));
+    let bad_workdir_backend = ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+            .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+            .with_workdir_root(PathBuf::from("/tmp/tq-bad,readonly=false")),
+        ok_probe_runner,
+    );
+    let bad_workdir_err = bad_workdir_backend
+        .execute(
+            sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_bad_workdir"),
+            WorkerCancellationToken::new(),
+        )
+        .await
+        .expect_err("comma in workdir_root must fail closed");
+    assert!(matches!(
+        bad_workdir_err,
+        IsolationError::IsolationUnavailable {
+            reason: IsolationUnavailableReason::EphemeralWorkdirFailed,
+            ..
+        }
+    ));
 
     // Secret-shaped worker env key or value rejected.
     let mut secret_env_spec = sample_spec(TOOL_ID_DOCUMENT_RETRIEVE, "tc_bad_env");
@@ -1552,6 +1772,242 @@ fn container_tool_worker_integrates_with_tool_broker_and_revokes_auth_handles_af
         .expect("container execution receipt recorded");
     assert!(container_receipt.is_sanitized());
     assert_eq!(container_receipt.auth_handles_attached, vec![parsed_handle]);
+}
+
+#[tokio::test]
+async fn regression_hardening_cancel_wakeup_orphaned_descendant_stderr_overflow_vault_status_and_entropy()
+ {
+    // 1. WorkerCancellationToken::cancelled() wakes reliably across concurrent cancel().
+    for _ in 0..32 {
+        let token = WorkerCancellationToken::new();
+        let waiter_token = token.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_token.cancelled().await;
+        });
+        tokio::task::yield_now().await;
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("cancelled() must never miss wakeup")
+            .expect("waiter task completed");
+    }
+
+    // 2. Orphaned background descendant holding stdout FD open cannot hang timeout termination.
+    #[cfg(unix)]
+    {
+        let script_dir = TempDirGuard(unique_test_dir("orphan-fd-cli"));
+        let workdir_root = TempDirGuard(unique_test_dir("orphan-fd-work"));
+        let fake_cli = write_fake_cli_script(
+            &script_dir.0,
+            "fake-docker-orphan.sh",
+            r#"#!/bin/sh
+set -eu
+case "${1:-}" in
+  info) echo "27.4.0"; exit 0 ;;
+  rm) exit 0 ;;
+  run)
+    if [ "${2:-}" = "--help" ]; then
+      echo "--read-only --network --cpus --memory --pids-limit"
+      exit 0
+    fi
+    # Spawn a short-lived background child inheriting stdout/stderr FDs, then sleep.
+    (sleep 3) &
+    exec sleep 30
+    ;;
+esac
+exit 1
+"#,
+        );
+        let backend = ContainerWorkerBackend::new(
+            ContainerWorkerBackendConfig::for_platform(HostPlatform::current())
+                .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+                .with_binary_override(ContainerRuntimeKind::Docker, fake_cli.to_string_lossy())
+                .with_workdir_root(&workdir_root.0),
+            Arc::new(ProcessContainerCommandRunner),
+        );
+        let mut spec = sample_spec(TOOL_ID_DETERMINISTIC_CALCULATE, "tc_orphan_timeout");
+        spec.resource_limits.timeout_ms = 120;
+        let started = std::time::Instant::now();
+        let err = backend
+            .execute(spec, WorkerCancellationToken::new())
+            .await
+            .expect_err("must time out even if descendant inherits stdout FD");
+        assert!(matches!(err, IsolationError::TimedOut { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must return promptly without waiting 3s for orphaned descendant pipe EOF"
+        );
+        assert_eq!(
+            std::fs::read_dir(&workdir_root.0).unwrap().count(),
+            0,
+            "ephemeral workdir must be cleaned up promptly"
+        );
+    }
+
+    // 3. revoke_handle preserves backing VaultStatus::Available and two fresh brokers mint distinct CSPRNG handles.
+    let owner = PrincipalId::parse("prn_owner").unwrap();
+    let vault_ref = VaultRef::parse("vlt_entropy_check").unwrap();
+    let scope = ServiceScope::parse("portfolio.read").unwrap();
+    let cred_broker = Arc::new(CredentialBroker::synthetic(SyntheticVault::new()));
+    cred_broker
+        .register_binding("bind_entropy_check", &owner, &vault_ref)
+        .unwrap();
+    cred_broker
+        .store(
+            &owner,
+            &vault_ref,
+            &SecretValue::new("sk-entropy-test-secret-0011223344").unwrap(),
+        )
+        .unwrap();
+
+    let broker_a =
+        CredentialBackedWorkerAuthBroker::with_deny_all_transport(Arc::clone(&cred_broker));
+    let broker_b =
+        CredentialBackedWorkerAuthBroker::with_deny_all_transport(Arc::clone(&cred_broker));
+    let make_req = || WorkerAuthLeaseRequest {
+        call_id: ToolCallId::parse("tc_same_meta").unwrap(),
+        run_id: BotRunId::parse("run_same_meta").unwrap(),
+        tool_key: sample_key(TOOL_ID_PORTFOLIO_INSPECT),
+        service_id: "local_portfolio".to_owned(),
+        owner_principal_id: owner.clone(),
+        vault_ref: vault_ref.clone(),
+        required_scopes: BTreeSet::from([scope.clone()]),
+        granted_scopes: BTreeSet::from([scope.clone()]),
+        issued_at_epoch_ms: T0_MS,
+        ttl_ms: DEFAULT_WORKER_AUTH_TTL_MS,
+        max_uses: 1,
+    };
+    let (lease_a, _) = broker_a.issue_scoped_handle(make_req()).unwrap();
+    let (lease_b, _) = broker_b.issue_scoped_handle(make_req()).unwrap();
+    assert_ne!(
+        lease_a.handle, lease_b.handle,
+        "identical request metadata on two fresh brokers must produce distinct CSPRNG handles"
+    );
+    let revoke_receipt = broker_a.revoke_handle(&lease_a.handle).unwrap();
+    assert_eq!(
+        revoke_receipt.vault_status,
+        VaultStatus::Available,
+        "revoking an ephemeral worker handle must not misreport backing vault as Revoked"
+    );
+    assert_eq!(
+        cred_broker.binding_status("bind_entropy_check"),
+        Some(VaultStatus::Available)
+    );
+
+    // 4. Stderr-only output limit overflow through ContainerToolWorker reports actual_bytes > max_bytes.
+    let workdir_stderr = TempDirGuard(unique_test_dir("stderr-overflow"));
+    let stderr_runner = Arc::new(MockContainerRunner::new(Box::new(|spec, _cancel| {
+        if spec.args.first().map(String::as_str) == Some("info") {
+            return Ok(ok_outcome(b"27.3.1\n"));
+        }
+        if spec.args == ["run", "--help"] {
+            return Ok(ok_outcome(FULL_HELP_OUTPUT.as_bytes()));
+        }
+        if spec.args.first().map(String::as_str) == Some("rm") {
+            return Ok(ok_outcome(b""));
+        }
+        Ok(ContainerProcessOutcome {
+            exit_code: None,
+            stdout: Vec::new(),
+            stdout_bytes_captured: 0,
+            stderr_bytes_captured: spec.max_output_bytes,
+            stderr_tail: b"stderr overflow".to_vec(),
+            output_truncated: true,
+            timed_out: false,
+            cancelled: false,
+            elapsed_ms: 9,
+        })
+    })));
+    let stderr_backend = Arc::new(ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+            .with_workdir_root(&workdir_stderr.0),
+        stderr_runner,
+    ));
+    let portfolio_key = sample_key(TOOL_ID_PORTFOLIO_INSPECT);
+    let auth_broker = Arc::new(CredentialBackedWorkerAuthBroker::with_deny_all_transport(
+        Arc::clone(&cred_broker),
+    ));
+    let container_worker = Arc::new(
+        ContainerToolWorker::new(Arc::clone(&stderr_backend))
+            .with_tool_image(portfolio_key, TEST_IMAGE)
+            .with_auth_lease_ttl_ms(120_000)
+            .with_auth_broker(
+                Arc::clone(&auth_broker) as Arc<dyn WorkerAuthBroker>,
+                BTreeMap::from([("local_portfolio".to_owned(), vault_ref)]),
+            ),
+    );
+    let (broker, verifier, snapshot, owner_p, _room_id, run_id) =
+        build_portfolio_broker_fixture(container_worker);
+    let raw_args = json!({ "portfolio_id": "pf_owner_primary", "include_cash": true });
+    let digest = compute_canonical_args_digest(&raw_args).unwrap();
+    let target = ResourceId::parse("res_pf_stderr_01").unwrap();
+    let approval_id = ApprovalId::parse("apr_stderr_01").unwrap();
+    let policy_rev = Revision::new(1).unwrap();
+    let binding = ApprovalBinding::new(ApprovalBindingSpec {
+        tool_id: ToolId::parse(TOOL_ID_PORTFOLIO_INSPECT).unwrap(),
+        tool_version: ToolVersion::parse(INITIAL_READONLY_TOOL_VERSION).unwrap(),
+        canonical_args_digest: digest,
+        target: target.clone(),
+        acting_principal: owner_p.id().clone(),
+        disclosure_audience: DisclosureAudience::PrivateOwner(owner_p.id().clone()),
+        destination: ProcessingDestination::local_default(),
+        expires_at_epoch_ms: EXPIRES_MS,
+        policy_revision: policy_rev,
+        max_uses: SINGLE_USE_MAX_USES,
+    })
+    .unwrap();
+    let mut approval =
+        ApprovalRequest::new(approval_id.clone(), run_id, binding, T0_MS - 1_000).unwrap();
+    approval
+        .apply_decision(
+            &owner_p,
+            ApprovalDecisionKind::Approve,
+            T0_MS - 500,
+            policy_rev,
+        )
+        .unwrap();
+    verifier.insert(approval, None).unwrap();
+    let queued = match broker.queue_invocation(
+        ProposedToolInvocation {
+            call_id: ToolCallId::parse("tc_stderr_overflow").unwrap(),
+            evidence_id: EvidenceId::parse("ev_stderr_overflow").unwrap(),
+            tool_id: ToolId::parse(TOOL_ID_PORTFOLIO_INSPECT).unwrap(),
+            tool_version: ToolVersion::parse(INITIAL_READONLY_TOOL_VERSION).unwrap(),
+            target_resource_id: target,
+            raw_args,
+            execution_mode: ExecutionMode::Synthetic,
+            requested_destination: ProcessingDestination::local_default(),
+            execution_disclosure_audience: DisclosureAudience::PrivateOwner(owner_p.id().clone()),
+            execution_approval_id: Some(approval_id),
+            require_approval: true,
+            additional_required_capabilities: BTreeSet::new(),
+            requested_at: T0_RFC3339.to_owned(),
+            requested_at_epoch_ms: T0_MS,
+        },
+        &snapshot,
+    ) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("expected queued, got denied: {d}"),
+    };
+    match broker.dispatch_queued(queued, &snapshot, T1_RFC3339, T1_MS) {
+        DispatchOutcome::WorkerFailed { error, receipt } => {
+            assert!(receipt.is_sanitized());
+            match *error {
+                terminalq_runtime::tools::ToolExecutionError::OutputLimitExceeded {
+                    actual_bytes,
+                    max_bytes,
+                    ..
+                } => {
+                    assert!(
+                        actual_bytes > max_bytes,
+                        "stderr overflow must report actual_bytes ({actual_bytes}) > max_bytes ({max_bytes})"
+                    );
+                }
+                other => panic!("expected OutputLimitExceeded, got {other:?}"),
+            }
+        }
+        other => panic!("expected WorkerFailed, got {other:?}"),
+    }
 }
 
 #[test]

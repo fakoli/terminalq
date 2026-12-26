@@ -7,12 +7,14 @@
 //! (R010, D006, D010).
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -32,8 +34,8 @@ use crate::tools::manifest::{
 };
 use crate::tools::readonly::{ToolExecutionError, ToolInvocationRequest, ToolProviderError};
 use crate::tools::worker_auth_broker::{
-    DEFAULT_WORKER_AUTH_TTL_MS, WorkerAuthBroker, WorkerAuthHandle, WorkerAuthHandleGuard,
-    WorkerAuthLeaseRequest,
+    DEFAULT_WORKER_AUTH_TTL_MS, MAX_WORKER_AUTH_TTL_MS, WorkerAuthBroker, WorkerAuthHandle,
+    WorkerAuthHandleGuard, WorkerAuthLeaseRequest,
 };
 use crate::tools::worker_isolation::{
     CONTAINER_WORKDIR_PATH, ContainerRuntimeKind, HostPlatform, IsolationCapabilityReport,
@@ -72,6 +74,11 @@ const MAX_INTERNAL_STDERR_TAIL_BYTES: usize = 4_096;
 
 /// Bounded output size cap used for container runtime verification probes.
 const PROBE_MAX_OUTPUT_BYTES: usize = 65_536;
+
+/// Bounded drain window for stdio reader threads after a child exits or is
+/// killed, ensuring surviving descendants holding inherited pipe FDs cannot
+/// defeat timeout, cancellation, or output-limit enforcement.
+const POST_TERMINATION_DRAIN_WINDOW: Duration = Duration::from_millis(150);
 
 /// Non-root unprivileged UID:GID used inside Docker/Podman worker containers.
 const CONTAINER_NON_ROOT_USER: &str = "65532:65532";
@@ -243,29 +250,36 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
         let max_output_bytes = spec.max_output_bytes;
         let output_exceeded = Arc::new(AtomicBool::new(false));
         let total_captured = Arc::new(AtomicUsize::new(0));
+        let shared_stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let shared_stderr_bytes = Arc::new(AtomicUsize::new(0));
+        let shared_stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let deadline = started + Duration::from_millis(spec.timeout_ms.max(1));
 
-        let (stdout, stderr_bytes, stderr_tail, exit_code, timed_out, cancelled) =
-            std::thread::scope(|scope| {
-                let stdin_writer = if let Some(payload) = spec.stdin_payload.as_deref() {
-                    Some(scope.spawn(move || {
-                        if let Some(mut stdin) = stdin_handle {
-                            let _ = stdin.write_all(payload);
-                            let _ = stdin.flush();
-                        }
-                    }))
-                } else {
-                    drop(stdin_handle);
-                    None
-                };
+        // Spawn reader/writer threads outside `thread::scope` so that if a
+        // killed child leaves an orphaned descendant holding stdout/stderr FDs
+        // open, timeout/cancellation/output-limit enforcement still returns
+        // promptly after a bounded drain window and runs container cleanup.
+        let (stdin_tx, stdin_rx) = mpsc::channel();
+        if let Some(payload) = spec.stdin_payload.clone() {
+            std::thread::spawn(move || {
+                if let Some(mut stdin) = stdin_handle {
+                    let _ = stdin.write_all(&payload);
+                    let _ = stdin.flush();
+                }
+                let _ = stdin_tx.send(());
+            });
+        } else {
+            drop(stdin_handle);
+            let _ = stdin_tx.send(());
+        }
 
-                let stdout_exceeded = Arc::clone(&output_exceeded);
-                let stdout_total = Arc::clone(&total_captured);
-                let stdout_reader = scope.spawn(move || -> Vec<u8> {
-                    let Some(mut reader) = stdout_handle else {
-                        return Vec::new();
-                    };
-                    let mut captured = Vec::new();
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        {
+            let stdout_exceeded = Arc::clone(&output_exceeded);
+            let stdout_total = Arc::clone(&total_captured);
+            let stdout_buf = Arc::clone(&shared_stdout);
+            std::thread::spawn(move || {
+                if let Some(mut reader) = stdout_handle {
                     let mut chunk = [0u8; 4_096];
                     loop {
                         match reader.read(&mut chunk) {
@@ -278,7 +292,9 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                                     &stdout_exceeded,
                                 );
                                 if allowed > 0 {
-                                    captured.extend_from_slice(&chunk[..allowed]);
+                                    if let Ok(mut buf) = stdout_buf.lock() {
+                                        buf.extend_from_slice(&chunk[..allowed]);
+                                    }
                                 }
                                 if allowed < n {
                                     break;
@@ -288,17 +304,19 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                             Err(_) => break,
                         }
                     }
-                    captured
-                });
+                }
+                let _ = stdout_tx.send(());
+            });
+        }
 
-                let stderr_exceeded = Arc::clone(&output_exceeded);
-                let stderr_total = Arc::clone(&total_captured);
-                let stderr_reader = scope.spawn(move || -> (usize, Vec<u8>) {
-                    let Some(mut reader) = stderr_handle else {
-                        return (0, Vec::new());
-                    };
-                    let mut captured_count = 0usize;
-                    let mut tail = Vec::new();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        {
+            let stderr_exceeded = Arc::clone(&output_exceeded);
+            let stderr_total = Arc::clone(&total_captured);
+            let stderr_count = Arc::clone(&shared_stderr_bytes);
+            let stderr_tail_buf = Arc::clone(&shared_stderr_tail);
+            std::thread::spawn(move || {
+                if let Some(mut reader) = stderr_handle {
                     let mut chunk = [0u8; 4_096];
                     loop {
                         match reader.read(&mut chunk) {
@@ -311,12 +329,14 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                                     &stderr_exceeded,
                                 );
                                 if allowed > 0 {
-                                    captured_count = captured_count.saturating_add(allowed);
-                                    append_bounded_tail(
-                                        &mut tail,
-                                        &chunk[..allowed],
-                                        MAX_INTERNAL_STDERR_TAIL_BYTES,
-                                    );
+                                    stderr_count.fetch_add(allowed, Ordering::AcqRel);
+                                    if let Ok(mut tail) = stderr_tail_buf.lock() {
+                                        append_bounded_tail(
+                                            &mut tail,
+                                            &chunk[..allowed],
+                                            MAX_INTERNAL_STDERR_TAIL_BYTES,
+                                        );
+                                    }
                                 }
                                 if allowed < n {
                                     break;
@@ -326,70 +346,75 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                             Err(_) => break,
                         }
                     }
-                    (captured_count, tail)
-                });
-
-                let mut exit_code = None;
-                let mut timed_out = false;
-                let mut cancelled = false;
-
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_code = status.code();
-                            break;
-                        }
-                        Ok(None) => {}
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                    }
-
-                    if cancel.is_cancelled() {
-                        cancelled = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-
-                    if output_exceeded.load(Ordering::Acquire) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-
-                    let now = Instant::now();
-                    if now >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
-
-                if let Some(writer) = stdin_writer {
-                    let _ = writer.join();
-                }
-                let mut stdout = stdout_reader.join().unwrap_or_default();
-                let (stderr_bytes, stderr_tail) = stderr_reader.join().unwrap_or_default();
-                if stdout.len() > max_output_bytes {
-                    stdout.truncate(max_output_bytes);
-                }
-
-                (
-                    stdout,
-                    stderr_bytes,
-                    stderr_tail,
-                    exit_code,
-                    timed_out,
-                    cancelled,
-                )
+                let _ = stderr_tx.send(());
             });
+        }
+
+        let mut exit_code = None;
+        let mut timed_out = false;
+        let mut cancelled = false;
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+
+            if cancel.is_cancelled() {
+                cancelled = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+
+            if output_exceeded.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+
+        // Wait up to POST_TERMINATION_DRAIN_WINDOW for normal pipe EOF without
+        // blocking forever if an orphaned grandchild kept stdout/stderr open.
+        let drain_deadline = Instant::now() + POST_TERMINATION_DRAIN_WINDOW;
+        let _ = stdin_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+        let _ = stdout_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+        let _ = stderr_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+
+        let mut stdout = shared_stdout
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if stdout.len() > max_output_bytes {
+            stdout.truncate(max_output_bytes);
+        }
+        let stderr_bytes = shared_stderr_bytes
+            .load(Ordering::Acquire)
+            .min(max_output_bytes.saturating_sub(stdout.len()));
+        let stderr_tail = shared_stderr_tail
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
 
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stdout_bytes_captured = stdout.len();
@@ -462,12 +487,19 @@ fn map_spawn_io_error(err: io::Error) -> ContainerSpawnError {
 
 /// RAII guard owning a freshly created, invocation-scoped ephemeral working
 /// directory removed automatically on `Drop`.
+///
+/// Creates a host-private `0o700` parent directory and a nested `work/` child
+/// directory (`0o777` inside the `0o700` parent on Unix) so other host users
+/// cannot traverse into the sandbox while the unprivileged container UID
+/// (`65532:65532`) can still read/write `/work` without requiring root `chown`.
 struct EphemeralWorkdir {
-    path: PathBuf,
+    parent_path: PathBuf,
+    work_path: PathBuf,
 }
 
 impl EphemeralWorkdir {
     fn create(root: &Path, call_id: &ToolCallId) -> Result<Self, IsolationUnavailableReason> {
+        validate_workdir_mount_safe(root)?;
         std::fs::create_dir_all(root)
             .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
         #[cfg(unix)]
@@ -486,22 +518,41 @@ impl EphemeralWorkdir {
 
         for _ in 0..8 {
             let seq = INVOCATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let candidate = root.join(format!("tq-work-{safe_prefix}-{pid}-{seq}"));
-            match std::fs::create_dir(&candidate) {
+            let parent = root.join(format!("tq-sandbox-{safe_prefix}-{pid}-{seq}"));
+            match std::fs::create_dir(&parent) {
                 Ok(()) => {
+                    let work = parent.join("work");
+                    if std::fs::create_dir(&work).is_err() {
+                        let _ = std::fs::remove_dir_all(&parent);
+                        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                    }
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(
-                            &candidate,
-                            std::fs::Permissions::from_mode(0o700),
-                        )
-                        .map_err(|_| {
-                            let _ = std::fs::remove_dir_all(&candidate);
-                            IsolationUnavailableReason::EphemeralWorkdirFailed
-                        })?;
+                        if std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                            .is_err()
+                            || std::fs::set_permissions(
+                                &work,
+                                std::fs::Permissions::from_mode(0o777),
+                            )
+                            .is_err()
+                        {
+                            let _ = std::fs::remove_dir_all(&parent);
+                            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                        }
                     }
-                    return Ok(Self { path: candidate });
+                    let canonical_work = std::fs::canonicalize(&work).map_err(|_| {
+                        let _ = std::fs::remove_dir_all(&parent);
+                        IsolationUnavailableReason::EphemeralWorkdirFailed
+                    })?;
+                    if validate_workdir_mount_safe(&canonical_work).is_err() {
+                        let _ = std::fs::remove_dir_all(&parent);
+                        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                    }
+                    return Ok(Self {
+                        parent_path: parent,
+                        work_path: canonical_work,
+                    });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
@@ -511,14 +562,32 @@ impl EphemeralWorkdir {
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        &self.work_path
     }
 }
 
 impl Drop for EphemeralWorkdir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = std::fs::remove_dir_all(&self.parent_path);
     }
+}
+
+fn validate_workdir_mount_safe(path: &Path) -> Result<(), IsolationUnavailableReason> {
+    if !path.is_absolute() {
+        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+    }
+    let Some(raw) = path.to_str() else {
+        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+    };
+    if raw.is_empty()
+        || raw.contains(',')
+        || raw.contains(':')
+        || raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+    }
+    Ok(())
 }
 
 /// Configuration for [`ContainerWorkerBackend`].
@@ -606,8 +675,8 @@ pub struct ContainerWorkerBackend {
     config: ContainerWorkerBackendConfig,
     runner: Arc<dyn ContainerCommandRunner>,
     availability: Arc<ToolAvailabilityTracker>,
-    verified_report: RwLock<Option<IsolationCapabilityReport>>,
-    receipts: RwLock<BTreeMap<ToolCallId, WorkerExecutionReceipt>>,
+    verified_report: Arc<RwLock<Option<IsolationCapabilityReport>>>,
+    receipts: Arc<RwLock<BTreeMap<ToolCallId, WorkerExecutionReceipt>>>,
 }
 
 impl fmt::Debug for ContainerWorkerBackend {
@@ -639,8 +708,18 @@ impl ContainerWorkerBackend {
             config,
             runner,
             availability: Arc::new(ToolAvailabilityTracker::new()),
-            verified_report: RwLock::new(None),
-            receipts: RwLock::new(BTreeMap::new()),
+            verified_report: Arc::new(RwLock::new(None)),
+            receipts: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    fn clone_shared(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            runner: Arc::clone(&self.runner),
+            availability: Arc::clone(&self.availability),
+            verified_report: Arc::clone(&self.verified_report),
+            receipts: Arc::clone(&self.receipts),
         }
     }
 
@@ -776,17 +855,27 @@ impl ContainerWorkerBackend {
             None => self.verify_isolation_blocking(Some(&spec.tool_key))?,
         };
 
-        let workdir = match EphemeralWorkdir::create(&self.config.workdir_root, &spec.call_id) {
-            Ok(dir) => dir,
-            Err(reason) => {
-                return Err(self.fail_closed_unavailable(
-                    Some(report.runtime),
-                    reason,
-                    Some(&spec.tool_key),
-                ));
-            }
-        };
+        // Canonicalize every extra read-only mount immediately before launch so
+        // dangling symlinks or post-validation symlink swaps fail closed.
+        let mut resolved_spec = spec;
+        for mount in &mut resolved_spec.extra_read_only_mounts {
+            mount.host_path = mount.resolve_canonical_host_path()?;
+            mount.container_path = mount.normalized_container_path()?;
+        }
 
+        let workdir =
+            match EphemeralWorkdir::create(&self.config.workdir_root, &resolved_spec.call_id) {
+                Ok(dir) => dir,
+                Err(reason) => {
+                    return Err(self.fail_closed_unavailable(
+                        Some(report.runtime),
+                        reason,
+                        Some(&resolved_spec.tool_key),
+                    ));
+                }
+            };
+
+        let spec = resolved_spec;
         let container_name = build_container_name(&spec.call_id);
         let run_args =
             build_container_run_args(report.runtime, &container_name, workdir.path(), &spec);
@@ -892,6 +981,9 @@ impl ContainerWorkerBackend {
                     receipt,
                 })
             }
+            // Heuristic: `--rm` removes containers immediately on exit, so exit
+            // 137 (SIGKILL) is classified as a memory ceiling breach (noting
+            // external SIGKILL also exits 137).
             Some(137) => {
                 let receipt = build_execution_receipt(
                     &spec,
@@ -899,7 +991,7 @@ impl ContainerWorkerBackend {
                     Some(report.runtime),
                     &outcome,
                     WorkerTerminationReason::MemoryLimitExceeded,
-                    "isolated container worker terminated by memory ceiling (exit 137)",
+                    "isolated container worker terminated with exit 137 (heuristic: memory ceiling or SIGKILL)",
                 );
                 self.record_receipt(receipt.clone());
                 Err(IsolationError::ResourceLimitExceeded {
@@ -1125,45 +1217,19 @@ impl WorkerExecutor for ContainerWorkerBackend {
     fn verify_isolation(
         &self,
     ) -> WorkerBoxFuture<'_, Result<IsolationCapabilityReport, IsolationError>> {
-        let backend_config = self.config.clone();
-        let runner = Arc::clone(&self.runner);
-        let availability = Arc::clone(&self.availability);
+        let shared = self.clone_shared();
         Box::pin(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let probe_backend = ContainerWorkerBackend {
-                    config: backend_config,
-                    runner,
-                    availability,
-                    verified_report: RwLock::new(None),
-                    receipts: RwLock::new(BTreeMap::new()),
-                };
-                probe_backend.verify_isolation_blocking(None)
-            })
-            .await
-            .map_err(|_| IsolationError::IsolationUnavailable {
-                platform: self.config.platform,
-                runtime: None,
-                reason: IsolationUnavailableReason::RuntimeProbeFailed { exit_code: None },
-                affected_tools: self.availability.mark_all_unavailable(
-                    &[],
-                    IsolationUnavailableReason::RuntimeProbeFailed { exit_code: None },
-                ),
-            })?;
-
-            match result {
-                Ok(report) => {
-                    let mut guard = self
-                        .verified_report
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some(report.clone());
-                    Ok(report)
-                }
-                Err(err) => {
-                    self.invalidate_verified_runtime();
-                    Err(err)
-                }
-            }
+            tokio::task::spawn_blocking(move || shared.verify_isolation_blocking(None))
+                .await
+                .map_err(|_| IsolationError::IsolationUnavailable {
+                    platform: self.config.platform,
+                    runtime: None,
+                    reason: IsolationUnavailableReason::RuntimeProbeFailed { exit_code: None },
+                    affected_tools: self.availability.mark_all_unavailable(
+                        &[],
+                        IsolationUnavailableReason::RuntimeProbeFailed { exit_code: None },
+                    ),
+                })?
         })
     }
 
@@ -1172,28 +1238,11 @@ impl WorkerExecutor for ContainerWorkerBackend {
         spec: WorkerExecutionSpec,
         cancel: WorkerCancellationToken,
     ) -> WorkerBoxFuture<'_, Result<WorkerExecutionOutput, IsolationError>> {
-        let backend_config = self.config.clone();
-        let runner = Arc::clone(&self.runner);
-        let availability = Arc::clone(&self.availability);
-        let cached_report = self.cached_verified_report();
+        let shared = self.clone_shared();
         let tool_key = spec.tool_key.clone();
-        let call_id = spec.call_id.clone();
 
         Box::pin(async move {
-            let (outcome, updated_report, recorded_receipt) =
-                tokio::task::spawn_blocking(move || {
-                    let worker_backend = ContainerWorkerBackend {
-                        config: backend_config,
-                        runner,
-                        availability,
-                        verified_report: RwLock::new(cached_report),
-                        receipts: RwLock::new(BTreeMap::new()),
-                    };
-                    let outcome = worker_backend.execute_blocking(spec, cancel);
-                    let updated_report = worker_backend.cached_verified_report();
-                    let receipt = worker_backend.recorded_receipt(&call_id);
-                    (outcome, updated_report, receipt)
-                })
+            tokio::task::spawn_blocking(move || shared.execute_blocking(spec, cancel))
                 .await
                 .map_err(|_| IsolationError::IsolationUnavailable {
                     platform: self.config.platform,
@@ -1203,20 +1252,7 @@ impl WorkerExecutor for ContainerWorkerBackend {
                         &[tool_key],
                         IsolationUnavailableReason::RuntimeProbeFailed { exit_code: None },
                     ),
-                })?;
-
-            {
-                let mut guard = self
-                    .verified_report
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *guard = updated_report;
-            }
-            if let Some(receipt) = recorded_receipt {
-                self.record_receipt(receipt);
-            }
-
-            outcome
+                })?
         })
     }
 
@@ -1338,8 +1374,15 @@ pub fn build_container_cleanup_args(
 
 /// Builds the stripped, non-secret environment passed inside the worker
 /// container.
+///
+/// Caller-supplied `spec.worker_env` entries are applied first; runtime-owned
+/// baseline variables and `TERMINALQ_AUTH_HANDLES` are written last so they can
+/// never be shadowed or spoofed.
 pub fn build_container_worker_env(spec: &WorkerExecutionSpec) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+    for (key, value) in &spec.worker_env {
+        env.insert(key.clone(), value.clone());
+    }
     env.insert("TZ".to_owned(), "UTC".to_owned());
     env.insert("LC_ALL".to_owned(), "C.UTF-8".to_owned());
     env.insert("NO_COLOR".to_owned(), "1".to_owned());
@@ -1363,9 +1406,6 @@ pub fn build_container_worker_env(spec: &WorkerExecutionSpec) -> BTreeMap<String
         "TERMINALQ_EXECUTION_MODE".to_owned(),
         spec.execution_mode.as_str().to_owned(),
     );
-    for (key, value) in &spec.worker_env {
-        env.insert(key.clone(), value.clone());
-    }
     if !spec.auth_handles.is_empty() {
         let joined = spec
             .auth_handles
@@ -1374,6 +1414,8 @@ pub fn build_container_worker_env(spec: &WorkerExecutionSpec) -> BTreeMap<String
             .collect::<Vec<_>>()
             .join(",");
         env.insert(WORKER_AUTH_HANDLES_ENV_VAR.to_owned(), joined);
+    } else {
+        env.remove(WORKER_AUTH_HANDLES_ENV_VAR);
     }
     env
 }
@@ -1395,10 +1437,12 @@ fn build_container_name(call_id: &ToolCallId) -> String {
                 '-'
             }
         })
-        .take(24)
+        .take(20)
         .collect();
     let seq = INVOCATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("tq-worker-{sanitized}-{seq}")
+    let pid = std::process::id();
+    let rand_suffix = (RandomState::new().hash_one((pid, seq)) & 0xffff) as u16;
+    format!("tq-worker-{sanitized}-{pid}-{seq}-{rand_suffix:04x}")
 }
 
 fn build_execution_receipt(
@@ -1595,6 +1639,11 @@ impl ContainerToolWorker {
         self
     }
 
+    pub fn with_auth_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.auth_lease_ttl_ms = ttl_ms.clamp(1, MAX_WORKER_AUTH_TTL_MS);
+        self
+    }
+
     pub fn backend(&self) -> &Arc<ContainerWorkerBackend> {
         &self.backend
     }
@@ -1646,6 +1695,11 @@ impl ToolWorkerDispatcher for ContainerToolWorker {
                         },
                     });
                 };
+                let effective_ttl_ms = manifest
+                    .resource_limits()
+                    .timeout_ms
+                    .max(self.auth_lease_ttl_ms)
+                    .min(MAX_WORKER_AUTH_TTL_MS);
                 let (lease, _receipt) = broker
                     .issue_scoped_handle(WorkerAuthLeaseRequest {
                         call_id: request.call_id.clone(),
@@ -1657,7 +1711,7 @@ impl ToolWorkerDispatcher for ContainerToolWorker {
                         required_scopes: manifest.required_scopes().clone(),
                         granted_scopes: effective_authority.effective_scopes.clone(),
                         issued_at_epoch_ms,
-                        ttl_ms: self.auth_lease_ttl_ms,
+                        ttl_ms: effective_ttl_ms,
                         max_uses: 1,
                     })
                     .map_err(|err| ToolExecutionError::ProviderFailed {
@@ -1763,7 +1817,11 @@ fn map_isolation_error_to_tool_error(
         IsolationError::OutputLimitExceeded { receipt } => {
             ToolExecutionError::OutputLimitExceeded {
                 key: key.clone(),
-                actual_bytes: receipt.stdout_bytes_captured.saturating_add(1),
+                actual_bytes: receipt
+                    .stdout_bytes_captured
+                    .saturating_add(receipt.stderr_bytes_captured)
+                    .saturating_add(1)
+                    .max(receipt.limits_applied.max_output_bytes.saturating_add(1)),
                 max_bytes: receipt.limits_applied.max_output_bytes,
             }
         }

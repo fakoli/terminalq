@@ -348,21 +348,45 @@ impl ContainerMountSpec {
     }
 
     /// Validates that an extra user/tool mount is strictly read-only and free
-    /// of traversal, mount-option injection, or sensitive host/container paths.
+    /// of traversal, symlink escape, mount-option injection, `/work` shadowing,
+    /// or sensitive host/container paths.
     pub fn validate_extra_read_only(&self) -> Result<(), IsolationError> {
         if self.access != MountAccess::ReadOnly {
             return Err(IsolationError::UnsafeMountConfiguration {
                 reason: "extra container mounts must be strictly read-only",
             });
         }
-        validate_host_mount_path(&self.host_path)?;
-        validate_container_mount_path(&self.container_path)?;
-        if self.container_path == CONTAINER_WORKDIR_PATH {
+        let _ = validate_host_mount_path(&self.host_path)?;
+        let normalized_container = validate_container_mount_path(&self.container_path)?;
+        if normalized_container == CONTAINER_WORKDIR_PATH
+            || normalized_container.starts_with(&format!("{CONTAINER_WORKDIR_PATH}/"))
+        {
             return Err(IsolationError::UnsafeMountConfiguration {
-                reason: "extra mounts may not shadow the scoped /work directory",
+                reason: "extra mounts may not shadow or nest under the scoped /work directory",
             });
         }
         Ok(())
+    }
+
+    /// Returns the normalized absolute POSIX container target path after
+    /// validation.
+    pub fn normalized_container_path(&self) -> Result<String, IsolationError> {
+        self.validate_extra_read_only()?;
+        validate_container_mount_path(&self.container_path)
+    }
+
+    /// Resolves and re-validates the canonical host mount path immediately
+    /// before launching the container (fail-closed if missing or symlinked into
+    /// a restricted path).
+    pub fn resolve_canonical_host_path(&self) -> Result<PathBuf, IsolationError> {
+        self.validate_extra_read_only()?;
+        let canonical = std::fs::canonicalize(&self.host_path).map_err(|_| {
+            IsolationError::UnsafeMountConfiguration {
+                reason: "extra read-only host mount path does not exist or cannot be canonicalized",
+            }
+        })?;
+        validate_host_mount_path(&canonical)?;
+        Ok(canonical)
     }
 }
 
@@ -464,8 +488,8 @@ impl WorkerExecutionSpec {
         }
         let mut seen_mount_targets = BTreeSet::new();
         for mount in &self.extra_read_only_mounts {
-            mount.validate_extra_read_only()?;
-            if !seen_mount_targets.insert(mount.container_path.as_str()) {
+            let normalized_target = mount.normalized_container_path()?;
+            if !seen_mount_targets.insert(normalized_target) {
                 return Err(IsolationError::UnsafeMountConfiguration {
                     reason: "duplicate container mount target path",
                 });
@@ -564,7 +588,12 @@ impl WorkerExecutionReceipt {
         {
             return false;
         }
-        if self.stdout_bytes_captured > self.limits_applied.max_output_bytes {
+        if self.stdout_bytes_captured > self.limits_applied.max_output_bytes
+            || self
+                .stdout_bytes_captured
+                .saturating_add(self.stderr_bytes_captured)
+                > self.limits_applied.max_output_bytes
+        {
             return false;
         }
         if contains_sensitive_marker(&self.sanitized_summary)
@@ -756,12 +785,15 @@ impl WorkerCancellationToken {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    /// Asynchronously waits until [`Self::cancel`] is invoked.
+    /// Asynchronously waits until [`Self::cancel`] is invoked without missing
+    /// concurrent wakeups.
     pub async fn cancelled(&self) {
         if self.is_cancelled() {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }
@@ -1022,10 +1054,53 @@ pub fn validate_worker_env_entry(key: &str, value: &str) -> Result<(), Isolation
         });
     }
 
-    if key == WORKER_AUTH_HANDLES_ENV_VAR {
+    if matches!(
+        key,
+        WORKER_AUTH_HANDLES_ENV_VAR
+            | "TZ"
+            | "LC_ALL"
+            | "NO_COLOR"
+            | "TERMINALQ_WORKDIR"
+            | "TERMINALQ_CALL_ID"
+            | "TERMINALQ_TOOL_ID"
+            | "TERMINALQ_TOOL_VERSION"
+            | "TERMINALQ_EXECUTION_MODE"
+    ) {
         return Err(IsolationError::UnsafeEnvironmentVariable {
             key: key.to_owned(),
-            reason: "TERMINALQ_AUTH_HANDLES is managed exclusively by the runtime broker",
+            reason: "environment variable key is reserved for runtime-authoritative metadata",
+        });
+    }
+
+    if matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "SHELL"
+            | "BASH_ENV"
+            | "ENV"
+            | "IFS"
+            | "CDPATH"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "JAVA_TOOL_OPTIONS"
+            | "GCONV_PATH"
+            | "LOCPATH"
+            | "HOSTALIASES"
+            | "RES_OPTIONS"
+    ) {
+        return Err(IsolationError::UnsafeEnvironmentVariable {
+            key: key.to_owned(),
+            reason: "environment variable key is disallowed by interpreter/shell safety policy",
         });
     }
 
@@ -1090,7 +1165,40 @@ fn redact_env_key_for_error(key: &str) -> String {
     }
 }
 
-fn validate_host_mount_path(path: &Path) -> Result<(), IsolationError> {
+fn validate_host_mount_path(path: &Path) -> Result<String, IsolationError> {
+    let normalized = normalize_and_check_host_lexical(path)?;
+    // Resolve symlinks (including ancestor symlinks when the leaf does not yet
+    // exist) so a symlink pointing into /etc, /private/etc, or .ssh cannot
+    // bypass the lexical blocklist.
+    if let Some(resolved) = resolve_existing_or_ancestor_canonical(path) {
+        let _ = normalize_and_check_host_lexical(&resolved)?;
+    }
+    Ok(normalized)
+}
+
+fn resolve_existing_or_ancestor_canonical(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut current = path;
+    let mut tail = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if let Ok(mut canonical_parent) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canonical_parent.push(seg);
+            }
+            return Some(canonical_parent);
+        }
+        current = parent;
+    }
+    None
+}
+
+fn normalize_and_check_host_lexical(path: &Path) -> Result<String, IsolationError> {
     if !path.is_absolute() {
         return Err(IsolationError::UnsafeMountConfiguration {
             reason: "host mount path must be absolute",
@@ -1115,8 +1223,38 @@ fn validate_host_mount_path(path: &Path) -> Result<(), IsolationError> {
             reason: "host mount path must not contain '..' traversal segments",
         });
     }
-    let lower = raw.to_ascii_lowercase();
-    for forbidden_root in ["/", "/etc", "/proc", "/sys", "/dev", "/var/run", "/root"] {
+
+    let mut segments = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "." || segment == ".." {
+            return Err(IsolationError::UnsafeMountConfiguration {
+                reason: "host mount path must not contain relative '.' or '..' segments",
+            });
+        }
+        segments.push(segment);
+    }
+    let normalized = if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+
+    let lower = normalized.to_ascii_lowercase();
+    for forbidden_root in [
+        "/",
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/var/run",
+        "/private/var/run",
+        "/run",
+        "/root",
+    ] {
         if lower == forbidden_root
             || (forbidden_root != "/" && lower.starts_with(&format!("{forbidden_root}/")))
         {
@@ -1125,43 +1263,41 @@ fn validate_host_mount_path(path: &Path) -> Result<(), IsolationError> {
             });
         }
     }
-    for component in path.components() {
-        if let Component::Normal(segment) = component {
-            let seg = segment.to_string_lossy().to_ascii_lowercase();
-            if matches!(
-                seg.as_str(),
-                ".ssh"
-                    | ".aws"
-                    | ".gnupg"
-                    | ".kube"
-                    | ".docker"
-                    | ".env"
-                    | ".netrc"
-                    | ".git-credentials"
-                    | "docker.sock"
-                    | "podman.sock"
-            ) || seg.starts_with(".env.")
-                || seg.ends_with(".pem")
-                || seg.ends_with(".key")
-            {
-                return Err(IsolationError::UnsafeMountConfiguration {
-                    reason: "host mount path references a restricted credential or runtime socket",
-                });
-            }
+    for segment in &segments {
+        let seg = segment.to_ascii_lowercase();
+        if matches!(
+            seg.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".env"
+                | ".netrc"
+                | ".git-credentials"
+                | "docker.sock"
+                | "podman.sock"
+                | "containerd.sock"
+                | "crio.sock"
+        ) || seg.starts_with(".env.")
+            || seg.ends_with(".pem")
+            || seg.ends_with(".key")
+        {
+            return Err(IsolationError::UnsafeMountConfiguration {
+                reason: "host mount path references a restricted credential or runtime socket",
+            });
         }
     }
-    Ok(())
+    Ok(normalized)
 }
 
-fn validate_container_mount_path(path: &str) -> Result<(), IsolationError> {
+fn validate_container_mount_path(path: &str) -> Result<String, IsolationError> {
     if !path.starts_with('/') || path.len() > 256 {
         return Err(IsolationError::UnsafeMountConfiguration {
             reason: "container mount path must be a bounded absolute POSIX path",
         });
     }
-    if path == "/"
-        || path.contains("..")
-        || path.contains(',')
+    if path.contains(',')
         || path.contains(':')
         || path
             .bytes()
@@ -1171,14 +1307,44 @@ fn validate_container_mount_path(path: &str) -> Result<(), IsolationError> {
             reason: "container mount path contains disallowed characters or traversal",
         });
     }
-    for forbidden in ["/etc", "/proc", "/sys", "/dev", "/root", "/var/run", "/tmp"] {
-        if path == forbidden || path.starts_with(&format!("{forbidden}/")) {
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == "." || segment == ".." {
+            return Err(IsolationError::UnsafeMountConfiguration {
+                reason: "container mount path must not contain '.' or '..' segments",
+            });
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return Err(IsolationError::UnsafeMountConfiguration {
+            reason: "container mount path must not target container root '/'",
+        });
+    }
+    let normalized = format!("/{}", segments.join("/"));
+    let lower = normalized.to_ascii_lowercase();
+    for forbidden in [
+        "/etc",
+        "/private/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/var/run",
+        "/private/var/run",
+        "/run",
+        "/tmp",
+    ] {
+        if lower == forbidden || lower.starts_with(&format!("{forbidden}/")) {
             return Err(IsolationError::UnsafeMountConfiguration {
                 reason: "container mount path targets a protected container system path",
             });
         }
     }
-    Ok(())
+    Ok(normalized)
 }
 
 mod serde_tool_id {

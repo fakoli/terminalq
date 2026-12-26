@@ -19,10 +19,13 @@
 //!   does not echo the secret value back to the worker, and zeroizes the secret
 //!   on `Drop`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -157,6 +160,7 @@ pub struct WorkerAuthLease {
     #[serde(with = "serde_principal_id")]
     pub owner_principal_id: PrincipalId,
     pub vault_ref: VaultRef,
+    pub backing_vault_status: VaultStatus,
     #[serde(with = "serde_service_scopes")]
     pub effective_scopes: BTreeSet<ServiceScope>,
     pub issued_at_epoch_ms: u64,
@@ -552,6 +556,15 @@ impl CredentialBackedWorkerAuthBroker {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mut hasher = Sha256::new();
         hasher.update(b"terminalq-worker-auth-handle-v1\0");
+        // Mix OS CSPRNG entropy so opaque bearer handles are unpredictable and
+        // never repeat across process restarts for identical call metadata.
+        let mut entropy = [0u8; 32];
+        fill_csprng_entropy(&mut entropy, seq);
+        hasher.update(entropy);
+        hasher.update(b"\0");
+        hasher.update(std::process::id().to_be_bytes());
+        hasher.update(seq.to_be_bytes());
+        hasher.update(b"\0");
         hasher.update(request.call_id.as_str().as_bytes());
         hasher.update(b"\0");
         hasher.update(request.run_id.as_str().as_bytes());
@@ -561,11 +574,10 @@ impl CredentialBackedWorkerAuthBroker {
         hasher.update(request.owner_principal_id.as_str().as_bytes());
         hasher.update(b"\0");
         hasher.update(request.issued_at_epoch_ms.to_be_bytes());
-        hasher.update(seq.to_be_bytes());
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(WORKER_AUTH_HANDLE_PREFIX.len() + 24);
+        let mut hex = String::with_capacity(WORKER_AUTH_HANDLE_PREFIX.len() + 32);
         hex.push_str(WORKER_AUTH_HANDLE_PREFIX);
-        for byte in &digest[..12] {
+        for byte in &digest[..16] {
             use fmt::Write as _;
             let _ = write!(&mut hex, "{byte:02x}");
         }
@@ -641,6 +653,7 @@ impl WorkerAuthBroker for CredentialBackedWorkerAuthBroker {
             service_id: request.service_id.clone(),
             owner_principal_id: request.owner_principal_id.clone(),
             vault_ref: request.vault_ref.clone(),
+            backing_vault_status: broker_receipt.vault_status,
             effective_scopes: effective_scopes.clone(),
             issued_at_epoch_ms: request.issued_at_epoch_ms,
             expires_at_epoch_ms,
@@ -813,7 +826,9 @@ impl WorkerAuthBroker for CredentialBackedWorkerAuthBroker {
             service_id: lease.service_id.clone(),
             owner_principal_id: lease.owner_principal_id.clone(),
             vault_ref: lease.vault_ref.clone(),
-            vault_status: VaultStatus::Revoked,
+            // Preserve the backing vault's status; revoking the ephemeral
+            // worker handle does not revoke the underlying CredentialBroker entry.
+            vault_status: lease.backing_vault_status,
             effective_scopes: lease.effective_scopes.clone(),
             outcome_code: "handle_revoked".to_owned(),
         };
@@ -840,8 +855,9 @@ impl WorkerAuthBroker for CredentialBackedWorkerAuthBroker {
     }
 }
 
-/// Returns true if any string key or value within `value` contains the secret
-/// material `needle`.
+/// Returns true if any string key or value within `value` contains the exact
+/// case-sensitive UTF-8 secret material `needle` (defense-in-depth against
+/// accidental raw secret echo by upstream transports).
 pub fn json_contains_secret(value: &Value, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -891,6 +907,26 @@ fn validate_safe_slug(value: &str) -> bool {
         && !value.contains("..")
         && !has_forbidden_marker(value)
         && !contains_personal_path_or_userinfo(value)
+}
+
+fn fill_csprng_entropy(out: &mut [u8; 32], seq: u64) {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+            if file.read_exact(out).is_ok() {
+                return;
+            }
+        }
+    }
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    for (idx, chunk) in out.chunks_exact_mut(8).enumerate() {
+        let state = RandomState::new();
+        let mixed = state.hash_one((seq, idx as u64, now_nanos, std::process::id()));
+        chunk.copy_from_slice(&mixed.to_be_bytes());
+    }
 }
 
 fn has_forbidden_marker(value: &str) -> bool {

@@ -67,14 +67,21 @@ daemon:
 Every invocation executed through `ContainerWorkerBackend` enforces:
 
 - **Scoped ephemeral working directory:** Created atomically per invocation
-  with `0700` permissions (on Unix), mounted exclusively at `/work`, and
-  recursively deleted on completion, timeout, cancellation, or failure.
+  inside a host-private `0o700` parent sandbox directory (on Unix) with a nested
+  `work/` directory mounted exclusively at `/work` (allowing container UID
+  `65532:65532` access without exposing the directory to other host users),
+  validated against mount-option delimiters (`,` and `:`), and recursively
+  deleted on completion, timeout, cancellation, or failure.
 - **Read-only root filesystem and restricted mounts:** `--read-only` is always
-  set. Any extra bind mounts must be strictly `MountAccess::ReadOnly`, absolute,
-  free of `..`, comma/colon option injection, restricted system paths (`/etc`,
-  `/proc`, `/sys`, `/dev`, `/root`, `/var/run`), and host credential paths
+  set. Any extra bind mounts are lexically normalized and canonicalized
+  (preventing `//etc/passwd`, macOS `/private/etc` or `/private/var/run`, and
+  symlink escapes), deduplicated by normalized target, and must be strictly
+  `MountAccess::ReadOnly`, never shadowing or nesting under `/work`, free of
+  `..` and comma/colon option injection, restricted system paths (`/etc`,
+  `/private/etc`, `/proc`, `/sys`, `/dev`, `/root`, `/var/run`,
+  `/private/var/run`, `/run`, `/tmp`), and host credential/runtime socket paths
   (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.env`, `*.pem`, `*.key`,
-  `docker.sock`, `podman.sock`).
+  `docker.sock`, `podman.sock`, `containerd.sock`, `crio.sock`).
 - **Hardened Linux container privileges (Docker/Podman):** `--cap-drop=ALL`,
   `--security-opt=no-new-privileges:true`, `--init`, non-root `--user=65532:65532`,
   and a bounded non-executable `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`.
@@ -99,10 +106,14 @@ Every invocation executed through `ContainerWorkerBackend` enforces:
   enforced.
 - **Kill-on-limit and sanitized receipts:** Exceeding the timeout, cancelling,
   or exceeding `max_output_bytes` immediately terminates the host CLI child
-  process, triggers forced container teardown (`rm -f` / `delete --force`),
-  truncates captured output to at most `max_output_bytes`, removes the
-  ephemeral workdir, and preserves a redacted `WorkerExecutionReceipt` with
-  zero raw stdout, raw stderr, host paths, or credentials.
+  process, avoids indefinite pipe-join hangs from surviving descendants via a
+  bounded post-termination drain window, triggers forced container teardown
+  (`rm -f` / `delete --force`), truncates captured output to at most
+  `max_output_bytes`, removes the ephemeral workdir, and preserves a redacted
+  `WorkerExecutionReceipt` with zero raw stdout, raw stderr, host paths, or
+  credentials. Because `--rm` removes containers immediately on exit, exit code
+  `137` is classified as `MemoryLimitExceeded` as a heuristic (external
+  `SIGKILL` also produces exit `137`).
 
 ## Opaque Worker Auth Brokering (`worker_auth_broker`)
 
@@ -114,18 +125,26 @@ keychain access, or plaintext secret files inside the container:
    `CredentialBroker`.
 2. `WorkerAuthBroker` verifies store health, principal ownership, revocation
    state, and scope intersection (`required_scopes ⊆ granted_scopes`), then
-   mints a short-lived, call-bound opaque `WorkerAuthHandle` (`whd_*`).
+   mints a short-lived, call-bound opaque `WorkerAuthHandle` (`whd_*`) seeded
+   with OS CSPRNG entropy.
 3. Only the opaque `whd_*` identifier is passed via `TERMINALQ_AUTH_HANDLES`
    and recorded in receipts.
-4. Authorized service calls are mediated exclusively on the host via
-   `WorkerAuthBroker::mediate_service_call`, which checks call binding,
-   service ID, scope, expiry, revocation, and atomic single/bounded use counts
-   before resolving `SecretValue` just-in-time for the injected
-   `AuthorizedServiceTransport`.
-5. If an upstream response echoes the secret value back in its JSON payload,
-   the broker fails closed with `WorkerAuthError::SecretLeakPrevented`.
+4. Authorized service calls are mediated exclusively on the host via the
+   host-side Rust seam `WorkerAuthBroker::mediate_service_call` (containers run
+   with `--network=none` and have no direct outbound sockets; a future
+   container-to-host IPC bridge will call into this same host-side seam). It
+   checks call binding, service ID, scope, expiry, revocation, and atomic
+   single/bounded use counts before resolving `SecretValue` just-in-time for
+   the injected `AuthorizedServiceTransport`.
+5. As defense-in-depth, `json_contains_secret` scans serialized JSON keys and
+   string values for exact case-sensitive UTF-8 occurrences of the secret value
+   and fails closed with `WorkerAuthError::SecretLeakPrevented` if an upstream
+   response echoes it (it does not attempt to decode transformed/encoded
+   encodings).
 6. `SecretValue` is zeroized on `Drop`, and `WorkerAuthHandleGuard` revokes
-   all handles bound to the `tool_call_id` automatically when execution ends.
+   all handles bound to the `tool_call_id` automatically when execution ends
+   (revoking only the ephemeral worker handle while preserving the backing
+   `CredentialBroker` binding's `VaultStatus`).
 
 ## Verification
 
