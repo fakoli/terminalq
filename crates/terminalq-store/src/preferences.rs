@@ -7,7 +7,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{SqliteConnection, SqlitePool, Transaction};
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 
@@ -157,7 +156,7 @@ impl PreferenceStore {
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)

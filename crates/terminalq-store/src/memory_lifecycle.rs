@@ -241,7 +241,9 @@ impl MemoryLifecycleStore {
     }
 
     /// Returns the owner's current monotonic `revocation_epoch` from
-    /// `privacy_policy_epochs` (`0` when no policy epoch row exists yet).
+    /// `privacy_policy_epochs` ([`crate::INITIAL_REVOCATION_EPOCH`] when no
+    /// policy epoch row exists yet, matching the schema `DEFAULT 1 CHECK
+    /// (revocation_epoch >= 1)`).
     ///
     /// Used by HTTP export idempotency caches to ensure forgotten memories can
     /// never be replayed after a subsequent `forget_memory` or revocation.
@@ -261,9 +263,13 @@ impl MemoryLifecycleStore {
         match row {
             Some(row) => {
                 let raw: i64 = row.try_get("revocation_epoch")?;
-                non_neg_u64(raw, "invalid revocation_epoch")
+                let epoch = non_neg_u64(raw, "invalid revocation_epoch")?;
+                if epoch < crate::INITIAL_REVOCATION_EPOCH {
+                    return Err(MemoryStoreError::CorruptData("invalid revocation_epoch"));
+                }
+                Ok(epoch)
             }
-            None => Ok(0),
+            None => Ok(crate::INITIAL_REVOCATION_EPOCH),
         }
     }
 

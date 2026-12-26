@@ -423,10 +423,10 @@ async fn list_turns(
                     if rebrief_turn.input_cutoff_seq < visible_from {
                         continue;
                     }
-                    if let Some(filter) = status_filter
-                        && rebrief_turn.status != filter.as_str()
-                    {
-                        continue;
+                    if let Some(filter) = status_filter {
+                        if rebrief_turn.status != filter.as_str() {
+                            continue;
+                        }
                     }
                     record.turns.push(rebrief_turn);
                 }
@@ -872,19 +872,20 @@ async fn list_mandate_versions(
 
     match state.rebrief.list_mandate_versions(&room_id, &actor).await {
         Ok(mut list) => {
-            if list.versions.is_empty()
-                && let Ok(sql_versions) = load_sql_mandate_versions(&state.pool, &room_id).await
-                && !sql_versions.is_empty()
-            {
-                let current_artifact_id = sql_versions
-                    .iter()
-                    .find(|v| v.status == "current")
-                    .map(|v| v.artifact_id.clone());
-                list = MandateVersionList {
-                    room_id: room_id.as_str().to_owned(),
-                    current_artifact_id,
-                    versions: sql_versions,
-                };
+            if list.versions.is_empty() {
+                if let Ok(sql_versions) = load_sql_mandate_versions(&state.pool, &room_id).await {
+                    if !sql_versions.is_empty() {
+                        let current_artifact_id = sql_versions
+                            .iter()
+                            .find(|v| v.status == "current")
+                            .map(|v| v.artifact_id.clone());
+                        list = MandateVersionList {
+                            room_id: room_id.as_str().to_owned(),
+                            current_artifact_id,
+                            versions: sql_versions,
+                        };
+                    }
+                }
             }
             json_no_store(StatusCode::OK, list)
         }
@@ -937,15 +938,15 @@ async fn rebrief_briefing(
         Ok(key) => key,
         Err(response) => return response,
     };
-    if let Some(mandate_id) = request.mandate_artifact_id.as_deref()
-        && !is_contract_identifier(mandate_id)
-    {
-        return routes::validation(
-            &instance,
-            "mandate_artifact_id",
-            "invalid_identifier",
-            "Mandate artifact identifier format is invalid.",
-        );
+    if let Some(mandate_id) = request.mandate_artifact_id.as_deref() {
+        if !is_contract_identifier(mandate_id) {
+            return routes::validation(
+                &instance,
+                "mandate_artifact_id",
+                "invalid_identifier",
+                "Mandate artifact identifier format is invalid.",
+            );
+        }
     }
 
     let now = state.now_utc_string();
@@ -2039,15 +2040,15 @@ fn parse_idempotency_key(raw: &str, instance: &str) -> Result<IdempotencyKey, Re
 
 #[allow(clippy::result_large_err)]
 fn validate_optional_reason(reason: Option<&str>, instance: &str) -> Result<(), Response> {
-    if let Some(raw) = reason
-        && raw.chars().count() > MAX_REASON_CHARS
-    {
-        return Err(routes::validation(
-            instance,
-            "reason",
-            "invalid_length",
-            "Cancellation reason must be at most 240 characters.",
-        ));
+    if let Some(raw) = reason {
+        if raw.chars().count() > MAX_REASON_CHARS {
+            return Err(routes::validation(
+                instance,
+                "reason",
+                "invalid_length",
+                "Cancellation reason must be at most 240 characters.",
+            ));
+        }
     }
     Ok(())
 }

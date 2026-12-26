@@ -16,12 +16,10 @@ use crate::bot_runs::{
     reconcile_run_tool_calls_for_interruption_tx, transition_tool_call_terminal_tx,
 };
 use crate::events::{
-    EventStoreError, RUNTIME_DURABLE_EVENT_TYPES, ReplayCursor, ReplayLimits, ReplayReset,
+    DurableEvent, DurableEventRow, EventStoreError, ReplayCursor, ReplayLimits, ReplayReset,
+    decode_event,
 };
-use crate::runtime_bots::{
-    RuntimeConflictCode, RuntimeValidationError, is_valid_contract_identifier,
-    validate_utc_timestamp,
-};
+use crate::runtime_bots::{RuntimeConflictCode, RuntimeValidationError, validate_utc_timestamp};
 use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::fmt;
@@ -95,6 +93,33 @@ pub struct ReplayedRoomEvent {
 }
 
 impl ReplayedRoomEvent {
+    fn from_durable_event(event: DurableEvent) -> Self {
+        let (
+            event_id,
+            room_id,
+            room_sequence,
+            event_type,
+            entity_id,
+            entity_revision,
+            cause_kind,
+            actor_principal_id,
+            occurred_at,
+            payload_json,
+        ) = event.into_parts();
+        Self {
+            event_id,
+            room_id,
+            room_sequence,
+            event_type,
+            entity_id,
+            entity_revision,
+            cause_kind,
+            actor_principal_id,
+            occurred_at,
+            payload_json,
+        }
+    }
+
     pub fn event_id(&self) -> &str {
         self.event_id.as_str()
     }
@@ -628,19 +653,6 @@ impl RunRecoveryStore {
     }
 }
 
-type DurableEventRow = (
-    String,
-    String,
-    i64,
-    String,
-    String,
-    i64,
-    String,
-    Option<String>,
-    String,
-    String,
-);
-
 async fn read_replay_page_in_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
@@ -746,76 +758,7 @@ async fn read_replay_page_in_tx(
 }
 
 fn decode_replayed_event(row: DurableEventRow) -> Result<ReplayedRoomEvent, EventStoreError> {
-    let (
-        event_id,
-        room_id,
-        room_sequence,
-        event_type,
-        entity_id,
-        entity_revision,
-        cause_kind,
-        actor_principal_id,
-        occurred_at,
-        payload_json,
-    ) = row;
-    if room_sequence < 1 {
-        return Err(EventStoreError::CorruptData("invalid room sequence"));
-    }
-    if !is_valid_contract_identifier(&room_id) {
-        return Err(EventStoreError::CorruptData("invalid room id"));
-    }
-    if !is_valid_contract_identifier(&entity_id) {
-        return Err(EventStoreError::CorruptData("invalid entity id"));
-    }
-    if actor_principal_id
-        .as_deref()
-        .is_some_and(|actor| !is_valid_contract_identifier(actor))
-    {
-        return Err(EventStoreError::CorruptData("invalid actor principal id"));
-    }
-    if entity_revision < 1 {
-        return Err(EventStoreError::CorruptData("invalid entity revision"));
-    }
-    let entity_id = ResourceId::parse(entity_id)
-        .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?;
-    let entity_revision = Revision::from_i64(entity_revision)
-        .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
-    let is_declared_event_type = matches!(
-        event_type.as_str(),
-        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
-    ) || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
-    if !is_declared_event_type {
-        return Err(EventStoreError::CorruptData("undeclared event type"));
-    }
-    if !matches!(cause_kind.as_str(), "submission" | "mutation" | "system") {
-        return Err(EventStoreError::CorruptData("invalid event cause kind"));
-    }
-    validate_utc_timestamp(&occurred_at, "occurred_at")
-        .map_err(|_| EventStoreError::CorruptData("event timestamp is not canonical UTC"))?;
-    crate::tx::validate_persisted_event_payload(
-        &event_type,
-        &payload_json,
-        &entity_id,
-        entity_revision,
-    )
-    .map_err(EventStoreError::CorruptData)?;
-    Ok(ReplayedRoomEvent {
-        event_id: EventId::parse(event_id)
-            .map_err(|_| EventStoreError::CorruptData("invalid event id"))?,
-        room_id: RoomId::parse(room_id)
-            .map_err(|_| EventStoreError::CorruptData("invalid room id"))?,
-        room_sequence,
-        event_type,
-        entity_id,
-        entity_revision,
-        cause_kind,
-        actor_principal_id: actor_principal_id
-            .map(PrincipalId::parse)
-            .transpose()
-            .map_err(|_| EventStoreError::CorruptData("invalid actor principal id"))?,
-        occurred_at,
-        payload_json,
-    })
+    decode_event(row).map(ReplayedRoomEvent::from_durable_event)
 }
 
 async fn load_active_runs_tx(

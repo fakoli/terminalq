@@ -116,44 +116,44 @@ impl MandateUpdateRequest {
             ));
         }
 
-        if let Some(raw) = self.risk_band.as_deref()
-            && !VALID_RISK_BANDS.contains(&raw)
-        {
-            errors.push(ProblemFieldError::sanitized(
-                "risk_band",
-                "invalid_enum",
-                "Risk band must be one of conservative, balanced, or active.",
-            ));
+        if let Some(raw) = self.risk_band.as_deref() {
+            if !VALID_RISK_BANDS.contains(&raw) {
+                errors.push(ProblemFieldError::sanitized(
+                    "risk_band",
+                    "invalid_enum",
+                    "Risk band must be one of conservative, balanced, or active.",
+                ));
+            }
         }
 
-        if let Some(raw) = self.horizon.as_deref()
-            && !VALID_HORIZONS.contains(&raw)
-        {
-            errors.push(ProblemFieldError::sanitized(
-                "horizon",
-                "invalid_enum",
-                "Horizon must be one of 5y, 10y, or 20y.",
-            ));
+        if let Some(raw) = self.horizon.as_deref() {
+            if !VALID_HORIZONS.contains(&raw) {
+                errors.push(ProblemFieldError::sanitized(
+                    "horizon",
+                    "invalid_enum",
+                    "Horizon must be one of 5y, 10y, or 20y.",
+                ));
+            }
         }
 
-        if let Some(raw) = self.coverage.as_deref()
-            && !VALID_COVERAGES.contains(&raw)
-        {
-            errors.push(ProblemFieldError::sanitized(
-                "coverage",
-                "invalid_enum",
-                "Coverage must be one of us, usdm, or global.",
-            ));
+        if let Some(raw) = self.coverage.as_deref() {
+            if !VALID_COVERAGES.contains(&raw) {
+                errors.push(ProblemFieldError::sanitized(
+                    "coverage",
+                    "invalid_enum",
+                    "Coverage must be one of us, usdm, or global.",
+                ));
+            }
         }
 
-        if let Some(raw) = self.idempotency_key.as_deref()
-            && !valid_idempotency_key(raw)
-        {
-            errors.push(ProblemFieldError::sanitized(
-                "idempotency_key",
-                "invalid_format",
-                "Idempotency key must contain 8 to 128 contract-safe characters.",
-            ));
+        if let Some(raw) = self.idempotency_key.as_deref() {
+            if !valid_idempotency_key(raw) {
+                errors.push(ProblemFieldError::sanitized(
+                    "idempotency_key",
+                    "invalid_format",
+                    "Idempotency key must contain 8 to 128 contract-safe characters.",
+                ));
+            }
         }
 
         if errors.is_empty() {
