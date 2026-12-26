@@ -75,10 +75,14 @@ const MAX_INTERNAL_STDERR_TAIL_BYTES: usize = 4_096;
 /// Bounded output size cap used for container runtime verification probes.
 const PROBE_MAX_OUTPUT_BYTES: usize = 65_536;
 
-/// Bounded drain window for stdio reader threads after a child exits or is
-/// killed, ensuring surviving descendants holding inherited pipe FDs cannot
-/// defeat timeout, cancellation, or output-limit enforcement.
-const POST_TERMINATION_DRAIN_WINDOW: Duration = Duration::from_millis(150);
+/// Bounded preparation margin added on top of `manifest.resource_limits().timeout_ms`
+/// when minting per-call worker auth handles so launch overhead does not starve
+/// a valid long-running worker near its execution deadline.
+const AUTH_LEASE_LAUNCH_MARGIN_MS: u64 = 5_000;
+
+/// Bounded drain window after a child exits cleanly before assuming an orphaned
+/// descendant retained stdout/stderr pipe FDs and terminating the process group.
+const POST_EXIT_PIPE_GRACE_WINDOW: Duration = Duration::from_millis(250);
 
 /// Non-root unprivileged UID:GID used inside Docker/Podman worker containers.
 const CONTAINER_NON_ROOT_USER: &str = "65532:65532";
@@ -241,8 +245,17 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
         if let Some(dir) = &spec.current_dir {
             command.current_dir(dir);
         }
+        // Isolate the spawned host CLI into its own process group (safe Rust
+        // `CommandExt::process_group(0)`) so forced termination can kill both
+        // the CLI and any descendants holding inherited pipe descriptors.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
 
         let mut child = command.spawn().map_err(map_spawn_io_error)?;
+        let child_pid = child.id();
         let stdin_handle = child.stdin.take();
         let stdout_handle = child.stdout.take();
         let stderr_handle = child.stderr.take();
@@ -255,26 +268,23 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
         let shared_stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let deadline = started + Duration::from_millis(spec.timeout_ms.max(1));
 
-        // Spawn reader/writer threads outside `thread::scope` so that if a
-        // killed child leaves an orphaned descendant holding stdout/stderr FDs
-        // open, timeout/cancellation/output-limit enforcement still returns
-        // promptly after a bounded drain window and runs container cleanup.
         let (stdin_tx, stdin_rx) = mpsc::channel();
-        if let Some(payload) = spec.stdin_payload.clone() {
-            std::thread::spawn(move || {
+        let stdin_join = if let Some(payload) = spec.stdin_payload.clone() {
+            Some(std::thread::spawn(move || {
                 if let Some(mut stdin) = stdin_handle {
                     let _ = stdin.write_all(&payload);
                     let _ = stdin.flush();
                 }
                 let _ = stdin_tx.send(());
-            });
+            }))
         } else {
             drop(stdin_handle);
             let _ = stdin_tx.send(());
-        }
+            None
+        };
 
         let (stdout_tx, stdout_rx) = mpsc::channel();
-        {
+        let stdout_join = {
             let stdout_exceeded = Arc::clone(&output_exceeded);
             let stdout_total = Arc::clone(&total_captured);
             let stdout_buf = Arc::clone(&shared_stdout);
@@ -306,11 +316,11 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                     }
                 }
                 let _ = stdout_tx.send(());
-            });
-        }
+            })
+        };
 
         let (stderr_tx, stderr_rx) = mpsc::channel();
-        {
+        let stderr_join = {
             let stderr_exceeded = Arc::clone(&output_exceeded);
             let stderr_total = Arc::clone(&total_captured);
             let stderr_count = Arc::clone(&shared_stderr_bytes);
@@ -348,12 +358,13 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                     }
                 }
                 let _ = stderr_tx.send(());
-            });
-        }
+            })
+        };
 
         let mut exit_code = None;
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut forced_termination = false;
 
         loop {
             match child.try_wait() {
@@ -363,30 +374,30 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    forced_termination = true;
+                    terminate_process_group_and_child(child_pid, &mut child);
                     break;
                 }
             }
 
             if cancel.is_cancelled() {
                 cancelled = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                forced_termination = true;
+                terminate_process_group_and_child(child_pid, &mut child);
                 break;
             }
 
             if output_exceeded.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
+                forced_termination = true;
+                terminate_process_group_and_child(child_pid, &mut child);
                 break;
             }
 
             let now = Instant::now();
             if now >= deadline {
                 timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
+                forced_termination = true;
+                terminate_process_group_and_child(child_pid, &mut child);
                 break;
             }
 
@@ -394,12 +405,33 @@ impl ContainerCommandRunner for ProcessContainerCommandRunner {
             std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
 
-        // Wait up to POST_TERMINATION_DRAIN_WINDOW for normal pipe EOF without
-        // blocking forever if an orphaned grandchild kept stdout/stderr open.
-        let drain_deadline = Instant::now() + POST_TERMINATION_DRAIN_WINDOW;
-        let _ = stdin_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-        let _ = stdout_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-        let _ = stderr_rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
+        // Wait for stdio threads to finish; if the child exited normally while
+        // an orphaned descendant still retained pipe descriptors past the
+        // grace window, terminate the process group so EOF arrives and every
+        // thread is reclaimed cleanly with zero leaked threads or FDs.
+        if !forced_termination {
+            let grace_deadline = Instant::now() + POST_EXIT_PIPE_GRACE_WINDOW;
+            let stdout_done = stdout_rx
+                .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let stderr_done = stderr_rx
+                .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let stdin_done = stdin_rx
+                .recv_timeout(grace_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            if !(stdout_done && stderr_done && stdin_done) {
+                kill_process_group(child_pid);
+            }
+        }
+
+        // Join all stdio threads so zero host threads or pipe FDs leak across
+        // repeated timeouts, cancellations, or output-limit terminations.
+        if let Some(handle) = stdin_join {
+            let _ = handle.join();
+        }
+        let _ = stdout_join.join();
+        let _ = stderr_join.join();
 
         let mut stdout = shared_stdout
             .lock()
@@ -482,6 +514,43 @@ fn map_spawn_io_error(err: io::Error) -> ContainerSpawnError {
         io::ErrorKind::NotFound => ContainerSpawnError::NotFound,
         io::ErrorKind::PermissionDenied => ContainerSpawnError::PermissionDenied,
         _ => ContainerSpawnError::Io,
+    }
+}
+
+fn terminate_process_group_and_child(child_pid: u32, child: &mut std::process::Child) {
+    kill_process_group(child_pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Sends `SIGKILL` to the entire Unix process group `-child_pid` (created via
+/// `CommandExt::process_group(0)`) in safe Rust so surviving descendants cannot
+/// retain inherited stdout/stderr pipe descriptors.
+fn kill_process_group(child_pid: u32) {
+    #[cfg(unix)]
+    {
+        if child_pid == 0 {
+            return;
+        }
+        let pgid_arg = format!("-{child_pid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+            match Command::new(kill_bin)
+                .args(["-KILL", &pgid_arg])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_pid;
     }
 }
 
@@ -1666,6 +1735,17 @@ impl ToolWorkerDispatcher for ContainerToolWorker {
             .cloned()
             .ok_or_else(|| ToolExecutionError::MissingHandler { key: key.clone() })?;
 
+        // Verify enforceable host container isolation BEFORE issuing any
+        // scoped auth leases so cold runtime probes never burn the worker's
+        // auth TTL and isolation-unavailable hosts never mint handles.
+        let prep_started = Instant::now();
+        if self.backend.cached_verified_report().is_none() {
+            self.backend
+                .verify_isolation_blocking(Some(&key))
+                .map_err(|err| map_isolation_error_to_tool_error(&key, manifest, err))?;
+        }
+        let prep_elapsed_ms = u64::try_from(prep_started.elapsed().as_millis()).unwrap_or(0);
+
         let mut auth_handles = Vec::new();
         let _auth_guard = if !manifest.service_dependencies().is_empty() {
             let Some(broker) = &self.auth_broker else {
@@ -1695,9 +1775,14 @@ impl ToolWorkerDispatcher for ContainerToolWorker {
                         },
                     });
                 };
+                // Account for the full manifest timeout plus cold preparation
+                // and launch overhead so the handle remains valid across the
+                // entire permitted worker execution window.
                 let effective_ttl_ms = manifest
                     .resource_limits()
                     .timeout_ms
+                    .saturating_add(prep_elapsed_ms)
+                    .saturating_add(AUTH_LEASE_LAUNCH_MARGIN_MS)
                     .max(self.auth_lease_ttl_ms)
                     .min(MAX_WORKER_AUTH_TTL_MS);
                 let (lease, _receipt) = broker

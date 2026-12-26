@@ -1792,31 +1792,37 @@ async fn regression_hardening_cancel_wakeup_orphaned_descendant_stderr_overflow_
             .expect("waiter task completed");
     }
 
-    // 2. Orphaned background descendant holding stdout FD open cannot hang timeout termination.
+    // 2. Process-group kill terminates orphaned descendants holding stdout/stderr FDs and reclaims
+    //    all stdio reader threads cleanly across repeated timeouts/cancellations.
     #[cfg(unix)]
     {
         let script_dir = TempDirGuard(unique_test_dir("orphan-fd-cli"));
         let workdir_root = TempDirGuard(unique_test_dir("orphan-fd-work"));
+        let child_pid_file = script_dir.0.join("descendant.pid");
         let fake_cli = write_fake_cli_script(
             &script_dir.0,
             "fake-docker-orphan.sh",
-            r#"#!/bin/sh
+            &format!(
+                r#"#!/bin/sh
 set -eu
-case "${1:-}" in
+case "${{1:-}}" in
   info) echo "27.4.0"; exit 0 ;;
   rm) exit 0 ;;
   run)
-    if [ "${2:-}" = "--help" ]; then
+    if [ "${{2:-}}" = "--help" ]; then
       echo "--read-only --network --cpus --memory --pids-limit"
       exit 0
     fi
-    # Spawn a short-lived background child inheriting stdout/stderr FDs, then sleep.
-    (sleep 3) &
+    # Spawn a long-lived background descendant inheriting stdout/stderr FDs and record its PID.
+    sleep 30 &
+    echo "$!" > "{pid_file}"
     exec sleep 30
     ;;
 esac
 exit 1
 "#,
+                pid_file = child_pid_file.display()
+            ),
         );
         let backend = ContainerWorkerBackend::new(
             ContainerWorkerBackendConfig::for_platform(HostPlatform::current())
@@ -1825,18 +1831,40 @@ exit 1
                 .with_workdir_root(&workdir_root.0),
             Arc::new(ProcessContainerCommandRunner),
         );
-        let mut spec = sample_spec(TOOL_ID_DETERMINISTIC_CALCULATE, "tc_orphan_timeout");
-        spec.resource_limits.timeout_ms = 120;
-        let started = std::time::Instant::now();
-        let err = backend
-            .execute(spec, WorkerCancellationToken::new())
-            .await
-            .expect_err("must time out even if descendant inherits stdout FD");
-        assert!(matches!(err, IsolationError::TimedOut { .. }));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout must return promptly without waiting 3s for orphaned descendant pipe EOF"
-        );
+        for iter in 0..3 {
+            let _ = std::fs::remove_file(&child_pid_file);
+            let mut spec = sample_spec(
+                TOOL_ID_DETERMINISTIC_CALCULATE,
+                &format!("tc_orphan_timeout_{iter}"),
+            );
+            spec.resource_limits.timeout_ms = 120;
+            let started = std::time::Instant::now();
+            let err = backend
+                .execute(spec, WorkerCancellationToken::new())
+                .await
+                .expect_err("must time out even if descendant inherits stdout FD");
+            assert!(matches!(err, IsolationError::TimedOut { .. }));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout must return promptly after process-group kill and reader join"
+            );
+            if let Ok(pid_str) = std::fs::read_to_string(&child_pid_file) {
+                let pid = pid_str.trim();
+                if !pid.is_empty() {
+                    let alive = std::process::Command::new("/bin/kill")
+                        .args(["-0", pid])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    assert!(
+                        !alive,
+                        "descendant pid {pid} must be terminated by process-group kill so stdio threads exit"
+                    );
+                }
+            }
+        }
         assert_eq!(
             std::fs::read_dir(&workdir_root.0).unwrap().count(),
             0,
@@ -1894,6 +1922,44 @@ exit 1
         Some(VaultStatus::Available)
     );
 
+    // 3b. If the backing CredentialBroker binding IS revoked between issuance and handle
+    //     revocation, revoke_handle queries live status and accurately reports VaultStatus::Revoked.
+    let vault_ref_revoked = VaultRef::parse("vlt_revoked_midflight").unwrap();
+    cred_broker
+        .register_binding("bind_revoked_midflight", &owner, &vault_ref_revoked)
+        .unwrap();
+    cred_broker
+        .store(
+            &owner,
+            &vault_ref_revoked,
+            &SecretValue::new("sk-midflight-revoke-secret-556677").unwrap(),
+        )
+        .unwrap();
+    let (lease_mid, _) = broker_a
+        .issue_scoped_handle(WorkerAuthLeaseRequest {
+            call_id: ToolCallId::parse("tc_midflight_revoke").unwrap(),
+            run_id: BotRunId::parse("run_midflight_revoke").unwrap(),
+            tool_key: sample_key(TOOL_ID_PORTFOLIO_INSPECT),
+            service_id: "local_portfolio".to_owned(),
+            owner_principal_id: owner.clone(),
+            vault_ref: vault_ref_revoked,
+            required_scopes: BTreeSet::from([scope.clone()]),
+            granted_scopes: BTreeSet::from([scope.clone()]),
+            issued_at_epoch_ms: T0_MS,
+            ttl_ms: DEFAULT_WORKER_AUTH_TTL_MS,
+            max_uses: 1,
+        })
+        .unwrap();
+    cred_broker
+        .revoke_binding(&owner, "bind_revoked_midflight")
+        .unwrap();
+    let mid_revoke_receipt = broker_a.revoke_handle(&lease_mid.handle).unwrap();
+    assert_eq!(
+        mid_revoke_receipt.vault_status,
+        VaultStatus::Revoked,
+        "revoke_handle must reflect live backing vault revocation rather than stale issuance status"
+    );
+
     // 4. Stderr-only output limit overflow through ContainerToolWorker reports actual_bytes > max_bytes.
     let workdir_stderr = TempDirGuard(unique_test_dir("stderr-overflow"));
     let stderr_runner = Arc::new(MockContainerRunner::new(Box::new(|spec, _cancel| {
@@ -1929,11 +1995,11 @@ exit 1
     ));
     let container_worker = Arc::new(
         ContainerToolWorker::new(Arc::clone(&stderr_backend))
-            .with_tool_image(portfolio_key, TEST_IMAGE)
+            .with_tool_image(portfolio_key.clone(), TEST_IMAGE)
             .with_auth_lease_ttl_ms(120_000)
             .with_auth_broker(
                 Arc::clone(&auth_broker) as Arc<dyn WorkerAuthBroker>,
-                BTreeMap::from([("local_portfolio".to_owned(), vault_ref)]),
+                BTreeMap::from([("local_portfolio".to_owned(), vault_ref.clone())]),
             ),
     );
     let (broker, verifier, snapshot, owner_p, _room_id, run_id) =
@@ -2008,6 +2074,166 @@ exit 1
         }
         other => panic!("expected WorkerFailed, got {other:?}"),
     }
+
+    // 5. Cold runtime verification completes before handle issuance and lease expiry covers full
+    //    timeout + prep/launch margin so a near-deadline mediated call succeeds.
+    let workdir_cold = TempDirGuard(unique_test_dir("cold-probe-ttl"));
+    let observed_handle_during_run = Arc::new(Mutex::new(None::<WorkerAuthHandle>));
+    let observed_handle_clone = Arc::clone(&observed_handle_during_run);
+    let cold_transport = Arc::new(RecordingServiceTransport {
+        observed_secret: Mutex::new(None),
+        echo_secret_in_body: false,
+    });
+    let cold_auth_broker = Arc::new(CredentialBackedWorkerAuthBroker::new(
+        Arc::clone(&cred_broker),
+        Arc::clone(&cold_transport) as Arc<dyn AuthorizedServiceTransport>,
+    ));
+    let cold_auth_for_runner = Arc::clone(&cold_auth_broker);
+    let cold_runner = Arc::new(MockContainerRunner::new(Box::new(move |spec, _cancel| {
+        if spec.args.first().map(String::as_str) == Some("info") {
+            // Simulate a 40ms cold runtime verification probe before handle issuance.
+            std::thread::sleep(Duration::from_millis(40));
+            return Ok(ok_outcome(b"27.3.1\n"));
+        }
+        if spec.args == ["run", "--help"] {
+            return Ok(ok_outcome(FULL_HELP_OUTPUT.as_bytes()));
+        }
+        let handle_str = spec
+            .args
+            .iter()
+            .find_map(|arg| arg.strip_prefix(&format!("{WORKER_AUTH_HANDLES_ENV_VAR}=")))
+            .expect("auth handle passed to container");
+        let handle = WorkerAuthHandle::parse(handle_str).unwrap();
+        let lease = cold_auth_for_runner
+            .inspect_lease(&handle)
+            .expect("active lease present during container run");
+        // Verify TTL covers full default timeout (15_000ms) + launch margin + cold probe time.
+        let effective_ttl = lease.expires_at_epoch_ms - lease.issued_at_epoch_ms;
+        assert!(
+            effective_ttl >= 15_000 + 5_000 + 40,
+            "lease TTL ({effective_ttl}ms) must cover timeout + launch margin + cold probe"
+        );
+        // Near-deadline mediated call (at timeout_ms + 30ms past T1_MS) must still succeed!
+        let resp = cold_auth_for_runner
+            .mediate_service_call(&AuthorizedServiceCall {
+                handle: handle.clone(),
+                call_id: ToolCallId::parse("tc_cold_probe_ttl").unwrap(),
+                service_id: "local_portfolio".to_owned(),
+                required_scope: ServiceScope::parse("portfolio.read").unwrap(),
+                operation: "fetch_snapshot".to_owned(),
+                payload: json!({}),
+                now_epoch_ms: T1_MS + 15_030,
+            })
+            .expect("near-deadline mediated call after cold probe must succeed");
+        assert_eq!(resp.status_code, 200);
+        *observed_handle_clone.lock().unwrap() = Some(handle);
+        Ok(ok_outcome(
+            &serde_json::to_vec(&json!({
+                "source_refs": [{
+                    "source_kind": "portfolio",
+                    "source_name": "Synthetic Portfolio Fixture",
+                    "locator": "synthetic://portfolio/pf_owner_primary",
+                    "evidence_id": null
+                }],
+                "observation_time": "2026-01-10T08:30:00Z",
+                "cache_status": "cache_hit",
+                "warnings": [],
+                "visibility": "private_owner",
+                "output": {
+                    "portfolio_id": "pf_owner_primary",
+                    "as_of": "2026-01-10T08:30:00Z",
+                    "currency": "USD",
+                    "total_value_cents": 25_000_000,
+                    "total_value_display": "$250,000.00",
+                    "weight_sum_tenths_pct": 1000,
+                    "filtered": false,
+                    "holding_count": 0,
+                    "holdings": []
+                }
+            }))
+            .unwrap(),
+        ))
+    })));
+    let cold_backend = Arc::new(ContainerWorkerBackend::new(
+        ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+            .with_workdir_root(&workdir_cold.0),
+        cold_runner,
+    ));
+    let cold_worker = Arc::new(
+        ContainerToolWorker::new(Arc::clone(&cold_backend))
+            .with_tool_image(portfolio_key, TEST_IMAGE)
+            .with_auth_lease_ttl_ms(15_000)
+            .with_auth_broker(
+                Arc::clone(&cold_auth_broker) as Arc<dyn WorkerAuthBroker>,
+                BTreeMap::from([("local_portfolio".to_owned(), vault_ref)]),
+            ),
+    );
+    let (cold_broker, cold_verifier, cold_snapshot, cold_owner, _room, cold_run_id) =
+        build_portfolio_broker_fixture(cold_worker);
+    let raw_args = json!({ "portfolio_id": "pf_owner_primary", "include_cash": true });
+    let digest = compute_canonical_args_digest(&raw_args).unwrap();
+    let target = ResourceId::parse("res_pf_cold_01").unwrap();
+    let approval_id = ApprovalId::parse("apr_cold_01").unwrap();
+    let binding = ApprovalBinding::new(ApprovalBindingSpec {
+        tool_id: ToolId::parse(TOOL_ID_PORTFOLIO_INSPECT).unwrap(),
+        tool_version: ToolVersion::parse(INITIAL_READONLY_TOOL_VERSION).unwrap(),
+        canonical_args_digest: digest,
+        target: target.clone(),
+        acting_principal: cold_owner.id().clone(),
+        disclosure_audience: DisclosureAudience::PrivateOwner(cold_owner.id().clone()),
+        destination: ProcessingDestination::local_default(),
+        expires_at_epoch_ms: EXPIRES_MS,
+        policy_revision: policy_rev,
+        max_uses: SINGLE_USE_MAX_USES,
+    })
+    .unwrap();
+    let mut approval =
+        ApprovalRequest::new(approval_id.clone(), cold_run_id, binding, T0_MS - 1_000).unwrap();
+    approval
+        .apply_decision(
+            &cold_owner,
+            ApprovalDecisionKind::Approve,
+            T0_MS - 500,
+            policy_rev,
+        )
+        .unwrap();
+    cold_verifier.insert(approval, None).unwrap();
+    let queued = match cold_broker.queue_invocation(
+        ProposedToolInvocation {
+            call_id: ToolCallId::parse("tc_cold_probe_ttl").unwrap(),
+            evidence_id: EvidenceId::parse("ev_cold_probe_ttl").unwrap(),
+            tool_id: ToolId::parse(TOOL_ID_PORTFOLIO_INSPECT).unwrap(),
+            tool_version: ToolVersion::parse(INITIAL_READONLY_TOOL_VERSION).unwrap(),
+            target_resource_id: target,
+            raw_args,
+            execution_mode: ExecutionMode::Synthetic,
+            requested_destination: ProcessingDestination::local_default(),
+            execution_disclosure_audience: DisclosureAudience::PrivateOwner(
+                cold_owner.id().clone(),
+            ),
+            execution_approval_id: Some(approval_id),
+            require_approval: true,
+            additional_required_capabilities: BTreeSet::new(),
+            requested_at: T0_RFC3339.to_owned(),
+            requested_at_epoch_ms: T0_MS,
+        },
+        &cold_snapshot,
+    ) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("expected queued, got denied: {d}"),
+    };
+    match cold_broker.dispatch_queued(queued, &cold_snapshot, T1_RFC3339, T1_MS) {
+        DispatchOutcome::Executed(exec) => {
+            assert_eq!(exec.receipt().status, ToolCallStatus::Completed);
+        }
+        other => panic!("expected Executed after cold probe, got {other:?}"),
+    }
+    let handle = observed_handle_during_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("handle captured");
+    assert!(cold_auth_broker.inspect_lease(&handle).unwrap().revoked);
 }
 
 #[test]

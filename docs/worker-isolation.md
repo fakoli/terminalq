@@ -77,11 +77,14 @@ Every invocation executed through `ContainerWorkerBackend` enforces:
   (preventing `//etc/passwd`, macOS `/private/etc` or `/private/var/run`, and
   symlink escapes), deduplicated by normalized target, and must be strictly
   `MountAccess::ReadOnly`, never shadowing or nesting under `/work`, free of
-  `..` and comma/colon option injection, restricted system paths (`/etc`,
-  `/private/etc`, `/proc`, `/sys`, `/dev`, `/root`, `/var/run`,
-  `/private/var/run`, `/run`, `/tmp`), and host credential/runtime socket paths
+  `..` and comma/colon option injection. Prohibited **host source** roots are
+  `/`, `/etc`, `/private/etc`, `/proc`, `/sys`, `/dev`, `/root`, `/var/run`,
+  `/private/var/run`, and `/run`, plus host credential/runtime socket paths
   (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.env`, `*.pem`, `*.key`,
-  `docker.sock`, `podman.sock`, `containerd.sock`, `crio.sock`).
+  `docker.sock`, `podman.sock`, `containerd.sock`, `crio.sock`); temporary host
+  fixture directories under `/tmp` remain permitted as host sources subject to
+  all validation rules. Prohibited **container mount destinations** additionally
+  include `/tmp` (reserved for the bounded non-executable tmpfs) and `/work`.
 - **Hardened Linux container privileges (Docker/Podman):** `--cap-drop=ALL`,
   `--security-opt=no-new-privileges:true`, `--init`, non-root `--user=65532:65532`,
   and a bounded non-executable `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m`.
@@ -104,12 +107,14 @@ Every invocation executed through `ContainerWorkerBackend` enforces:
   (`timeout_ms`), cooperative cancellation (`WorkerCancellationToken`), and
   combined stdout/stderr byte budgets (`max_output_bytes`) are strictly
   enforced.
-- **Kill-on-limit and sanitized receipts:** Exceeding the timeout, cancelling,
-  or exceeding `max_output_bytes` immediately terminates the host CLI child
-  process, avoids indefinite pipe-join hangs from surviving descendants via a
-  bounded post-termination drain window, triggers forced container teardown
-  (`rm -f` / `delete --force`), truncates captured output to at most
-  `max_output_bytes`, removes the ephemeral workdir, and preserves a redacted
+- **Kill-on-limit and sanitized receipts:** The host CLI is placed in its own
+  process group (`CommandExt::process_group(0)` on Unix). Exceeding the
+  timeout, cancelling, or exceeding `max_output_bytes` immediately terminates
+  the entire subprocess group (`SIGKILL` to `-pgid` and child) so surviving
+  descendants cannot retain inherited pipe descriptors, joins and reclaims all
+  stdio reader threads, triggers forced container teardown (`rm -f` /
+  `delete --force`), truncates captured output to at most `max_output_bytes`,
+  removes the ephemeral workdir, and preserves a redacted
   `WorkerExecutionReceipt` with zero raw stdout, raw stderr, host paths, or
   credentials. Because `--rm` removes containers immediately on exit, exit code
   `137` is classified as `MemoryLimitExceeded` as a heuristic (external
@@ -126,9 +131,12 @@ keychain access, or plaintext secret files inside the container:
 2. `WorkerAuthBroker` verifies store health, principal ownership, revocation
    state, and scope intersection (`required_scopes ⊆ granted_scopes`), then
    mints a short-lived, call-bound opaque `WorkerAuthHandle` (`whd_*`) seeded
-   with OS CSPRNG entropy.
+   directly from OS CSPRNG entropy (`/dev/urandom` on macOS/Linux; failing
+   closed with `WorkerAuthError::EntropyUnavailable` if unavailable).
 3. Only the opaque `whd_*` identifier is passed via `TERMINALQ_AUTH_HANDLES`
-   and recorded in receipts.
+   and recorded in receipts. In `ContainerToolWorker`, host container isolation
+   verification completes before handle issuance so cold runtime probes never
+   consume the worker's auth lease TTL.
 4. Authorized service calls are mediated exclusively on the host via the
    host-side Rust seam `WorkerAuthBroker::mediate_service_call` (containers run
    with `--network=none` and have no direct outbound sockets; a future
@@ -143,8 +151,8 @@ keychain access, or plaintext secret files inside the container:
    encodings).
 6. `SecretValue` is zeroized on `Drop`, and `WorkerAuthHandleGuard` revokes
    all handles bound to the `tool_call_id` automatically when execution ends
-   (revoking only the ephemeral worker handle while preserving the backing
-   `CredentialBroker` binding's `VaultStatus`).
+   (revoking only the ephemeral worker handle while querying `CredentialBroker`
+   live for the backing binding's current `VaultStatus`).
 
 ## Verification
 

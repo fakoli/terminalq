@@ -19,13 +19,10 @@
 //!   does not echo the secret value back to the worker, and zeroizes the secret
 //!   on `Drop`.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -351,6 +348,7 @@ pub enum WorkerAuthError {
     SecretLeakPrevented {
         service_id: String,
     },
+    EntropyUnavailable,
     BrokerLockUnavailable,
 }
 
@@ -374,6 +372,7 @@ impl WorkerAuthError {
             Self::CredentialDenied { .. } => "worker_auth_credential_denied",
             Self::ServiceTransportFailed { .. } => "worker_auth_service_transport_failed",
             Self::SecretLeakPrevented { .. } => "worker_auth_secret_leak_prevented",
+            Self::EntropyUnavailable => "worker_auth_entropy_unavailable",
             Self::BrokerLockUnavailable => "worker_auth_broker_lock_unavailable",
         }
     }
@@ -450,6 +449,9 @@ impl fmt::Display for WorkerAuthError {
                 f,
                 "service '{service_id}' response contained secret material and was blocked fail-closed"
             ),
+            Self::EntropyUnavailable => {
+                f.write_str("OS cryptographic entropy source is unavailable for handle issuance")
+            }
             Self::BrokerLockUnavailable => {
                 f.write_str("worker auth broker internal lock is unavailable")
             }
@@ -552,14 +554,16 @@ impl CredentialBackedWorkerAuthBroker {
         Self::new(credential_broker, Arc::new(DenyAllServiceTransport))
     }
 
-    fn mint_opaque_handle(&self, request: &WorkerAuthLeaseRequest) -> WorkerAuthHandle {
+    fn mint_opaque_handle(
+        &self,
+        request: &WorkerAuthLeaseRequest,
+    ) -> Result<WorkerAuthHandle, WorkerAuthError> {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let entropy = read_os_csprng_entropy()?;
         let mut hasher = Sha256::new();
         hasher.update(b"terminalq-worker-auth-handle-v1\0");
         // Mix OS CSPRNG entropy so opaque bearer handles are unpredictable and
         // never repeat across process restarts for identical call metadata.
-        let mut entropy = [0u8; 32];
-        fill_csprng_entropy(&mut entropy, seq);
         hasher.update(entropy);
         hasher.update(b"\0");
         hasher.update(std::process::id().to_be_bytes());
@@ -581,7 +585,29 @@ impl CredentialBackedWorkerAuthBroker {
             use fmt::Write as _;
             let _ = write!(&mut hex, "{byte:02x}");
         }
-        WorkerAuthHandle::parse(hex).expect("hex-encoded whd_ handle is always valid")
+        Ok(WorkerAuthHandle::parse(hex).expect("hex-encoded whd_ handle is always valid"))
+    }
+
+    fn current_backing_vault_status(
+        &self,
+        owner: &PrincipalId,
+        vault_ref: &VaultRef,
+        fallback: VaultStatus,
+    ) -> VaultStatus {
+        let mut observed: Option<VaultStatus> = None;
+        for binding in self.credential_broker.bindings_for_principal(owner) {
+            if &binding.vault_ref != vault_ref {
+                continue;
+            }
+            observed = Some(match (observed, binding.vault_status) {
+                (Some(VaultStatus::Revoked), _) | (_, VaultStatus::Revoked) => VaultStatus::Revoked,
+                (Some(VaultStatus::Unavailable), _) | (_, VaultStatus::Unavailable) => {
+                    VaultStatus::Unavailable
+                }
+                _ => VaultStatus::Available,
+            });
+        }
+        observed.unwrap_or(fallback)
     }
 }
 
@@ -643,7 +669,7 @@ impl WorkerAuthBroker for CredentialBackedWorkerAuthBroker {
             .map_err(|err| map_credential_error(&request.vault_ref, err))?;
         drop(ephemeral_secret);
 
-        let handle = self.mint_opaque_handle(&request);
+        let handle = self.mint_opaque_handle(&request)?;
         let lease = WorkerAuthLease {
             handle: handle.clone(),
             call_id: request.call_id.clone(),
@@ -808,28 +834,38 @@ impl WorkerAuthBroker for CredentialBackedWorkerAuthBroker {
         &self,
         handle: &WorkerAuthHandle,
     ) -> Result<WorkerAuthReceipt, WorkerAuthError> {
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| WorkerAuthError::BrokerLockUnavailable)?;
-        let Some(lease) = guard.get_mut(handle) else {
-            return Err(WorkerAuthError::HandleNotFound {
-                handle: handle.clone(),
-            });
+        let lease_snapshot = {
+            let mut guard = self
+                .leases
+                .lock()
+                .map_err(|_| WorkerAuthError::BrokerLockUnavailable)?;
+            let Some(lease) = guard.get_mut(handle) else {
+                return Err(WorkerAuthError::HandleNotFound {
+                    handle: handle.clone(),
+                });
+            };
+            lease.revoked = true;
+            lease.clone()
         };
-        lease.revoked = true;
+        // Query live metadata-only status from CredentialBroker so the receipt
+        // reflects any backing binding revocation/unavailability occurring
+        // after issuance without falsely conflating handle revocation with
+        // backing vault revocation.
+        let live_vault_status = self.current_backing_vault_status(
+            &lease_snapshot.owner_principal_id,
+            &lease_snapshot.vault_ref,
+            lease_snapshot.backing_vault_status,
+        );
         let receipt = WorkerAuthReceipt {
             operation: WorkerAuthOperation::Revoke,
-            handle: lease.handle.clone(),
-            call_id: lease.call_id.clone(),
-            run_id: lease.run_id.clone(),
-            service_id: lease.service_id.clone(),
-            owner_principal_id: lease.owner_principal_id.clone(),
-            vault_ref: lease.vault_ref.clone(),
-            // Preserve the backing vault's status; revoking the ephemeral
-            // worker handle does not revoke the underlying CredentialBroker entry.
-            vault_status: lease.backing_vault_status,
-            effective_scopes: lease.effective_scopes.clone(),
+            handle: lease_snapshot.handle,
+            call_id: lease_snapshot.call_id,
+            run_id: lease_snapshot.run_id,
+            service_id: lease_snapshot.service_id,
+            owner_principal_id: lease_snapshot.owner_principal_id,
+            vault_ref: lease_snapshot.vault_ref,
+            vault_status: live_vault_status,
+            effective_scopes: lease_snapshot.effective_scopes,
             outcome_code: "handle_revoked".to_owned(),
         };
         Ok(receipt)
@@ -909,23 +945,23 @@ fn validate_safe_slug(value: &str) -> bool {
         && !contains_personal_path_or_userinfo(value)
 }
 
-fn fill_csprng_entropy(out: &mut [u8; 32], seq: u64) {
+/// Reads 32 bytes directly from the OS CSPRNG (`/dev/urandom` on macOS/Linux)
+/// and fails closed with [`WorkerAuthError::EntropyUnavailable`] if OS entropy
+/// cannot be read (never silently falling back to non-CSPRNG hashes).
+fn read_os_csprng_entropy() -> Result<[u8; 32], WorkerAuthError> {
     #[cfg(unix)]
     {
         use std::io::Read as _;
-        if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-            if file.read_exact(out).is_ok() {
-                return;
-            }
-        }
+        let mut out = [0u8; 32];
+        let mut file =
+            std::fs::File::open("/dev/urandom").map_err(|_| WorkerAuthError::EntropyUnavailable)?;
+        file.read_exact(&mut out)
+            .map_err(|_| WorkerAuthError::EntropyUnavailable)?;
+        Ok(out)
     }
-    let now_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u128, |d| d.as_nanos());
-    for (idx, chunk) in out.chunks_exact_mut(8).enumerate() {
-        let state = RandomState::new();
-        let mixed = state.hash_one((seq, idx as u64, now_nanos, std::process::id()));
-        chunk.copy_from_slice(&mixed.to_be_bytes());
+    #[cfg(not(unix))]
+    {
+        Err(WorkerAuthError::EntropyUnavailable)
     }
 }
 
