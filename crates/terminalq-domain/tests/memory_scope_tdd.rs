@@ -913,3 +913,280 @@ fn versioned_correction_forgetting_and_authorized_recall_citations_enforce_priva
     );
     assert_eq!(rec_forgotten.outcome, PolicyOutcome::Deny);
 }
+
+#[test]
+fn restricted_visibility_missing_room_policy_and_suggestion_scope_overrides_fail_closed() {
+    let owner = human("prn_human_owner", "Owner");
+    let peer = human("prn_human_peer", "Peer");
+    let outsider = human("prn_human_outsider", "Outsider");
+    let bot_a = bot_principal("prn_bot_a", "Bot A");
+    let room_id = RoomId::parse("rm_desk_alpha").unwrap();
+    let bot_a_id = BotId::parse("bot_a").unwrap();
+
+    let room = sample_room(&owner, vec![owner.id().clone(), peer.id().clone()]);
+    let room_ctx = RoomPolicyContext::new(room, rev(1)).with_allowed_bot(bot_a_id.clone());
+    let capture_policy =
+        RoomMemoryCapturePolicy::default_for_persistent_room(room_id.clone(), rev(1)).unwrap();
+
+    let owner_id = human_caller(&owner, PrincipalRole::Owner);
+    let peer_id = human_caller(&peer, PrincipalRole::Member);
+    let outsider_id = human_caller(&outsider, PrincipalRole::Member);
+    let bot_a_caller = bot_caller(&bot_a, "bot_a", &owner, &room_id, "run_401");
+
+    let policy_service = PolicyService::new(PolicyMode::Synthetic);
+    let resolve = |identity: CallerIdentity| {
+        policy_service
+            .resolve_caller(CallerResolutionInput {
+                authenticated_session: Some(identity),
+                client_supplied_principal_ids: &[],
+                surface: ProtectedSurface::Memory,
+                operation: OperationKind::Read,
+                policy_revision: rev(1),
+                timestamp_epoch_ms: 40_000,
+            })
+            .unwrap()
+            .0
+    };
+    let resolved_owner = resolve(owner_id.clone());
+    let resolved_peer = resolve(peer_id);
+    let resolved_bot_a = resolve(bot_a_caller.clone());
+
+    // F1: Active RoomShared memory marked Restricted denies peers and bots and redacts citations.
+    let restricted_room_mem = MemoryItem::create_explicit_save(
+        &owner_id,
+        ExplicitMemorySaveRequest {
+            memory_id: MemoryId::parse("mem_restricted_room").unwrap(),
+            subject: "Restricted desk note".to_owned(),
+            content: "Sensitive executive compensation detail.".to_owned(),
+            scope: MemoryScope::RoomShared,
+            room_id: Some(room_id.clone()),
+            bot_id: None,
+            visibility: Some(MemoryVisibility::Restricted),
+            origin_evidence_ref: None,
+            confidence: MemoryConfidence::certain(),
+            policy_version: rev(1),
+            created_at: 10_000,
+            expires_at: None,
+        },
+        Some(&capture_policy),
+    )
+    .unwrap();
+
+    let ctx_with_policy = MemoryRecallContext {
+        room_context: Some(&room_ctx),
+        room_capture_policy: Some(&capture_policy),
+        policy_version: rev(1),
+        now_epoch_ms: 40_000,
+    };
+    assert_eq!(
+        authorize_memory_recall(
+            &policy_service,
+            &resolved_owner,
+            &restricted_room_mem,
+            ctx_with_policy
+        )
+        .outcome,
+        PolicyOutcome::Allow
+    );
+    assert_eq!(
+        authorize_memory_recall(
+            &policy_service,
+            &resolved_peer,
+            &restricted_room_mem,
+            ctx_with_policy
+        )
+        .outcome,
+        PolicyOutcome::Deny
+    );
+    assert_eq!(
+        authorize_memory_recall(
+            &policy_service,
+            &resolved_bot_a,
+            &restricted_room_mem,
+            ctx_with_policy
+        )
+        .outcome,
+        PolicyOutcome::Deny
+    );
+    let peer_cit = project_memory_citation(
+        &policy_service,
+        &resolved_peer,
+        &restricted_room_mem,
+        MemoryCitationId::parse("cit_restricted_1").unwrap(),
+        ctx_with_policy,
+    );
+    assert!(!peer_cit.is_authorized());
+    assert_eq!(peer_cit.display_label(), RESTRICTED_CITATION_LABEL);
+
+    // F2: Room-scoped recall fails closed when room_capture_policy is None.
+    let normal_room_mem = MemoryItem::create_explicit_save(
+        &owner_id,
+        ExplicitMemorySaveRequest {
+            memory_id: MemoryId::parse("mem_normal_room").unwrap(),
+            subject: "Desk benchmark".to_owned(),
+            content: "Track quarterly earnings.".to_owned(),
+            scope: MemoryScope::RoomShared,
+            room_id: Some(room_id.clone()),
+            bot_id: None,
+            visibility: None,
+            origin_evidence_ref: None,
+            confidence: MemoryConfidence::certain(),
+            policy_version: rev(1),
+            created_at: 10_000,
+            expires_at: None,
+        },
+        Some(&capture_policy),
+    )
+    .unwrap();
+    let rec_missing_policy = authorize_memory_recall(
+        &policy_service,
+        &resolved_owner,
+        &normal_room_mem,
+        MemoryRecallContext {
+            room_context: Some(&room_ctx),
+            room_capture_policy: None,
+            policy_version: rev(1),
+            now_epoch_ms: 40_000,
+        },
+    );
+    assert_eq!(rec_missing_policy.outcome, PolicyOutcome::Deny);
+    assert_eq!(
+        rec_missing_policy.denial_reason,
+        Some(PolicyDenialReason::RoomMembershipDenied)
+    );
+
+    // F3: promote_scope requires target_room_context and rejects non-member owners.
+    let outsider_priv = MemoryItem::create_explicit_save(
+        &outsider_id,
+        ExplicitMemorySaveRequest {
+            memory_id: MemoryId::parse("mem_outsider_priv").unwrap(),
+            subject: "Private note".to_owned(),
+            content: "Outsider private fact.".to_owned(),
+            scope: MemoryScope::UserPrivate,
+            room_id: None,
+            bot_id: None,
+            visibility: None,
+            origin_evidence_ref: None,
+            confidence: MemoryConfidence::certain(),
+            policy_version: rev(1),
+            created_at: 10_000,
+            expires_at: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        outsider_priv.promote_scope(
+            &outsider_id,
+            ScopePromotionRequest {
+                target_scope: MemoryScope::RoomShared,
+                target_room_id: Some(room_id.clone()),
+                target_bot_id: None,
+                target_visibility: None,
+                expected_revision: rev(1),
+                policy_version: rev(1),
+                updated_at: 20_000,
+                target_room_context: None,
+                target_room_capture_policy: Some(&capture_policy),
+            },
+        ),
+        Err(MemoryError::RoomContextRequiredForRoomScope)
+    );
+    assert_eq!(
+        outsider_priv.promote_scope(
+            &outsider_id,
+            ScopePromotionRequest {
+                target_scope: MemoryScope::RoomShared,
+                target_room_id: Some(room_id.clone()),
+                target_bot_id: None,
+                target_visibility: None,
+                expected_revision: rev(1),
+                policy_version: rev(1),
+                updated_at: 20_000,
+                target_room_context: Some(&room_ctx),
+                target_room_capture_policy: Some(&capture_policy),
+            },
+        ),
+        Err(MemoryError::OwnerNotRoomMember {
+            owner: outsider.id().clone(),
+            room_id: room_id.clone(),
+        })
+    );
+
+    // F5: MemorySuggestion::accept with override_scope derives room/bot bindings from
+    // suggestion context when override_room_id/override_bot_id are omitted (OpenAPI parity).
+    let suggestion = MemorySuggestion::propose(
+        &bot_a_caller,
+        MemorySuggestionProposal {
+            suggestion_id: MemorySuggestionId::parse("sug_override_1").unwrap(),
+            owner_principal_id: owner.id().clone(),
+            proposing_bot_display_name: "Bot A".to_owned(),
+            origin_evidence_ref: ResourceId::parse("evt_40").unwrap(),
+            proposed_subject: "Chart style".to_owned(),
+            proposed_content: "Use log scale for multi-year charts.".to_owned(),
+            proposed_scope: MemoryScope::UserPrivate,
+            proposed_room_id: None,
+            proposed_bot_id: None,
+            confidence: MemoryConfidence::new(0.8).unwrap(),
+            created_at: 10_000,
+            expires_at: None,
+        },
+        &capture_policy,
+    )
+    .unwrap();
+    let (_accepted, room_bot_mem) = suggestion
+        .accept(
+            &owner_id,
+            SuggestionAcceptanceRequest {
+                memory_id: MemoryId::parse("mem_override_rb").unwrap(),
+                expected_revision: rev(1),
+                override_scope: Some(MemoryScope::RoomBot),
+                override_room_id: None,
+                override_bot_id: None,
+                override_subject: None,
+                override_content: None,
+                expires_at: None,
+                policy_version: rev(1),
+                decided_at: 15_000,
+            },
+            Some(&capture_policy),
+        )
+        .unwrap();
+    assert_eq!(room_bot_mem.scope(), MemoryScope::RoomBot);
+    assert_eq!(room_bot_mem.room_id(), Some(&room_id));
+    assert_eq!(room_bot_mem.bot_id(), Some(&bot_a_id));
+
+    // F7: excluded_from_recall mismatch returns dedicated ExcludedLifecycleMismatch.
+    let bad_excluded = MemoryItemSpec {
+        memory_id: MemoryId::parse("mem_bad_excl").unwrap(),
+        owner_principal_id: owner.id().clone(),
+        subject: "Subject".to_owned(),
+        content: "Content".to_owned(),
+        scope: MemoryScope::UserPrivate,
+        room_id: None,
+        bot_id: None,
+        visibility: MemoryVisibility::OwnerPrivate,
+        author_principal_id: owner.id().clone(),
+        origin_evidence_ref: None,
+        capture_method: MemoryCaptureMethod::ExplicitUserSave,
+        created_at: 10_000,
+        updated_at: 10_000,
+        expires_at: None,
+        confidence: MemoryConfidence::certain(),
+        confirmation_status: MemoryConfirmationStatus::Confirmed,
+        status: MemoryLifecycleStatus::Active,
+        excluded_from_recall: true,
+        version: MemoryVersion::initial(),
+        revision: rev(1),
+        policy_version: rev(1),
+        supersedes_memory_id: None,
+        superseded_by_memory_id: None,
+    };
+    assert_eq!(
+        MemoryItem::from_spec(bad_excluded),
+        Err(MemoryError::ExcludedLifecycleMismatch {
+            status: MemoryLifecycleStatus::Active,
+            excluded_from_recall: true,
+        })
+    );
+}

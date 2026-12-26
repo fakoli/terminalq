@@ -852,6 +852,7 @@ pub enum MemoryError {
         room_id: RoomId,
     },
     RoomPolicyRequiredForRoomScope,
+    RoomContextRequiredForRoomScope,
     RoomPolicyMismatch {
         expected: RoomId,
         actual: RoomId,
@@ -876,6 +877,10 @@ pub enum MemoryError {
     VisibilityLifecycleMismatch {
         status: MemoryLifecycleStatus,
         visibility: MemoryVisibility,
+    },
+    ExcludedLifecycleMismatch {
+        status: MemoryLifecycleStatus,
+        excluded_from_recall: bool,
     },
     CaptureConfirmationMismatch {
         capture_method: MemoryCaptureMethod,
@@ -986,6 +991,9 @@ impl fmt::Display for MemoryError {
             Self::RoomPolicyRequiredForRoomScope => {
                 f.write_str("room capture policy is required for room-scoped memory operations")
             }
+            Self::RoomContextRequiredForRoomScope => {
+                f.write_str("room policy context is required to verify membership for room-scoped memory promotion")
+            }
             Self::RoomPolicyMismatch { expected, actual } => {
                 write!(
                     f,
@@ -1018,6 +1026,13 @@ impl fmt::Display for MemoryError {
             Self::VisibilityLifecycleMismatch { status, visibility } => write!(
                 f,
                 "visibility {visibility} is incompatible with lifecycle status {status}"
+            ),
+            Self::ExcludedLifecycleMismatch {
+                status,
+                excluded_from_recall,
+            } => write!(
+                f,
+                "excluded_from_recall={excluded_from_recall} is incompatible with lifecycle status {status}"
             ),
             Self::CaptureConfirmationMismatch {
                 capture_method,
@@ -1187,25 +1202,6 @@ fn validate_visibility(
         return Err(MemoryError::VisibilityScopeMismatch { scope, visibility });
     }
     Ok(())
-}
-
-fn validate_capture_confirmation(
-    capture_method: MemoryCaptureMethod,
-    confirmation_status: MemoryConfirmationStatus,
-) -> Result<(), MemoryError> {
-    match (capture_method, confirmation_status) {
-        (
-            MemoryCaptureMethod::ExplicitUserSave
-            | MemoryCaptureMethod::AcceptedBotSuggestion
-            | MemoryCaptureMethod::UserCorrection,
-            MemoryConfirmationStatus::Confirmed,
-        )
-        | (MemoryCaptureMethod::BotInferred, MemoryConfirmationStatus::Inferred) => Ok(()),
-        _ => Err(MemoryError::CaptureConfirmationMismatch {
-            capture_method,
-            confirmation_status,
-        }),
-    }
 }
 
 /// Parameters for creating an explicit owner-saved persistent [`MemoryItem`].
@@ -1442,9 +1438,9 @@ impl MemoryItem {
                 MemoryLifecycleStatus::Excluded | MemoryLifecycleStatus::Forgotten
             ) && !spec.excluded_from_recall)
         {
-            return Err(MemoryError::VisibilityLifecycleMismatch {
+            return Err(MemoryError::ExcludedLifecycleMismatch {
                 status: spec.status,
-                visibility: spec.visibility,
+                excluded_from_recall: spec.excluded_from_recall,
             });
         }
 
@@ -1517,10 +1513,6 @@ impl MemoryItem {
         let visibility = request
             .visibility
             .unwrap_or_else(|| request.scope.default_visibility());
-        validate_capture_confirmation(
-            MemoryCaptureMethod::ExplicitUserSave,
-            MemoryConfirmationStatus::Confirmed,
-        )?;
 
         Self::from_spec(MemoryItemSpec {
             memory_id: request.memory_id,
@@ -1585,21 +1577,21 @@ impl MemoryItem {
             request.room_id.as_ref(),
             request.bot_id.as_ref(),
         )?;
-        if let Some(ref target_room) = request.room_id
-            && target_room != room_policy.room_id()
-        {
-            return Err(MemoryError::RoomPolicyMismatch {
-                expected: target_room.clone(),
-                actual: room_policy.room_id().clone(),
-            });
+        if let Some(ref target_room) = request.room_id {
+            if target_room != room_policy.room_id() {
+                return Err(MemoryError::RoomPolicyMismatch {
+                    expected: target_room.clone(),
+                    actual: room_policy.room_id().clone(),
+                });
+            }
         }
-        if let Some(ref scoped_bot) = request.bot_id
-            && scoped_bot != attr.acting_bot_id()
-        {
-            return Err(MemoryError::ProposingBotMismatch {
-                expected_bot: scoped_bot.clone(),
-                actual_bot: attr.acting_bot_id().clone(),
-            });
+        if let Some(ref scoped_bot) = request.bot_id {
+            if scoped_bot != attr.acting_bot_id() {
+                return Err(MemoryError::ProposingBotMismatch {
+                    expected_bot: scoped_bot.clone(),
+                    actual_bot: attr.acting_bot_id().clone(),
+                });
+            }
         }
 
         Self::from_spec(MemoryItemSpec {
@@ -1756,19 +1748,20 @@ impl MemoryItem {
                     room_id: target_room_id.clone(),
                 });
             }
-            if let Some(room_ctx) = request.target_room_context {
-                if room_ctx.room().id() != target_room_id {
-                    return Err(MemoryError::RoomPolicyMismatch {
-                        expected: target_room_id.clone(),
-                        actual: room_ctx.room().id().clone(),
-                    });
-                }
-                if !room_ctx.room().has_member(&self.owner_principal_id) {
-                    return Err(MemoryError::OwnerNotRoomMember {
-                        owner: self.owner_principal_id.clone(),
-                        room_id: target_room_id.clone(),
-                    });
-                }
+            let room_ctx = request
+                .target_room_context
+                .ok_or(MemoryError::RoomContextRequiredForRoomScope)?;
+            if room_ctx.room().id() != target_room_id {
+                return Err(MemoryError::RoomPolicyMismatch {
+                    expected: target_room_id.clone(),
+                    actual: room_ctx.room().id().clone(),
+                });
+            }
+            if !room_ctx.room().has_member(&self.owner_principal_id) {
+                return Err(MemoryError::OwnerNotRoomMember {
+                    owner: self.owner_principal_id.clone(),
+                    room_id: target_room_id.clone(),
+                });
             }
         }
 
@@ -2002,6 +1995,16 @@ impl MemoryItem {
             };
         }
 
+        // Explicitly restricted memories fail closed for all peers and bots;
+        // only the owning human principal retains read access to manage them.
+        if self.visibility == MemoryVisibility::Restricted {
+            return ProtectedObject::private(
+                object_id,
+                ProtectedSurface::Memory,
+                self.owner_principal_id.clone(),
+            );
+        }
+
         match self.scope {
             MemoryScope::UserPrivate => ProtectedObject::private(
                 object_id,
@@ -2191,6 +2194,7 @@ pub struct MemorySuggestion {
     proposing_bot_id: BotId,
     proposing_bot_principal_id: PrincipalId,
     proposing_bot_display_name: String,
+    source_room_id: RoomId,
     room_id: Option<RoomId>,
     source_run_id: BotRunId,
     origin_evidence_ref: ResourceId,
@@ -2261,21 +2265,21 @@ impl MemorySuggestion {
             proposal.proposed_room_id.as_ref(),
             proposal.proposed_bot_id.as_ref(),
         )?;
-        if let Some(ref target_room) = proposal.proposed_room_id
-            && target_room != room_policy.room_id()
-        {
-            return Err(MemoryError::RoomPolicyMismatch {
-                expected: target_room.clone(),
-                actual: room_policy.room_id().clone(),
-            });
+        if let Some(ref target_room) = proposal.proposed_room_id {
+            if target_room != room_policy.room_id() {
+                return Err(MemoryError::RoomPolicyMismatch {
+                    expected: target_room.clone(),
+                    actual: room_policy.room_id().clone(),
+                });
+            }
         }
-        if let Some(ref scoped_bot) = proposal.proposed_bot_id
-            && scoped_bot != attr.acting_bot_id()
-        {
-            return Err(MemoryError::ProposingBotMismatch {
-                expected_bot: scoped_bot.clone(),
-                actual_bot: attr.acting_bot_id().clone(),
-            });
+        if let Some(ref scoped_bot) = proposal.proposed_bot_id {
+            if scoped_bot != attr.acting_bot_id() {
+                return Err(MemoryError::ProposingBotMismatch {
+                    expected_bot: scoped_bot.clone(),
+                    actual_bot: attr.acting_bot_id().clone(),
+                });
+            }
         }
 
         if !validate_sqlite_timestamp(proposal.created_at) {
@@ -2305,6 +2309,7 @@ impl MemorySuggestion {
             proposing_bot_id: attr.acting_bot_id().clone(),
             proposing_bot_principal_id: attr.acting_bot_principal().id().clone(),
             proposing_bot_display_name: proposal.proposing_bot_display_name,
+            source_room_id: attr.room_id().clone(),
             room_id: proposal.proposed_room_id,
             source_run_id: attr.originating_execution().clone(),
             origin_evidence_ref: proposal.origin_evidence_ref,
@@ -2364,25 +2369,42 @@ impl MemorySuggestion {
                 updated_at: request.decided_at,
             });
         }
-        if let Some(exp) = self.expires_at
-            && request.decided_at >= exp
-        {
-            return Err(MemoryError::SuggestionExpired {
-                expires_at: exp,
-                decided_at: request.decided_at,
-            });
+        if let Some(exp) = self.expires_at {
+            if request.decided_at >= exp {
+                return Err(MemoryError::SuggestionExpired {
+                    expires_at: exp,
+                    decided_at: request.decided_at,
+                });
+            }
         }
 
         let scope = request.override_scope.unwrap_or(self.proposed_scope);
-        let (room_id, bot_id) = if request.override_scope.is_some() {
-            (request.override_room_id, request.override_bot_id)
-        } else {
-            (
-                request.override_room_id.or_else(|| self.room_id.clone()),
+        let (room_id, bot_id) = match scope {
+            MemoryScope::UserPrivate => (request.override_room_id, request.override_bot_id),
+            MemoryScope::UserBot => (
+                request.override_room_id,
                 request
                     .override_bot_id
-                    .or_else(|| self.proposed_bot_id.clone()),
-            )
+                    .or_else(|| self.proposed_bot_id.clone())
+                    .or_else(|| Some(self.proposing_bot_id.clone())),
+            ),
+            MemoryScope::RoomShared => (
+                request
+                    .override_room_id
+                    .or_else(|| self.room_id.clone())
+                    .or_else(|| Some(self.source_room_id.clone())),
+                request.override_bot_id,
+            ),
+            MemoryScope::RoomBot => (
+                request
+                    .override_room_id
+                    .or_else(|| self.room_id.clone())
+                    .or_else(|| Some(self.source_room_id.clone())),
+                request
+                    .override_bot_id
+                    .or_else(|| self.proposed_bot_id.clone())
+                    .or_else(|| Some(self.proposing_bot_id.clone())),
+            ),
         };
         validate_scope_binding(scope, room_id.as_ref(), bot_id.as_ref())?;
 
@@ -2674,23 +2696,27 @@ pub fn authorize_memory_recall(
         return deny(PolicyDenialReason::ResourceRevokedOrDeleted);
     }
 
-    // Room-scoped memories respect the room's active recall toggle.
-    if let Some(ref item_room) = item.room_id
-        && let Some(capture_policy) = ctx.room_capture_policy
-    {
-        if capture_policy.room_id() != item_room {
-            return deny(PolicyDenialReason::RoomMembershipDenied);
-        }
-        if !capture_policy.memory_recall_enabled() {
-            return deny(PolicyDenialReason::ResourceRevokedOrDeleted);
+    // Room-scoped memories fail closed unless a matching room capture policy
+    // is supplied and explicitly enables recall (R009, R012).
+    if let Some(ref item_room) = item.room_id {
+        match ctx.room_capture_policy {
+            Some(capture_policy) => {
+                if capture_policy.room_id() != item_room {
+                    return deny(PolicyDenialReason::RoomMembershipDenied);
+                }
+                if !capture_policy.memory_recall_enabled() {
+                    return deny(PolicyDenialReason::ResourceRevokedOrDeleted);
+                }
+            }
+            None => return deny(PolicyDenialReason::RoomMembershipDenied),
         }
     }
 
     // Bot-scoped memories (`user_bot`, `room_bot`) restrict bot recall to the exact bound bot.
-    if let (Some(bound_bot), Some(acting_bot)) = (&item.bot_id, &consuming_bot_id)
-        && bound_bot != acting_bot
-    {
-        return deny(PolicyDenialReason::BotGrantRequired);
+    if let (Some(bound_bot), Some(acting_bot)) = (&item.bot_id, &consuming_bot_id) {
+        if bound_bot != acting_bot {
+            return deny(PolicyDenialReason::BotGrantRequired);
+        }
     }
 
     let protected = item.to_protected_object();
