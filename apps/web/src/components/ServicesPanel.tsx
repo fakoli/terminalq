@@ -1291,9 +1291,10 @@ export function ServicesPanel({
   const [disconnectReason, setDisconnectReason] = useState("");
   const [disconnectValidationError, setDisconnectValidationError] = useState<string | null>(null);
 
-  // Active draft refs so late async completions never clear/focus an unrelated binding's editor (F18)
+  // Active draft refs so late async completions never clear/focus an unrelated binding's editor (F18, F26)
   const activeRestrictTargetRef = useRef<PanelDraftTarget | null>(null);
   const activeDisconnectTargetRef = useRef<PanelDraftTarget | null>(null);
+  const servicesRef = useRef(services);
 
   const setRestrictDraftTarget = (next: PanelDraftTarget | null) => {
     activeRestrictTargetRef.current = next;
@@ -1363,6 +1364,40 @@ export function ServicesPanel({
     setRestrictValidationError(null);
     setDisconnectValidationError(null);
   }, [selectedBindingId]);
+
+  // Clear stale draft refs/state if services prop removes the drafted binding or advances its revision (F26)
+  useEffect(() => {
+    servicesRef.current = services;
+    const activeRestrict = activeRestrictTargetRef.current;
+    if (
+      activeRestrict &&
+      !services.some(
+        (item) =>
+          item.binding_id === activeRestrict.bindingId &&
+          item.revision === activeRestrict.revision &&
+          item.status !== "revoked",
+      )
+    ) {
+      activeRestrictTargetRef.current = null;
+      setRestrictTarget(null);
+      setRestrictValidationError(null);
+    }
+    const activeDisconnect = activeDisconnectTargetRef.current;
+    if (
+      activeDisconnect &&
+      !services.some(
+        (item) =>
+          item.binding_id === activeDisconnect.bindingId &&
+          item.revision === activeDisconnect.revision &&
+          item.status !== "revoked",
+      )
+    ) {
+      activeDisconnectTargetRef.current = null;
+      setDisconnectTarget(null);
+      setDisconnectReason("");
+      setDisconnectValidationError(null);
+    }
+  }, [services]);
 
   const handleSelectBinding = (bindingId: string) => {
     setUncontrolledSelectedId(bindingId);
@@ -1525,22 +1560,19 @@ export function ServicesPanel({
           if (result === null || result === false) {
             return;
           }
-          const currentActive = activeRestrictTargetRef.current;
-          if (
-            currentActive &&
-            currentActive.bindingId === capturedTarget.bindingId &&
-            currentActive.revision === capturedTarget.revision
-          ) {
+          if (activeRestrictTargetRef.current === capturedTarget) {
             setRestrictDraftTarget(null);
-            restrictToggleRef.current?.focus();
+            if (
+              servicesRef.current.some(
+                (item) =>
+                  item.binding_id === capturedTarget.bindingId && item.status !== "revoked",
+              )
+            ) {
+              restrictToggleRef.current?.focus();
+            }
           }
         } catch {
-          const currentActive = activeRestrictTargetRef.current;
-          if (
-            currentActive &&
-            currentActive.bindingId === capturedTarget.bindingId &&
-            currentActive.revision === capturedTarget.revision
-          ) {
+          if (activeRestrictTargetRef.current === capturedTarget) {
             setRestrictValidationError(
               "Unable to save restrictions. Your selections have been preserved.",
             );
@@ -1593,23 +1625,20 @@ export function ServicesPanel({
         if (result === null || result === false) {
           return;
         }
-        const currentActive = activeDisconnectTargetRef.current;
-        if (
-          currentActive &&
-          currentActive.bindingId === capturedTarget.bindingId &&
-          currentActive.revision === capturedTarget.revision
-        ) {
+        if (activeDisconnectTargetRef.current === capturedTarget) {
           setDisconnectDraftTarget(null);
           setDisconnectReason("");
-          disconnectToggleRef.current?.focus();
+          if (
+            servicesRef.current.some(
+              (item) =>
+                item.binding_id === capturedTarget.bindingId && item.status !== "revoked",
+            )
+          ) {
+            disconnectToggleRef.current?.focus();
+          }
         }
       } catch {
-        const currentActive = activeDisconnectTargetRef.current;
-        if (
-          currentActive &&
-          currentActive.bindingId === capturedTarget.bindingId &&
-          currentActive.revision === capturedTarget.revision
-        ) {
+        if (activeDisconnectTargetRef.current === capturedTarget) {
           setDisconnectValidationError(
             "Unable to disconnect service. Refresh state or try again.",
           );

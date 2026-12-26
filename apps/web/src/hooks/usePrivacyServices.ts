@@ -260,14 +260,14 @@ export function usePrivacyServices(
   useEffect(() => {
     clientVersionRef.current += 1;
     serviceListGenRef.current += 1;
-    activeRefreshAbortRef.current?.abort();
   }, [client]);
 
-  // Invalidate outstanding disclosure reads whenever client or room scope changes (F8)
+  // Invalidate outstanding disclosure reads whenever client or room scope changes (F8, F25, F27)
   useEffect(() => {
     roomScopeVersionRef.current += 1;
     disclosureListGenRef.current += 1;
     activeRefreshAbortRef.current?.abort();
+    activeRefreshAbortRef.current = null;
     setDisclosures([]);
     setPendingDisclosureCount(0);
     setConflictByDisclosureId({});
@@ -298,7 +298,7 @@ export function usePrivacyServices(
   }, []);
 
   const syncServicesList = useCallback(
-    async (clientVersion: number, signal?: AbortSignal): Promise<boolean> => {
+    async (clientVersion: number, signal?: AbortSignal): Promise<void> => {
       const generation = ++serviceListGenRef.current;
       const serviceList = await client.listServices(undefined, signal);
       if (
@@ -306,7 +306,7 @@ export function usePrivacyServices(
         clientVersion !== clientVersionRef.current ||
         generation !== serviceListGenRef.current
       ) {
-        return false;
+        return;
       }
       setServices((prev) => mergeServiceBindingList(prev, serviceList.items));
       setServicesTotal(serviceList.total);
@@ -316,7 +316,6 @@ export function usePrivacyServices(
         }
         return serviceList.items[0]?.binding_id ?? null;
       });
-      return true;
     },
     [client],
   );
@@ -362,8 +361,10 @@ export function usePrivacyServices(
       if (!mountedRef.current || activeRefreshAbortRef.current !== controller) {
         return;
       }
+      let appliedAny = false;
       if (clientVersion === clientVersionRef.current && serviceGen === serviceListGenRef.current) {
-        setServices(serviceList.items);
+        appliedAny = true;
+        setServices((prev) => mergeServiceBindingList(prev, serviceList.items));
         setServicesTotal(serviceList.total);
         setSelectedBindingId((prev) => {
           if (prev && serviceList.items.some((item) => item.binding_id === prev)) {
@@ -377,16 +378,21 @@ export function usePrivacyServices(
         roomScopeVersion === roomScopeVersionRef.current &&
         disclosureGen === disclosureListGenRef.current
       ) {
-        setDisclosures(disclosureList.items);
+        appliedAny = true;
+        setDisclosures((prev) => mergeDisclosureList(prev, disclosureList.items));
         setPendingDisclosureCount(disclosureList.pending_count);
         setConflictByDisclosureId({});
       }
-      setAnnouncement("Services and disclosure state refreshed.");
+      if (appliedAny) {
+        setAnnouncement("Services and disclosure state refreshed.");
+      }
     } catch (err) {
       if (
         isAbortError(err) ||
         !mountedRef.current ||
-        activeRefreshAbortRef.current !== controller
+        activeRefreshAbortRef.current !== controller ||
+        clientVersion !== clientVersionRef.current ||
+        roomScopeVersion !== roomScopeVersionRef.current
       ) {
         return;
       }
