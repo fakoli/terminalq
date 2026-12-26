@@ -4,6 +4,7 @@ import { ApiPayloadError, ApiProblemError, ApiResponseError } from "../api/clien
 import {
   createMemoryPrivacyClient,
   isPrivacyConflictProblemError,
+  isRoomConflictProblemError,
   type DeletionStatusRecord,
   type FetchImplementation,
   type Identifier,
@@ -23,6 +24,7 @@ import {
   type PrivacyConflictCode,
   type PrivacyExport,
   type PrivacyExportRequest,
+  type RoomConflictCode,
   type RoomDetail,
   type RoomPrivacyPolicy,
   type RoomPrivacyPolicyUpdateRequest,
@@ -37,7 +39,7 @@ export interface MemorySurfaceError {
 }
 
 export interface MemoryConflictNotice {
-  readonly code: PrivacyConflictCode;
+  readonly code: PrivacyConflictCode | RoomConflictCode;
   readonly detail: string;
   readonly requiresRefresh: true;
 }
@@ -54,7 +56,6 @@ export interface UseMemoryControlsOptions {
 
 export interface UseMemoryControlsResult {
   readonly memories: readonly MemoryItem[];
-  readonly memoriesTotal: number;
   readonly selectedMemoryId: Identifier | null;
   readonly selectedMemory: MemoryItem | null;
   readonly suggestions: readonly MemorySuggestion[];
@@ -136,7 +137,7 @@ function isAbortError(error: unknown): boolean {
 }
 
 function toSurfaceError(error: unknown): MemorySurfaceError {
-  if (isPrivacyConflictProblemError(error)) {
+  if (isPrivacyConflictProblemError(error) || isRoomConflictProblemError(error)) {
     return {
       status: error.status,
       code: error.code,
@@ -211,12 +212,16 @@ function describePolicyConflict(code: PrivacyConflictCode): string {
   }
 }
 
-function describeRoomLifecycleConflict(code: PrivacyConflictCode): string {
+function describeRoomLifecycleConflict(code: PrivacyConflictCode | RoomConflictCode): string {
   switch (code) {
+    case "room_expired":
     case "approval_invalidated":
-      return "This temporary room expired or was archived before promotion completed. Refresh room state.";
+      return "This temporary room expired or was archived before the lifecycle update completed. Refresh room state.";
+    case "room_read_only":
+      return "This room is read-only and can no longer be renewed or promoted. Refresh room state.";
     case "conflicting_idempotency_key":
       return "This lifecycle request key was already used with different options. Refresh room state.";
+    case "stale_policy_revision":
     case "policy_changed":
     case "stale_revision":
     default:
@@ -319,7 +324,6 @@ export function useMemoryControls(
   );
 
   const [memories, setMemories] = useState<readonly MemoryItem[]>([]);
-  const [memoriesTotal, setMemoriesTotal] = useState(0);
   const [selectedMemoryId, setSelectedMemoryId] = useState<Identifier | null>(null);
   const [suggestions, setSuggestions] = useState<readonly MemorySuggestion[]>([]);
   const [pendingSuggestionCount, setPendingSuggestionCount] = useState(0);
@@ -394,7 +398,6 @@ export function useMemoryControls(
     suggestionListGenRef.current += 1;
     deletionListGenRef.current += 1;
     setMemories([]);
-    setMemoriesTotal(0);
     setSelectedMemoryId(null);
     setSuggestions([]);
     setPendingSuggestionCount(0);
@@ -466,7 +469,6 @@ export function useMemoryControls(
         return;
       }
       setMemories((prev) => mergeMemoryList(prev, list.items));
-      setMemoriesTotal(list.total);
       setSelectedMemoryId((prev) => {
         if (prev && list.items.some((item) => item.memory_id === prev)) {
           return prev;
@@ -568,7 +570,6 @@ export function useMemoryControls(
       if (clientVersion === clientVersionRef.current && memoryGen === memoryListGenRef.current) {
         appliedAny = true;
         setMemories((prev) => mergeMemoryList(prev, memoryList.items));
-        setMemoriesTotal(memoryList.total);
         setSelectedMemoryId((prev) => {
           if (prev && memoryList.items.some((item) => item.memory_id === prev)) {
             return prev;
@@ -860,7 +861,6 @@ export function useMemoryControls(
           return result;
         }
         setMemories((prev) => prev.filter((item) => item.memory_id !== memoryId));
-        setMemoriesTotal((prev) => Math.max(0, prev - 1));
         setLastForgetResult(result);
         setConflictByMemoryId((prev) => {
           if (!(memoryId in prev)) {
@@ -1062,7 +1062,7 @@ export function useMemoryControls(
             mountedRef.current &&
             roomScopeVersion === roomScopeVersionRef.current
           ) {
-            if (isPrivacyConflictProblemError(err)) {
+            if (isRoomConflictProblemError(err) || isPrivacyConflictProblemError(err)) {
               setRoomLifecycleConflict({
                 code: err.code,
                 detail: describeRoomLifecycleConflict(err.code),
@@ -1121,7 +1121,7 @@ export function useMemoryControls(
             mountedRef.current &&
             roomScopeVersion === roomScopeVersionRef.current
           ) {
-            if (isPrivacyConflictProblemError(err)) {
+            if (isRoomConflictProblemError(err) || isPrivacyConflictProblemError(err)) {
               setRoomLifecycleConflict({
                 code: err.code,
                 detail: describeRoomLifecycleConflict(err.code),
@@ -1252,7 +1252,6 @@ export function useMemoryControls(
 
   return {
     memories,
-    memoriesTotal,
     selectedMemoryId: selectedMemory?.memory_id ?? null,
     selectedMemory,
     suggestions,

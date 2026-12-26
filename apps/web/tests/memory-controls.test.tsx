@@ -25,6 +25,7 @@ import {
   type RoomDetail,
   type RoomPrivacyPolicy,
 } from "../src/api/memoryPrivacy";
+import { RoomConflictProblemError } from "../src/api/rooms";
 import { PrivacyConflictProblemError } from "../src/api/servicesPrivacy";
 import {
   DeletionStatusPanel,
@@ -303,6 +304,151 @@ describe("memoryPrivacy API client", () => {
         excluded_from_recall: true,
       }),
     ).rejects.toBeInstanceOf(PrivacyConflictProblemError);
+
+    // 6. Malformed nested RoomDetail from promoteRoom/renewRoom fails closed (F1)
+    const malformedRoomDetailClient = createMemoryPrivacyClient({
+      fetchImplementation: vi.fn(async () =>
+        jsonResponse(
+          {
+            room: { room_id: "room_temp_01", title: "Temp", revision: 2 },
+            policy: { room_kind: "persistent", expires_at: null },
+            members: [{ bad: true }],
+            watermark: {},
+            unread: {},
+            updated_at: "2026-12-26T06:00:00Z",
+          },
+          200,
+        ),
+      ),
+    });
+    await expect(
+      malformedRoomDetailClient.promoteRoom("room_temp_01", {
+        confirm_promotion: true,
+        expected_revision: 1,
+      }),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    // 7. HTTP 409 RoomConflictProblem on promoteRoom/renewRoom parses into RoomConflictProblemError (F2)
+    const roomConflictClient = createMemoryPrivacyClient({
+      fetchImplementation: vi.fn(async () =>
+        jsonResponse(
+          {
+            type: "https://terminalq.local/problems/room-conflict",
+            title: "Conflict",
+            status: 409,
+            detail: "The room operation could not be completed because of a conflict.",
+            code: "room_expired",
+            instance: "/api/v1/rooms/room_temp_01/promote",
+          },
+          409,
+          "application/problem+json",
+        ),
+      ),
+    });
+    await expect(
+      roomConflictClient.promoteRoom("room_temp_01", {
+        confirm_promotion: true,
+        expected_revision: 1,
+      }),
+    ).rejects.toBeInstanceOf(RoomConflictProblemError);
+  });
+
+  it("surfaces RoomConflict HTTP 409 on temporary-room promote/renew into roomLifecycleConflict recovery (F2)", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/memories/suggestions") && method === "GET") {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          pending_count: 0,
+          next_cursor: null,
+          total: 0,
+        });
+      }
+      if (url.includes("/memories") && method === "GET") {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          policy_version: 1,
+          next_cursor: null,
+          total: 0,
+        });
+      }
+      if (url.includes("/me/deletions") && method === "GET") {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          outstanding_count: 0,
+          completed_count: 0,
+          backup_retention_days: 14,
+          backup_retention_notice: "Encrypted backups age out over 14 days.",
+          next_cursor: null,
+          total: 0,
+        });
+      }
+      if (url.endsWith("/rooms/room_temp_01/privacy-policy") && method === "GET") {
+        return jsonResponse(makeTemporaryRoomPolicy(), 200);
+      }
+      if (url.endsWith("/rooms/room_temp_01/renew") && method === "POST") {
+        return jsonResponse(
+          {
+            type: "https://terminalq.local/problems/room-conflict",
+            title: "Conflict",
+            status: 409,
+            detail: "The room operation could not be completed because of a conflict.",
+            code: "room_expired",
+            instance: "/api/v1/rooms/room_temp_01/renew",
+          },
+          409,
+          "application/problem+json",
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    interface TempHarnessViewProps {
+      readonly state: ReturnType<typeof useMemoryControls>;
+    }
+
+    function TempHarnessView({ state }: TempHarnessViewProps) {
+      return (
+        <DeletionStatusPanel
+          deletions={state.deletions}
+          roomPolicy={state.roomPrivacyPolicy}
+          roomRevision={2}
+          roomLifecycleConflict={state.roomLifecycleConflict}
+          errorMessage={state.error?.detail ?? null}
+          onRenewTemporaryRoom={state.renewTemporaryRoom}
+          onRefreshRoomPolicy={state.refreshPolicy}
+        />
+      );
+    }
+
+    function TempHarness() {
+      const state = useMemoryControls({
+        roomId: "room_temp_01",
+        fetchImplementation: fetchMock,
+      });
+      return <TempHarnessView state={state} />;
+    }
+
+    render(<TempHarness />);
+
+    const renewBtn = await screen.findByRole("button", { name: "Extend 24h" });
+    fireEvent.click(renewBtn);
+
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert.textContent).toMatch(/HTTP 409 · room_expired/i);
+    });
+    const refreshBtn = screen.getByRole("button", { name: "Refresh room policy" });
+    expect(document.activeElement).toBe(refreshBtn);
+
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
   });
 });
 

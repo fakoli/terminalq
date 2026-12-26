@@ -21,6 +21,11 @@ import {
   type Timestamp,
 } from "./client";
 import {
+  createRoomsApiClient,
+  isRoomConflictProblemError,
+  type RoomConflictCode,
+} from "./rooms";
+import {
   PrivacyConflictProblemError,
   isPrivacyConflictProblemError,
   type PrivacyConflictCode,
@@ -30,11 +35,13 @@ import {
 
 export {
   isPrivacyConflictProblemError,
+  isRoomConflictProblemError,
   type ApiClientOptions,
   type FetchImplementation,
   type Identifier,
   type PrivacyConflictCode,
   type PrivacyConflictProblem,
+  type RoomConflictCode,
   type ServiceProviderKind,
   type Timestamp,
 };
@@ -954,32 +961,6 @@ function isRoomPrivacyPolicyShape(value: unknown): value is RoomPrivacyPolicy {
   );
 }
 
-function isRoomDetailShape(value: unknown): value is RoomDetail {
-  if (
-    !isRecord(value) ||
-    !hasExactKeys(value, ["room", "policy", "members", "watermark", "unread", "updated_at"])
-  ) {
-    return false;
-  }
-  if (!isRecord(value.room) || !isRecord(value.policy)) {
-    return false;
-  }
-  return (
-    isIdentifier(value.room.room_id) &&
-    typeof value.room.title === "string" &&
-    value.room.title.length >= 1 &&
-    isSafeIntegerAtLeast(value.room.revision, 0) &&
-    typeof value.policy.room_kind === "string" &&
-    ROOM_KINDS.has(value.policy.room_kind) &&
-    isOptionalNullableUtcTimestamp(value.policy.expires_at) &&
-    Array.isArray(value.members) &&
-    isRecord(value.watermark) &&
-    isRecord(value.unread) &&
-    typeof value.updated_at === "string" &&
-    isUtcTimestamp(value.updated_at)
-  );
-}
-
 async function requestJson<T>(
   fetchImpl: FetchImplementation,
   url: string,
@@ -1024,6 +1005,15 @@ export function createMemoryPrivacyClient(
 ): MemoryPrivacyApiClient {
   const baseUrl = options.baseUrl ?? "/api/v1";
   const fetchImpl = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
+  const roomsClient = createRoomsApiClient({
+    baseUrl,
+    fetchImplementation: (input, init) =>
+      fetchImpl(input, {
+        ...init,
+        credentials: "same-origin",
+        cache: "no-store",
+      }),
+  });
 
   return {
     listMemories(query?: MemoriesListQuery, signal?: AbortSignal): Promise<MemoryList> {
@@ -1267,44 +1257,28 @@ export function createMemoryPrivacyClient(
       );
     },
 
-    promoteRoom(
+    async promoteRoom(
       roomId: Identifier,
       request: RoomPromoteRequest,
       signal?: AbortSignal,
     ): Promise<RoomDetail> {
-      const safeId = assertIdentifier(roomId, "room identifier");
-      return requestJson(
-        fetchImpl,
-        buildUrl(baseUrl, `/rooms/${safeId}/promote`),
-        {
-          method: "POST",
-          signal,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request),
-        },
-        200,
-        isRoomDetailShape,
-      );
+      const detail = await roomsClient.promoteRoom(roomId, request, signal);
+      if (containsForbiddenCredentialKey(detail)) {
+        throw new ApiPayloadError();
+      }
+      return detail;
     },
 
-    renewRoom(
+    async renewRoom(
       roomId: Identifier,
       request: RoomRenewRequest,
       signal?: AbortSignal,
     ): Promise<RoomDetail> {
-      const safeId = assertIdentifier(roomId, "room identifier");
-      return requestJson(
-        fetchImpl,
-        buildUrl(baseUrl, `/rooms/${safeId}/renew`),
-        {
-          method: "POST",
-          signal,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request),
-        },
-        200,
-        isRoomDetailShape,
-      );
+      const detail = await roomsClient.renewRoom(roomId, request, signal);
+      if (containsForbiddenCredentialKey(detail)) {
+        throw new ApiPayloadError();
+      }
+      return detail;
     },
   };
 }
