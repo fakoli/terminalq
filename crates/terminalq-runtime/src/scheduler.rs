@@ -1490,6 +1490,10 @@ impl TurnScheduler {
                         code: RoomConflictCode::StaleRevision,
                         ..
                     }) => return Ok(true),
+                    Err(TurnStoreError::IllegalStateTransition { .. }) => {
+                        // Turn already settled to a terminal state on a concurrent drain.
+                        return Ok(false);
+                    }
                     Err(TurnStoreError::AuthorizationDenied { .. })
                     | Err(TurnStoreError::Conflict {
                         code: RoomConflictCode::BudgetExceeded,

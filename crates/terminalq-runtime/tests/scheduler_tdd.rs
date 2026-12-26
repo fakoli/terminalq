@@ -856,7 +856,9 @@ async fn pre_execution_and_pre_publication_reauthorization_blocks_revoked_work_a
 
 struct SlowClockExecutor {
     clock: Arc<ManualSchedulerClock>,
+    turns: TurnStore,
     slow_bot: String,
+    fast_bot: String,
     advance_secs: u64,
 }
 
@@ -867,12 +869,33 @@ impl ScheduledBotExecutor for SlowClockExecutor {
         _lifecycle: RunLifecycleHandle,
     ) -> BoxedExecutionFuture {
         let clock = Arc::clone(&self.clock);
+        let turns = self.turns.clone();
         let is_slow = ctx.bot_principal_id.as_str() == self.slow_bot;
+        let fast_bot = self.fast_bot.clone();
         let advance_secs = self.advance_secs;
         Box::pin(async move {
             if is_slow {
-                // Simulate a run that consumes >= 60s before returning.
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                // Deterministically wait until the fast sibling has published before
+                // advancing the shared manual clock by 60s so there is no race on
+                // the shared clock.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(snap) = turns
+                        .get_scheduler_turn(&ctx.room_id, &ctx.turn_id, &clock.now_rfc3339())
+                        .await
+                        && snap
+                            .turn
+                            .runs
+                            .iter()
+                            .any(|r| r.bot_principal_id == fast_bot && r.status == "completed")
+                    {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 clock.advance(Duration::from_secs(advance_secs));
             }
             BotExecutionOutcome::Publish(BotReplyDraft::dispatch(
@@ -931,7 +954,9 @@ async fn run_timeouts_enforce_60s_default_d007_and_wall_clock_bounds() {
         RevocationBus::new(),
         Arc::new(SlowClockExecutor {
             clock: Arc::clone(&clock),
+            turns: fixture.turns.clone(),
             slow_bot: "prn_vigil_bot".to_owned(),
+            fast_bot: "prn_quill_bot".to_owned(),
             advance_secs: 60,
         }),
     )
