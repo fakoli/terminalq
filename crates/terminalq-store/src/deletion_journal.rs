@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 use crate::disclosures::PrivacyDurableEvent;
+use crate::events::{RedactedDeletionTombstone, redact_replay_payload_object_in_place};
 use crate::memory_store::{
     DELETED_CITATION_LABEL, DELETED_CITATION_REASON, DeletionSurfaceProgressRecord,
     ForgetMemoryRequest, MemoryForgetOutcome, MemoryStore, MemoryStoreError,
@@ -4178,31 +4179,10 @@ async fn purge_saved_memory_replay_payloads(
         }
 
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&payload_json) {
-            let mut changed = false;
-            if let Some(obj) = value.as_object_mut() {
-                for sensitive_key in [
-                    "subject",
-                    "content",
-                    "body",
-                    "summary",
-                    "excerpt",
-                    "proposed_subject",
-                    "proposed_content",
-                    "proposed_summary",
-                ] {
-                    if obj.contains_key(sensitive_key) {
-                        obj.insert(
-                            sensitive_key.to_owned(),
-                            serde_json::json!("[redacted:deleted]"),
-                        );
-                        changed = true;
-                    }
-                }
-                if obj.get("redacted_for_deletion").is_none() && event_type != "memory.updated" {
-                    obj.insert("redacted_for_deletion".to_owned(), serde_json::json!(true));
-                    changed = true;
-                }
-            }
+            let changed = value
+                .as_object_mut()
+                .map(redact_replay_payload_object_in_place)
+                .unwrap_or(false);
             if changed {
                 let updated_json = serde_json::to_string(&value).map_err(|_| {
                     DeletionJournalError::CorruptData("failed to serialize redacted replay event")
@@ -4457,13 +4437,16 @@ async fn purge_temporary_room_replay_tx(
         .await?;
 
     // Redact replay payloads in durable_events for the expired temporary room
-    // while retaining content-free tombstone/progress events.
-    let redacted_payload = serde_json::json!({
-        "redacted_for_deletion": true,
-        "room_id_digest": compute_resource_digest(room_id),
-        "purged_at": now_iso,
+    // using the strict closed-schema RedactedDeletionTombstone while retaining
+    // content-free tombstone/progress events.
+    let redacted_payload = serde_json::to_string(&RedactedDeletionTombstone {
+        redacted_for_deletion: true,
+        room_id_digest: compute_resource_digest(room_id),
+        purged_at: now_iso.to_owned(),
     })
-    .to_string();
+    .map_err(|_| {
+        DeletionJournalError::CorruptData("failed to serialize temporary room redaction tombstone")
+    })?;
 
     sqlx::query(
         "UPDATE durable_events
@@ -4472,6 +4455,25 @@ async fn purge_temporary_room_replay_tx(
            AND event_type NOT IN ('room.expired', 'deletion.progressed')",
     )
     .bind(&redacted_payload)
+    .bind(room_id)
+    .execute(&mut *conn)
+    .await?;
+
+    // Synchronize durable_event_retention_floors with the retained event range
+    // whenever room_mutation_heads tracks this room.
+    sqlx::query(
+        "INSERT INTO durable_event_retention_floors (room_id, first_retained_sequence)
+         SELECT
+             heads.room_id,
+             COALESCE(
+                 (SELECT MIN(room_sequence) FROM durable_events WHERE room_id = heads.room_id),
+                 heads.last_event_sequence + 1
+             )
+         FROM room_mutation_heads AS heads
+         WHERE heads.room_id = ?
+         ON CONFLICT(room_id) DO UPDATE
+         SET first_retained_sequence = excluded.first_retained_sequence",
+    )
     .bind(room_id)
     .execute(&mut *conn)
     .await?;

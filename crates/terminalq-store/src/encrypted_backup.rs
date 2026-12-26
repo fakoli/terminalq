@@ -1201,30 +1201,10 @@ async fn apply_supplementary_restore_reconciliation(
                         continue;
                     }
                     if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_json) {
-                        let mut changed = false;
-                        if let Some(obj) = val.as_object_mut() {
-                            for key in [
-                                "subject",
-                                "content",
-                                "body",
-                                "summary",
-                                "excerpt",
-                                "proposed_subject",
-                                "proposed_content",
-                                "proposed_summary",
-                            ] {
-                                if obj.contains_key(key)
-                                    && obj.get(key).and_then(|v| v.as_str())
-                                        != Some("[redacted:deleted]")
-                                {
-                                    obj.insert(
-                                        key.to_owned(),
-                                        serde_json::json!("[redacted:deleted]"),
-                                    );
-                                    changed = true;
-                                }
-                            }
-                        }
+                        let changed = val
+                            .as_object_mut()
+                            .map(crate::events::redact_replay_payload_object_in_place)
+                            .unwrap_or(false);
                         if changed {
                             let updated = serde_json::to_string(&val).map_err(|err| {
                                 EncryptedBackupError::IntegrityMismatch(err.to_string())
