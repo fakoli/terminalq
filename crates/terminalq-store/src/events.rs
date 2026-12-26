@@ -1,8 +1,8 @@
 //! Authorized, room-scoped reads from the committed durable event log.
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::fmt;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, Revision};
@@ -15,6 +15,29 @@ pub const RUNTIME_DURABLE_EVENT_TYPES: &[&str] = &[
     "approval.requested",
     "approval.resolved",
 ];
+
+/// Additive durable multi-bot room SSE event types registered for `terminalq-sse-v1`.
+pub const ROOM_DURABLE_EVENT_TYPES: &[&str] = &[
+    "room.updated",
+    "room.archived",
+    "room.expired",
+    "member.joined",
+    "member.removed",
+    "invitation.updated",
+    "message.created",
+    "turn.updated",
+    "bot.run.updated",
+    "handoff.created",
+    "pin.updated",
+    "read.state.updated",
+];
+
+/// Authorized caller history boundary and optional temporary-room expiry deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomAccessBoundary {
+    pub history_visible_from_seq: i64,
+    pub expires_at: Option<DateTime<Utc>>,
+}
 
 /// Why incremental replay cannot safely continue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +66,26 @@ pub struct ReplayLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayWindow {
     latest_sequence: i64,
+    history_visible_from_seq: i64,
+    replay_start_after: i64,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl ReplayWindow {
     pub const fn latest_sequence(self) -> i64 {
         self.latest_sequence
+    }
+
+    pub const fn history_visible_from_seq(self) -> i64 {
+        self.history_visible_from_seq
+    }
+
+    pub const fn replay_start_after(self) -> i64 {
+        self.replay_start_after
+    }
+
+    pub const fn expires_at(self) -> Option<DateTime<Utc>> {
+        self.expires_at
     }
 }
 
@@ -238,28 +276,35 @@ impl EventStore {
         principal_id: &PrincipalId,
         room_id: &RoomId,
     ) -> Result<(), EventStoreError> {
-        let room_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
-                .bind(room_id.as_str())
-                .fetch_one(&self.pool)
-                .await?;
-        if !room_exists {
-            return Err(EventStoreError::RoomNotFound);
-        }
-        let authorized: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
-             )",
+        self.authorize_room_with_boundary(principal_id, room_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// Confirms active membership, room non-expiry, and returns the caller's
+    /// `history_visible_from_seq` boundary and optional temporary-room expiry.
+    pub async fn authorize_room_with_boundary(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+    ) -> Result<RoomAccessBoundary, EventStoreError> {
+        self.authorize_room_with_boundary_at(
+            principal_id,
+            room_id,
+            DateTime::<Utc>::from(std::time::SystemTime::now()),
         )
-        .bind(room_id.as_str())
-        .bind(principal_id.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        if authorized {
-            Ok(())
-        } else {
-            Err(EventStoreError::Unauthorized)
-        }
+        .await
+    }
+
+    /// Deterministic clock variant of [`Self::authorize_room_with_boundary`].
+    pub async fn authorize_room_with_boundary_at(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+        now: DateTime<Utc>,
+    ) -> Result<RoomAccessBoundary, EventStoreError> {
+        let mut conn = self.pool.acquire().await?;
+        authorize_room_conn(&mut conn, principal_id, room_id, now).await
     }
 
     /// Opens an authorized, transactionally consistent replay window.
@@ -269,6 +314,25 @@ impl EventStore {
         room_id: &RoomId,
         after_sequence: Option<ReplayCursor>,
         limits: ReplayLimits,
+    ) -> Result<ReplayDecision, EventStoreError> {
+        self.replay_at(
+            principal_id,
+            room_id,
+            after_sequence,
+            limits,
+            DateTime::<Utc>::from(std::time::SystemTime::now()),
+        )
+        .await
+    }
+
+    /// Deterministic clock variant of [`Self::replay`].
+    pub async fn replay_at(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+        after_sequence: Option<ReplayCursor>,
+        limits: ReplayLimits,
+        now: DateTime<Utc>,
     ) -> Result<ReplayDecision, EventStoreError> {
         let event_cap =
             i64::try_from(limits.event_cap).map_err(|_| EventStoreError::InvalidCursor)?;
@@ -281,27 +345,7 @@ impl EventStore {
             return Err(EventStoreError::InvalidCursor);
         }
         let mut transaction = self.pool.begin().await?;
-
-        let room_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
-                .bind(room_id.as_str())
-                .fetch_one(&mut *transaction)
-                .await?;
-        if !room_exists {
-            return Err(EventStoreError::RoomNotFound);
-        }
-        let authorized: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
-             )",
-        )
-        .bind(room_id.as_str())
-        .bind(principal_id.as_str())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !authorized {
-            return Err(EventStoreError::Unauthorized);
-        }
+        let boundary = authorize_room_conn(&mut transaction, principal_id, room_id, now).await?;
 
         let latest_sequence: i64 = sqlx::query_scalar(
             "SELECT COALESCE( \
@@ -332,20 +376,28 @@ impl EventStore {
             });
         }
 
+        // Enforce caller's history boundary: never replay events below
+        // `history_visible_from_seq`.
+        let floor_after = boundary
+            .history_visible_from_seq
+            .saturating_sub(1)
+            .min(latest_sequence);
+        let effective_after = cursor.max(floor_after);
+
         let earliest_sequence: Option<i64> =
             sqlx::query_scalar("SELECT MIN(room_sequence) FROM durable_events WHERE room_id = ?")
                 .bind(room_id.as_str())
                 .fetch_one(&mut *transaction)
                 .await?;
 
-        if cursor < latest_sequence {
+        if effective_after < latest_sequence {
             let Some(earliest_sequence) = earliest_sequence else {
                 return Ok(ReplayDecision::Reset {
                     reason: ReplayReset::ReplayExpired,
                     latest_sequence,
                 });
             };
-            let expected_first = cursor
+            let expected_first = effective_after
                 .checked_add(1)
                 .ok_or(EventStoreError::InvalidCursor)?;
             if earliest_sequence > expected_first {
@@ -357,7 +409,12 @@ impl EventStore {
         }
 
         transaction.commit().await?;
-        Ok(ReplayDecision::Events(ReplayWindow { latest_sequence }))
+        Ok(ReplayDecision::Events(ReplayWindow {
+            latest_sequence,
+            history_visible_from_seq: boundary.history_visible_from_seq,
+            replay_start_after: effective_after,
+            expires_at: boundary.expires_at,
+        }))
     }
 
     /// Fetches the next bounded page for a previously opened replay window.
@@ -371,6 +428,27 @@ impl EventStore {
         through_sequence: i64,
         limits: ReplayLimits,
     ) -> Result<ReplayPageDecision, EventStoreError> {
+        self.replay_page_at(
+            principal_id,
+            room_id,
+            after_sequence,
+            through_sequence,
+            limits,
+            DateTime::<Utc>::from(std::time::SystemTime::now()),
+        )
+        .await
+    }
+
+    /// Deterministic clock variant of [`Self::replay_page`].
+    pub async fn replay_page_at(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+        after_sequence: i64,
+        through_sequence: i64,
+        limits: ReplayLimits,
+        now: DateTime<Utc>,
+    ) -> Result<ReplayPageDecision, EventStoreError> {
         let event_cap =
             i64::try_from(limits.event_cap).map_err(|_| EventStoreError::InvalidCursor)?;
         let byte_cap =
@@ -381,34 +459,20 @@ impl EventStore {
         }
 
         let mut transaction = self.pool.begin().await?;
-        let room_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
-                .bind(room_id.as_str())
-                .fetch_one(&mut *transaction)
-                .await?;
-        if !room_exists {
-            return Err(EventStoreError::RoomNotFound);
-        }
-        let authorized: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
-             )",
-        )
-        .bind(room_id.as_str())
-        .bind(principal_id.as_str())
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !authorized {
-            return Err(EventStoreError::Unauthorized);
-        }
-        if after_sequence == through_sequence {
+        let boundary = authorize_room_conn(&mut transaction, principal_id, room_id, now).await?;
+        let floor_after = boundary
+            .history_visible_from_seq
+            .saturating_sub(1)
+            .min(through_sequence);
+        let effective_after = after_sequence.max(floor_after);
+        if effective_after >= through_sequence {
             transaction.commit().await?;
             return Ok(ReplayPageDecision::Events(ReplayPage {
                 events: Vec::new(),
             }));
         }
 
-        let expected_first = after_sequence
+        let expected_first = effective_after
             .checked_add(1)
             .ok_or(EventStoreError::InvalidCursor)?;
         let earliest_sequence: Option<i64> =
@@ -440,7 +504,7 @@ impl EventStore {
              LIMIT ?",
         )
         .bind(room_id.as_str())
-        .bind(after_sequence)
+        .bind(effective_after)
         .bind(through_sequence)
         .bind(event_cap)
         .fetch_all(&mut *transaction)
@@ -485,13 +549,13 @@ impl EventStore {
              ORDER BY room_sequence ASC",
         )
         .bind(room_id.as_str())
-        .bind(after_sequence)
+        .bind(effective_after)
         .bind(page_end)
         .fetch_all(&mut *transaction)
         .await?;
         transaction.commit().await?;
 
-        let expected_count = usize::try_from(page_end - after_sequence)
+        let expected_count = usize::try_from(page_end - effective_after)
             .map_err(|_| EventStoreError::CorruptData("invalid replay page size"))?;
         if rows.len() != expected_count {
             return Ok(ReplayPageDecision::Reset {
@@ -574,6 +638,101 @@ impl EventStore {
     }
 }
 
+async fn authorize_room_conn(
+    conn: &mut SqliteConnection,
+    principal_id: &PrincipalId,
+    room_id: &RoomId,
+    now: DateTime<Utc>,
+) -> Result<RoomAccessBoundary, EventStoreError> {
+    let room_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+        .bind(room_id.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+    if !room_exists {
+        return Err(EventStoreError::RoomNotFound);
+    }
+
+    let mut expires_at = None;
+    let has_room_settings: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_settings')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_room_settings {
+        let settings: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT room_kind, room_status, expires_at FROM room_settings WHERE room_id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((room_kind, room_status, raw_expires_at)) = settings {
+            if room_status == "expired" {
+                return Err(EventStoreError::Unauthorized);
+            }
+            if room_kind == "temporary" {
+                if let Some(raw_exp) = raw_expires_at {
+                    let parsed = DateTime::parse_from_rfc3339(&raw_exp)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .map_err(|_| {
+                            EventStoreError::CorruptData("invalid temporary room expires_at")
+                        })?;
+                    if parsed <= now {
+                        return Err(EventStoreError::Unauthorized);
+                    }
+                    expires_at = Some(parsed);
+                }
+            }
+        }
+    }
+
+    let authorized: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ? \
+         )",
+    )
+    .bind(room_id.as_str())
+    .bind(principal_id.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    if !authorized {
+        return Err(EventStoreError::Unauthorized);
+    }
+
+    let mut history_visible_from_seq = 0_i64;
+    let has_member_details: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'room_member_details')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_member_details {
+        let detail: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status, history_visible_from_seq \
+             FROM room_member_details \
+             WHERE room_id = ? AND principal_id = ?",
+        )
+        .bind(room_id.as_str())
+        .bind(principal_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((status, visible_from)) = detail {
+            if status != "active" {
+                return Err(EventStoreError::Unauthorized);
+            }
+            if visible_from < 0 {
+                return Err(EventStoreError::CorruptData(
+                    "negative history_visible_from_seq",
+                ));
+            }
+            history_visible_from_seq = visible_from;
+        }
+    }
+
+    Ok(RoomAccessBoundary {
+        history_visible_from_seq,
+        expires_at,
+    })
+}
+
 fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
     let (
         event_id,
@@ -605,14 +764,19 @@ fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
     if entity_revision < 1 {
         return Err(EventStoreError::CorruptData("invalid entity revision"));
     }
-    let entity_id = ResourceId::parse(entity_id)
+    let parsed_room_id =
+        RoomId::parse(room_id).map_err(|_| EventStoreError::CorruptData("invalid room id"))?;
+    let mut parsed_entity_id = ResourceId::parse(entity_id)
         .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?;
     let entity_revision = Revision::from_i64(entity_revision)
         .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
-    let is_declared_event_type = matches!(
-        event_type.as_str(),
-        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
-    ) || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
+    let is_room_event = ROOM_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
+    let is_declared_event_type = is_room_event
+        || matches!(
+            event_type.as_str(),
+            "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
+        )
+        || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
     if !is_declared_event_type {
         return Err(EventStoreError::CorruptData("undeclared event type"));
     }
@@ -620,21 +784,34 @@ fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
         return Err(EventStoreError::CorruptData("invalid event cause kind"));
     }
     validate_utc_timestamp(&occurred_at)?;
-    crate::tx::validate_persisted_event_payload(
-        &event_type,
-        &payload_json,
-        &entity_id,
-        entity_revision,
-    )
-    .map_err(EventStoreError::CorruptData)?;
+    if is_room_event {
+        if let Some(projected) = validate_room_event_payload(
+            &event_type,
+            &payload_json,
+            &parsed_room_id,
+            &parsed_entity_id,
+            entity_revision,
+        )
+        .map_err(EventStoreError::CorruptData)?
+        {
+            parsed_entity_id = projected;
+        }
+    } else {
+        crate::tx::validate_persisted_event_payload(
+            &event_type,
+            &payload_json,
+            &parsed_entity_id,
+            entity_revision,
+        )
+        .map_err(EventStoreError::CorruptData)?;
+    }
     Ok(DurableEvent {
         event_id: EventId::parse(event_id)
             .map_err(|_| EventStoreError::CorruptData("invalid event id"))?,
-        room_id: RoomId::parse(room_id)
-            .map_err(|_| EventStoreError::CorruptData("invalid room id"))?,
+        room_id: parsed_room_id,
         room_sequence,
         event_type,
-        entity_id,
+        entity_id: parsed_entity_id,
         entity_revision,
         cause_kind,
         actor_principal_id: actor_principal_id
@@ -644,6 +821,217 @@ fn decode_event(row: DurableEventRow) -> Result<DurableEvent, EventStoreError> {
         occurred_at,
         payload_json,
     })
+}
+
+fn validate_room_event_payload(
+    event_type: &str,
+    payload_json: &str,
+    room_id: &RoomId,
+    entity_id: &ResourceId,
+    entity_revision: Revision,
+) -> Result<Option<ResourceId>, &'static str> {
+    let value: Value = serde_json::from_str(payload_json)
+        .map_err(|_| "durable event payload does not match its declared contract")?;
+    let object = value
+        .as_object()
+        .ok_or("durable event payload is not an object")?;
+    let rev = entity_revision.get();
+
+    let req_id = |field: &str| -> Result<&str, &'static str> {
+        let s = object
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or("durable event payload missing required identifier field")?;
+        if !valid_contract_identifier(s) {
+            return Err("durable event payload contains invalid identifier");
+        }
+        Ok(s)
+    };
+    let req_u64 = |field: &str| -> Result<u64, &'static str> {
+        object
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or("durable event payload missing required integer field")
+    };
+    let req_str = |field: &str| -> Result<&str, &'static str> {
+        object
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or("durable event payload missing required string field")
+    };
+
+    match event_type {
+        "room.updated" => {
+            if req_id("room_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("room.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_str("room_kind")?,
+                req_str("room_status")?,
+                req_u64("policy_revision")?,
+                req_u64("roster_revision")?,
+            );
+            Ok(None)
+        }
+        "room.archived" => {
+            if req_id("room_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("room.archived payload does not match entity binding");
+            }
+            let _ = (
+                req_str("archived_at")?,
+                req_u64("cancelled_run_count")?,
+                req_u64("revoked_invitation_count")?,
+            );
+            Ok(None)
+        }
+        "room.expired" => {
+            if req_id("room_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("room.expired payload does not match entity binding");
+            }
+            let _ = (req_str("expired_at")?, req_str("policy_reason")?);
+            Ok(None)
+        }
+        "member.joined" => {
+            let pid = req_id("principal_id")?;
+            if (entity_id.as_str() != pid && entity_id.as_str() != room_id.as_str())
+                || req_u64("roster_revision")? != rev
+            {
+                return Err("member.joined payload does not match entity binding");
+            }
+            let _ = (
+                req_str("kind")?,
+                req_str("display_name")?,
+                req_str("room_role")?,
+                req_u64("history_visible_from_seq")?,
+            );
+            if entity_id.as_str() != pid {
+                return Ok(Some(
+                    ResourceId::parse(pid).map_err(|_| "invalid member.joined principal_id")?,
+                ));
+            }
+            Ok(None)
+        }
+        "member.removed" => {
+            let pid = req_id("principal_id")?;
+            if (entity_id.as_str() != pid && entity_id.as_str() != room_id.as_str())
+                || req_u64("roster_revision")? != rev
+            {
+                return Err("member.removed payload does not match entity binding");
+            }
+            let _ = (req_str("kind")?, req_u64("cancelled_run_count")?);
+            if object.get("authorship_retained").and_then(Value::as_bool) != Some(true) {
+                return Err("member.removed authorship_retained must be true");
+            }
+            if entity_id.as_str() != pid {
+                return Ok(Some(
+                    ResourceId::parse(pid).map_err(|_| "invalid member.removed principal_id")?,
+                ));
+            }
+            Ok(None)
+        }
+        "invitation.updated" => {
+            if req_id("invitation_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("invitation.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_id("invitee_principal_id")?,
+                req_str("invitee_kind")?,
+                req_str("room_role")?,
+                req_str("status")?,
+            );
+            Ok(None)
+        }
+        "message.created" => {
+            if req_id("contribution_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("message.created payload does not match entity binding");
+            }
+            if req_u64("order")? < 1 {
+                return Err("message.created order must be >= 1");
+            }
+            let _ = (
+                req_id("author_principal_id")?,
+                req_str("author_kind")?,
+                req_str("contribution_kind")?,
+            );
+            Ok(None)
+        }
+        "turn.updated" => {
+            if req_id("turn_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("turn.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_id("trigger_contribution_id")?,
+                req_str("status")?,
+                req_u64("input_cutoff_seq")?,
+            );
+            Ok(None)
+        }
+        "bot.run.updated" => {
+            if req_id("run_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("bot.run.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_id("turn_id")?,
+                req_id("bot_principal_id")?,
+                req_str("status")?,
+            );
+            if req_u64("execution_generation")? < 1 {
+                return Err("bot.run.updated execution_generation must be >= 1");
+            }
+            Ok(None)
+        }
+        "handoff.created" => {
+            if req_id("handoff_id")? != entity_id.as_str() {
+                return Err("handoff.created payload does not match entity binding");
+            }
+            let _ = (
+                req_id("turn_id")?,
+                req_id("requester_principal_id")?,
+                req_id("target_principal_id")?,
+                req_id("parent_run_id")?,
+                req_id("originating_message_id")?,
+                req_str("status")?,
+            );
+            if req_u64("hop_depth")? < 1 {
+                return Err("handoff.created hop_depth must be >= 1");
+            }
+            Ok(None)
+        }
+        "pin.updated" => {
+            if req_id("pin_id")? != entity_id.as_str() || req_u64("revision")? != rev {
+                return Err("pin.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_str("scope")?,
+                req_str("target_kind")?,
+                req_id("target_id")?,
+                req_str("action")?,
+            );
+            Ok(None)
+        }
+        "read.state.updated" => {
+            let pid = req_id("principal_id")?;
+            if (entity_id.as_str() != pid && entity_id.as_str() != room_id.as_str())
+                || req_u64("revision")? != rev
+            {
+                return Err("read.state.updated payload does not match entity binding");
+            }
+            let _ = (
+                req_u64("last_read_seq")?,
+                req_u64("unread_replies")?,
+                req_u64("unread_mentions")?,
+                req_u64("unread_approvals")?,
+            );
+            if entity_id.as_str() != pid {
+                return Ok(Some(
+                    ResourceId::parse(pid)
+                        .map_err(|_| "invalid read.state.updated principal_id")?,
+                ));
+            }
+            Ok(None)
+        }
+        _ => Err("undeclared room event type"),
+    }
 }
 
 fn valid_contract_identifier(value: &str) -> bool {

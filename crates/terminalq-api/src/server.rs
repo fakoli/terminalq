@@ -5,6 +5,12 @@ use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use crate::live_night_wire::LiveNightWireService;
 use crate::live_portfolio::LivePortfolioService;
+use crate::rooms_lifecycle::{RoomPromotionPrivacyHook, RoomsLifecycleState};
+use crate::rooms_membership::RoomsMembershipState;
+use crate::rooms_messages::RoomsMessagesState;
+use crate::rooms_search_pins::RoomsSearchPinsState;
+use crate::rooms_state::RoomsStateRouterState;
+use crate::rooms_turns::RoomsTurnsState;
 use crate::runtime_approval_routes::RuntimeApprovalRoutesState;
 use crate::runtime_routes::{
     RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
@@ -29,7 +35,12 @@ use terminalq_store::dispatch::{
     DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
 };
 use terminalq_store::events::EventStore;
+use terminalq_store::membership::MembershipStore;
+use terminalq_store::messages::MessageStore;
+use terminalq_store::room_lifecycle::RoomLifecycleStore;
+use terminalq_store::search_pins::SearchPinsStore;
 use terminalq_store::tx::AtomicMutationStore;
+use terminalq_store::user_room_state::UserRoomStateStore;
 use tokio::net::TcpListener;
 
 const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
@@ -151,12 +162,13 @@ impl PreparedServerServices {
             ownership: self.ownership,
             progress_schedule: None,
             runtime_cancellation: self.runtime_cancellation,
+            promotion_privacy_hook: None,
         }
     }
 }
 
 /// Fully initialized production services retained for the server lifetime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerServices {
     sse: crate::sse::SseService,
     mutations: AtomicMutationStore,
@@ -165,6 +177,25 @@ pub struct ServerServices {
     ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
+    promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
+}
+
+impl std::fmt::Debug for ServerServices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerServices")
+            .field("sse", &self.sse)
+            .field("mutations", &self.mutations)
+            .field("preferences", &self.preferences)
+            .field("dispatcher", &self.dispatcher)
+            .field("ownership", &self.ownership)
+            .field("progress_schedule", &self.progress_schedule)
+            .field("runtime_cancellation", &self.runtime_cancellation)
+            .field(
+                "has_promotion_privacy_hook",
+                &self.promotion_privacy_hook.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl ServerServices {
@@ -194,6 +225,14 @@ impl ServerServices {
     /// integration tests. Production keeps the default observation window.
     pub fn with_progress_schedule(mut self, schedule: ProgressSchedule) -> Self {
         self.progress_schedule = Some(schedule);
+        self
+    }
+
+    /// Wires `T405`'s optional [`RoomPromotionPrivacyHook`] into the mounted
+    /// [`RoomsLifecycleState`] so `POST /api/v1/rooms/{room_id}/promote`
+    /// enforces atomic privacy confirmation without duplicating the route.
+    pub fn with_promotion_privacy_hook(mut self, hook: Arc<dyn RoomPromotionPrivacyHook>) -> Self {
+        self.promotion_privacy_hook = Some(hook);
         self
     }
 }
@@ -432,6 +471,7 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
     )
 }
 
@@ -452,6 +492,7 @@ pub fn router_with_auth_and_preferences(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
     )
 }
 
@@ -475,6 +516,7 @@ pub fn router_with_auth_and_runtime(
         None,
         None,
         runtime_cancellation,
+        None,
     )
 }
 
@@ -495,6 +537,7 @@ pub fn router_with_auth_and_sse(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
     )
 }
 
@@ -518,6 +561,8 @@ pub fn router_with_auth_and_live(
         live_portfolio,
         live_night_wire,
         RuntimeCancellationRegistry::new(),
+        None,
+        None,
     )
 }
 
@@ -537,6 +582,7 @@ pub fn router_with_auth_and_services(
         ownership,
         progress_schedule,
         runtime_cancellation,
+        promotion_privacy_hook,
     } = services;
     let submission_dispatcher = dispatcher.handle();
     router_with_optional_services(
@@ -549,6 +595,7 @@ pub fn router_with_auth_and_services(
         Some(submission_dispatcher),
         progress_schedule,
         runtime_cancellation,
+        promotion_privacy_hook,
     )
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
@@ -566,7 +613,9 @@ fn router_with_optional_services(
     submission_dispatcher: Option<EventDispatchHandle>,
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
+    promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
 ) -> Router {
+    let event_dispatcher = submission_dispatcher.clone();
     let submission = match config.mode {
         crate::config::Mode::Synthetic => {
             let store = match (submission_store, submission_dispatcher) {
@@ -613,6 +662,8 @@ fn router_with_optional_services(
         live_portfolio,
         live_night_wire,
         runtime_cancellation,
+        event_dispatcher,
+        promotion_privacy_hook,
     )
 }
 
@@ -635,6 +686,8 @@ fn router_with_components(
     live_portfolio: LivePortfolioService,
     live_night_wire: Option<LiveNightWireService>,
     runtime_cancellation: RuntimeCancellationRegistry,
+    event_dispatcher: Option<EventDispatchHandle>,
+    promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
@@ -728,7 +781,8 @@ fn router_with_components(
         runtime_cancellation,
     );
     let runtime_cancel_hook = runtime_state.cancellation_hook();
-    let runtime_approval_state = RuntimeApprovalRoutesState::new(auth.clone(), runtime_pool);
+    let runtime_approval_state =
+        RuntimeApprovalRoutesState::new(auth.clone(), runtime_pool.clone());
 
     let mut app = Router::new()
         .route("/", get(index))
@@ -745,6 +799,50 @@ fn router_with_components(
             runtime_approval_state,
         ));
 
+    let mut run_cancel_fallback: Option<Router> = None;
+    if let Some(pool) = runtime_pool {
+        let mut lifecycle_state =
+            RoomsLifecycleState::new(auth.clone(), RoomLifecycleStore::new(pool.clone()));
+        if let Some(hook) = promotion_privacy_hook {
+            lifecycle_state = lifecycle_state.with_promotion_privacy_hook(hook);
+        }
+        let membership_state =
+            RoomsMembershipState::new(auth.clone(), MembershipStore::new(pool.clone()));
+        let messages_state = RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
+        let search_pins_state =
+            RoomsSearchPinsState::new(auth.clone(), SearchPinsStore::new(pool.clone()));
+        let rooms_state =
+            RoomsStateRouterState::new(auth.clone(), UserRoomStateStore::new(pool.clone()));
+        let mut turns_state = RoomsTurnsState::new(auth.clone(), pool)
+            .with_runtime_cancellation_hook(runtime_cancel_hook.clone());
+        if let Some(dispatcher) = event_dispatcher.as_ref() {
+            turns_state = turns_state.with_dispatcher(dispatcher.clone());
+        }
+
+        let mut room_routers = Router::new()
+            .merge(crate::rooms_lifecycle::router_with_state(lifecycle_state))
+            .merge(crate::rooms_membership::router_with_state(membership_state))
+            .merge(crate::rooms_messages::router_with_state(messages_state))
+            .merge(crate::rooms_search_pins::router_with_state(
+                search_pins_state,
+            ))
+            .merge(crate::rooms_state::router_with_state(rooms_state))
+            .merge(crate::rooms_turns::router_without_run_cancel(
+                turns_state.clone(),
+            ));
+        let mut cancel_router = crate::rooms_turns::run_cancel_router(turns_state);
+        if let Some(dispatcher) = event_dispatcher {
+            room_routers = room_routers
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher.clone()));
+            cancel_router = cancel_router
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher));
+        }
+        app = app.merge(room_routers);
+        run_cancel_fallback = Some(cancel_router);
+    }
+
     if let Some(live_nw) = live_night_wire {
         app = app.merge(crate::live_night_wire::router(auth, live_nw));
     } else {
@@ -757,8 +855,27 @@ fn router_with_components(
             app = app.merge(crate::sse::router(auth, sse));
         }
     }
+    if let Some(cancel_router) = run_cancel_fallback {
+        app = app.fallback_service(cancel_router);
+    }
     app.layer(Extension(runtime_cancel_hook))
         .layer(middleware::from_fn(crate::routes::enforce_local_request))
+}
+
+async fn wake_event_dispatcher_on_mutation(
+    Extension(dispatcher): Extension<EventDispatchHandle>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let is_mutation = !matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let response = next.run(request).await;
+    if is_mutation && response.status().is_success() {
+        dispatcher.wake();
+    }
+    response
 }
 
 /// Binds the local loopback address on an explicit port.
