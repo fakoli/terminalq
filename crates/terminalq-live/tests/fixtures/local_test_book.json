@@ -1,0 +1,47 @@
+{
+  "as_of": "2026-01-15",
+  "currency": "USD",
+  "target_mix": {
+    "equity_pct": 50.0,
+    "fixed_income_pct": 35.0,
+    "cash_pct": 15.0
+  },
+  "holdings": [
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "asset_class": "single_name_equity",
+      "shares": 110,
+      "last_price": 200.0,
+      "market_value": 22000.0,
+      "change_bps": 204
+    },
+    {
+      "symbol": "MSFT",
+      "name": "Microsoft Corp.",
+      "asset_class": "single_name_equity",
+      "shares": 45,
+      "last_price": 400.0,
+      "market_value": 18000.0,
+      "change_bps": 75
+    },
+    {
+      "symbol": "BND",
+      "name": "Total Bond ETF",
+      "asset_class": "fixed_income_etf",
+      "shares": 500,
+      "last_price": 80.0,
+      "market_value": 40000.0,
+      "change_bps": -15
+    },
+    {
+      "symbol": "SGOV",
+      "name": "0-3 Month Treasury ETF",
+      "asset_class": "cash",
+      "shares": 200,
+      "last_price": 100.0,
+      "market_value": 20000.0,
+      "change_bps": 2
+    }
+  ]
+}
