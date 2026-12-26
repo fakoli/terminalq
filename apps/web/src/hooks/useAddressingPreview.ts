@@ -1,0 +1,1700 @@
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+
+import {
+  ApiPayloadError,
+  ApiProblemError,
+  ApiResponseError,
+  IDENTIFIER_PATTERN,
+  PROBLEM_MEDIA_TYPE,
+  UTF8_ENCODER,
+  hasAllowedKeys,
+  hasExactKeys,
+  hasJsonObjectWithoutDuplicateKeys,
+  hasMediaType,
+  isIdentifier,
+  isRecord,
+  isSafeIntegerAtLeast,
+  isUtcTimestamp,
+  parseProblemText,
+  type ContractSchemas,
+  type FetchImplementation,
+  type Identifier,
+  type PrincipalSummary,
+} from "../api/client";
+import {
+  RoomConflictProblemError,
+  isRoomConflictProblemError,
+  type AddressingMode,
+  type AddressingSelection,
+  type RoomConflictCode,
+  type RoomConflictProblem,
+} from "../api/rooms";
+
+export type {
+  AddressingMode,
+  AddressingSelection,
+  FetchImplementation,
+  Identifier,
+  PrincipalSummary,
+  RoomConflictCode,
+  RoomConflictProblem,
+};
+
+export type ResolvedRecipient = ContractSchemas["ResolvedRecipient"];
+export type ParentMessageSummary = ContractSchemas["ParentMessageSummary"];
+export type RoomMessagePreviewRequest = ContractSchemas["RoomMessagePreviewRequest"];
+export type RoomMessagePreviewResult = ContractSchemas["RoomMessagePreviewResult"];
+export type RoomMessageCreateRequest = ContractSchemas["RoomMessageCreateRequest"];
+export type RoomMessageCreateResult = ContractSchemas["RoomMessageCreateResult"];
+export type RoomMessageList = ContractSchemas["RoomMessageList"];
+export type TurnStatus = ContractSchemas["TurnStatus"];
+export type BotRunStatus = ContractSchemas["BotRunStatus"];
+export type MissingContribution = ContractSchemas["MissingContribution"];
+export type BotRun = ContractSchemas["BotRun"];
+export type HandoffSummary = ContractSchemas["HandoffSummary"];
+export type TurnBudgetUsage = ContractSchemas["TurnBudgetUsage"];
+export type RoomTurn = ContractSchemas["RoomTurn"];
+export type RoomTurnList = ContractSchemas["RoomTurnList"];
+export type RoomCancelRequest = ContractSchemas["RoomCancelRequest"];
+export type BotRunCancelResult = ContractSchemas["BotRunCancelResult"];
+export type RoomHandoffCreateRequest = ContractSchemas["RoomHandoffCreateRequest"];
+export type RoomHandoffResult = ContractSchemas["RoomHandoffResult"];
+export type RoomContribution = ContractSchemas["Contribution"];
+
+export type PreviewInvalidationReason =
+  | "roster_changed"
+  | "policy_changed"
+  | "roster_and_policy_changed"
+  | "ambiguous_mention";
+
+export interface AddressingPreviewMessageTransport {
+  previewMessage(
+    roomId: Identifier,
+    request: RoomMessagePreviewRequest,
+    signal?: AbortSignal,
+  ): Promise<RoomMessagePreviewResult>;
+  createMessage(
+    roomId: Identifier,
+    request: RoomMessageCreateRequest,
+    signal?: AbortSignal,
+  ): Promise<RoomMessageCreateResult>;
+}
+
+export interface AddressingPreviewTransport extends AddressingPreviewMessageTransport {
+  cancelTurn(
+    roomId: Identifier,
+    turnId: Identifier,
+    request: RoomCancelRequest,
+    signal?: AbortSignal,
+  ): Promise<RoomTurn>;
+  cancelBranch(
+    roomId: Identifier,
+    runId: Identifier,
+    request: RoomCancelRequest,
+    signal?: AbortSignal,
+  ): Promise<BotRunCancelResult>;
+}
+
+export interface UseAddressingPreviewOptions {
+  readonly roomId: Identifier | null;
+  readonly body: string;
+  readonly parentContributionId?: Identifier | null;
+  readonly addressing: AddressingSelection;
+  readonly rosterRevision: number;
+  readonly policyRevision: number;
+  /**
+   * Presentation-only wire filter echoed for server audit; never changes audience,
+   * responders, or execution and never invalidates a valid preview.
+   */
+  readonly activeDisplayFilterPrincipalIds?: readonly Identifier[];
+  readonly starterId?: string | null;
+  readonly enabled?: boolean;
+  readonly baseUrl?: string;
+  readonly fetchImplementation?: FetchImplementation;
+  readonly transport?: AddressingPreviewMessageTransport &
+    Partial<Pick<AddressingPreviewTransport, "cancelTurn" | "cancelBranch">>;
+}
+
+export interface AddressingPreviewState {
+  readonly preview: RoomMessagePreviewResult | null;
+  readonly loading: boolean;
+  readonly sending: boolean;
+  readonly cancellingTurnId: Identifier | null;
+  readonly cancellingRunIds: ReadonlySet<Identifier>;
+  readonly error: string | null;
+  readonly isStale: boolean;
+  readonly hasAmbiguousMentions: boolean;
+  readonly invalidationReason: PreviewInvalidationReason | null;
+  readonly confirmationRequired: boolean;
+  readonly broadcastConfirmed: boolean;
+  readonly canSend: boolean;
+  readonly refreshPreview: () => Promise<RoomMessagePreviewResult | null>;
+  readonly confirmPreview: () => void;
+  readonly setBroadcastConfirmed: (confirmed: boolean) => void;
+  readonly sendMessage: () => Promise<RoomMessageCreateResult | null>;
+  readonly cancelTurn: (
+    turnId: Identifier,
+    options?: { readonly reason?: string | null; readonly expectedRevision?: number },
+  ) => Promise<RoomTurn | null>;
+  readonly cancelBranch: (
+    runId: Identifier,
+    options?: { readonly reason?: string | null; readonly expectedRevision?: number },
+  ) => Promise<BotRunCancelResult | null>;
+}
+
+const ROOM_CONFLICT_CODES: ReadonlySet<string> = new Set<RoomConflictCode>([
+  "conflicting_idempotency_key",
+  "stale_revision",
+  "stale_roster_revision",
+  "stale_policy_revision",
+  "invitation_unavailable",
+  "cycle_rejected",
+  "budget_exceeded",
+  "room_read_only",
+  "room_expired",
+]);
+
+const ROOM_CONFLICT_TYPE = "https://terminalq.local/problems/room-conflict";
+const ROOM_CONFLICT_TITLE = "Conflict";
+const ROOM_CONFLICT_DETAIL = "The room operation could not be completed because of a conflict.";
+const ROOM_CONFLICT_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
+const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
+const MAX_PROBLEM_INSTANCE_LENGTH = 240;
+const MAX_PAYLOAD_BYTES = 1_000_000;
+const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
+
+function assertIdentifier(value: string, label: string): Identifier {
+  if (!IDENTIFIER_PATTERN.test(value)) {
+    throw new RangeError(`Invalid ${label}`);
+  }
+  return value;
+}
+
+function buildUrl(baseUrl: string, path: string): string {
+  return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
+}
+
+function isValidProblemInstance(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= MAX_PROBLEM_INSTANCE_LENGTH &&
+    PROBLEM_INSTANCE_PATTERN.test(value) &&
+    !value.split("/").includes("..")
+  );
+}
+
+function isNullableUtcTimestamp(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && isUtcTimestamp(value));
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isIdentifierArray(value: unknown): value is Identifier[] {
+  return Array.isArray(value) && value.every(isIdentifier);
+}
+
+function isPrincipalSummaryShape(value: unknown): value is PrincipalSummary {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(value, ["principal_id", "kind", "display_name"], ["handle"]) &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    value.display_name.trim().length > 0 &&
+    (value.handle === undefined || typeof value.handle === "string")
+  );
+}
+
+function isWatermarkShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["event_seq", "captured_at"]) &&
+    isSafeIntegerAtLeast(value.event_seq, 0) &&
+    typeof value.captured_at === "string" &&
+    isUtcTimestamp(value.captured_at)
+  );
+}
+
+function isAddressingModeValue(value: unknown): value is AddressingMode {
+  return value === "default_policy" || value === "explicit_selection" || value === "broadcast";
+}
+
+function isResolvedRecipientShape(value: unknown): value is ResolvedRecipient {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["principal_id", "kind", "display_name", "room_role", "reason", "eligible_to_respond"],
+      ["handle", "excluded_reason"],
+    ) &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    value.display_name.trim().length > 0 &&
+    (value.handle === undefined || typeof value.handle === "string") &&
+    (value.room_role === "owner" || value.room_role === "member" || value.room_role === "viewer") &&
+    (value.reason === "selected" ||
+      value.reason === "mention" ||
+      value.reason === "coordinator_policy" ||
+      value.reason === "broadcast" ||
+      value.reason === "room_member") &&
+    typeof value.eligible_to_respond === "boolean" &&
+    (value.excluded_reason === undefined ||
+      value.excluded_reason === null ||
+      typeof value.excluded_reason === "string")
+  );
+}
+
+function isParentMessageSummaryShape(value: unknown): value is ParentMessageSummary {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["contribution_id", "root_contribution_id", "restricted_by_history_boundary"],
+      ["author", "excerpt"],
+    ) &&
+    isIdentifier(value.contribution_id) &&
+    isIdentifier(value.root_contribution_id) &&
+    typeof value.restricted_by_history_boundary === "boolean" &&
+    (value.author === undefined || isPrincipalSummaryShape(value.author)) &&
+    (value.excerpt === undefined || value.excerpt === null || typeof value.excerpt === "string")
+  );
+}
+
+function isRoomMessagePreviewResultShape(value: unknown): value is RoomMessagePreviewResult {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "room_id",
+        "roster_revision",
+        "policy_revision",
+        "addressing_mode",
+        "audience",
+        "responders",
+        "ambiguous_mentions",
+        "broadcast_bound_exceeded",
+        "display_filter_ignored",
+        "estimated_bot_runs",
+      ],
+      ["parent_summary"],
+    ) &&
+    isIdentifier(value.room_id) &&
+    isSafeIntegerAtLeast(value.roster_revision, 0) &&
+    isSafeIntegerAtLeast(value.policy_revision, 0) &&
+    isAddressingModeValue(value.addressing_mode) &&
+    Array.isArray(value.audience) &&
+    value.audience.every(isResolvedRecipientShape) &&
+    Array.isArray(value.responders) &&
+    value.responders.every(isResolvedRecipientShape) &&
+    isStringArray(value.ambiguous_mentions) &&
+    typeof value.broadcast_bound_exceeded === "boolean" &&
+    value.display_filter_ignored === true &&
+    isSafeIntegerAtLeast(value.estimated_bot_runs, 0) &&
+    (value.parent_summary === undefined || isParentMessageSummaryShape(value.parent_summary))
+  );
+}
+
+function isTurnStatusValue(value: unknown): value is TurnStatus {
+  return (
+    value === "queued" ||
+    value === "running" ||
+    value === "awaiting_approval" ||
+    value === "complete" ||
+    value === "partial" ||
+    value === "failed" ||
+    value === "cancelled"
+  );
+}
+
+function isBotRunStatusValue(value: unknown): value is BotRunStatus {
+  return (
+    value === "queued" ||
+    value === "running" ||
+    value === "awaiting_approval" ||
+    value === "completed" ||
+    value === "failed" ||
+    value === "timed_out" ||
+    value === "cancelled" ||
+    value === "rejected_stale_generation"
+  );
+}
+
+function isMissingContributionShape(value: unknown): value is MissingContribution {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["principal_id", "display_name", "reason", "detail"]) &&
+    isIdentifier(value.principal_id) &&
+    typeof value.display_name === "string" &&
+    (value.reason === "cancelled" ||
+      value.reason === "failed" ||
+      value.reason === "timed_out" ||
+      value.reason === "removed" ||
+      value.reason === "budget_exceeded" ||
+      value.reason === "approval_denied" ||
+      value.reason === "unavailable") &&
+    typeof value.detail === "string"
+  );
+}
+
+function isBotRunShape(value: unknown): value is BotRun {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "run_id",
+        "turn_id",
+        "room_id",
+        "bot_principal_id",
+        "bot_display_name",
+        "status",
+        "revision",
+        "execution_generation",
+        "hop_depth",
+        "input_cutoff_seq",
+        "tool_calls_used",
+        "tokens_used",
+        "created_at",
+      ],
+      [
+        "queue_position",
+        "parent_run_id",
+        "contribution_id",
+        "failure_reason",
+        "started_at",
+        "completed_at",
+      ],
+    ) &&
+    isIdentifier(value.run_id) &&
+    isIdentifier(value.turn_id) &&
+    isIdentifier(value.room_id) &&
+    isIdentifier(value.bot_principal_id) &&
+    typeof value.bot_display_name === "string" &&
+    isBotRunStatusValue(value.status) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    isSafeIntegerAtLeast(value.execution_generation, 1) &&
+    isSafeIntegerAtLeast(value.hop_depth, 0) &&
+    isSafeIntegerAtLeast(value.input_cutoff_seq, 0) &&
+    isSafeIntegerAtLeast(value.tool_calls_used, 0) &&
+    isSafeIntegerAtLeast(value.tokens_used, 0) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    (value.queue_position === undefined ||
+      value.queue_position === null ||
+      isSafeIntegerAtLeast(value.queue_position, 1)) &&
+    (value.parent_run_id === undefined ||
+      value.parent_run_id === null ||
+      isIdentifier(value.parent_run_id)) &&
+    (value.contribution_id === undefined ||
+      value.contribution_id === null ||
+      isIdentifier(value.contribution_id)) &&
+    (value.failure_reason === undefined ||
+      value.failure_reason === null ||
+      typeof value.failure_reason === "string") &&
+    isNullableUtcTimestamp(value.started_at) &&
+    isNullableUtcTimestamp(value.completed_at)
+  );
+}
+
+function isHandoffSummaryShape(value: unknown): value is HandoffSummary {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "handoff_id",
+        "turn_id",
+        "room_id",
+        "requester_principal_id",
+        "target_principal_id",
+        "task",
+        "parent_run_id",
+        "originating_message_id",
+        "hop_depth",
+        "status",
+        "created_at",
+      ],
+      ["child_run_id", "result_contribution_id", "rejection_reason"],
+    ) &&
+    isIdentifier(value.handoff_id) &&
+    isIdentifier(value.turn_id) &&
+    isIdentifier(value.room_id) &&
+    isIdentifier(value.requester_principal_id) &&
+    isIdentifier(value.target_principal_id) &&
+    typeof value.task === "string" &&
+    isIdentifier(value.parent_run_id) &&
+    isIdentifier(value.originating_message_id) &&
+    isSafeIntegerAtLeast(value.hop_depth, 1) &&
+    (value.status === "accepted" ||
+      value.status === "completed" ||
+      value.status === "failed" ||
+      value.status === "cancelled" ||
+      value.status === "rejected") &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    (value.child_run_id === undefined ||
+      value.child_run_id === null ||
+      isIdentifier(value.child_run_id)) &&
+    (value.result_contribution_id === undefined ||
+      value.result_contribution_id === null ||
+      isIdentifier(value.result_contribution_id)) &&
+    (value.rejection_reason === undefined ||
+      value.rejection_reason === null ||
+      typeof value.rejection_reason === "string")
+  );
+}
+
+function isTurnBudgetUsageShape(value: unknown): value is TurnBudgetUsage {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "bot_replies_used",
+      "max_bot_replies",
+      "max_hop_depth_used",
+      "max_handoff_hops",
+      "runs_used",
+      "max_runs",
+      "tool_calls_used",
+      "max_tool_calls",
+      "tokens_used",
+      "token_budget",
+      "elapsed_ms",
+      "run_timeout_seconds",
+    ]) &&
+    isSafeIntegerAtLeast(value.bot_replies_used, 0) &&
+    isSafeIntegerAtLeast(value.max_bot_replies, 1) &&
+    isSafeIntegerAtLeast(value.max_hop_depth_used, 0) &&
+    isSafeIntegerAtLeast(value.max_handoff_hops, 0) &&
+    isSafeIntegerAtLeast(value.runs_used, 0) &&
+    isSafeIntegerAtLeast(value.max_runs, 1) &&
+    isSafeIntegerAtLeast(value.tool_calls_used, 0) &&
+    isSafeIntegerAtLeast(value.max_tool_calls, 0) &&
+    isSafeIntegerAtLeast(value.tokens_used, 0) &&
+    isSafeIntegerAtLeast(value.token_budget, 256) &&
+    isSafeIntegerAtLeast(value.elapsed_ms, 0) &&
+    isSafeIntegerAtLeast(value.run_timeout_seconds, 5)
+  );
+}
+
+function isRoomTurnShape(value: unknown): value is RoomTurn {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "turn_id",
+        "room_id",
+        "revision",
+        "initiator_principal_id",
+        "trigger_contribution_id",
+        "root_contribution_id",
+        "status",
+        "input_cutoff_seq",
+        "policy_revision",
+        "roster_revision",
+        "planned_bot_principal_ids",
+        "runs",
+        "handoffs",
+        "missing_contributions",
+        "budget_usage",
+        "created_at",
+        "updated_at",
+      ],
+      [
+        "mandate_version_id",
+        "rebrief_of_artifact_id",
+        "coordinator_synthesis_contribution_id",
+        "settled_at",
+      ],
+    ) &&
+    isIdentifier(value.turn_id) &&
+    isIdentifier(value.room_id) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    isIdentifier(value.initiator_principal_id) &&
+    isIdentifier(value.trigger_contribution_id) &&
+    isIdentifier(value.root_contribution_id) &&
+    isTurnStatusValue(value.status) &&
+    isSafeIntegerAtLeast(value.input_cutoff_seq, 0) &&
+    isSafeIntegerAtLeast(value.policy_revision, 0) &&
+    isSafeIntegerAtLeast(value.roster_revision, 0) &&
+    isIdentifierArray(value.planned_bot_principal_ids) &&
+    Array.isArray(value.runs) &&
+    value.runs.every(isBotRunShape) &&
+    Array.isArray(value.handoffs) &&
+    value.handoffs.every(isHandoffSummaryShape) &&
+    Array.isArray(value.missing_contributions) &&
+    value.missing_contributions.every(isMissingContributionShape) &&
+    isTurnBudgetUsageShape(value.budget_usage) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    typeof value.updated_at === "string" &&
+    isUtcTimestamp(value.updated_at) &&
+    isNullableUtcTimestamp(value.settled_at)
+  );
+}
+
+function isContributionShape(value: unknown): value is RoomContribution {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "contribution_id",
+        "room_id",
+        "order",
+        "author",
+        "kind",
+        "title",
+        "summary",
+        "body",
+        "status",
+        "revision",
+        "created_at",
+        "evidence_ids",
+      ],
+      [
+        "stance",
+        "linked_contribution_ids",
+        "latency_ms",
+        "latency_display",
+        "dissent",
+        "query",
+        "root_contribution_id",
+        "parent_contribution_id",
+        "audience",
+        "addressed_principal_ids",
+        "turn_id",
+        "bot_run_id",
+        "handoff",
+        "pinned_by_me",
+        "pinned_in_room",
+        "memory_citations",
+      ],
+    ) &&
+    isIdentifier(value.contribution_id) &&
+    isIdentifier(value.room_id) &&
+    isSafeIntegerAtLeast(value.order, 1) &&
+    isPrincipalSummaryShape(value.author) &&
+    (value.kind === "message" || value.kind === "dispatch" || value.kind === "synthesis") &&
+    typeof value.title === "string" &&
+    typeof value.summary === "string" &&
+    typeof value.body === "string" &&
+    (value.status === "filing" || value.status === "filed" || value.status === "superseded") &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at) &&
+    isIdentifierArray(value.evidence_ids) &&
+    (value.stance === undefined ||
+      value.stance === null ||
+      value.stance === "supports" ||
+      value.stance === "challenges" ||
+      value.stance === "neutral") &&
+    (value.linked_contribution_ids === undefined ||
+      isIdentifierArray(value.linked_contribution_ids)) &&
+    (value.latency_ms === undefined ||
+      value.latency_ms === null ||
+      isSafeIntegerAtLeast(value.latency_ms, 0)) &&
+    (value.latency_display === undefined ||
+      value.latency_display === null ||
+      typeof value.latency_display === "string") &&
+    (value.dissent === undefined || typeof value.dissent === "boolean") &&
+    (value.query === undefined || value.query === null || typeof value.query === "string") &&
+    (value.root_contribution_id === undefined ||
+      value.root_contribution_id === null ||
+      isIdentifier(value.root_contribution_id)) &&
+    (value.parent_contribution_id === undefined ||
+      value.parent_contribution_id === null ||
+      isIdentifier(value.parent_contribution_id)) &&
+    (value.audience === undefined ||
+      (Array.isArray(value.audience) && value.audience.every(isPrincipalSummaryShape))) &&
+    (value.addressed_principal_ids === undefined ||
+      isIdentifierArray(value.addressed_principal_ids)) &&
+    (value.turn_id === undefined || value.turn_id === null || isIdentifier(value.turn_id)) &&
+    (value.bot_run_id === undefined ||
+      value.bot_run_id === null ||
+      isIdentifier(value.bot_run_id)) &&
+    (value.handoff === undefined || isHandoffSummaryShape(value.handoff)) &&
+    (value.pinned_by_me === undefined || typeof value.pinned_by_me === "boolean") &&
+    (value.pinned_in_room === undefined || typeof value.pinned_in_room === "boolean") &&
+    (value.memory_citations === undefined || Array.isArray(value.memory_citations))
+  );
+}
+
+function isRoomMessageCreateResultShape(value: unknown): value is RoomMessageCreateResult {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["contribution", "room_revision", "watermark", "idempotent_replay"],
+      ["turn"],
+    ) &&
+    isContributionShape(value.contribution) &&
+    (value.turn === undefined || isRoomTurnShape(value.turn)) &&
+    isSafeIntegerAtLeast(value.room_revision, 0) &&
+    isWatermarkShape(value.watermark) &&
+    typeof value.idempotent_replay === "boolean"
+  );
+}
+
+function isBotRunCancelResultShape(value: unknown): value is BotRunCancelResult {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "turn",
+      "cancelled_run_ids",
+      "unaffected_run_ids",
+      "invalidated_generation",
+      "room_revision",
+    ]) &&
+    isRoomTurnShape(value.turn) &&
+    isIdentifierArray(value.cancelled_run_ids) &&
+    isIdentifierArray(value.unaffected_run_ids) &&
+    isSafeIntegerAtLeast(value.invalidated_generation, 1) &&
+    isSafeIntegerAtLeast(value.room_revision, 0)
+  );
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number = MAX_PAYLOAD_BYTES,
+): Promise<string> {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let totalBytes = 0;
+    let decoded = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new ApiPayloadError();
+          }
+          decoded += decoder.decode(value, { stream: true });
+        }
+      }
+      decoded += decoder.decode();
+      return decoded;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  const text = await response.text();
+  if (UTF8_ENCODER.encode(text).byteLength > maxBytes) {
+    throw new ApiPayloadError();
+  }
+  return text;
+}
+
+function parseJsonObjectStrict(rawPayload: string): Record<string, unknown> {
+  if (!hasJsonObjectWithoutDuplicateKeys(rawPayload)) {
+    throw new ApiPayloadError();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch {
+    throw new ApiPayloadError();
+  }
+  if (!isRecord(parsed)) {
+    throw new ApiPayloadError();
+  }
+  return parsed;
+}
+
+async function parseErrorResponse(response: Response): Promise<Error> {
+  const contentType = response.headers.get("content-type");
+  if (!hasMediaType(contentType, PROBLEM_MEDIA_TYPE)) {
+    return new ApiResponseError(response.status);
+  }
+
+  let rawPayload: string;
+  try {
+    rawPayload = await readBoundedText(response, MAX_PROBLEM_PAYLOAD_BYTES);
+  } catch {
+    return new ApiPayloadError();
+  }
+
+  if (response.status === 409) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = parseJsonObjectStrict(rawPayload);
+    } catch {
+      return new ApiPayloadError();
+    }
+
+    if (parsed.type === ROOM_CONFLICT_TYPE) {
+      if (
+        hasExactKeys(parsed, ROOM_CONFLICT_BASE_KEYS) &&
+        parsed.title === ROOM_CONFLICT_TITLE &&
+        parsed.status === 409 &&
+        parsed.detail === ROOM_CONFLICT_DETAIL &&
+        typeof parsed.code === "string" &&
+        ROOM_CONFLICT_CODES.has(parsed.code) &&
+        isValidProblemInstance(parsed.instance)
+      ) {
+        return new RoomConflictProblemError(
+          parsed as unknown as RoomConflictProblem,
+          parsed.code as RoomConflictCode,
+        );
+      }
+      return new ApiPayloadError();
+    }
+  }
+
+  try {
+    const knownProblem = parseProblemText(rawPayload, response.status);
+    return new ApiProblemError(knownProblem);
+  } catch (error) {
+    if (error instanceof ApiPayloadError) {
+      return error;
+    }
+    return new ApiResponseError(response.status);
+  }
+}
+
+function createDefaultAddressingTransport(
+  baseUrl: string,
+  fetchImpl?: FetchImplementation,
+): AddressingPreviewTransport {
+  const request: FetchImplementation = fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+  async function postJson<T>(
+    path: string,
+    body: unknown,
+    guard: (value: unknown) => value is T,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const response = await request(buildUrl(baseUrl, path), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json, application/problem+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    const rawPayload = await readBoundedText(response, MAX_PAYLOAD_BYTES);
+    const parsed = parseJsonObjectStrict(rawPayload);
+    if (!guard(parsed)) {
+      throw new ApiPayloadError();
+    }
+    return parsed;
+  }
+
+  return {
+    async previewMessage(roomId, body, signal) {
+      const id = assertIdentifier(roomId, "room identifier");
+      const result = await postJson(
+        `rooms/${id}/messages/preview`,
+        body,
+        isRoomMessagePreviewResultShape,
+        signal,
+      );
+      if (result.room_id !== id) {
+        throw new ApiPayloadError();
+      }
+      return result;
+    },
+
+    async createMessage(roomId, body, signal) {
+      const id = assertIdentifier(roomId, "room identifier");
+      const result = await postJson(
+        `rooms/${id}/messages`,
+        body,
+        isRoomMessageCreateResultShape,
+        signal,
+      );
+      if (
+        result.contribution.room_id !== id ||
+        (result.turn !== undefined && result.turn.room_id !== id)
+      ) {
+        throw new ApiPayloadError();
+      }
+      return result;
+    },
+
+    async cancelTurn(roomId, turnId, body, signal) {
+      const rId = assertIdentifier(roomId, "room identifier");
+      const tId = assertIdentifier(turnId, "turn identifier");
+      const result = await postJson(`rooms/${rId}/turns/${tId}/cancel`, body, isRoomTurnShape, signal);
+      if (result.room_id !== rId) {
+        throw new ApiPayloadError();
+      }
+      return result;
+    },
+
+    async cancelBranch(roomId, runId, body, signal) {
+      const rId = assertIdentifier(roomId, "room identifier");
+      const bId = assertIdentifier(runId, "run identifier");
+      const result = await postJson(
+        `rooms/${rId}/runs/${bId}/cancel`,
+        body,
+        isBotRunCancelResultShape,
+        signal,
+      );
+      if (result.turn.room_id !== rId) {
+        throw new ApiPayloadError();
+      }
+      return result;
+    },
+  };
+}
+
+function serializeAddressing(addressing: AddressingSelection): string {
+  return JSON.stringify({
+    mode: addressing.mode,
+    selected_principal_ids: addressing.selected_principal_ids ?? [],
+    mention_handles: addressing.mention_handles ?? [],
+    broadcast_confirmed: Boolean(addressing.broadcast_confirmed),
+  });
+}
+
+function createIdempotencyKey(prefix: string, seq: number): string {
+  const entropy =
+    typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12)
+      : Math.random().toString(36).slice(2, 14);
+  return `idem_${prefix}_${seq}_${Date.now().toString(36)}_${entropy}`;
+}
+
+function deriveRevisionInvalidation(
+  previewRosterRev: number,
+  previewPolicyRev: number,
+  currentRosterRev: number,
+  currentPolicyRev: number,
+): PreviewInvalidationReason | null {
+  const rosterChanged = previewRosterRev !== currentRosterRev;
+  const policyChanged = previewPolicyRev !== currentPolicyRev;
+  if (rosterChanged && policyChanged) {
+    return "roster_and_policy_changed";
+  }
+  if (rosterChanged) {
+    return "roster_changed";
+  }
+  if (policyChanged) {
+    return "policy_changed";
+  }
+  return null;
+}
+
+export function useAddressingPreview({
+  roomId,
+  body,
+  parentContributionId = null,
+  addressing,
+  rosterRevision,
+  policyRevision,
+  activeDisplayFilterPrincipalIds,
+  starterId = null,
+  enabled = true,
+  baseUrl = "/api/v1",
+  fetchImplementation,
+  transport,
+}: UseAddressingPreviewOptions): AddressingPreviewState {
+  const defaultTransportRef = useRef<{
+    readonly baseUrl: string;
+    readonly fetchImpl: FetchImplementation | undefined;
+    readonly client: AddressingPreviewTransport;
+  } | null>(null);
+
+  if (
+    !transport &&
+    (!defaultTransportRef.current ||
+      defaultTransportRef.current.baseUrl !== baseUrl ||
+      defaultTransportRef.current.fetchImpl !== fetchImplementation)
+  ) {
+    defaultTransportRef.current = {
+      baseUrl,
+      fetchImpl: fetchImplementation,
+      client: createDefaultAddressingTransport(baseUrl, fetchImplementation),
+    };
+  }
+
+  const resolvedTransport = transport ?? defaultTransportRef.current!.client;
+
+  const [preview, setPreview] = useState<RoomMessagePreviewResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [cancellingTurnId, setCancellingTurnId] = useState<Identifier | null>(null);
+  const [cancellingRunIds, setCancellingRunIds] = useState<ReadonlySet<Identifier>>(
+    () => new Set(),
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [invalidationReason, setInvalidationReason] = useState<PreviewInvalidationReason | null>(
+    null,
+  );
+  const [broadcastConfirmed, setBroadcastConfirmedState] = useState(
+    Boolean(addressing.broadcast_confirmed),
+  );
+
+  const mountedRef = useRef(true);
+  const roomEpochRef = useRef(0);
+  const previewSeqRef = useRef(0);
+  const idempotencySeqRef = useRef(0);
+  const activeIdempotencyKeyRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const sendAbortControllerRef = useRef<AbortController | null>(null);
+  const prevRoomIdRef = useRef<Identifier | null>(roomId);
+  const prevBroadcastRespondersKeyRef = useRef<string>("");
+  const broadcastConfirmedRef = useRef(broadcastConfirmed);
+  broadcastConfirmedRef.current = broadcastConfirmed;
+  const prevRevisionsRef = useRef<{ readonly roster: number; readonly policy: number }>({
+    roster: rosterRevision,
+    policy: policyRevision,
+  });
+  // Keep latest display filter in a ref so changing the wire filter NEVER triggers
+  // a re-preview, invalidation, or audience/responder change.
+  const displayFilterRef = useRef<readonly Identifier[] | undefined>(
+    activeDisplayFilterPrincipalIds,
+  );
+  displayFilterRef.current = activeDisplayFilterPrincipalIds;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      roomEpochRef.current += 1;
+      abortControllerRef.current?.abort();
+      sendAbortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const addressingKey = serializeAddressing(addressing);
+
+  // Reset idempotency key when draft content or addressing changes.
+  useEffect(() => {
+    activeIdempotencyKeyRef.current = null;
+  }, [roomId, body, parentContributionId, addressingKey, starterId]);
+
+  // Reset state and abort in-flight requests when switching rooms.
+  useEffect(() => {
+    if (prevRoomIdRef.current !== roomId) {
+      prevRoomIdRef.current = roomId;
+      roomEpochRef.current += 1;
+      abortControllerRef.current?.abort();
+      sendAbortControllerRef.current?.abort();
+      prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
+      prevBroadcastRespondersKeyRef.current = "";
+      setPreview(null);
+      setLoading(false);
+      setSending(false);
+      setError(null);
+      setInvalidationReason(null);
+      setBroadcastConfirmedState(Boolean(addressing.broadcast_confirmed));
+      broadcastConfirmedRef.current = Boolean(addressing.broadcast_confirmed);
+    }
+  }, [roomId, rosterRevision, policyRevision, addressing.broadcast_confirmed]);
+
+  // Reset broadcast confirmation whenever addressing mode leaves broadcast,
+  // or when draft/parent changes while in broadcast mode.
+  useEffect(() => {
+    if (addressing.mode !== "broadcast") {
+      setBroadcastConfirmedState(false);
+      broadcastConfirmedRef.current = false;
+      prevBroadcastRespondersKeyRef.current = "";
+      return;
+    }
+    setBroadcastConfirmedState(false);
+    broadcastConfirmedRef.current = false;
+  }, [addressing.mode, body, parentContributionId]);
+
+  const executePreview = useCallback(
+    async (options?: {
+      readonly preserveConfirmation?: PreviewInvalidationReason | null;
+      readonly broadcastConfirmedOverride?: boolean;
+    }): Promise<RoomMessagePreviewResult | null> => {
+      if (!roomId || !enabled || body.trim().length === 0) {
+        abortControllerRef.current?.abort();
+        previewSeqRef.current += 1;
+        setPreview(null);
+        setLoading(false);
+        setInvalidationReason((current) =>
+          current === "ambiguous_mention" ? null : current,
+        );
+        return null;
+      }
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const requestSeq = ++previewSeqRef.current;
+      const capturedEpoch = roomEpochRef.current;
+
+      setLoading(true);
+      setError(null);
+
+      const effectiveBroadcastConfirmed =
+        options?.broadcastConfirmedOverride ?? broadcastConfirmedRef.current;
+      const filterIds = displayFilterRef.current;
+      const requestPayload: RoomMessagePreviewRequest = {
+        body,
+        parent_contribution_id: parentContributionId,
+        addressing: {
+          mode: addressing.mode,
+          ...(addressing.selected_principal_ids !== undefined
+            ? { selected_principal_ids: [...addressing.selected_principal_ids] }
+            : {}),
+          ...(addressing.mention_handles !== undefined
+            ? { mention_handles: [...addressing.mention_handles] }
+            : {}),
+          ...(addressing.mode === "broadcast"
+            ? { broadcast_confirmed: effectiveBroadcastConfirmed }
+            : {}),
+        },
+        ...(filterIds && filterIds.length > 0
+          ? { active_display_filter_principal_ids: [...filterIds] }
+          : {}),
+      };
+
+      try {
+        const result = await resolvedTransport.previewMessage(
+          roomId,
+          requestPayload,
+          controller.signal,
+        );
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          roomEpochRef.current !== capturedEpoch ||
+          previewSeqRef.current !== requestSeq
+        ) {
+          return null;
+        }
+        setPreview(result);
+
+        if (result.addressing_mode === "broadcast") {
+          const nextRespondersKey = result.responders
+            .map((r) => r.principal_id)
+            .sort()
+            .join(",");
+          if (
+            prevBroadcastRespondersKeyRef.current !== "" &&
+            prevBroadcastRespondersKeyRef.current !== nextRespondersKey
+          ) {
+            setBroadcastConfirmedState(false);
+            broadcastConfirmedRef.current = false;
+          }
+          prevBroadcastRespondersKeyRef.current = nextRespondersKey;
+        }
+
+        if (result.ambiguous_mentions.length > 0) {
+          setInvalidationReason("ambiguous_mention");
+        } else if (options?.preserveConfirmation) {
+          setInvalidationReason(options.preserveConfirmation);
+        } else {
+          setInvalidationReason((current) =>
+            current === "ambiguous_mention" ? null : current,
+          );
+        }
+
+        return result;
+      } catch (err) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          roomEpochRef.current !== capturedEpoch ||
+          previewSeqRef.current !== requestSeq
+        ) {
+          return null;
+        }
+        setError(err instanceof Error ? err.message : "Failed to preview message addressing");
+        return null;
+      } finally {
+        if (
+          mountedRef.current &&
+          roomEpochRef.current === capturedEpoch &&
+          previewSeqRef.current === requestSeq
+        ) {
+          setLoading(false);
+        }
+      }
+    },
+    [
+      roomId,
+      enabled,
+      body,
+      parentContributionId,
+      addressing.mode,
+      addressing.selected_principal_ids,
+      addressing.mention_handles,
+      resolvedTransport,
+    ],
+  );
+
+  // Detect roster or policy revision changes: invalidate preview, preserve draft verbatim,
+  // reset broadcast confirmation, and request explicit user confirmation without broadening recipients.
+  useEffect(() => {
+    const prev = prevRevisionsRef.current;
+    const revReason = deriveRevisionInvalidation(
+      prev.roster,
+      prev.policy,
+      rosterRevision,
+      policyRevision,
+    );
+    if (revReason && roomId && enabled) {
+      prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
+      setBroadcastConfirmedState(false);
+      broadcastConfirmedRef.current = false;
+      if (body.trim().length > 0) {
+        setInvalidationReason(revReason);
+        void executePreview({
+          preserveConfirmation: revReason,
+          broadcastConfirmedOverride: false,
+        });
+      }
+      return;
+    }
+    prevRevisionsRef.current = { roster: rosterRevision, policy: policyRevision };
+  }, [rosterRevision, policyRevision, roomId, enabled, body, executePreview]);
+
+  // Fetch preview whenever room, non-empty body, parent, or addressing changes.
+  useEffect(() => {
+    if (!roomId || !enabled) {
+      return;
+    }
+    if (body.trim().length === 0) {
+      abortControllerRef.current?.abort();
+      previewSeqRef.current += 1;
+      setPreview(null);
+      setLoading(false);
+      setInvalidationReason((current) => (current === "ambiguous_mention" ? null : current));
+      return;
+    }
+    void executePreview();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+    // Intentionally excludes activeDisplayFilterPrincipalIds so wire filtering
+    // never alters audience, responders, or triggers preview invalidation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomId, body, parentContributionId, addressingKey, enabled, resolvedTransport]);
+
+  const hasAmbiguousMentions = (preview?.ambiguous_mentions.length ?? 0) > 0;
+
+  const isStale =
+    preview !== null &&
+    (preview.roster_revision !== rosterRevision || preview.policy_revision !== policyRevision);
+
+  const effectiveInvalidationReason: PreviewInvalidationReason | null = hasAmbiguousMentions
+    ? "ambiguous_mention"
+    : isStale
+      ? deriveRevisionInvalidation(
+          preview.roster_revision,
+          preview.policy_revision,
+          rosterRevision,
+          policyRevision,
+        )
+      : invalidationReason;
+
+  const effectiveConfirmationRequired = effectiveInvalidationReason !== null;
+
+  const broadcastBlocked =
+    addressing.mode === "broadcast" &&
+    (!broadcastConfirmed || Boolean(preview?.broadcast_bound_exceeded));
+
+  const canSend =
+    Boolean(roomId) &&
+    body.trim().length > 0 &&
+    preview !== null &&
+    !loading &&
+    !sending &&
+    !isStale &&
+    !hasAmbiguousMentions &&
+    !effectiveConfirmationRequired &&
+    !broadcastBlocked;
+
+  const confirmPreview = useCallback(() => {
+    if (isStale || hasAmbiguousMentions) {
+      return;
+    }
+    setInvalidationReason(null);
+  }, [isStale, hasAmbiguousMentions]);
+
+  const setBroadcastConfirmed = useCallback((confirmed: boolean) => {
+    setBroadcastConfirmedState(confirmed);
+    broadcastConfirmedRef.current = confirmed;
+  }, []);
+
+  const refreshPreview = useCallback(async (): Promise<RoomMessagePreviewResult | null> => {
+    return executePreview();
+  }, [executePreview]);
+
+  const sendMessage = useCallback(async (): Promise<RoomMessageCreateResult | null> => {
+    if (!roomId || !preview || !canSend) {
+      return null;
+    }
+
+    const capturedEpoch = roomEpochRef.current;
+    sendAbortControllerRef.current?.abort();
+    const sendController = new AbortController();
+    sendAbortControllerRef.current = sendController;
+
+    setSending(true);
+    setError(null);
+
+    if (!activeIdempotencyKeyRef.current) {
+      idempotencySeqRef.current += 1;
+      activeIdempotencyKeyRef.current = createIdempotencyKey("msg", idempotencySeqRef.current);
+    }
+
+    const requestPayload: RoomMessageCreateRequest = {
+      body,
+      parent_contribution_id: parentContributionId,
+      addressing: {
+        mode: addressing.mode,
+        ...(addressing.selected_principal_ids !== undefined
+          ? { selected_principal_ids: [...addressing.selected_principal_ids] }
+          : {}),
+        ...(addressing.mention_handles !== undefined
+          ? { mention_handles: [...addressing.mention_handles] }
+          : {}),
+        ...(addressing.mode === "broadcast" ? { broadcast_confirmed: broadcastConfirmed } : {}),
+      },
+      starter_id: starterId,
+      expected_roster_revision: preview.roster_revision,
+      expected_policy_revision: preview.policy_revision,
+      idempotency_key: activeIdempotencyKeyRef.current,
+    };
+
+    try {
+      const result = await resolvedTransport.createMessage(
+        roomId,
+        requestPayload,
+        sendController.signal,
+      );
+      if (
+        !mountedRef.current ||
+        sendController.signal.aborted ||
+        roomEpochRef.current !== capturedEpoch
+      ) {
+        return null;
+      }
+      activeIdempotencyKeyRef.current = null;
+      setBroadcastConfirmedState(false);
+      broadcastConfirmedRef.current = false;
+      setInvalidationReason(null);
+      return result;
+    } catch (err) {
+      if (
+        !mountedRef.current ||
+        sendController.signal.aborted ||
+        roomEpochRef.current !== capturedEpoch
+      ) {
+        return null;
+      }
+      if (isRoomConflictProblemError(err)) {
+        if (err.code === "conflicting_idempotency_key") {
+          activeIdempotencyKeyRef.current = null;
+          setError(err.detail);
+          return null;
+        }
+        if (
+          err.code === "stale_roster_revision" ||
+          err.code === "stale_policy_revision" ||
+          err.code === "stale_revision"
+        ) {
+          const reason: PreviewInvalidationReason =
+            err.code === "stale_roster_revision"
+              ? "roster_changed"
+              : err.code === "stale_policy_revision"
+                ? "policy_changed"
+                : "roster_and_policy_changed";
+          activeIdempotencyKeyRef.current = null;
+          setInvalidationReason(reason);
+          setBroadcastConfirmedState(false);
+          broadcastConfirmedRef.current = false;
+          setError(err.detail);
+          void executePreview({
+            preserveConfirmation: reason,
+            broadcastConfirmedOverride: false,
+          });
+          return null;
+        }
+      }
+      setError(err instanceof Error ? err.message : "Failed to send message");
+      return null;
+    } finally {
+      if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+        setSending(false);
+      }
+    }
+  }, [
+    roomId,
+    preview,
+    canSend,
+    body,
+    parentContributionId,
+    addressing.mode,
+    addressing.selected_principal_ids,
+    addressing.mention_handles,
+    broadcastConfirmed,
+    starterId,
+    resolvedTransport,
+    executePreview,
+  ]);
+
+  const cancelTurn = useCallback(
+    async (
+      turnId: Identifier,
+      options?: { readonly reason?: string | null; readonly expectedRevision?: number },
+    ): Promise<RoomTurn | null> => {
+      if (!roomId || !resolvedTransport.cancelTurn) {
+        return null;
+      }
+      const capturedEpoch = roomEpochRef.current;
+      setCancellingTurnId(turnId);
+      setError(null);
+      idempotencySeqRef.current += 1;
+      const payload: RoomCancelRequest = {
+        ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options?.expectedRevision !== undefined
+          ? { expected_revision: options.expectedRevision }
+          : {}),
+        idempotency_key: createIdempotencyKey("cancel_turn", idempotencySeqRef.current),
+      };
+      try {
+        const result = await resolvedTransport.cancelTurn(roomId, turnId, payload);
+        if (!mountedRef.current || roomEpochRef.current !== capturedEpoch) {
+          return null;
+        }
+        return result;
+      } catch (err) {
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setError(err instanceof Error ? err.message : "Failed to cancel turn");
+        }
+        return null;
+      } finally {
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setCancellingTurnId((current) => (current === turnId ? null : current));
+        }
+      }
+    },
+    [roomId, resolvedTransport],
+  );
+
+  const cancelBranch = useCallback(
+    async (
+      runId: Identifier,
+      options?: { readonly reason?: string | null; readonly expectedRevision?: number },
+    ): Promise<BotRunCancelResult | null> => {
+      if (!roomId || !resolvedTransport.cancelBranch) {
+        return null;
+      }
+      const capturedEpoch = roomEpochRef.current;
+      setCancellingRunIds((prev) => {
+        const next = new Set(prev);
+        next.add(runId);
+        return next;
+      });
+      setError(null);
+      idempotencySeqRef.current += 1;
+      const payload: RoomCancelRequest = {
+        ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+        ...(options?.expectedRevision !== undefined
+          ? { expected_revision: options.expectedRevision }
+          : {}),
+        idempotency_key: createIdempotencyKey("cancel_run", idempotencySeqRef.current),
+      };
+      try {
+        const result = await resolvedTransport.cancelBranch(roomId, runId, payload);
+        if (!mountedRef.current || roomEpochRef.current !== capturedEpoch) {
+          return null;
+        }
+        return result;
+      } catch (err) {
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setError(err instanceof Error ? err.message : "Failed to stop branch");
+        }
+        return null;
+      } finally {
+        if (mountedRef.current && roomEpochRef.current === capturedEpoch) {
+          setCancellingRunIds((prev) => {
+            const next = new Set(prev);
+            next.delete(runId);
+            return next;
+          });
+        }
+      }
+    },
+    [roomId, resolvedTransport],
+  );
+
+  return {
+    preview,
+    loading,
+    sending,
+    cancellingTurnId,
+    cancellingRunIds,
+    error,
+    isStale,
+    hasAmbiguousMentions,
+    invalidationReason: effectiveInvalidationReason,
+    confirmationRequired: effectiveConfirmationRequired,
+    broadcastConfirmed,
+    canSend,
+    refreshPreview,
+    confirmPreview,
+    setBroadcastConfirmed,
+    sendMessage,
+    cancelTurn,
+    cancelBranch,
+  };
+}
+
+export interface RoomComposerControllerStarter {
+  readonly starter_id: string;
+  readonly label: string;
+  readonly prompt: string;
+  readonly addressing?: {
+    readonly mode: AddressingMode;
+    readonly selected_principal_ids?: readonly string[];
+    readonly mention_handles?: readonly string[];
+    readonly broadcast_confirmed?: boolean;
+  };
+}
+
+export interface RoomComposerControllerInput {
+  readonly roomId: string;
+  readonly policy: {
+    readonly room_status: "active" | "archived" | "expired";
+    readonly reply_policy: {
+      readonly allow_broadcast: boolean;
+    };
+    readonly policy_revision: number;
+    readonly roster_revision: number;
+  };
+  readonly value?: string;
+  readonly onValueChange?: (nextBody: string) => void;
+  readonly parentContributionId?: string | null;
+  readonly activeDisplayFilterPrincipalIds?: readonly string[];
+  readonly disabled?: boolean;
+  readonly baseUrl?: string;
+  readonly transport?: AddressingPreviewMessageTransport;
+  readonly onMessageSent?: (result: RoomMessageCreateResult) => void;
+}
+
+const COMPOSER_MENTION_CANDIDATE_PATTERN =
+  /(?:^|[\s([{"'.,;:!?—–-])(@[A-Za-z0-9][A-Za-z0-9_.-]*)/g;
+const OPENAPI_MENTION_HANDLE_PATTERN = /^@[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+
+function extractComposerMentionHandles(text: string): string[] {
+  const seen = new Set<string>();
+  const handles: string[] = [];
+  for (const match of text.matchAll(COMPOSER_MENTION_CANDIDATE_PATTERN)) {
+    const raw = match[1];
+    if (!raw) {
+      continue;
+    }
+    const token = raw.replace(/[.,;:!?]+$/, "");
+    if (!OPENAPI_MENTION_HANDLE_PATTERN.test(token)) {
+      continue;
+    }
+    const lower = token.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      handles.push(token);
+    }
+  }
+  return handles;
+}
+
+export function useRoomComposerController({
+  roomId,
+  policy,
+  value,
+  onValueChange,
+  parentContributionId = null,
+  activeDisplayFilterPrincipalIds = [],
+  disabled = false,
+  baseUrl,
+  transport,
+  onMessageSent,
+}: RoomComposerControllerInput) {
+  const instanceId = useId();
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const isControlled = value !== undefined;
+  const [uncontrolledDraft, setUncontrolledDraft] = useState("");
+  const draft = isControlled ? value : uncontrolledDraft;
+
+  const [starterId, setStarterId] = useState<string | null>(null);
+  const [mode, setMode] = useState<AddressingMode>("default_policy");
+  const [selectedBotIds, setSelectedBotIds] = useState<readonly string[]>([]);
+
+  const prevRoomIdRef = useRef<string>(roomId);
+  useEffect(() => {
+    if (prevRoomIdRef.current !== roomId) {
+      prevRoomIdRef.current = roomId;
+      if (!isControlled) {
+        setUncontrolledDraft("");
+      }
+      setStarterId(null);
+      setMode("default_policy");
+      setSelectedBotIds([]);
+    }
+  }, [roomId, isControlled]);
+
+  const mentionHandles = extractComposerMentionHandles(draft);
+  const addressing: AddressingSelection = {
+    mode,
+    ...(mode === "explicit_selection" ? { selected_principal_ids: [...selectedBotIds] } : {}),
+    ...(mentionHandles.length > 0 ? { mention_handles: mentionHandles } : {}),
+  };
+
+  const isReadOnlyRoom = policy.room_status !== "active";
+
+  const previewState = useAddressingPreview({
+    roomId,
+    body: draft,
+    parentContributionId,
+    addressing,
+    rosterRevision: policy.roster_revision,
+    policyRevision: policy.policy_revision,
+    activeDisplayFilterPrincipalIds,
+    starterId,
+    enabled: !disabled && !isReadOnlyRoom,
+    baseUrl,
+    transport,
+  });
+
+  const handleTextareaElement = useCallback((element: HTMLTextAreaElement | null) => {
+    textareaRef.current = element;
+  }, []);
+
+  const updateDraft = useCallback(
+    (nextValue: string) => {
+      if (!isControlled) {
+        setUncontrolledDraft(nextValue);
+      }
+      onValueChange?.(nextValue);
+    },
+    [isControlled, onValueChange],
+  );
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const currentRoomIdRef = useRef(roomId);
+  currentRoomIdRef.current = roomId;
+
+  const handleModeChange = useCallback(
+    (nextMode: AddressingMode) => {
+      if (nextMode === "broadcast" && !policy.reply_policy.allow_broadcast) {
+        return;
+      }
+      setMode(nextMode);
+      previewState.setBroadcastConfirmed(false);
+    },
+    [policy.reply_policy.allow_broadcast, previewState],
+  );
+
+  const handleStarterClick = useCallback(
+    (starter: RoomComposerControllerStarter) => {
+      if (disabled || isReadOnlyRoom) {
+        return;
+      }
+      previewState.setBroadcastConfirmed(false);
+      updateDraft(starter.prompt);
+      setStarterId(starter.starter_id);
+      if (starter.addressing) {
+        if (
+          starter.addressing.mode === "broadcast" &&
+          !policy.reply_policy.allow_broadcast
+        ) {
+          setMode("default_policy");
+        } else {
+          setMode(starter.addressing.mode);
+        }
+        setSelectedBotIds(starter.addressing.selected_principal_ids ?? []);
+      }
+      textareaRef.current?.focus();
+    },
+    [disabled, isReadOnlyRoom, policy.reply_policy.allow_broadcast, previewState, updateDraft],
+  );
+
+  const toggleBotSelection = useCallback((principalId: string) => {
+    setSelectedBotIds((prev) =>
+      prev.includes(principalId)
+        ? prev.filter((id) => id !== principalId)
+        : [...prev, principalId],
+    );
+  }, []);
+
+  const submitCurrentDraft = useCallback(async () => {
+    if (disabled || isReadOnlyRoom || !previewState.canSend) {
+      return;
+    }
+    const capturedRoomId = currentRoomIdRef.current;
+    const capturedDraft = draftRef.current;
+    const result = await previewState.sendMessage();
+    if (result && currentRoomIdRef.current === capturedRoomId) {
+      if (draftRef.current === capturedDraft) {
+        updateDraft("");
+        setStarterId(null);
+      }
+      onMessageSent?.(result);
+      textareaRef.current?.focus();
+    }
+  }, [disabled, isReadOnlyRoom, previewState, updateDraft, onMessageSent]);
+
+  const handleSubmit = useCallback(
+    (event: { preventDefault(): void }) => {
+      event.preventDefault();
+      void submitCurrentDraft();
+    },
+    [submitCurrentDraft],
+  );
+
+  const handleTextareaKeyDown = useCallback(
+    (event: { key: string; metaKey: boolean; ctrlKey: boolean; preventDefault(): void }) => {
+      if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        void submitCurrentDraft();
+      }
+    },
+    [submitCurrentDraft],
+  );
+
+  return {
+    textareaId: `${instanceId}-composer-input`,
+    previewRegionId: `${instanceId}-preview-region`,
+    draft,
+    activeStarterId: starterId,
+    mode,
+    selectedBotIds,
+    isReadOnlyRoom,
+    preview: previewState.preview,
+    loading: previewState.loading,
+    sending: previewState.sending,
+    error: previewState.error,
+    isStale: previewState.isStale,
+    invalidationReason: previewState.invalidationReason,
+    confirmationRequired: previewState.confirmationRequired,
+    broadcastConfirmed: previewState.broadcastConfirmed,
+    canSend: previewState.canSend,
+    handleTextareaElement,
+    updateDraft,
+    handleStarterClick,
+    toggleBotSelection,
+    handleModeChange,
+    setBroadcastConfirmed: previewState.setBroadcastConfirmed,
+    confirmPreview: previewState.confirmPreview,
+    submitCurrentDraft,
+    handleSubmit,
+    handleTextareaKeyDown,
+  };
+}

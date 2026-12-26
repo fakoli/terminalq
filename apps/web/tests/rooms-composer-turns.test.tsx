@@ -1,0 +1,1063 @@
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { RoomMember, RoomPolicy } from "../src/api/rooms";
+import { HandoffCard } from "../src/components/HandoffCard";
+import { MessageThreadList } from "../src/components/MessageThreadList";
+import { RoomComposer, type ComposerScenarioStarter } from "../src/components/RoomComposer";
+import { TurnActivityBar } from "../src/components/TurnActivityBar";
+import {
+  useAddressingPreview,
+  type AddressingPreviewTransport,
+  type BotRunCancelResult,
+  type HandoffSummary,
+  type ParentMessageSummary,
+  type PrincipalSummary,
+  type ResolvedRecipient,
+  type RoomContribution,
+  type RoomMessageCreateRequest,
+  type RoomMessageCreateResult,
+  type RoomMessagePreviewRequest,
+  type RoomMessagePreviewResult,
+  type RoomTurn,
+  type TurnStatus,
+} from "../src/hooks/useAddressingPreview";
+
+afterEach(() => {
+  cleanup();
+});
+
+const ROOM_ID = "room_night_wire";
+
+const BASE_POLICY: RoomPolicy = {
+  room_kind: "persistent",
+  room_status: "active",
+  reply_policy: {
+    mode: "explicit_only",
+    allow_broadcast: true,
+    allow_handoffs: true,
+    coordinator_principal_id: null,
+  },
+  execution_limits: {
+    max_active_turns_per_bot: 1,
+    max_bot_replies_per_message: 3,
+    max_handoff_hops: 2,
+    max_runs_per_turn: 6,
+    max_tool_calls_per_turn: 12,
+    token_budget: 24000,
+    run_timeout_seconds: 60,
+  },
+  policy_revision: 4,
+  roster_revision: 7,
+  durable_memory_enabled: true,
+  backup_excluded: false,
+  shared_human_rooms_enabled: true,
+};
+
+const MEMBERS: readonly RoomMember[] = [
+  {
+    principal_id: "prn_owner_human",
+    kind: "human",
+    display_name: "Desk Owner",
+    handle: "@owner",
+    room_role: "owner",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:00:00Z",
+    removed_at: null,
+    specialty: null,
+  },
+  {
+    principal_id: "prn_reviewer_human",
+    kind: "human",
+    display_name: "Guest Reviewer",
+    handle: "@reviewer",
+    room_role: "viewer",
+    status: "active",
+    history_visible_from_seq: 5,
+    joined_at: "2026-01-12T09:00:00Z",
+    removed_at: null,
+    specialty: null,
+  },
+  {
+    principal_id: "prn_quill_bot",
+    kind: "bot",
+    display_name: "Quill Research",
+    handle: "@quill",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:05:00Z",
+    removed_at: null,
+    specialty: "earnings and filings",
+    availability_status: "available",
+    availability_label: "Available",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read", "room.dispatch"],
+      effective_permissions: ["room.read", "room.dispatch"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
+  },
+  {
+    principal_id: "prn_vigil_bot",
+    kind: "bot",
+    display_name: "Vigil Risk",
+    handle: "@vigil",
+    room_role: "member",
+    status: "active",
+    history_visible_from_seq: 0,
+    joined_at: "2026-01-10T09:05:00Z",
+    removed_at: null,
+    specialty: "mandate and exposure",
+    availability_status: "available",
+    availability_label: "Available",
+    bot_disclosure: {
+      operator_name: "TerminalQ Local Runtime",
+      processing_destination: "local-loopback-synthetic",
+      requested_capabilities: ["room.read", "room.dispatch"],
+      effective_permissions: ["room.read", "room.dispatch"],
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
+  },
+];
+
+const PARTICIPANTS_BY_ID: Readonly<Record<string, PrincipalSummary>> = Object.fromEntries(
+  MEMBERS.map((member) => [
+    member.principal_id,
+    {
+      principal_id: member.principal_id,
+      kind: member.kind,
+      display_name: member.display_name,
+      ...(member.handle ? { handle: member.handle } : {}),
+    },
+  ]),
+);
+
+const AUDIENCE_RECIPIENTS: readonly ResolvedRecipient[] = [
+  {
+    principal_id: "prn_owner_human",
+    kind: "human",
+    display_name: "Desk Owner",
+    handle: "@owner",
+    room_role: "owner",
+    reason: "room_member",
+    eligible_to_respond: false,
+  },
+  {
+    principal_id: "prn_reviewer_human",
+    kind: "human",
+    display_name: "Guest Reviewer",
+    handle: "@reviewer",
+    room_role: "viewer",
+    reason: "room_member",
+    eligible_to_respond: false,
+  },
+  {
+    principal_id: "prn_quill_bot",
+    kind: "bot",
+    display_name: "Quill Research",
+    handle: "@quill",
+    room_role: "member",
+    reason: "room_member",
+    eligible_to_respond: true,
+  },
+  {
+    principal_id: "prn_vigil_bot",
+    kind: "bot",
+    display_name: "Vigil Risk",
+    handle: "@vigil",
+    room_role: "member",
+    reason: "room_member",
+    eligible_to_respond: true,
+  },
+];
+
+const QUILL_RESPONDER: ResolvedRecipient = {
+  principal_id: "prn_quill_bot",
+  kind: "bot",
+  display_name: "Quill Research",
+  handle: "@quill",
+  room_role: "member",
+  reason: "mention",
+  eligible_to_respond: true,
+};
+
+const VIGIL_RESPONDER: ResolvedRecipient = {
+  principal_id: "prn_vigil_bot",
+  kind: "bot",
+  display_name: "Vigil Risk",
+  handle: "@vigil",
+  room_role: "member",
+  reason: "broadcast",
+  eligible_to_respond: true,
+};
+
+const STARTERS: readonly ComposerScenarioStarter[] = [
+  {
+    starter_id: "starter_q4_earnings",
+    label: "Q4 earnings check",
+    prompt: "@quill summarize Q4 margin trajectory and key filing risks",
+  },
+  {
+    starter_id: "starter_exposure",
+    label: "Mandate exposure",
+    prompt: "@vigil verify single-name concentration against current mandate caps",
+  },
+];
+
+function buildPreviewResult(
+  overrides: Partial<RoomMessagePreviewResult> = {},
+): RoomMessagePreviewResult {
+  return {
+    room_id: ROOM_ID,
+    roster_revision: BASE_POLICY.roster_revision,
+    policy_revision: BASE_POLICY.policy_revision,
+    addressing_mode: "default_policy",
+    audience: [...AUDIENCE_RECIPIENTS],
+    responders: [QUILL_RESPONDER],
+    ambiguous_mentions: [],
+    broadcast_bound_exceeded: false,
+    display_filter_ignored: true,
+    estimated_bot_runs: 1,
+    ...overrides,
+  };
+}
+
+function buildCreateResult(body: string): RoomMessageCreateResult {
+  return {
+    contribution: {
+      contribution_id: "ctb_human_new",
+      room_id: ROOM_ID,
+      order: 15,
+      author: PARTICIPANTS_BY_ID.prn_owner_human!,
+      kind: "message",
+      title: "Question",
+      summary: body,
+      body,
+      status: "filed",
+      stance: null,
+      revision: 1,
+      created_at: "2026-01-15T15:00:00Z",
+      evidence_ids: [],
+    },
+    room_revision: 9,
+    watermark: {
+      event_seq: 15,
+      captured_at: "2026-01-15T15:00:00Z",
+    },
+    idempotent_replay: false,
+  };
+}
+
+function buildTurn(status: TurnStatus, overrides: Partial<RoomTurn> = {}): RoomTurn {
+  return {
+    turn_id: "trn_q4_check",
+    room_id: ROOM_ID,
+    revision: 3,
+    initiator_principal_id: "prn_owner_human",
+    trigger_contribution_id: "ctb_root_1",
+    root_contribution_id: "ctb_root_1",
+    status,
+    input_cutoff_seq: 10,
+    policy_revision: 4,
+    roster_revision: 7,
+    planned_bot_principal_ids: ["prn_quill_bot", "prn_vigil_bot"],
+    runs: [
+      {
+        run_id: "run_quill_1",
+        turn_id: "trn_q4_check",
+        room_id: ROOM_ID,
+        bot_principal_id: "prn_quill_bot",
+        bot_display_name: "Quill Research",
+        status: status === "queued" ? "queued" : status === "running" ? "running" : "completed",
+        revision: 2,
+        execution_generation: 1,
+        queue_position: status === "queued" ? 1 : null,
+        parent_run_id: null,
+        hop_depth: 0,
+        input_cutoff_seq: 10,
+        contribution_id: status === "complete" || status === "partial" ? "ctb_quill_1" : null,
+        failure_reason: null,
+        tool_calls_used: 1,
+        tokens_used: 420,
+        created_at: "2026-01-15T14:30:00Z",
+      },
+      {
+        run_id: "run_vigil_2",
+        turn_id: "trn_q4_check",
+        room_id: ROOM_ID,
+        bot_principal_id: "prn_vigil_bot",
+        bot_display_name: "Vigil Risk",
+        status:
+          status === "awaiting_approval"
+            ? "awaiting_approval"
+            : status === "running"
+              ? "running"
+              : status === "cancelled"
+                ? "cancelled"
+                : status === "failed"
+                  ? "failed"
+                  : status === "partial"
+                    ? "cancelled"
+                    : status === "queued"
+                      ? "queued"
+                      : "completed",
+        revision: 2,
+        execution_generation: 1,
+        queue_position: status === "queued" ? 2 : null,
+        parent_run_id: "run_quill_1",
+        hop_depth: 1,
+        input_cutoff_seq: 10,
+        contribution_id: status === "complete" ? "ctb_vigil_2" : null,
+        failure_reason: status === "failed" ? "Adapter timeout after 60s" : null,
+        tool_calls_used: 0,
+        tokens_used: 180,
+        created_at: "2026-01-15T14:30:05Z",
+      },
+    ],
+    handoffs: [],
+    missing_contributions: [],
+    budget_usage: {
+      bot_replies_used: 1,
+      max_bot_replies: 3,
+      max_hop_depth_used: 1,
+      max_handoff_hops: 2,
+      runs_used: 2,
+      max_runs: 6,
+      tool_calls_used: 1,
+      max_tool_calls: 12,
+      tokens_used: 600,
+      token_budget: 24000,
+      elapsed_ms: 1400,
+      run_timeout_seconds: 60,
+    },
+    created_at: "2026-01-15T14:30:00Z",
+    updated_at: "2026-01-15T14:30:10Z",
+    settled_at: status === "complete" || status === "partial" || status === "failed" || status === "cancelled" ? "2026-01-15T14:30:10Z" : null,
+    ...overrides,
+  };
+}
+
+function createMockTransport(
+  overrides: Partial<AddressingPreviewTransport> = {},
+): AddressingPreviewTransport {
+  return {
+    previewMessage: vi.fn(async (_roomId, req: RoomMessagePreviewRequest) =>
+      buildPreviewResult({
+        addressing_mode: req.addressing.mode,
+        responders:
+          req.addressing.mode === "broadcast"
+            ? [QUILL_RESPONDER, VIGIL_RESPONDER]
+            : [QUILL_RESPONDER],
+      }),
+    ),
+    createMessage: vi.fn(async (_roomId, req: RoomMessageCreateRequest) =>
+      buildCreateResult(req.body),
+    ),
+    cancelTurn: vi.fn(async () => buildTurn("cancelled")),
+    cancelBranch: vi.fn(async (_roomId, runId): Promise<BotRunCancelResult> => ({
+      turn: buildTurn("partial"),
+      cancelled_run_ids: [runId],
+      unaffected_run_ids: ["run_quill_1"],
+      invalidated_generation: 2,
+      room_revision: 10,
+    })),
+    ...overrides,
+  };
+}
+
+describe("useAddressingPreview hook", () => {
+  it("fetches preview via fetchImplementation and validates cancelBranch/cancelTurn endpoints", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      expect(init?.method).toBe("POST");
+      if (url.endsWith(`/rooms/${ROOM_ID}/messages/preview`)) {
+        return new Response(JSON.stringify(buildPreviewResult()), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith(`/rooms/${ROOM_ID}/runs/run_vigil_2/cancel`)) {
+        const result: BotRunCancelResult = {
+          turn: buildTurn("partial"),
+          cancelled_run_ids: ["run_vigil_2"],
+          unaffected_run_ids: ["run_quill_1"],
+          invalidated_generation: 2,
+          room_revision: 10,
+        };
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith(`/rooms/${ROOM_ID}/turns/trn_q4_check/cancel`)) {
+        return new Response(JSON.stringify(buildTurn("cancelled")), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const { result } = renderHook(() =>
+      useAddressingPreview({
+        roomId: ROOM_ID,
+        body: "@quill check margins",
+        addressing: { mode: "default_policy", mention_handles: ["@quill"] },
+        rosterRevision: 7,
+        policyRevision: 4,
+        fetchImplementation: fetchMock,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.preview).not.toBeNull();
+    });
+    expect(result.current.preview?.audience).toHaveLength(4);
+    expect(result.current.preview?.responders).toHaveLength(1);
+    expect(result.current.canSend).toBe(true);
+
+    const branchResult = await act(async () =>
+      result.current.cancelBranch("run_vigil_2", { reason: "slow branch" }),
+    );
+    expect(branchResult?.cancelled_run_ids).toEqual(["run_vigil_2"]);
+    expect(branchResult?.unaffected_run_ids).toEqual(["run_quill_1"]);
+
+    const turnResult = await act(async () =>
+      result.current.cancelTurn("trn_q4_check", { reason: "user stopped turn" }),
+    );
+    expect(turnResult?.status).toBe("cancelled");
+  });
+
+  it("ignores display filter changes without altering audience, responders, or re-fetching preview", async () => {
+    const transport = createMockTransport();
+    const { result, rerender } = renderHook(
+      ({ filterIds }: { readonly filterIds: readonly string[] }) =>
+        useAddressingPreview({
+          roomId: ROOM_ID,
+          body: "@quill check Q4",
+          addressing: { mode: "default_policy", mention_handles: ["@quill"] },
+          rosterRevision: 7,
+          policyRevision: 4,
+          activeDisplayFilterPrincipalIds: filterIds,
+          transport,
+        }),
+      { initialProps: { filterIds: [] as readonly string[] } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.preview).not.toBeNull();
+    });
+    expect(transport.previewMessage).toHaveBeenCalledTimes(1);
+
+    rerender({ filterIds: ["prn_vigil_bot"] });
+    expect(transport.previewMessage).toHaveBeenCalledTimes(1);
+    expect(result.current.preview?.responders.map((r) => r.principal_id)).toEqual([
+      "prn_quill_bot",
+    ]);
+    expect(result.current.confirmationRequired).toBe(false);
+  });
+
+  it("invalidates preview on 409 stale_roster_revision while preserving draft and requesting confirmation", async () => {
+    let previewCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/rooms/${ROOM_ID}/messages/preview`)) {
+        previewCalls += 1;
+        return new Response(
+          JSON.stringify(
+            buildPreviewResult({
+              roster_revision: previewCalls === 1 ? 7 : 8,
+            }),
+          ),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith(`/rooms/${ROOM_ID}/messages`)) {
+        return new Response(
+          JSON.stringify({
+            type: "https://terminalq.local/problems/room-conflict",
+            title: "Conflict",
+            status: 409,
+            detail: "The room operation could not be completed because of a conflict.",
+            code: "stale_roster_revision",
+            instance: `/api/v1/rooms/${ROOM_ID}/messages`,
+          }),
+          { status: 409, headers: { "content-type": "application/problem+json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const { result } = renderHook(() =>
+      useAddressingPreview({
+        roomId: ROOM_ID,
+        body: "@quill preserve this exact draft",
+        addressing: { mode: "default_policy", mention_handles: ["@quill"] },
+        rosterRevision: 7,
+        policyRevision: 4,
+        fetchImplementation: fetchMock,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.canSend).toBe(true);
+    });
+
+    const sendRes = await act(async () => result.current.sendMessage());
+    expect(sendRes).toBeNull();
+
+    await waitFor(() => {
+      expect(result.current.confirmationRequired).toBe(true);
+      expect(result.current.invalidationReason).toBe("roster_changed");
+    });
+    expect(previewCalls).toBe(2);
+  });
+});
+
+describe("RoomComposer", () => {
+  it("shows room visibility beside Send, previews audience and responders separately, and populates scenario starters without sending", async () => {
+    const transport = createMockTransport();
+    const onMessageSent = vi.fn();
+
+    render(
+      <RoomComposer
+        roomId={ROOM_ID}
+        roomTitle="Night Wire"
+        roomKind="persistent"
+        policy={BASE_POLICY}
+        members={MEMBERS}
+        starters={STARTERS}
+        activeDisplayFilterPrincipalIds={["prn_vigil_bot"]}
+        transport={transport}
+        onMessageSent={onMessageSent}
+      />,
+    );
+
+    // Must NOT fire empty preview on mount (OpenAPI minLength: 1)
+    expect(transport.previewMessage).not.toHaveBeenCalled();
+
+    // Neutral room-scope visibility shown beside send action before draft is entered
+    expect(
+      screen.getByText(/Visible to room members in Night Wire \(persistent room\)/i),
+    ).toBeTruthy();
+
+    // Wire filter reminder confirms display-only scope
+    expect(
+      screen.getByText(/Wire filter active \(display only — does not change audience or responders\)/i),
+    ).toBeTruthy();
+
+    // Clicking a scenario starter populates editable draft WITHOUT sending
+    const starterBtn = screen.getByRole("button", { name: "Q4 earnings check" });
+    fireEvent.click(starterBtn);
+
+    const textarea = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    expect(textarea.value).toBe("@quill summarize Q4 margin trajectory and key filing risks");
+    expect(transport.createMessage).not.toHaveBeenCalled();
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Audience preview").textContent).toContain("Desk Owner");
+    });
+
+    // Server-resolved audience count shown beside send action once preview resolves
+    expect(
+      screen.getByText(/Visible to 4 members in Night Wire \(persistent room\)/i),
+    ).toBeTruthy();
+
+    // Separate audience and expected responders previews
+    const audienceSection = screen.getByLabelText("Audience preview");
+    const respondersSection = screen.getByLabelText("Expected responders preview");
+    expect(within(audienceSection).getByText(/Guest Reviewer/)).toBeTruthy();
+    expect(within(respondersSection).getByText(/Quill Research/)).toBeTruthy();
+    expect(within(respondersSection).queryByText(/Guest Reviewer/)).toBeNull();
+
+    // User edits populated draft before sending
+    fireEvent.change(textarea, {
+      target: { value: "@quill summarize Q4 margin trajectory with YoY table" },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Send" })).not.toHaveProperty("disabled", true);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => {
+      expect(transport.createMessage).toHaveBeenCalledTimes(1);
+    });
+    const sentReq = (transport.createMessage as ReturnType<typeof vi.fn>).mock.calls[0]![1] as RoomMessageCreateRequest;
+    expect(sentReq.body).toBe("@quill summarize Q4 margin trajectory with YoY table");
+    expect(sentReq.starter_id).toBe("starter_q4_earnings");
+    expect(onMessageSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows bounded Broadcast recipient list and requires explicit confirmation before submission", async () => {
+    const transport = createMockTransport();
+
+    render(
+      <RoomComposer
+        roomId={ROOM_ID}
+        roomTitle="Night Wire"
+        policy={BASE_POLICY}
+        members={MEMBERS}
+        transport={transport}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("Draft message");
+    fireEvent.change(textarea, { target: { value: "Review Q4 guidance across the desk" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Broadcast" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Broadcast confirmation" })).toBeTruthy();
+    });
+
+    const broadcastRegion = screen.getByRole("region", { name: "Broadcast confirmation" });
+    expect(within(broadcastRegion).getByText(/bounded to max 3 bot replies/i)).toBeTruthy();
+    expect(within(broadcastRegion).getByText(/Quill Research/)).toBeTruthy();
+    expect(within(broadcastRegion).getByText(/Vigil Risk/)).toBeTruthy();
+
+    const sendButton = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(sendButton.disabled).toBe(true);
+
+    const confirmCheckbox = screen.getByRole("checkbox", {
+      name: /Confirm broadcast to 2 responders/i,
+    });
+    fireEvent.click(confirmCheckbox);
+
+    await waitFor(() => {
+      expect(sendButton.disabled).toBe(false);
+    });
+
+    fireEvent.click(sendButton);
+    await waitFor(() => {
+      expect(transport.createMessage).toHaveBeenCalledTimes(1);
+    });
+    const sentReq = (transport.createMessage as ReturnType<typeof vi.fn>).mock.calls[0]![1] as RoomMessageCreateRequest;
+    expect(sentReq.addressing.mode).toBe("broadcast");
+    expect(sentReq.addressing.broadcast_confirmed).toBe(true);
+  });
+
+  it("invalidates preview on roster/policy change or ambiguous mention, preserves draft verbatim, and requests confirmation without silently broadening recipients", async () => {
+    let rosterRev = 7;
+    let ambiguous = false;
+    const transport = createMockTransport({
+      previewMessage: vi.fn(async (_roomId, req: RoomMessagePreviewRequest) =>
+        buildPreviewResult({
+          roster_revision: rosterRev,
+          addressing_mode: req.addressing.mode,
+          responders: ambiguous ? [] : [QUILL_RESPONDER],
+          ambiguous_mentions: ambiguous ? ["@desk"] : [],
+        }),
+      ),
+    });
+
+    const { rerender } = render(
+      <RoomComposer
+        roomId={ROOM_ID}
+        roomTitle="Night Wire"
+        policy={BASE_POLICY}
+        members={MEMBERS}
+        transport={transport}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    const verbatimDraft = "@quill check Q4 margin footnote 12";
+    fireEvent.change(textarea, { target: { value: verbatimDraft } });
+
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    });
+
+    // Simulate roster change before send
+    rosterRev = 8;
+    rerender(
+      <RoomComposer
+        roomId={ROOM_ID}
+        roomTitle="Night Wire"
+        policy={{ ...BASE_POLICY, roster_revision: 8 }}
+        members={MEMBERS}
+        transport={transport}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/Room roster changed before send/i);
+    });
+    // Draft preserved verbatim and Send blocked until confirmed
+    expect(textarea.value).toBe(verbatimDraft);
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicit user confirmation re-enables Send without broadening responders
+    fireEvent.click(screen.getByRole("button", { name: "Confirm updated preview" }));
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    });
+
+    // Ambiguous mention invalidates preview, preserves draft verbatim, and blocks Send
+    ambiguous = true;
+    const ambiguousDraft = "@desk compare both positions";
+    fireEvent.change(textarea, { target: { value: ambiguousDraft } });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/Ambiguous mention \(@desk\)/i);
+    });
+    expect(textarea.value).toBe(ambiguousDraft);
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Confirm updated preview" })).toBeNull();
+  });
+
+  it("omits parent text and citations when replying to a history-restricted parent", async () => {
+    const restrictedParent: ParentMessageSummary = {
+      contribution_id: "ctb_old_1",
+      root_contribution_id: "ctb_old_1",
+      restricted_by_history_boundary: true,
+      excerpt: "SECRET EXCERPT THAT MUST NOT RENDER",
+    };
+    const transport = createMockTransport({
+      previewMessage: vi.fn(async () =>
+        buildPreviewResult({ parent_summary: restrictedParent }),
+      ),
+    });
+
+    render(
+      <RoomComposer
+        roomId={ROOM_ID}
+        roomTitle="Night Wire"
+        policy={BASE_POLICY}
+        members={MEMBERS}
+        parentContributionId="ctb_old_1"
+        parentSummary={restrictedParent}
+        transport={transport}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Replying to earlier message \(restricted by history boundary\)/i),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByText(/SECRET EXCERPT/i)).toBeNull();
+  });
+});
+
+describe("MessageThreadList", () => {
+  const ROOT_HUMAN: RoomContribution = {
+    contribution_id: "ctb_root_1",
+    room_id: ROOM_ID,
+    order: 10,
+    author: PARTICIPANTS_BY_ID.prn_owner_human!,
+    kind: "message",
+    title: "Q4 earnings check",
+    summary: "Ask Quill about Q4 earnings",
+    body: "@quill what drove the Q4 gross margin dip?",
+    status: "filed",
+    stance: null,
+    revision: 1,
+    created_at: "2026-01-15T14:30:00Z",
+    evidence_ids: [],
+    root_contribution_id: "ctb_root_1",
+    parent_contribution_id: null,
+  };
+
+  const QUILL_DISPATCH: RoomContribution = {
+    contribution_id: "ctb_quill_1",
+    room_id: ROOM_ID,
+    order: 11,
+    author: PARTICIPANTS_BY_ID.prn_quill_bot!,
+    kind: "dispatch",
+    title: "Q4 gross margin filing breakdown",
+    summary: "Mix shift accounted for 90 bps of compression.",
+    body: "Product mix shift toward hardware reduced gross margin by 90 bps in Q4.",
+    status: "filed",
+    stance: "supports",
+    revision: 1,
+    created_at: "2026-01-15T14:30:04Z",
+    evidence_ids: ["evd_10k_q4"],
+    latency_display: "4s",
+    root_contribution_id: "ctb_root_1",
+    parent_contribution_id: "ctb_root_1",
+    turn_id: "trn_q4_check",
+  };
+
+  const VIGIL_DISSENT_REPLY: RoomContribution = {
+    contribution_id: "ctb_vigil_2",
+    room_id: ROOM_ID,
+    order: 12,
+    author: PARTICIPANTS_BY_ID.prn_vigil_bot!,
+    kind: "dispatch",
+    title: "Exposure concentration risk",
+    summary: "Position exceeds single-name cap.",
+    body: "Even with margin stabilization, current exposure breaches the 15% mandate cap.",
+    status: "filed",
+    stance: "challenges",
+    dissent: true,
+    revision: 1,
+    created_at: "2026-01-15T14:30:08Z",
+    evidence_ids: ["evd_mandate_cap"],
+    latency_display: "8s",
+    root_contribution_id: "ctb_root_1",
+    // Replies directly to QUILL_DISPATCH, but must still render at one visible reply level!
+    parent_contribution_id: "ctb_quill_1",
+    turn_id: "trn_q4_check",
+  };
+
+  const RESTRICTED_CHILD: RoomContribution = {
+    contribution_id: "ctb_after_boundary",
+    room_id: ROOM_ID,
+    order: 13,
+    author: PARTICIPANTS_BY_ID.prn_owner_human!,
+    kind: "message",
+    title: "Follow-up",
+    summary: "Follow-up to earlier message",
+    body: "Following up on the earlier thread.",
+    status: "filed",
+    stance: null,
+    revision: 1,
+    created_at: "2026-01-15T14:35:00Z",
+    evidence_ids: [],
+    root_contribution_id: "ctb_hidden_0",
+    parent_contribution_id: "ctb_hidden_0",
+  };
+
+  it("renders human messages as compact rows, bot dispatches grouped under trigger in filing order at one reply level, and omits restricted parent text/citations", () => {
+    const parentSummariesById: Readonly<Record<string, ParentMessageSummary>> = {
+      ctb_hidden_0: {
+        contribution_id: "ctb_hidden_0",
+        root_contribution_id: "ctb_hidden_0",
+        restricted_by_history_boundary: true,
+        excerpt: "RESTRICTED PARENT TEXT MUST NOT APPEAR",
+      },
+    };
+
+    render(
+      <MessageThreadList
+        // Pass out of order to verify filing-order sorting
+        contributions={[VIGIL_DISSENT_REPLY, RESTRICTED_CHILD, QUILL_DISPATCH, ROOT_HUMAN]}
+        parentSummariesById={parentSummariesById}
+        participantsById={PARTICIPANTS_BY_ID}
+        historyVisibleFromSeq={10}
+      />,
+    );
+
+    const rootEl = document.querySelector('[data-contribution-id="ctb_root_1"]') as HTMLElement;
+    const quillEl = document.querySelector('[data-contribution-id="ctb_quill_1"]') as HTMLElement;
+    const vigilEl = document.querySelector('[data-contribution-id="ctb_vigil_2"]') as HTMLElement;
+
+    expect(rootEl.getAttribute("data-row-kind")).toBe("human-message");
+    expect(rootEl.getAttribute("data-reply-level")).toBe("0");
+
+    expect(quillEl.getAttribute("data-row-kind")).toBe("bot-dispatch");
+    expect(quillEl.getAttribute("data-reply-level")).toBe("1");
+
+    // Deep reply renders flat at level 1 under root with immediate parent link to Quill
+    expect(vigilEl.getAttribute("data-row-kind")).toBe("bot-dispatch");
+    expect(vigilEl.getAttribute("data-reply-level")).toBe("1");
+    expect(vigilEl.getAttribute("data-dissent")).toBe("true");
+    expect(within(vigilEl).getByText("DISSENT")).toBeTruthy();
+
+    // Verify filing order inside the level-1 reply list
+    const replyItems = document.querySelectorAll('[data-reply-list-level="1"] > li > article');
+    expect(Array.from(replyItems).map((el) => el.getAttribute("data-contribution-id"))).toEqual([
+      "ctb_quill_1",
+      "ctb_vigil_2",
+    ]);
+
+    // Immediate parent link focuses parent contribution when clicked
+    const parentLink = within(vigilEl).getByRole("button", {
+      name: /In reply to Quill Research: Q4 gross margin filing breakdown/i,
+    });
+    fireEvent.click(parentLink);
+    expect(document.activeElement).toBe(quillEl);
+
+    // Restricted parent omits text and citations
+    const restrictedChildEl = document.querySelector(
+      '[data-contribution-id="ctb_after_boundary"]',
+    ) as HTMLElement;
+    expect(
+      within(restrictedChildEl).getByText(
+        /In reply to earlier message \(restricted by history boundary\)/i,
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/RESTRICTED PARENT TEXT/i)).toBeNull();
+  });
+
+  it("renders TurnActivityBar for turns triggered by level-1 replies and preserves keyboard navigation for reply-matched roots under display filter", () => {
+    const replyTurn = buildTurn("running", {
+      turn_id: "trn_reply_followup",
+      trigger_contribution_id: "ctb_quill_1",
+      root_contribution_id: "ctb_root_1",
+    });
+
+    render(
+      <MessageThreadList
+        contributions={[ROOT_HUMAN, QUILL_DISPATCH, VIGIL_DISSENT_REPLY]}
+        turns={[replyTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+        filterPrincipalIds={["prn_quill_bot"]}
+      />,
+    );
+
+    // Turn triggered by level-1 reply is rendered
+    expect(document.querySelector('[data-turn-id="trn_reply_followup"]')).not.toBeNull();
+
+    // Keyboard ArrowDown from reply-matched human root moves focus to visible reply
+    const rootEl = document.querySelector('[data-contribution-id="ctb_root_1"]') as HTMLElement;
+    const quillEl = document.querySelector('[data-contribution-id="ctb_quill_1"]') as HTMLElement;
+    rootEl.focus();
+    fireEvent.keyDown(rootEl, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(quillEl);
+  });
+});
+
+describe("HandoffCard", () => {
+  it("displays requester, target, task, parent run, originating message, linked result, and cycle/limit rejection", () => {
+    const completedHandoff: HandoffSummary = {
+      handoff_id: "hof_1",
+      turn_id: "trn_q4_check",
+      room_id: ROOM_ID,
+      requester_principal_id: "prn_quill_bot",
+      target_principal_id: "prn_vigil_bot",
+      task: "Check single-name concentration exposure after Q4 margin dip",
+      parent_run_id: "run_quill_1",
+      originating_message_id: "ctb_root_1",
+      child_run_id: "run_vigil_2",
+      result_contribution_id: "ctb_vigil_2",
+      hop_depth: 1,
+      status: "completed",
+      rejection_reason: null,
+      created_at: "2026-01-15T14:30:05Z",
+    };
+
+    const rejectedHandoff: HandoffSummary = {
+      handoff_id: "hof_2",
+      turn_id: "trn_q4_check",
+      room_id: ROOM_ID,
+      requester_principal_id: "prn_vigil_bot",
+      target_principal_id: "prn_quill_bot",
+      task: "Loop back to Quill for second pass",
+      parent_run_id: "run_vigil_2",
+      originating_message_id: "ctb_root_1",
+      child_run_id: null,
+      result_contribution_id: null,
+      hop_depth: 2,
+      status: "rejected",
+      rejection_reason: "Cycle rejected: prn_quill_bot already participated in this handoff chain",
+      created_at: "2026-01-15T14:30:09Z",
+    };
+
+    const onSelectMessage = vi.fn();
+    const onSelectResult = vi.fn();
+
+    render(
+      <div>
+        <HandoffCard
+          handoff={completedHandoff}
+          participantsById={PARTICIPANTS_BY_ID}
+          onSelectMessage={onSelectMessage}
+          onSelectResult={onSelectResult}
+        />
+        <HandoffCard handoff={rejectedHandoff} participantsById={PARTICIPANTS_BY_ID} />
+      </div>,
+    );
+
+    const card1 = document.querySelector('[data-handoff-id="hof_1"]') as HTMLElement;
+    expect(within(card1).getByText(/Quill Research \(@quill\)/)).toBeTruthy();
+    expect(within(card1).getByText(/Vigil Risk \(@vigil\)/)).toBeTruthy();
+    expect(within(card1).getByText(/Check single-name concentration exposure/)).toBeTruthy();
+    expect(within(card1).getByText("run_quill_1")).toBeTruthy();
+    expect(within(card1).getByText("Completed")).toBeTruthy();
+
+    fireEvent.click(within(card1).getByRole("button", { name: "ctb_root_1" }));
+    expect(onSelectMessage).toHaveBeenCalledWith("ctb_root_1");
+
+    fireEvent.click(within(card1).getByRole("button", { name: "ctb_vigil_2" }));
+    expect(onSelectResult).toHaveBeenCalledWith("ctb_vigil_2");
+
+    const card2 = document.querySelector('[data-handoff-id="hof_2"]') as HTMLElement;
+    expect(within(card2).getByText("Rejected")).toBeTruthy();
+    expect(
+      within(card2).getByText(/Cycle rejected: prn_quill_bot already participated/i),
+    ).toBeTruthy();
+    expect(within(card2).getByText(/No result \(handoff rejected\)/i)).toBeTruthy();
+  });
+});
+
+describe("TurnActivityBar", () => {
+  it("invokes Stop Branch vs Cancel Turn controls independently", () => {
+    const onStopBranch = vi.fn();
+    const onCancelTurn = vi.fn();
+
+    render(
+      <TurnActivityBar
+        turn={buildTurn("running")}
+        onStopBranch={onStopBranch}
+        onCancelTurn={onCancelTurn}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop branch for Vigil Risk" }));
+    expect(onStopBranch).toHaveBeenCalledWith("run_vigil_2", "trn_q4_check");
+    expect(onCancelTurn).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel turn trn_q4_check" }));
+    expect(onCancelTurn).toHaveBeenCalledWith("trn_q4_check");
+  });
+
+  it("renders all 7 turn outcomes in words and displays missing voices", () => {
+    const cases: readonly { readonly status: TurnStatus; readonly label: string }[] = [
+      { status: "queued", label: "Queued" },
+      { status: "running", label: "Running" },
+      { status: "awaiting_approval", label: "Awaiting approval" },
+      { status: "complete", label: "Complete" },
+      { status: "partial", label: "Partial" },
+      { status: "failed", label: "Failed" },
+      { status: "cancelled", label: "Cancelled" },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      render(
+        <TurnActivityBar
+          turn={buildTurn(testCase.status, {
+            missing_contributions:
+              testCase.status === "partial"
+                ? [
+                    {
+                      principal_id: "prn_vigil_bot",
+                      display_name: "Vigil Risk",
+                      reason: "cancelled",
+                      detail: "Stopped by operator before publication.",
+                    },
+                  ]
+                : [],
+          })}
+        />,
+      );
+
+      const statusBadge = document.querySelector(
+        `[data-turn-status-label="${testCase.status}"]`,
+      ) as HTMLElement;
+      expect(statusBadge.textContent).toBe(testCase.label);
+
+      if (testCase.status === "partial") {
+        const missingBox = screen.getByRole("status", { name: "Missing voices" });
+        expect(within(missingBox).getByText(/Vigil Risk/)).toBeTruthy();
+        expect(within(missingBox).getByText(/Cancelled/)).toBeTruthy();
+        expect(
+          within(missingBox).getByText(/Stopped by operator before publication\./),
+        ).toBeTruthy();
+      }
+    }
+  });
+});
