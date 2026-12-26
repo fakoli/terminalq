@@ -413,25 +413,25 @@ async fn upsert_draft(
             "Draft body must be at most 8000 characters without NUL bytes.",
         );
     }
-    if let Some(ref parent_id) = payload.parent_contribution_id
-        && !is_contract_identifier(parent_id)
-    {
-        return routes::validation(
-            &instance,
-            "parent_contribution_id",
-            "invalid_identifier",
-            "Parent contribution identifier must match the contract identifier pattern.",
-        );
+    if let Some(ref parent_id) = payload.parent_contribution_id {
+        if !is_contract_identifier(parent_id) {
+            return routes::validation(
+                &instance,
+                "parent_contribution_id",
+                "invalid_identifier",
+                "Parent contribution identifier must match the contract identifier pattern.",
+            );
+        }
     }
-    if let Some(ref starter_id) = payload.starter_id
-        && !is_contract_identifier(starter_id)
-    {
-        return routes::validation(
-            &instance,
-            "starter_id",
-            "invalid_identifier",
-            "Starter identifier must match the contract identifier pattern.",
-        );
+    if let Some(ref starter_id) = payload.starter_id {
+        if !is_contract_identifier(starter_id) {
+            return routes::validation(
+                &instance,
+                "starter_id",
+                "invalid_identifier",
+                "Starter identifier must match the contract identifier pattern.",
+            );
+        }
     }
 
     let addressing = match parse_draft_addressing(&instance, payload.addressing) {
@@ -612,10 +612,10 @@ fn authenticate_caller(
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
     }
     for auth in auth_states {
-        if let Some(session) = routes::authenticated_session(auth, headers)
-            && let Ok(pid) = PrincipalId::parse(session.principal.principal_id)
-        {
-            return Ok(pid);
+        if let Some(session) = routes::authenticated_session(auth, headers) {
+            if let Ok(pid) = PrincipalId::parse(session.principal.principal_id) {
+                return Ok(pid);
+            }
         }
     }
     Err(ProblemDetails::unauthorized(instance).into_response())
