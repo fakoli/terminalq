@@ -35,7 +35,9 @@ async fn synthetic_harness_exercises_production_stack_against_isolated_demo_stor
 
     // 1. Storage isolation & versioned migrations (`STORE_SCHEMA_VERSION >= 4`).
     assert_eq!(harness.schema_version(), STORE_SCHEMA_VERSION);
-    assert!(STORE_SCHEMA_VERSION >= 4);
+    const {
+        assert!(STORE_SCHEMA_VERSION >= 4);
+    }
     assert!(harness.store_path().is_file());
     assert!(
         !harness.live_store_path().exists(),
