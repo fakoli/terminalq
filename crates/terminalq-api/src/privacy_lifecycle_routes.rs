@@ -1,14 +1,19 @@
-//! Authenticated `/api/v1/me/exports` REST route and composed memory-lifecycle
-//! router (`terminalq-04-memory-services:T409`).
+//! Authenticated `/api/v1/me/exports` and `/api/v1/me/deletions` REST routes,
+//! content-free journal tombstone wiring for `DELETE /api/v1/memories/{memory_id}`,
+//! and composed memory-lifecycle router (`terminalq-04-memory-services:T409`, `T410`).
 //!
-//! Enforces R013, R018 and D006/D009:
+//! Enforces R013, R014, R015, R018 and D004/D006/D008/D009/D010:
 //! - Strictly non-overlapping with `crate::memory_routes::router` and
-//!   `crate::services_disclosure_routes::router` so `T410` can merge all PRD-4
-//!   privacy sub-routers cleanly in `crate::server`.
+//!   `crate::services_disclosure_routes::router` so `crate::server` mounts all
+//!   PRD-4 privacy sub-routers cleanly with zero Axum route collisions.
 //! - Exposes [`compose_memory_lifecycle_router`] pairing `memory_routes::router`
-//!   (`GET/POST /api/v1/memories`, `PATCH /api/v1/memories/{memory_id}`,
-//!   `POST /api/v1/memories/{memory_id}/correct`, suggestions, forgetting) with
-//!   `POST /api/v1/me/exports`.
+//!   (`GET/POST /api/v1/memories`, `PATCH/DELETE /api/v1/memories/{memory_id}`,
+//!   `POST /api/v1/memories/{memory_id}/correct`, suggestions) with
+//!   `POST /api/v1/me/exports` and `GET /api/v1/me/deletions`.
+//! - Appends content-free integrity-chained tombstones to the independent
+//!   `privacy-journal.sqlite3` (mode `0600`) whenever `DELETE /api/v1/memories/{memory_id}`
+//!   succeeds, scrubs cached owner export payloads in RAM, and syncs
+//!   `RevocationBus` policy epochs.
 //! - Enforces `cookieAuth`, loopback `Host`/`Origin`, `Cache-Control: no-store`,
 //!   `X-Content-Type-Options: nosniff`, spoof-header rejection, bot fail-closed
 //!   HTTP `403`, strict duplicate-key JSON rejection returning HTTP `400`
@@ -24,21 +29,22 @@ use crate::policy_guard::{
     apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
 };
 use crate::routes;
-use crate::services_disclosure_routes::privacy_conflict_response;
+use crate::services_disclosure_routes::{AuthorizedPrivacySseService, privacy_conflict_response};
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use terminalq_domain::bot::BotId;
 use terminalq_domain::bot_run::BotRunId;
@@ -50,15 +56,25 @@ use terminalq_domain::policy::{
     PrincipalRole, ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
+use terminalq_runtime::revocation_bus::RevocationBus;
+use terminalq_store::deletion_journal::{
+    DeletionCoordinator, DeletionJobStatus, DeletionJournalError, DeletionTargetKind,
+    ListDeletionsFilter, PrivacyJournal, list_deletions_from_pool,
+};
 use terminalq_store::memory_lifecycle::{
     ExportMemoriesRequest, MemoryLifecycleStore, PrivacyExportFormat,
 };
 use terminalq_store::memory_store::{MemoryStore, MemoryStoreError, parse_memory_scope};
 use terminalq_store::service_bindings::PrivacyConflictCode;
+use tokio::sync::OnceCell;
 
 const ME_EXPORTS_PATH: &str = "/api/v1/me/exports";
+const ME_DELETIONS_PATH: &str = "/api/v1/me/deletions";
 const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 1_024;
+const DEFAULT_DELETIONS_LIMIT: usize = 50;
+const MAX_DELETIONS_LIMIT: usize = 100;
+const MAX_CURSOR_LEN: usize = 128;
 
 // ============================================================================
 // Bounded revocation-aware export idempotency cache
@@ -176,13 +192,42 @@ type ExportIdempotencyCache = Arc<Mutex<BoundedExportIdempotencyMap>>;
 // Shared route state & routers
 // ============================================================================
 
-/// Shared state for `/api/v1/me/exports` (extended by `T410` for deletions).
+#[derive(Clone)]
+enum PrivacyJournalSlot {
+    Disabled,
+    Open(PrivacyJournal),
+    Lazy {
+        path: PathBuf,
+        cell: Arc<OnceCell<PrivacyJournal>>,
+    },
+}
+
+impl PrivacyJournalSlot {
+    async fn get_or_open(&self) -> Result<Option<PrivacyJournal>, DeletionJournalError> {
+        match self {
+            Self::Disabled => Ok(None),
+            Self::Open(journal) => Ok(Some(journal.clone())),
+            Self::Lazy { path, cell } => {
+                let journal = cell
+                    .get_or_try_init(|| async { PrivacyJournal::open(path).await })
+                    .await?;
+                Ok(Some(journal.clone()))
+            }
+        }
+    }
+}
+
+/// Shared state for `/api/v1/me/exports` and `/api/v1/me/deletions`, plus
+/// journal tombstoning and cache scrubbing on `DELETE /api/v1/memories/{memory_id}`.
 #[derive(Clone)]
 pub struct PrivacyLifecycleRoutesState {
     auth: AuthState,
     lifecycle_store: MemoryLifecycleStore,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     idempotency: ExportIdempotencyCache,
+    journal: PrivacyJournalSlot,
+    revocation_bus: Option<Arc<RevocationBus>>,
+    sse: Option<AuthorizedPrivacySseService>,
 }
 
 impl PrivacyLifecycleRoutesState {
@@ -192,6 +237,9 @@ impl PrivacyLifecycleRoutesState {
             lifecycle_store,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
             idempotency: Arc::new(Mutex::new(BoundedExportIdempotencyMap::default())),
+            journal: PrivacyJournalSlot::Disabled,
+            revocation_bus: None,
+            sse: None,
         }
     }
 
@@ -200,7 +248,36 @@ impl PrivacyLifecycleRoutesState {
         Self::new(auth, MemoryLifecycleStore::new(memory_store))
     }
 
-    /// Overrides the wall clock for deterministic export and expiry tests.
+    /// Attaches an already-opened independent [`PrivacyJournal`] (`privacy-journal.sqlite3`).
+    pub fn with_privacy_journal(mut self, journal: PrivacyJournal) -> Self {
+        self.journal = PrivacyJournalSlot::Open(journal);
+        self
+    }
+
+    /// Configures a lazily-opened independent [`PrivacyJournal`] at `path`
+    /// (`privacy-journal.sqlite3`, mode `0600`) for synchronous router builders.
+    pub fn with_privacy_journal_path(mut self, path: PathBuf) -> Self {
+        self.journal = PrivacyJournalSlot::Lazy {
+            path,
+            cell: Arc::new(OnceCell::new()),
+        };
+        self
+    }
+
+    /// Attaches a [`RevocationBus`] so memory deletions also propagate policy
+    /// version advances immediately (`<= 1s`).
+    pub fn with_revocation_bus(mut self, revocation_bus: Arc<RevocationBus>) -> Self {
+        self.revocation_bus = Some(revocation_bus);
+        self
+    }
+
+    /// Attaches an [`AuthorizedPrivacySseService`] for authorized privacy event fan-out.
+    pub fn with_sse(mut self, sse: AuthorizedPrivacySseService) -> Self {
+        self.sse = Some(sse);
+        self
+    }
+
+    /// Overrides the wall clock for deterministic export and deletion tests.
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         self.clock = Arc::new(clock);
         self
@@ -216,6 +293,14 @@ impl PrivacyLifecycleRoutesState {
 
     pub fn memory_store(&self) -> &MemoryStore {
         self.lifecycle_store.memory_store()
+    }
+
+    pub fn sse(&self) -> Option<&AuthorizedPrivacySseService> {
+        self.sse.as_ref()
+    }
+
+    async fn resolve_journal(&self) -> Result<Option<PrivacyJournal>, DeletionJournalError> {
+        self.journal.get_or_open().await
     }
 
     /// Scrubs any cached export payloads held in RAM for `owner_principal_id`
@@ -249,22 +334,29 @@ impl PrivacyLifecycleRoutesState {
 }
 
 /// Builds the authenticated, loopback-guarded REST router for
-/// `POST /api/v1/me/exports`.
+/// `POST /api/v1/me/exports` and `GET /api/v1/me/deletions`.
 ///
 /// Strictly non-overlapping with `crate::memory_routes::router` and
 /// `crate::services_disclosure_routes::router`; safe to merge alongside both.
 pub fn router(state: PrivacyLifecycleRoutesState) -> Router {
     Router::new()
         .route(ME_EXPORTS_PATH, post(create_privacy_export))
+        .route(ME_DELETIONS_PATH, get(list_deletions))
         .layer(middleware::from_fn(enforce_lifecycle_request_safety))
         .with_state(state)
 }
 
 /// Composes `crate::memory_routes::router` (`/api/v1/memories*` including
-/// `PATCH /api/v1/memories/{memory_id}`, `POST /api/v1/memories/{memory_id}/correct`,
-/// suggestions and forgetting) with [`router`] (`POST /api/v1/me/exports`)
-/// without route collisions, automatically scrubbing cached owner export
-/// payloads from RAM whenever `DELETE /api/v1/memories/{memory_id}` succeeds.
+/// `PATCH/DELETE /api/v1/memories/{memory_id}`, `POST /api/v1/memories/{memory_id}/correct`,
+/// and suggestions) with [`router`] (`POST /api/v1/me/exports`,
+/// `GET /api/v1/me/deletions`) without route collisions, automatically:
+/// - failing closed if an attached `privacy-journal.sqlite3` fails integrity
+///   verification before `DELETE /api/v1/memories/{memory_id}`,
+/// - appending a content-free integrity-chained tombstone to
+///   `privacy-journal.sqlite3` and registering derivative dependency links on
+///   successful forgetting,
+/// - scrubbing cached owner export payloads from RAM, and
+/// - advancing the owner's `RevocationBus` policy version when attached.
 pub fn compose_memory_lifecycle_router(
     memory_state: MemoryRoutesState,
     lifecycle_state: PrivacyLifecycleRoutesState,
@@ -283,28 +375,294 @@ async fn scrub_cached_exports_on_memory_forget(
     request: Request,
     next: Next,
 ) -> Response {
-    let forget_owner = if *request.method() == axum::http::Method::DELETE
-        && is_memory_item_delete_path(request.uri().path())
-    {
-        routes::authenticated_session(&state.auth, request.headers())
-            .filter(|session| session.principal.kind == "human")
-            .map(|session| session.principal.principal_id.to_owned())
+    let forget_ctx = if *request.method() == axum::http::Method::DELETE {
+        extract_memory_item_id(request.uri().path()).and_then(|memory_id| {
+            routes::authenticated_session(&state.auth, request.headers())
+                .filter(|session| session.principal.kind == "human")
+                .map(|session| {
+                    (
+                        session.principal.principal_id.to_owned(),
+                        memory_id,
+                        safe_lifecycle_request_instance(request.uri().path()),
+                    )
+                })
+        })
+    } else {
+        None
+    };
+
+    // If an independent privacy journal is configured, fail closed BEFORE
+    // forgetting when the journal file has been tampered with or has insecure permissions.
+    let resolved_journal = if let Some((_, _, ref instance)) = forget_ctx {
+        match state.resolve_journal().await {
+            Ok(Some(journal)) => {
+                if journal.verify_integrity().await.is_err() {
+                    let mut resp = ProblemDetails::unavailable(instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                Some(journal)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                let mut resp = ProblemDetails::unavailable(instance).into_response();
+                apply_no_store_headers(&mut resp);
+                return resp;
+            }
+        }
     } else {
         None
     };
 
     let response = next.run(request).await;
     if response.status().is_success() {
-        if let Some(owner_id) = forget_owner {
+        if let Some((owner_id, decoded_memory_id, instance)) = forget_ctx {
             state.invalidate_for_owner(&owner_id);
+
+            let (parts, body) = response.into_parts();
+            let body_bytes = match to_bytes(body, MAX_JSON_BODY_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let mut resp = ProblemDetails::unavailable(&instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+            };
+
+            let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+            let canonical_memory_id = parsed
+                .as_ref()
+                .and_then(|v| v.get("memory_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&decoded_memory_id);
+            let deletion_id = parsed
+                .as_ref()
+                .and_then(|v| v.get("deletion_id"))
+                .and_then(|v| v.as_str());
+            let requested_at = parsed
+                .as_ref()
+                .and_then(|v| v.get("requested_at"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+
+            let (policy_version, revocation_epoch) =
+                if let Ok(owner_pid) = PrincipalId::parse(&owner_id) {
+                    let rev_epoch = state
+                        .lifecycle_store
+                        .current_owner_revocation_epoch(&owner_pid)
+                        .await
+                        .unwrap_or(1);
+                    let pv = read_owner_policy_version_from_pool(
+                        state.memory_store().pool(),
+                        owner_pid.as_str(),
+                    )
+                    .await
+                    .unwrap_or(1);
+                    if let Some(ref bus) = state.revocation_bus {
+                        let _ = bus.advance_policy_version(&owner_pid, pv.max(1), state.now_utc());
+                    }
+                    (pv.max(1), rev_epoch)
+                } else {
+                    (1, 0)
+                };
+
+            if let (Some(journal), Some(del_id)) = (resolved_journal, deletion_id) {
+                let coordinator = DeletionCoordinator::new(
+                    state.memory_store().pool().clone(),
+                    journal,
+                    state.memory_store().mode(),
+                );
+                let ts = if requested_at.is_empty() {
+                    state.now_utc_string()
+                } else {
+                    requested_at.to_owned()
+                };
+                if coordinator
+                    .record_memory_forget_tombstone(
+                        &owner_id,
+                        canonical_memory_id,
+                        del_id,
+                        policy_version,
+                        revocation_epoch,
+                        &ts,
+                    )
+                    .await
+                    .is_err()
+                {
+                    let mut resp = ProblemDetails::unavailable(&instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+            }
+
+            let mut rebuilt = Response::from_parts(parts, Body::from(body_bytes));
+            apply_no_store_headers(&mut rebuilt);
+            return rebuilt;
         }
     }
     response
 }
 
-fn is_memory_item_delete_path(path: &str) -> bool {
-    path.strip_prefix("/api/v1/memories/")
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+/// Middleware mounted on `services_disclosure_routes::router` inside `server.rs`
+/// so successful `POST /api/v1/me/services/{binding_id}/revoke` responses also
+/// append a content-free `revocation_marker` into `privacy-journal.sqlite3`,
+/// failing closed before mutation if journal resolution or integrity fails.
+pub async fn record_service_revocation_on_revoke(
+    State(state): State<PrivacyLifecycleRoutesState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let revoke_ctx = if *request.method() == axum::http::Method::POST {
+        extract_service_revoke_binding_id(request.uri().path()).and_then(|binding_id| {
+            routes::authenticated_session(&state.auth, request.headers())
+                .filter(|session| session.principal.kind == "human")
+                .map(|session| {
+                    (
+                        session.principal.principal_id.to_owned(),
+                        binding_id,
+                        safe_lifecycle_request_instance(request.uri().path()),
+                    )
+                })
+        })
+    } else {
+        None
+    };
+
+    // Fail closed BEFORE mutating service bindings if an attached privacy
+    // journal cannot be opened or fails permission/hash-chain verification.
+    let resolved_journal = if let Some((_, _, ref instance)) = revoke_ctx {
+        match state.resolve_journal().await {
+            Ok(Some(journal)) => {
+                if journal.verify_integrity().await.is_err() {
+                    let mut resp = ProblemDetails::unavailable(instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                Some(journal)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                let mut resp = ProblemDetails::unavailable(instance).into_response();
+                apply_no_store_headers(&mut resp);
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        if let Some((owner_id, decoded_binding_id, instance)) = revoke_ctx {
+            if let Some(journal) = resolved_journal {
+                let (parts, body) = response.into_parts();
+                let Ok(body_bytes) = to_bytes(body, MAX_JSON_BODY_BYTES).await else {
+                    let mut resp = ProblemDetails::unavailable(&instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                };
+                let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+                let canonical_binding_id = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("binding"))
+                    .and_then(|b| b.get("binding_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&decoded_binding_id);
+                let policy_version = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("policy_version"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1);
+                let revocation_epoch = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("revocation_epoch"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let revoked_at = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("revoked_at"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| state.now_utc_string());
+
+                let coordinator = DeletionCoordinator::new(
+                    state.memory_store().pool().clone(),
+                    journal,
+                    state.memory_store().mode(),
+                );
+                if coordinator
+                    .record_service_revocation(
+                        &owner_id,
+                        canonical_binding_id,
+                        policy_version.max(1),
+                        revocation_epoch,
+                        &revoked_at,
+                    )
+                    .await
+                    .is_err()
+                {
+                    let mut resp = ProblemDetails::unavailable(&instance).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                let mut rebuilt = Response::from_parts(parts, Body::from(body_bytes));
+                apply_no_store_headers(&mut rebuilt);
+                return rebuilt;
+            }
+        }
+    }
+    response
+}
+
+fn extract_memory_item_id(path: &str) -> Option<String> {
+    let raw = path
+        .strip_prefix("/api/v1/memories/")
+        .filter(|rest| !rest.is_empty() && !rest.contains('/'))?;
+    let decoded = percent_decode_path_segment(raw)?;
+    (!decoded.is_empty() && !decoded.contains('/')).then_some(decoded)
+}
+
+fn extract_service_revoke_binding_id(path: &str) -> Option<String> {
+    let raw = path
+        .strip_prefix("/api/v1/me/services/")
+        .and_then(|rest| rest.strip_suffix("/revoke"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))?;
+    let decoded = percent_decode_path_segment(raw)?;
+    (!decoded.is_empty() && !decoded.contains('/')).then_some(decoded)
+}
+
+fn percent_decode_path_segment(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+async fn read_owner_policy_version_from_pool(
+    pool: &sqlx::SqlitePool,
+    owner_principal_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let val: Option<i64> = sqlx::query_scalar(
+        "SELECT policy_version FROM privacy_policy_epochs WHERE owner_principal_id = ?",
+    )
+    .bind(owner_principal_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(1))
 }
 
 async fn enforce_lifecycle_request_safety(request: Request, next: Next) -> Response {
@@ -548,6 +906,221 @@ async fn create_privacy_export(
 }
 
 // ============================================================================
+// GET /api/v1/me/deletions (`deletionsList`)
+// ============================================================================
+
+async fn list_deletions(
+    State(state): State<PrivacyLifecycleRoutesState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate_resolved_caller_on_surface(
+        &state.auth,
+        state.lifecycle_store.policy(),
+        &headers,
+        ProtectedSurface::Memory,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        ME_DELETIONS_PATH,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+
+    // Fail closed with HTTP 403 for bot sessions before parsing query params.
+    if caller.bot_attribution().is_some()
+        || !matches!(caller.identity(), CallerIdentity::Human { .. })
+    {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, ME_DELETIONS_PATH)
+            .into_response();
+    }
+
+    let params = match parse_deletions_query_params(uri.query(), ME_DELETIONS_PATH) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+
+    let status = match params.get("status").map(String::as_str) {
+        Some(raw) => match DeletionJobStatus::parse(raw) {
+            Ok(s) => Some(s),
+            Err(err) => return deletion_error_response(ME_DELETIONS_PATH, err),
+        },
+        None => None,
+    };
+    let target_kind = match params.get("target_kind").map(String::as_str) {
+        Some(raw) => match DeletionTargetKind::parse(raw) {
+            Ok(k) => Some(k),
+            Err(err) => return deletion_error_response(ME_DELETIONS_PATH, err),
+        },
+        None => None,
+    };
+    let limit = match params.get("limit").map(String::as_str) {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=MAX_DELETIONS_LIMIT).contains(&n) => Some(n),
+            _ => {
+                return routes::validation(
+                    ME_DELETIONS_PATH,
+                    "limit",
+                    "out_of_range",
+                    "Limit must be an integer between 1 and 100.",
+                );
+            }
+        },
+        None => Some(DEFAULT_DELETIONS_LIMIT),
+    };
+    let cursor = match params.get("cursor").map(String::as_str) {
+        Some(raw) => {
+            if raw.is_empty()
+                || raw.len() > MAX_CURSOR_LEN
+                || !raw.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'=' | b'-')
+                })
+            {
+                return routes::validation(
+                    ME_DELETIONS_PATH,
+                    "cursor",
+                    "invalid_format",
+                    "Cursor format is invalid.",
+                );
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+
+    match list_deletions_from_pool(
+        state.memory_store().pool(),
+        state.memory_store().mode(),
+        &caller,
+        ListDeletionsFilter {
+            status,
+            target_kind,
+            limit,
+            cursor,
+        },
+        state.now_epoch_ms(),
+    )
+    .await
+    {
+        Ok(list) => routes::json_response(StatusCode::OK, list),
+        Err(err) => deletion_error_response(ME_DELETIONS_PATH, err),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_deletions_query_params(
+    raw_query: Option<&str>,
+    instance: &str,
+) -> Result<HashMap<String, String>, Response> {
+    const ALLOWED: &[&str] = &["status", "target_kind", "limit", "cursor"];
+    let mut map = HashMap::new();
+    let Some(query) = raw_query else {
+        return Ok(map);
+    };
+    if query.is_empty() {
+        return Ok(map);
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key_raw, val_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key_raw).ok_or_else(|| {
+            routes::validation(
+                instance,
+                "$query",
+                "invalid_query",
+                "Query parameter encoding is invalid.",
+            )
+        })?;
+        let val = percent_decode(val_raw).ok_or_else(|| {
+            routes::validation(
+                instance,
+                "$query",
+                "invalid_query",
+                "Query parameter encoding is invalid.",
+            )
+        })?;
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(routes::validation(
+                instance,
+                "$query",
+                "unknown_parameter",
+                "Query parameter is not allowed for this operation.",
+            ));
+        }
+        if map.insert(key, val).is_some() {
+            return Err(routes::validation(
+                instance,
+                "$query",
+                "duplicate_parameter",
+                "Duplicate query parameters are not allowed.",
+            ));
+        }
+    }
+    Ok(map)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn deletion_error_response(instance: &str, error: DeletionJournalError) -> Response {
+    match error {
+        DeletionJournalError::Validation(err) => ProblemDetails::validation(
+            instance,
+            vec![ProblemFieldError::sanitized(
+                err.field, err.code, err.detail,
+            )],
+        )
+        .into_response(),
+        DeletionJournalError::Unauthorized(_) => {
+            ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response()
+        }
+        DeletionJournalError::Conflict { code, .. } => privacy_conflict_response(code, instance),
+        DeletionJournalError::NotFound => {
+            ProblemDetails::not_found(NotFoundCode::NotFound, instance).into_response()
+        }
+        DeletionJournalError::IntegrityViolation(_)
+        | DeletionJournalError::InsecurePermissions(_)
+        | DeletionJournalError::Storage(_)
+        | DeletionJournalError::Io(_) => ProblemDetails::unavailable(instance).into_response(),
+        DeletionJournalError::MemoryStore(err) => lifecycle_error_response(instance, err),
+        DeletionJournalError::TombstonedResurrectionBlocked { .. }
+        | DeletionJournalError::RevokedGrantResurrectionBlocked { .. } => {
+            privacy_conflict_response(PrivacyConflictCode::PolicyChanged, instance)
+        }
+        DeletionJournalError::PurgeSurfaceFailed { .. } | DeletionJournalError::CorruptData(_) => {
+            routes::internal_problem(instance)
+        }
+    }
+}
+
+// ============================================================================
 // Authentication, error mapping & strict JSON helpers
 // ============================================================================
 
@@ -560,13 +1133,34 @@ fn authenticate_resolved_caller(
     timestamp_epoch_ms: u64,
     instance: &str,
 ) -> Result<ResolvedCaller, Response> {
+    authenticate_resolved_caller_on_surface(
+        auth,
+        policy,
+        headers,
+        ProtectedSurface::Export,
+        operation,
+        timestamp_epoch_ms,
+        instance,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn authenticate_resolved_caller_on_surface(
+    auth: &AuthState,
+    policy: PolicyService,
+    headers: &HeaderMap,
+    surface: ProtectedSurface,
+    operation: OperationKind,
+    timestamp_epoch_ms: u64,
+    instance: &str,
+) -> Result<ResolvedCaller, Response> {
     let session = routes::authenticated_session(auth, headers);
     let supplied = extract_client_supplied_principals(headers);
     let caller_identity = session.as_ref().and_then(session_to_caller_identity);
     let resolution = policy.resolve_caller(CallerResolutionInput {
         authenticated_session: caller_identity,
         client_supplied_principal_ids: &supplied,
-        surface: ProtectedSurface::Export,
+        surface,
         operation,
         policy_revision: Revision::new(1).expect("revision 1"),
         timestamp_epoch_ms,
@@ -666,6 +1260,12 @@ fn lifecycle_error_response(instance: &str, error: MemoryStoreError) -> Response
 fn safe_lifecycle_request_instance(path: &str) -> String {
     if path == ME_EXPORTS_PATH {
         ME_EXPORTS_PATH.to_owned()
+    } else if path == ME_DELETIONS_PATH {
+        ME_DELETIONS_PATH.to_owned()
+    } else if extract_memory_item_id(path).is_some() {
+        "/api/v1/memories/_".to_owned()
+    } else if extract_service_revoke_binding_id(path).is_some() {
+        "/api/v1/me/services/_/revoke".to_owned()
     } else {
         crate::errors::safe_known_instance(path).to_owned()
     }
