@@ -1691,10 +1691,11 @@ fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_di
         DispatchOutcome::Executed(e) => *e,
         other => panic!("expected room B execution, got {other:?}"),
     };
+    assert!(exec_b.is_revoked());
     assert_eq!(
         exec_b.visibility(),
-        EvidenceVisibility::PrivateOwner,
-        "room A evidence must not inherit Room visibility inside room B"
+        EvidenceVisibility::RedactedAfterRevocation,
+        "room A evidence must fail closed via redaction inside room B"
     );
     match resolved_broker.authorize_disclosure(
         &exec_b,
@@ -1706,10 +1707,101 @@ fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_di
     ) {
         DisclosureOutcome::Denied(d) => {
             assert_eq!(d.phase, BrokerCheckPhase::PreDisclosureRecheck);
+            assert_eq!(
+                d.kind.code(),
+                DisclosureDenialReason::EvidenceRevoked.as_str()
+            );
             assert!(d.receipt.is_sanitized());
         }
         DisclosureOutcome::Disclosed(_) => {
-            panic!("room A evidence must not auto-publish into room B without separate disclosure")
+            panic!("room A evidence must not auto-publish into room B")
+        }
+    }
+    match resolved_broker.authorize_disclosure(
+        &exec_b,
+        DisclosureAudience::PrivateOwner(h.owner.id().clone()),
+        None,
+        &snap_b,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(
+                d.kind.code(),
+                DisclosureDenialReason::EvidenceRevoked.as_str()
+            );
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => {
+            panic!("cross-room evidence must not disclose privately to a room B caller either")
+        }
+    }
+
+    // 3b. PrivateOwner evidence with owner_principal_id: None (or mismatched
+    //     owner) fails closed via redaction so no caller can read or disclose it.
+    resolver.set_status(
+        EvidenceId::parse("ev_ownerless_priv").unwrap(),
+        EvidenceRecordStatus {
+            visibility: EvidenceVisibility::PrivateOwner,
+            revoked: false,
+            room_id: None,
+            owner_principal_id: None,
+        },
+    );
+    let ownerless_prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_ownerless_calc").unwrap(),
+        evidence_id: EvidenceId::parse("ev_ownerless_calc").unwrap(),
+        tool_id: tool_id(TOOL_ID_DETERMINISTIC_CALCULATE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_calc_ownerless").unwrap(),
+        raw_args: json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_ownerless_priv"],
+            "as_of": "2026-01-10T08:30:00Z",
+            "input_visibility": "private_owner",
+            "pts_tenths": 15,
+            "total_value_cents": 10_000_000
+        }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::PrivateOwner(h.owner.id().clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued_ownerless = match resolved_broker.queue_invocation(ownerless_prop, &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let exec_ownerless =
+        match resolved_broker.dispatch_queued(queued_ownerless, &h.snapshot, T1_RFC3339, T1_MS) {
+            DispatchOutcome::Executed(e) => *e,
+            other => panic!("expected execution, got {other:?}"),
+        };
+    assert!(exec_ownerless.is_revoked());
+    assert_eq!(
+        exec_ownerless.visibility(),
+        EvidenceVisibility::RedactedAfterRevocation,
+        "PrivateOwner evidence without owner_principal_id must fail closed"
+    );
+    match resolved_broker.authorize_disclosure(
+        &exec_ownerless,
+        DisclosureAudience::PrivateOwner(h.owner.id().clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(
+                d.kind.code(),
+                DisclosureDenialReason::EvidenceRevoked.as_str()
+            );
+        }
+        DisclosureOutcome::Disclosed(_) => {
+            panic!("PrivateOwner evidence with owner_principal_id: None must fail closed")
         }
     }
 
@@ -1757,7 +1849,8 @@ fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_di
         debug_dump.contains("\"redacted\""),
         "revoked envelope must replace retained output via redact_after_revocation"
     );
-    assert!(!debug_dump.contains("move_approximation") || !debug_dump.contains("\"result\""));
+    assert!(!debug_dump.contains("\"result\""));
+    assert!(!debug_dump.contains("approx_move_dollars"));
     match resolved_broker.authorize_disclosure(
         &exec_rev,
         DisclosureAudience::PrivateOwner(h.owner.id().clone()),

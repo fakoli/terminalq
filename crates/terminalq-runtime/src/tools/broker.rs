@@ -541,9 +541,11 @@ impl ToolBroker {
     /// For derived calculations (`ToolEffectClass::DerivedCalculation` or any
     /// envelope carrying `calculation_lineage`), every `input_evidence_id` must
     /// be authoritatively proven non-revoked, `Room`-visible, and owned by
-    /// `target_room_id` before the result may retain `Room` visibility;
-    /// unverified or cross-room inputs default fail-closed to `PrivateOwner`,
-    /// cross-owner private inputs or revoked evidence force
+    /// `target_room_id` before the result may retain `Room` visibility.
+    /// Unverified inputs (`None` from the resolver) clamp fail-closed to
+    /// `PrivateOwner`, while revoked records, cross-room `Room` records (or
+    /// missing `room_id`), and `PrivateOwner` records with a missing or
+    /// mismatched `owner_principal_id` fail closed to
     /// `RedactedAfterRevocation`.
     fn resolve_effective_evidence_state(
         &self,
@@ -559,31 +561,31 @@ impl ToolBroker {
         let apply_record_status = |status: &crate::tools::authority::EvidenceRecordStatus,
                                    visibility: &mut EvidenceVisibility,
                                    revoked: &mut bool| {
-            if status.revoked || status.visibility == EvidenceVisibility::RedactedAfterRevocation {
+            if status.revoked {
                 *revoked = true;
                 *visibility = EvidenceVisibility::RedactedAfterRevocation;
                 return;
             }
-            if let Some(owner) = &status.owner_principal_id {
-                if owner != initiating_user_id {
-                    *revoked = true;
-                    *visibility = EvidenceVisibility::RedactedAfterRevocation;
-                    return;
-                }
-            }
             match status.visibility {
                 EvidenceVisibility::Room => {
-                    if status.room_id.as_ref() == Some(target_room_id) {
-                        *visibility = visibility.most_restrictive(EvidenceVisibility::Room);
-                    } else {
-                        // Room-scoped evidence from another room (or missing
-                        // originating room identity) never inherits Room
-                        // visibility in `target_room_id`.
-                        *visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                    if status.room_id.as_ref() != Some(target_room_id) {
+                        // Room-scoped evidence from another room (or lacking
+                        // originating room identity) fails closed via
+                        // redaction so neither PrivateOwner nor Room
+                        // disclosure can expose cross-room evidence.
+                        *revoked = true;
+                        *visibility = EvidenceVisibility::RedactedAfterRevocation;
                     }
                 }
                 EvidenceVisibility::PrivateOwner => {
-                    *visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                    if status.owner_principal_id.as_ref() == Some(initiating_user_id) {
+                        *visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                    } else {
+                        // Missing or mismatched owner_principal_id on a
+                        // PrivateOwner record fails closed via redaction.
+                        *revoked = true;
+                        *visibility = EvidenceVisibility::RedactedAfterRevocation;
+                    }
                 }
                 EvidenceVisibility::RedactedAfterRevocation => {
                     *revoked = true;
@@ -905,90 +907,35 @@ impl ToolBroker {
             {
                 Ok(envelope) => envelope,
                 Err(error) => {
-                    let failure_code = worker_error_code(&error);
-                    let receipt = SanitizedToolCallReceipt {
-                        tool_call_id: queued.proposal.call_id.clone(),
-                        run_id: queued.receipt.run_id.clone(),
-                        turn_id: queued.receipt.turn_id.clone(),
-                        room_id: live_authority.room_id.clone(),
-                        bot_id: live_authority.acting_bot_id.clone(),
-                        bot_version: live_authority.acting_bot_version,
-                        tool_id: queued.manifest_key.tool_id.clone(),
-                        tool_version: queued.manifest_key.version.clone(),
-                        status: ToolCallStatus::Failed,
-                        revision: next_revision(queued.receipt.revision)
-                            .unwrap_or(queued.receipt.revision),
-                        execution_generation: queued.receipt.execution_generation,
-                        execution_mode: queued.proposal.execution_mode,
-                        canonical_args_digest: queued.canonical_args.digest().clone(),
-                        safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
-                        outcome_summary: Some(format!(
-                            "worker execution failed at {}: {failure_code}",
-                            BrokerCheckPhase::WorkerExecution.as_str()
-                        )),
-                        approval_id: queued.proposal.execution_approval_id.clone(),
+                    return build_worker_failed_outcome(
+                        &queued,
+                        &live_authority,
                         approval_status,
-                        disclosure_approval_id: None,
-                        denial_phase: None,
-                        denial_code: None,
-                        evidence_ids: Vec::new(),
-                        warnings: Vec::new(),
-                        requested_at: queued.proposal.requested_at.clone(),
-                        started_at: Some(now_rfc3339.to_owned()),
-                        completed_at: Some(now_rfc3339.to_owned()),
-                    };
-                    return DispatchOutcome::WorkerFailed {
-                        receipt: Box::new(receipt),
-                        error: Box::new(error),
-                    };
+                        now_rfc3339,
+                        "worker execution failed",
+                        error,
+                    );
                 }
             };
 
         // Defense in depth: verify worker output still satisfies envelope
         // identity, schema, and R014 invariants even for custom worker backends.
         if let Err(error) = verify_worker_envelope(&manifest, &invocation_request, &envelope) {
-            let failure_code = worker_error_code(&error);
-            let receipt = SanitizedToolCallReceipt {
-                tool_call_id: queued.proposal.call_id.clone(),
-                run_id: queued.receipt.run_id.clone(),
-                turn_id: queued.receipt.turn_id.clone(),
-                room_id: live_authority.room_id.clone(),
-                bot_id: live_authority.acting_bot_id.clone(),
-                bot_version: live_authority.acting_bot_version,
-                tool_id: queued.manifest_key.tool_id.clone(),
-                tool_version: queued.manifest_key.version.clone(),
-                status: ToolCallStatus::Failed,
-                revision: next_revision(queued.receipt.revision).unwrap_or(queued.receipt.revision),
-                execution_generation: queued.receipt.execution_generation,
-                execution_mode: queued.proposal.execution_mode,
-                canonical_args_digest: queued.canonical_args.digest().clone(),
-                safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
-                outcome_summary: Some(format!(
-                    "worker output rejected at {}: {failure_code}",
-                    BrokerCheckPhase::WorkerExecution.as_str()
-                )),
-                approval_id: queued.proposal.execution_approval_id.clone(),
+            return build_worker_failed_outcome(
+                &queued,
+                &live_authority,
                 approval_status,
-                disclosure_approval_id: None,
-                denial_phase: None,
-                denial_code: None,
-                evidence_ids: Vec::new(),
-                warnings: Vec::new(),
-                requested_at: queued.proposal.requested_at.clone(),
-                started_at: Some(now_rfc3339.to_owned()),
-                completed_at: Some(now_rfc3339.to_owned()),
-            };
-            return DispatchOutcome::WorkerFailed {
-                receipt: Box::new(receipt),
-                error: Box::new(error),
-            };
+                now_rfc3339,
+                "worker output rejected",
+                error,
+            );
         }
 
         // Authoritatively clamp envelope visibility against the evidence status
         // resolver so caller-supplied input_visibility="room" on derived
         // calculations can never downgrade private, cross-room, or unverified
-        // inputs. When revoked, redact the retained payload immediately via
-        // EvidenceEnvelope::redact_after_revocation.
+        // inputs. When revoked or cross-boundary, redact the retained payload
+        // immediately via EvidenceEnvelope::redact_after_revocation.
         let is_derived_calculation = manifest.effect_class().is_derived_calculation();
         let (effective_visibility, effective_revoked) = self.resolve_effective_evidence_state(
             &envelope,
@@ -1004,42 +951,14 @@ impl ToolBroker {
                     key: manifest.key(),
                     reason: err.to_string(),
                 };
-                let failure_code = worker_error_code(&error);
-                let receipt = SanitizedToolCallReceipt {
-                    tool_call_id: queued.proposal.call_id.clone(),
-                    run_id: queued.receipt.run_id.clone(),
-                    turn_id: queued.receipt.turn_id.clone(),
-                    room_id: live_authority.room_id.clone(),
-                    bot_id: live_authority.acting_bot_id.clone(),
-                    bot_version: live_authority.acting_bot_version,
-                    tool_id: queued.manifest_key.tool_id.clone(),
-                    tool_version: queued.manifest_key.version.clone(),
-                    status: ToolCallStatus::Failed,
-                    revision: next_revision(queued.receipt.revision)
-                        .unwrap_or(queued.receipt.revision),
-                    execution_generation: queued.receipt.execution_generation,
-                    execution_mode: queued.proposal.execution_mode,
-                    canonical_args_digest: queued.canonical_args.digest().clone(),
-                    safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
-                    outcome_summary: Some(format!(
-                        "worker output redaction failed at {}: {failure_code}",
-                        BrokerCheckPhase::WorkerExecution.as_str()
-                    )),
-                    approval_id: queued.proposal.execution_approval_id.clone(),
+                return build_worker_failed_outcome(
+                    &queued,
+                    &live_authority,
                     approval_status,
-                    disclosure_approval_id: None,
-                    denial_phase: None,
-                    denial_code: None,
-                    evidence_ids: Vec::new(),
-                    warnings: Vec::new(),
-                    requested_at: queued.proposal.requested_at.clone(),
-                    started_at: Some(now_rfc3339.to_owned()),
-                    completed_at: Some(now_rfc3339.to_owned()),
-                };
-                return DispatchOutcome::WorkerFailed {
-                    receipt: Box::new(receipt),
-                    error: Box::new(error),
-                };
+                    now_rfc3339,
+                    "worker output redaction failed",
+                    error,
+                );
             }
         } else {
             envelope.visibility = effective_visibility;
@@ -1525,6 +1444,51 @@ fn build_disclosure_denial(
         phase: BrokerCheckPhase::PreDisclosureRecheck,
         kind,
         receipt,
+    }
+}
+
+fn build_worker_failed_outcome(
+    queued: &QueuedToolInvocation,
+    live_authority: &EffectiveAuthority,
+    approval_status: Option<ApprovalStatus>,
+    now_rfc3339: &str,
+    summary_prefix: &str,
+    error: ToolExecutionError,
+) -> DispatchOutcome {
+    let failure_code = worker_error_code(&error);
+    let receipt = SanitizedToolCallReceipt {
+        tool_call_id: queued.proposal.call_id.clone(),
+        run_id: queued.receipt.run_id.clone(),
+        turn_id: queued.receipt.turn_id.clone(),
+        room_id: live_authority.room_id.clone(),
+        bot_id: live_authority.acting_bot_id.clone(),
+        bot_version: live_authority.acting_bot_version,
+        tool_id: queued.manifest_key.tool_id.clone(),
+        tool_version: queued.manifest_key.version.clone(),
+        status: ToolCallStatus::Failed,
+        revision: next_revision(queued.receipt.revision).unwrap_or(queued.receipt.revision),
+        execution_generation: queued.receipt.execution_generation,
+        execution_mode: queued.proposal.execution_mode,
+        canonical_args_digest: queued.canonical_args.digest().clone(),
+        safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
+        outcome_summary: Some(format!(
+            "{summary_prefix} at {}: {failure_code}",
+            BrokerCheckPhase::WorkerExecution.as_str()
+        )),
+        approval_id: queued.proposal.execution_approval_id.clone(),
+        approval_status,
+        disclosure_approval_id: None,
+        denial_phase: None,
+        denial_code: None,
+        evidence_ids: Vec::new(),
+        warnings: Vec::new(),
+        requested_at: queued.proposal.requested_at.clone(),
+        started_at: Some(now_rfc3339.to_owned()),
+        completed_at: Some(now_rfc3339.to_owned()),
+    };
+    DispatchOutcome::WorkerFailed {
+        receipt: Box::new(receipt),
+        error: Box::new(error),
     }
 }
 
