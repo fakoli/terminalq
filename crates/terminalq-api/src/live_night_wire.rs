@@ -9,11 +9,16 @@
 //!   `QUILL`, `LEDGER` -> `ATLAS`) backed by `LocalAnvilAdapter` over loopback
 //!   `127.0.0.1` with zero paid API spend (`NoPaidSpend`) and D003 strict
 //!   completion.
+//! - Persists live room state, revisions, artifacts, idempotency records, and
+//!   durable SSE events atomically in SQLite (`BEGIN IMMEDIATE`) so restarts
+//!   preserve snapshots, watermarks, idempotency, and unique event IDs.
 //! - Missing local portfolio or missing/unreachable local Anvil router endpoint
 //!   fails closed with RFC 9457 `503 UnavailableProblem` (`Cache-Control: no-store`),
 //!   never reading the synthetic store or leaking raw upstream payloads.
-//! - Preserves separate read-vs-disclosure visibility (`OwnerOnly` vs
-//!   `RoomPublished`) and immediate `RevocationBus` barriers (`403 Forbidden`).
+//! - Preserves separate read-vs-disclosure visibility (`OwnerOnly` keyed to the
+//!   submitting portfolio owner across contributions, briefings, verdicts,
+//!   mandates, books, evidence, and SSE frames) and immediate `RevocationBus`
+//!   barriers (`403 Forbidden`).
 
 #![forbid(unsafe_code)]
 
@@ -21,8 +26,9 @@ use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID}
 use crate::config::Mode;
 use crate::errors::{ForbiddenCode, NotFoundCode, ProblemDetails, ProblemFieldError};
 use crate::live_portfolio::{
-    LiveEventLog, LivePortfolioService, StoredLivePortfolioBundle, json_no_store,
-    parse_strict_json_body, resolve_live_caller, validation_no_store,
+    LiveEventLog, LivePortfolioService, StoredLivePortfolioBundle,
+    expected_revision_fingerprint_value, json_no_store, parse_strict_json_body,
+    resolve_live_caller, validation_no_store,
 };
 use crate::night_wire_mandate::{
     MandateArtifact, MandateUpdateRequest, MandateUpdateResult, RebriefStatus,
@@ -41,7 +47,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::stream;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -52,7 +58,7 @@ use terminalq_domain::bot_run::{ExecutionGeneration, TurnId};
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::room::RoomId;
 use terminalq_finance::{
-    CapEvaluation, CapStatusKind, Coverage, DispatchStance, Horizon, MandateConfig, NightWireAgent,
+    CapStatusKind, Coverage, DispatchStance, FinanceError, Horizon, MandateConfig, NightWireAgent,
     ProvenanceStatus, RiskBand, TargetMix, compute_portfolio_drift, evaluate_cap_policy,
     format_signed_pts, format_tenths_pct,
 };
@@ -156,7 +162,7 @@ impl Default for LiveNightWireOptions {
 }
 
 /// Additive live `EvidenceItem` matching `contracts/openapi.yaml#components/schemas/EvidenceItem`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveEvidenceItem {
     pub evidence_id: String,
@@ -168,13 +174,13 @@ pub struct LiveEvidenceItem {
     pub excerpt: String,
     pub observation_time: String,
     pub retrieved_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness_status: Option<EvidenceFreshnessStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_status: Option<EvidenceCacheStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_group_id: Option<String>,
 }
 
@@ -197,13 +203,22 @@ pub struct LiveRoomSnapshot {
     pub generated_at: String,
 }
 
-#[derive(Debug, Clone)]
-struct LiveStoredContribution {
-    contribution: SnapshotContribution,
-    owner_only: bool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScopedItem<T> {
+    value: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_only_principal_id: Option<String>,
 }
 
-#[derive(Debug)]
+impl<T> ScopedItem<T> {
+    fn visible_to(&self, actor_id: &str) -> bool {
+        self.owner_only_principal_id
+            .as_deref()
+            .is_none_or(|owner| owner == actor_id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LiveRoomState {
     room_id: String,
     title: String,
@@ -213,18 +228,18 @@ struct LiveRoomState {
     mandate_version: u64,
     briefing_version: u64,
     active_mandate: MandateConfig,
-    mandates: Vec<MandateArtifact>,
-    briefings: Vec<BriefingArtifact>,
-    verdicts: Vec<VerdictArtifact>,
-    books: Vec<BookArtifact>,
-    ledgers: Vec<LedgerArtifact>,
-    contributions: Vec<LiveStoredContribution>,
-    evidence: Vec<LiveEvidenceItem>,
+    mandates: Vec<ScopedItem<MandateArtifact>>,
+    briefings: Vec<ScopedItem<BriefingArtifact>>,
+    verdicts: Vec<ScopedItem<VerdictArtifact>>,
+    books: Vec<ScopedItem<BookArtifact>>,
+    ledgers: Vec<ScopedItem<LedgerArtifact>>,
+    contributions: Vec<ScopedItem<SnapshotContribution>>,
+    evidence: Vec<ScopedItem<LiveEvidenceItem>>,
     latest_filing: Option<FilingProgress>,
     briefing_history: LiveBriefingHistory,
     policy_version: u64,
-    submission_idempotency: HashMap<(String, String), (String, SubmissionResult)>,
-    mandate_idempotency: HashMap<(String, String), (String, MandateUpdateResult)>,
+    submission_idempotency: HashMap<String, (String, SubmissionResult)>,
+    mandate_idempotency: HashMap<String, (String, MandateUpdateResult)>,
     disclosure_ids: HashMap<String, String>,
 }
 
@@ -265,6 +280,10 @@ impl LiveRoomState {
     }
 }
 
+fn idempotency_map_key(actor_id: &str, idempotency_key: &str) -> String {
+    format!("{actor_id}\x1f{idempotency_key}")
+}
+
 /// Service orchestrating live-mode Night Wire submissions, versioned mandate
 /// re-briefings, snapshots, and durable SSE streams.
 #[derive(Clone)]
@@ -274,6 +293,7 @@ pub struct LiveNightWireService {
     observations: Arc<dyn LiveObservationSource>,
     options: LiveNightWireOptions,
     rooms: Arc<Mutex<HashMap<String, LiveRoomState>>>,
+    room_mutation_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl fmt::Debug for LiveNightWireService {
@@ -298,17 +318,12 @@ impl LiveNightWireService {
     pub fn from_portfolio(portfolio: LivePortfolioService) -> Self {
         let options = LiveNightWireOptions::default();
         let orchestrator = build_default_orchestrator(&portfolio, &options);
-        let service = Self {
+        Self::with_components(
             portfolio,
             orchestrator,
-            observations: Arc::new(EmptyLiveObservationSource),
+            Arc::new(EmptyLiveObservationSource),
             options,
-            rooms: Arc::new(Mutex::new(HashMap::new())),
-        };
-        service
-            .portfolio
-            .authorize_room_member(&service.options.default_room_id, LOCAL_OWNER_PRINCIPAL_ID);
-        service
+        )
     }
 
     /// Creates a live Night Wire service with explicit orchestrator, observation
@@ -319,13 +334,16 @@ impl LiveNightWireService {
         observations: Arc<dyn LiveObservationSource>,
         options: LiveNightWireOptions,
     ) -> Self {
-        portfolio.authorize_room_member(&options.default_room_id, LOCAL_OWNER_PRINCIPAL_ID);
+        // Seed authoritative owner for the default live room upfront so non-owner
+        // callers can never lazily claim ownership (F-02).
+        portfolio.set_room_owner(&options.default_room_id, LOCAL_OWNER_PRINCIPAL_ID);
         Self {
             portfolio,
             orchestrator,
             observations,
             options,
             rooms: Arc::new(Mutex::new(HashMap::new())),
+            room_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -337,13 +355,22 @@ impl LiveNightWireService {
         &self.options
     }
 
-    /// Registers an authorized live room and its initial owner/members.
+    async fn room_mutation_lock(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.room_mutation_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(room_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// Registers an authorized live room and its authoritative owner after
+    /// validating the room identifier (F-02, F-13).
     pub async fn register_room(&self, room_id: &str, title: &str, owner_principal_id: &str) {
-        self.portfolio
-            .authorize_room_member(room_id, owner_principal_id);
         let Ok(parsed) = RoomId::parse(room_id) else {
             return;
         };
+        self.portfolio.set_room_owner(room_id, owner_principal_id);
         let created_at = self
             .portfolio
             .now()
@@ -383,6 +410,9 @@ impl LiveNightWireService {
 
     /// Returns the recorded versioned briefing count for `room_id`.
     pub async fn briefing_history_len(&self, room_id: &str) -> usize {
+        if let Ok(parsed) = RoomId::parse(room_id) {
+            let _ = load_or_init_live_room(self, &parsed).await;
+        }
         let rooms = self.rooms.lock().await;
         rooms
             .get(room_id)
@@ -414,6 +444,133 @@ fn build_default_orchestrator(
     LiveNightWireOrchestrator::new(cfg, barrier)
         .ok()
         .map(Arc::new)
+}
+
+// ============================================================================
+// Durable Live Room Persistence (F-04, F-05)
+// ============================================================================
+
+enum RoomLoadError {
+    NotFound,
+    Unavailable,
+}
+
+async fn load_or_init_live_room(
+    service: &LiveNightWireService,
+    room_id: &RoomId,
+) -> Result<LiveRoomState, RoomLoadError> {
+    let key = room_id.as_str();
+    {
+        let rooms = service.rooms.lock().await;
+        if let Some(existing) = rooms.get(key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    // Attempt to hydrate persisted state from isolated live sidecar SQLite (F-05).
+    if service.portfolio.mode() == Mode::Live {
+        if let Ok(pool) = service.portfolio.sidecar_pool().await {
+            let persisted: Option<String> = sqlx::query_scalar(
+                "SELECT state_json FROM live_night_wire_rooms WHERE room_id = ?",
+            )
+            .bind(key)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|_| RoomLoadError::Unavailable)?;
+
+            if let Some(json_text) = persisted {
+                let state: LiveRoomState =
+                    serde_json::from_str(&json_text).map_err(|_| RoomLoadError::Unavailable)?;
+                let mut rooms = service.rooms.lock().await;
+                let entry = rooms.entry(key.to_owned()).or_insert_with(|| state.clone());
+                return Ok(entry.clone());
+            }
+        }
+    }
+
+    // Resolve authoritative owner strictly from room registry / live SQLite rooms table;
+    // NEVER assign ownership from the first HTTP caller (F-02).
+    let owner_principal_id = service
+        .portfolio
+        .room_owner(key)
+        .await
+        .ok_or(RoomLoadError::NotFound)?;
+
+    let title = if key == service.options.default_room_id {
+        service.options.default_room_title.clone()
+    } else {
+        format!("Live Room {key}")
+    };
+    let created_at = service
+        .portfolio
+        .now()
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let fresh = LiveRoomState::new(room_id, title, owner_principal_id, created_at);
+
+    let mut rooms = service.rooms.lock().await;
+    let entry = rooms.entry(key.to_owned()).or_insert(fresh);
+    Ok(entry.clone())
+}
+
+/// Atomically persists the updated [`LiveRoomState`] AND appends every pending
+/// durable SSE event in ONE `BEGIN IMMEDIATE` SQLite transaction, publishing
+/// to live SSE subscribers strictly after `tx.commit()` succeeds (F-04, F-05).
+async fn commit_room_and_events_atomically(
+    service: &LiveNightWireService,
+    room: &LiveRoomState,
+    actor_id: &str,
+    events: Vec<PendingLiveEvent>,
+    updated_at: &str,
+) -> Result<(), ()> {
+    let pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
+    let event_log = service.portfolio.event_log().await.map_err(|_| ())?;
+    let state_json = serde_json::to_string(room).map_err(|_| ())?;
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|_| ())?;
+    sqlx::query(
+        "INSERT INTO live_night_wire_rooms (room_id, state_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(room_id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at",
+    )
+    .bind(&room.room_id)
+    .bind(&state_json)
+    .bind(updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ())?;
+
+    let mut staged = Vec::with_capacity(events.len());
+    for evt in events {
+        let frame = LiveEventLog::append_in_tx(
+            &mut tx,
+            &room.room_id,
+            &evt.event_id,
+            &evt.event_type,
+            &evt.entity_id,
+            evt.entity_revision,
+            &evt.cause_kind,
+            actor_id,
+            &evt.request_id,
+            &evt.occurred_at,
+            &evt.payload,
+            evt.owner_only_principal_id.as_deref(),
+        )
+        .await
+        .map_err(|_| ())?;
+        staged.push(frame);
+    }
+
+    tx.commit().await.map_err(|_| ())?;
+
+    // Update in-memory mirror and broadcast SSE frames strictly after durable commit.
+    {
+        let mut rooms = service.rooms.lock().await;
+        rooms.insert(room.room_id.clone(), room.clone());
+    }
+    event_log.publish_committed_batch(&staged);
+    Ok(())
 }
 
 // ============================================================================
@@ -532,26 +689,33 @@ async fn live_submit(
         }
     }
 
-    // Ensure room state exists for the authorized live room.
-    ensure_live_room_initialized(&state.service, &room_id, actor_id).await;
+    // Serialize per-room mutations to prevent concurrent lost updates / revision races (F-06).
+    let room_lock = state.service.room_mutation_lock(&room_id_str).await;
+    let _room_guard = room_lock.lock().await;
+
+    let mut room = match load_or_init_live_room(&state.service, &room_id).await {
+        Ok(room) => room,
+        Err(RoomLoadError::NotFound) => {
+            let mut resp =
+                ProblemDetails::not_found(NotFoundCode::RoomNotFound, instance).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+        Err(RoomLoadError::Unavailable) => return unavailable_no_store(instance),
+    };
 
     // Check principal-scoped idempotency & optimistic concurrency BEFORE calling orchestrator.
     let fingerprint = compute_submission_fingerprint(actor_id, &room_id_str, &request);
-    {
-        let rooms = state.service.rooms.lock().await;
-        if let Some(room) = rooms.get(&room_id_str) {
-            let key = (actor_id.to_owned(), request.idempotency_key.clone());
-            if let Some((stored_fp, cached_result)) = room.submission_idempotency.get(&key) {
-                if stored_fp != &fingerprint {
-                    return submission_conflict_no_store(instance, "conflicting_idempotency_key");
-                }
-                return json_no_store(StatusCode::OK, cached_result.clone());
-            }
-            if let Some(expected) = request.expected_revision {
-                if expected.unmatchable_guard() != room.revision {
-                    return submission_conflict_no_store(instance, "stale_revision");
-                }
-            }
+    let idem_key = idempotency_map_key(actor_id, &request.idempotency_key);
+    if let Some((stored_fp, cached_result)) = room.submission_idempotency.get(&idem_key) {
+        if stored_fp != &fingerprint {
+            return submission_conflict_no_store(instance, "conflicting_idempotency_key");
+        }
+        return json_no_store(StatusCode::OK, cached_result.clone());
+    }
+    if let Some(expected) = request.expected_revision {
+        if expected.unmatchable_guard() != room.revision {
+            return submission_conflict_no_store(instance, "stale_revision");
         }
     }
 
@@ -572,18 +736,8 @@ async fn live_submit(
         .service
         .observations
         .load_observations(&room_id_str, now);
-
-    let (active_mandate, policy_version, disclosure_id, turn_seq) = {
-        let rooms = state.service.rooms.lock().await;
-        let room = rooms.get(&room_id_str).expect("room initialized above");
-        (
-            room.active_mandate,
-            room.policy_version,
-            room.disclosure_ids.get(actor_id).cloned(),
-            room.revision.saturating_add(1),
-        )
-    };
     let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
+    let turn_seq = room.revision.saturating_add(1);
 
     let Ok(owner_principal) = build_human_principal(actor_id, session.principal.display_name)
     else {
@@ -603,8 +757,8 @@ async fn live_submit(
         turn_id,
         execution_generation,
         user_prompt: request.prompt.clone(),
-        mandate: active_mandate,
-        policy_version,
+        mandate: room.active_mandate,
+        policy_version: room.policy_version,
         enqueued_epoch,
         now,
         observations: observations.clone(),
@@ -617,7 +771,7 @@ async fn live_submit(
             portfolio_evidence_id: portfolio_evidence_id.clone(),
         }),
         target_audience: DisclosureAudienceScope::RoomMembers,
-        disclosure_id,
+        disclosure_id: room.disclosure_ids.get(actor_id).cloned(),
         required_provider_kinds: state.service.options.required_provider_kinds.clone(),
     };
 
@@ -632,54 +786,40 @@ async fn live_submit(
         Err(_) => return unavailable_no_store(instance),
     };
 
-    // Update live provider registry conflict metrics without exposing raw payloads.
+    // Apply onto staged room clone; fail closed on any finance calculation error (F-09).
+    let (submission_result, emitted_events) = match apply_live_convening_to_room(
+        &mut room,
+        &bundle,
+        &portfolio_evidence_id,
+        &observations,
+        &result,
+        request.starter_id.as_deref(),
+        &now_rfc3339,
+    ) {
+        Ok(out) => out,
+        Err(_) => return unavailable_no_store(instance),
+    };
+    room.submission_idempotency
+        .insert(idem_key, (fingerprint, submission_result.clone()));
+
+    // Atomically commit room state + durable SSE events before returning HTTP 200 (F-04, F-05).
+    if commit_room_and_events_atomically(
+        &state.service,
+        &room,
+        actor_id,
+        emitted_events,
+        &now_rfc3339,
+    )
+    .await
+    .is_err()
+    {
+        return unavailable_no_store(instance);
+    }
+
     state.service.portfolio.registry().set_conflict_counts(
         result.conflict_ledger.conflicts.len() as u32,
         result.conflict_ledger.provider_conflict_counts.clone(),
     );
-
-    // Commit live room artifacts, dispatches, and idempotency record.
-    let (submission_result, emitted_events) = {
-        let mut rooms = state.service.rooms.lock().await;
-        let room = rooms.get_mut(&room_id_str).expect("room initialized above");
-
-        // Re-check idempotency and expected_revision after async await under lock.
-        let key = (actor_id.to_owned(), request.idempotency_key.clone());
-        if let Some((stored_fp, cached)) = room.submission_idempotency.get(&key) {
-            if stored_fp != &fingerprint {
-                return submission_conflict_no_store(instance, "conflicting_idempotency_key");
-            }
-            return json_no_store(StatusCode::OK, cached.clone());
-        }
-        if let Some(expected) = request.expected_revision {
-            if expected.unmatchable_guard() != room.revision {
-                return submission_conflict_no_store(instance, "stale_revision");
-            }
-        }
-
-        let committed = apply_live_convening_to_room(
-            room,
-            &bundle,
-            &portfolio_evidence_id,
-            &observations,
-            &result,
-            &request,
-            &now_rfc3339,
-            None,
-        );
-        room.submission_idempotency
-            .insert(key, (fingerprint, committed.0.clone()));
-        committed
-    };
-
-    // Emit durable live SSE events (submission.filing, contribution.created, artifact.published).
-    emit_live_room_events(
-        &state.service.portfolio,
-        &room_id_str,
-        actor_id,
-        emitted_events,
-    )
-    .await;
 
     json_no_store(StatusCode::OK, submission_result)
 }
@@ -778,122 +918,121 @@ async fn live_update_mandate(
         }
     }
 
-    ensure_live_room_initialized(&state.service, &room_id, actor_id).await;
+    // Serialize per-room mutations so concurrent mandate updates never lose
+    // `briefing_history` versions or observed cache-reuse provenance (F-06).
+    let room_lock = state.service.room_mutation_lock(&room_id_str).await;
+    let _room_guard = room_lock.lock().await;
+
+    let mut room = match load_or_init_live_room(&state.service, &room_id).await {
+        Ok(room) => room,
+        Err(RoomLoadError::NotFound) => {
+            let mut resp =
+                ProblemDetails::not_found(NotFoundCode::RoomNotFound, instance).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+        Err(RoomLoadError::Unavailable) => return unavailable_no_store(instance),
+    };
 
     let fingerprint = compute_mandate_fingerprint(actor_id, &room_id_str, &request);
 
-    // Check idempotency, expected_revision, and no-op shortcut before calling orchestrator.
-    let (
-        new_mandate,
-        is_noop,
-        existing_mandate_artifact,
-        current_revision,
-        policy_version,
-        disclosure_id,
-        turn_seq,
-        mut history_clone,
-    ) = {
-        let rooms = state.service.rooms.lock().await;
-        let room = rooms.get(&room_id_str).expect("room initialized above");
-
-        if let Some(ref idem_key) = request.idempotency_key {
-            let key = (actor_id.to_owned(), idem_key.clone());
-            if let Some((stored_fp, cached)) = room.mandate_idempotency.get(&key) {
-                if stored_fp != &fingerprint {
-                    return mandate_conflict_no_store(
-                        MandateConflictCode::ConflictingIdempotencyKey,
-                        instance,
-                    );
-                }
-                return json_no_store(StatusCode::OK, cached.clone());
+    if let Some(ref idem_key_raw) = request.idempotency_key {
+        let key = idempotency_map_key(actor_id, idem_key_raw);
+        if let Some((stored_fp, cached)) = room.mandate_idempotency.get(&key) {
+            if stored_fp != &fingerprint {
+                return mandate_conflict_no_store(
+                    MandateConflictCode::ConflictingIdempotencyKey,
+                    instance,
+                );
             }
+            return json_no_store(StatusCode::OK, cached.clone());
         }
+    }
 
-        if let Some(expected) = request.expected_revision {
-            if expected.unmatchable_guard() != room.revision {
-                return mandate_conflict_no_store(MandateConflictCode::StaleRevision, instance);
+    if let Some(expected) = request.expected_revision {
+        if expected.unmatchable_guard() != room.revision {
+            return mandate_conflict_no_store(MandateConflictCode::StaleRevision, instance);
+        }
+    }
+
+    let risk_band = match request.risk_band.as_deref() {
+        Some(raw) => match RiskBand::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return validation_no_store(
+                    instance,
+                    "risk_band",
+                    "invalid_enum",
+                    "Risk band must be one of conservative, balanced, or active.",
+                );
             }
-        }
-
-        let risk_band = match request.risk_band.as_deref() {
-            Some(raw) => match RiskBand::from_str(raw) {
-                Ok(v) => v,
-                Err(_) => {
-                    return validation_no_store(
-                        instance,
-                        "risk_band",
-                        "invalid_enum",
-                        "Risk band must be one of conservative, balanced, or active.",
-                    );
-                }
-            },
-            None => room.active_mandate.risk_band,
-        };
-        let horizon = match request.horizon.as_deref() {
-            Some(raw) => match Horizon::from_str(raw) {
-                Ok(v) => v,
-                Err(_) => {
-                    return validation_no_store(
-                        instance,
-                        "horizon",
-                        "invalid_enum",
-                        "Horizon must be one of 5y, 10y, or 20y.",
-                    );
-                }
-            },
-            None => room.active_mandate.horizon,
-        };
-        let coverage = match request.coverage.as_deref() {
-            Some(raw) => match Coverage::from_str(raw) {
-                Ok(v) => v,
-                Err(_) => {
-                    return validation_no_store(
-                        instance,
-                        "coverage",
-                        "invalid_enum",
-                        "Coverage must be one of us, usdm, or global.",
-                    );
-                }
-            },
-            None => room.active_mandate.coverage,
-        };
-
-        let candidate = MandateConfig::new(risk_band, horizon, coverage);
-        let noop = candidate == room.active_mandate && !room.mandates.is_empty();
-        (
-            candidate,
-            noop,
-            room.mandates
-                .iter()
-                .rev()
-                .find(|m| m.status == "current")
-                .cloned(),
-            room.revision,
-            room.policy_version,
-            room.disclosure_ids.get(actor_id).cloned(),
-            room.revision.saturating_add(1),
-            room.briefing_history.clone(),
-        )
+        },
+        None => room.active_mandate.risk_band,
     };
-    let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
+    let horizon = match request.horizon.as_deref() {
+        Some(raw) => match Horizon::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return validation_no_store(
+                    instance,
+                    "horizon",
+                    "invalid_enum",
+                    "Horizon must be one of 5y, 10y, or 20y.",
+                );
+            }
+        },
+        None => room.active_mandate.horizon,
+    };
+    let coverage = match request.coverage.as_deref() {
+        Some(raw) => match Coverage::from_str(raw) {
+            Ok(v) => v,
+            Err(_) => {
+                return validation_no_store(
+                    instance,
+                    "coverage",
+                    "invalid_enum",
+                    "Coverage must be one of us, usdm, or global.",
+                );
+            }
+        },
+        None => room.active_mandate.coverage,
+    };
 
-    if is_noop {
-        if let Some(mandate_artifact) = existing_mandate_artifact {
+    let new_mandate = MandateConfig::new(risk_band, horizon, coverage);
+    let now = state.service.portfolio.now();
+    let now_rfc3339 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    if new_mandate == room.active_mandate {
+        if let Some(existing_mandate) = room
+            .mandates
+            .iter()
+            .rev()
+            .find(|m| m.value.status == "current" && m.visible_to(actor_id))
+            .map(|m| m.value.clone())
+        {
             let result = MandateUpdateResult {
-                mandate: mandate_artifact,
-                room_revision: current_revision,
+                mandate: existing_mandate,
+                room_revision: room.revision,
                 changed: false,
                 rebrief_status: RebriefStatus::Unchanged,
                 superseded_artifact_id: None,
                 briefing_artifact_id: None,
             };
-            if let Some(idem_key) = request.idempotency_key {
-                let mut rooms = state.service.rooms.lock().await;
-                if let Some(room) = rooms.get_mut(&room_id_str) {
-                    room.mandate_idempotency.insert(
-                        (actor_id.to_owned(), idem_key),
-                        (fingerprint, result.clone()),
-                    );
+            if let Some(ref idem_key_raw) = request.idempotency_key {
+                let key = idempotency_map_key(actor_id, idem_key_raw);
+                room.mandate_idempotency
+                    .insert(key, (fingerprint, result.clone()));
+                if commit_room_and_events_atomically(
+                    &state.service,
+                    &room,
+                    actor_id,
+                    Vec::new(),
+                    &now_rfc3339,
+                )
+                .await
+                .is_err()
+                {
+                    return unavailable_no_store(instance);
                 }
             }
             return json_no_store(StatusCode::OK, result);
@@ -911,12 +1050,12 @@ async fn live_update_mandate(
         Ok(None) | Err(_) => return unavailable_no_store(instance),
     };
 
-    let now = state.service.portfolio.now();
-    let now_rfc3339 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let observations = state
         .service
         .observations
         .load_observations(&room_id_str, now);
+    let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
+    let turn_seq = room.revision.saturating_add(1);
 
     let Ok(owner_principal) = build_human_principal(actor_id, session.principal.display_name)
     else {
@@ -941,7 +1080,7 @@ async fn live_update_mandate(
         execution_generation,
         user_prompt: rebrief_prompt,
         mandate: new_mandate,
-        policy_version,
+        policy_version: room.policy_version,
         enqueued_epoch,
         now,
         observations: observations.clone(),
@@ -954,12 +1093,13 @@ async fn live_update_mandate(
             portfolio_evidence_id: portfolio_evidence_id.clone(),
         }),
         target_audience: DisclosureAudienceScope::RoomMembers,
-        disclosure_id,
+        disclosure_id: room.disclosure_ids.get(actor_id).cloned(),
         required_provider_kinds: state.service.options.required_provider_kinds.clone(),
     };
 
+    let mut staged_history = room.briefing_history.clone();
     let result = match orchestrator
-        .rebrief_for_mandate(&mut history_clone, live_request, new_mandate)
+        .rebrief_for_mandate(&mut staged_history, live_request, new_mandate)
         .await
     {
         Ok(res) => res,
@@ -972,134 +1112,109 @@ async fn live_update_mandate(
         Err(_) => return unavailable_no_store(instance),
     };
 
+    let portfolio_owner = bundle.record.owner_principal_id.as_str();
+    let owner_only_private = result.visibility == PublicationVisibility::OwnerOnly;
+    let mandate_owner_scope = owner_only_private.then(|| portfolio_owner.to_owned());
+
+    // Build mandate artifact via terminalq-finance BEFORE mutating room (F-09).
+    let next_mandate_version = room.mandate_version.saturating_add(1);
+    let Ok(mandate_artifact) = build_live_mandate_artifact(
+        &room.room_id,
+        next_mandate_version,
+        new_mandate,
+        &bundle,
+        &now_rfc3339,
+    ) else {
+        return unavailable_no_store(instance);
+    };
+
+    room.briefing_history = staged_history;
+    room.active_mandate = new_mandate;
+    room.mandate_version = next_mandate_version;
+
+    let superseded_mandate_id = room
+        .mandates
+        .iter_mut()
+        .rev()
+        .find(|m| m.value.status == "current" && m.visible_to(portfolio_owner))
+        .map(|m| {
+            m.value.status = "superseded".to_owned();
+            m.value.artifact_id.clone()
+        });
+    room.mandates.push(ScopedItem {
+        value: mandate_artifact.clone(),
+        owner_only_principal_id: mandate_owner_scope.clone(),
+    });
+
+    let (sub_res, mut events) = match apply_live_convening_to_room(
+        &mut room,
+        &bundle,
+        &portfolio_evidence_id,
+        &observations,
+        &result,
+        None,
+        &now_rfc3339,
+    ) {
+        Ok(out) => out,
+        Err(_) => return unavailable_no_store(instance),
+    };
+    let briefing_id = sub_res.artifact_ids.first().cloned();
+
+    let mandate_event = PendingLiveEvent {
+        event_id: format!(
+            "evt_live_mandate_{:04}_{:04}",
+            room.revision, room.mandate_version
+        ),
+        event_type: "mandate.updated".to_owned(),
+        entity_id: mandate_artifact.artifact_id.clone(),
+        entity_revision: mandate_artifact.revision,
+        cause_kind: "mutation".to_owned(),
+        request_id: format!("req_live_mandate_{:04}", room.revision),
+        occurred_at: now_rfc3339.clone(),
+        payload: json!({
+            "artifact_id": mandate_artifact.artifact_id,
+            "revision": mandate_artifact.revision,
+            "risk_band": mandate_artifact.risk_band,
+            "horizon": mandate_artifact.horizon.as_deref().unwrap_or("10y"),
+            "coverage": mandate_artifact.coverage.as_deref().unwrap_or("usdm"),
+            "summary": mandate_artifact.summary.as_deref().unwrap_or(""),
+            "rebrief_status": "completed",
+            "superseded_artifact_id": superseded_mandate_id,
+            "briefing_artifact_id": briefing_id,
+        }),
+        owner_only_principal_id: mandate_owner_scope,
+    };
+    events.insert(0, mandate_event);
+
+    let update_result = MandateUpdateResult {
+        mandate: mandate_artifact,
+        room_revision: room.revision,
+        changed: true,
+        rebrief_status: RebriefStatus::Completed,
+        superseded_artifact_id: superseded_mandate_id,
+        briefing_artifact_id: briefing_id,
+    };
+
+    if let Some(ref idem_key_raw) = request.idempotency_key {
+        let key = idempotency_map_key(actor_id, idem_key_raw);
+        room.mandate_idempotency
+            .insert(key, (fingerprint, update_result.clone()));
+    }
+
+    // Atomically commit room state + durable SSE events before returning HTTP 200 (F-04, F-05).
+    if commit_room_and_events_atomically(&state.service, &room, actor_id, events, &now_rfc3339)
+        .await
+        .is_err()
+    {
+        return unavailable_no_store(instance);
+    }
+
     state.service.portfolio.registry().set_conflict_counts(
         result.conflict_ledger.conflicts.len() as u32,
         result.conflict_ledger.provider_conflict_counts.clone(),
     );
 
-    let (mandate_result, emitted_events) = {
-        let mut rooms = state.service.rooms.lock().await;
-        let room = rooms.get_mut(&room_id_str).expect("room initialized above");
-
-        if let Some(ref idem_key) = request.idempotency_key {
-            let key = (actor_id.to_owned(), idem_key.clone());
-            if let Some((stored_fp, cached)) = room.mandate_idempotency.get(&key) {
-                if stored_fp != &fingerprint {
-                    return mandate_conflict_no_store(
-                        MandateConflictCode::ConflictingIdempotencyKey,
-                        instance,
-                    );
-                }
-                return json_no_store(StatusCode::OK, cached.clone());
-            }
-        }
-        if let Some(expected) = request.expected_revision {
-            if expected.unmatchable_guard() != room.revision {
-                return mandate_conflict_no_store(MandateConflictCode::StaleRevision, instance);
-            }
-        }
-
-        // Preserve full versioned briefing history returned by `rebrief_for_mandate`.
-        room.briefing_history = history_clone;
-        room.active_mandate = new_mandate;
-
-        let superseded_mandate_id = room
-            .mandates
-            .iter_mut()
-            .rev()
-            .find(|m| m.status == "current")
-            .map(|m| {
-                m.status = "superseded".to_owned();
-                m.artifact_id.clone()
-            });
-
-        room.mandate_version = room.mandate_version.saturating_add(1);
-        let mandate_artifact = build_live_mandate_artifact(
-            &room.room_id,
-            room.mandate_version,
-            new_mandate,
-            &bundle,
-            &now_rfc3339,
-        );
-        room.mandates.push(mandate_artifact.clone());
-
-        let synthetic_sub_req = SubmissionRequest {
-            prompt: format!("Mandate re-brief: {}", new_mandate.summary()),
-            idempotency_key: request
-                .idempotency_key
-                .clone()
-                .unwrap_or_else(|| format!("mandate-rebrief-{:04}", room.mandate_version)),
-            expected_revision: None,
-            starter_id: None,
-            addressed_principal_ids: None,
-        };
-        let (sub_res, mut events) = apply_live_convening_to_room(
-            room,
-            &bundle,
-            &portfolio_evidence_id,
-            &observations,
-            &result,
-            &synthetic_sub_req,
-            &now_rfc3339,
-            Some(&mandate_artifact),
-        );
-        let briefing_id = sub_res.artifact_ids.first().cloned();
-
-        // Prepend durable `mandate.updated` event.
-        let mandate_event = PendingLiveEvent {
-            event_id: format!(
-                "evt_live_mandate_{:04}_{:04}",
-                room.revision, room.mandate_version
-            ),
-            event_type: "mandate.updated".to_owned(),
-            entity_id: mandate_artifact.artifact_id.clone(),
-            entity_revision: mandate_artifact.revision,
-            cause_kind: "mutation".to_owned(),
-            request_id: format!("req_live_mandate_{:04}", room.revision),
-            occurred_at: now_rfc3339.clone(),
-            payload: json!({
-                "artifact_id": mandate_artifact.artifact_id,
-                "revision": mandate_artifact.revision,
-                "risk_band": mandate_artifact.risk_band,
-                "horizon": mandate_artifact.horizon.as_deref().unwrap_or("10y"),
-                "coverage": mandate_artifact.coverage.as_deref().unwrap_or("usdm"),
-                "summary": mandate_artifact.summary.as_deref().unwrap_or(""),
-                "rebrief_status": "completed",
-                "superseded_artifact_id": superseded_mandate_id,
-                "briefing_artifact_id": briefing_id,
-            }),
-            owner_only_principal_id: None,
-        };
-        events.insert(0, mandate_event);
-
-        let update_result = MandateUpdateResult {
-            mandate: mandate_artifact,
-            room_revision: room.revision,
-            changed: true,
-            rebrief_status: RebriefStatus::Completed,
-            superseded_artifact_id: superseded_mandate_id,
-            briefing_artifact_id: briefing_id,
-        };
-
-        if let Some(ref idem_key) = request.idempotency_key {
-            room.mandate_idempotency.insert(
-                (actor_id.to_owned(), idem_key.clone()),
-                (fingerprint, update_result.clone()),
-            );
-        }
-
-        (update_result, events)
-    };
-
-    emit_live_room_events(
-        &state.service.portfolio,
-        &room_id_str,
-        actor_id,
-        emitted_events,
-    )
-    .await;
-
-    json_no_store(StatusCode::OK, mandate_result)
+    json_no_store(StatusCode::OK, update_result)
 }
 
 async fn live_room_snapshot(
@@ -1171,74 +1286,133 @@ async fn live_room_snapshot(
         }
     }
 
-    ensure_live_room_initialized(&state.service, &room_id, actor_id).await;
+    let room = match load_or_init_live_room(&state.service, &room_id).await {
+        Ok(room) => room,
+        Err(RoomLoadError::NotFound) => {
+            let mut resp =
+                ProblemDetails::not_found(NotFoundCode::RoomNotFound, instance).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+        Err(RoomLoadError::Unavailable) => return unavailable_no_store(instance),
+    };
+
+    // Fail closed with 503 if durable event log cannot be opened or queried (F-08).
+    let event_log = match state.service.portfolio.event_log().await {
+        Ok(log) => log,
+        Err(_) => return unavailable_no_store(instance),
+    };
+    let event_seq = match event_log.latest_sequence(&room_id_str).await {
+        Ok(seq) => seq,
+        Err(_) => return unavailable_no_store(instance),
+    };
 
     let now_rfc3339 = state
         .service
         .portfolio
         .now()
         .to_rfc3339_opts(SecondsFormat::Secs, true);
-    let event_seq = match state.service.portfolio.event_log().await {
-        Ok(log) => log.latest_sequence(&room_id_str).await.unwrap_or(0),
-        Err(_) => 0,
-    };
 
-    let rooms = state.service.rooms.lock().await;
-    let room = rooms.get(&room_id_str).expect("room initialized above");
-    let is_owner = room.owner_principal_id == actor_id;
-
+    // Filter ALL contributions, artifacts, and evidence strictly by per-item
+    // `owner_only_principal_id` so OwnerOnly private briefings, verdicts,
+    // mandates, books, dispatches, and portfolio evidence NEVER leak (F-01, F-03).
     let visible_contributions: Vec<Value> = room
         .contributions
         .iter()
-        .filter(|entry| !entry.owner_only || is_owner)
-        .filter_map(|entry| serde_json::to_value(&entry.contribution).ok())
+        .filter(|entry| entry.visible_to(actor_id))
+        .filter_map(|entry| serde_json::to_value(&entry.value).ok())
         .collect();
 
     let dispatches_count = room
         .contributions
         .iter()
-        .filter(|e| (!e.owner_only || is_owner) && e.contribution.kind == "dispatch")
+        .filter(|e| e.visible_to(actor_id) && e.value.kind == "dispatch")
         .count();
     let syntheses_count = room
         .contributions
         .iter()
-        .filter(|e| (!e.owner_only || is_owner) && e.contribution.kind == "synthesis")
+        .filter(|e| e.visible_to(actor_id) && e.value.kind == "synthesis")
         .count();
 
     let mut artifacts: Vec<SnapshotArtifact> = Vec::new();
-    for m in &room.mandates {
-        artifacts.push(SnapshotArtifact::Mandate(m.clone()));
+    for m in room.mandates.iter().filter(|m| m.visible_to(actor_id)) {
+        artifacts.push(SnapshotArtifact::Mandate(m.value.clone()));
     }
-    if is_owner {
-        for b in &room.books {
-            artifacts.push(SnapshotArtifact::Book(b.clone()));
+    for b in room.books.iter().filter(|b| b.visible_to(actor_id)) {
+        artifacts.push(SnapshotArtifact::Book(b.value.clone()));
+    }
+    for l in room.ledgers.iter().filter(|l| l.visible_to(actor_id)) {
+        artifacts.push(SnapshotArtifact::Ledger(l.value.clone()));
+    }
+    for b in room.briefings.iter().filter(|b| b.visible_to(actor_id)) {
+        artifacts.push(SnapshotArtifact::Briefing(b.value.clone()));
+    }
+    let mut dissent_items = 0_usize;
+    for v in room.verdicts.iter().filter(|v| v.visible_to(actor_id)) {
+        dissent_items += v.value.dissent.len();
+        artifacts.push(SnapshotArtifact::Verdict(v.value.clone()));
+    }
+
+    let visible_evidence: Vec<LiveEvidenceItem> = room
+        .evidence
+        .iter()
+        .filter(|e| e.visible_to(actor_id))
+        .map(|e| e.value.clone())
+        .collect();
+
+    // Build participant roster & counts dynamically from actual authorized human members + 5 bots (F-11).
+    let human_member_ids = state
+        .service
+        .portfolio
+        .room_human_members(&room_id_str)
+        .await;
+    let mut participants: Vec<Value> = Vec::new();
+    let mut human_participants = 0_usize;
+
+    // Owner first
+    participants.push(json!({
+        "principal_id": room.owner_principal_id,
+        "kind": "human",
+        "display_name": if room.owner_principal_id == LOCAL_OWNER_PRINCIPAL_ID {
+            LOCAL_OWNER_DISPLAY_NAME
+        } else {
+            "Room Owner"
+        },
+        "role": "owner",
+    }));
+    human_participants += 1;
+
+    for member_id in human_member_ids {
+        if member_id == room.owner_principal_id {
+            continue;
         }
-    }
-    for l in &room.ledgers {
-        artifacts.push(SnapshotArtifact::Ledger(l.clone()));
-    }
-    for b in &room.briefings {
-        artifacts.push(SnapshotArtifact::Briefing(b.clone()));
-    }
-    for v in &room.verdicts {
-        artifacts.push(SnapshotArtifact::Verdict(v.clone()));
-    }
-
-    let dissent_items: usize = room.verdicts.iter().map(|v| v.dissent.len()).sum();
-
-    let participants = vec![
-        json!({
-            "principal_id": room.owner_principal_id,
+        participants.push(json!({
+            "principal_id": member_id,
             "kind": "human",
-            "display_name": LOCAL_OWNER_DISPLAY_NAME,
-            "role": "owner",
-        }),
-        json!({"principal_id": "prn_atlas_bot", "kind": "bot", "display_name": "ATLAS", "handle": "@atlas", "role": "specialist"}),
-        json!({"principal_id": "prn_mara_bot", "kind": "bot", "display_name": "MARA", "handle": "@mara", "role": "specialist"}),
-        json!({"principal_id": "prn_vigil_bot", "kind": "bot", "display_name": "VIGIL", "handle": "@vigil", "role": "specialist"}),
-        json!({"principal_id": "prn_quill_bot", "kind": "bot", "display_name": "QUILL", "handle": "@quill", "role": "specialist"}),
-        json!({"principal_id": "prn_ledger_bot", "kind": "bot", "display_name": "LEDGER", "handle": "@ledger", "role": "specialist"}),
+            "display_name": "Room Member",
+            "role": "member",
+        }));
+        human_participants += 1;
+    }
+
+    let bots = [
+        ("prn_atlas_bot", "ATLAS", "@atlas"),
+        ("prn_mara_bot", "MARA", "@mara"),
+        ("prn_vigil_bot", "VIGIL", "@vigil"),
+        ("prn_quill_bot", "QUILL", "@quill"),
+        ("prn_ledger_bot", "LEDGER", "@ledger"),
     ];
+    for (pid, display, handle) in bots {
+        participants.push(json!({
+            "principal_id": pid,
+            "kind": "bot",
+            "display_name": display,
+            "handle": handle,
+            "role": "specialist",
+        }));
+    }
+    let bot_participants = bots.len();
+    let total_participants = human_participants + bot_participants;
 
     let snapshot = LiveRoomSnapshot {
         room: RoomDescriptor {
@@ -1259,16 +1433,16 @@ async fn live_room_snapshot(
         participants,
         contributions: visible_contributions,
         artifacts,
-        evidence: room.evidence.clone(),
+        evidence: visible_evidence.clone(),
         counts: SnapshotCounts {
-            participants: 6,
-            human_participants: 1,
-            bot_participants: 5,
+            participants: total_participants,
+            human_participants,
+            bot_participants,
             contributions: dispatches_count + syntheses_count,
             messages: 0,
             dispatches: dispatches_count,
             syntheses: syntheses_count,
-            evidence_items: room.evidence.len(),
+            evidence_items: visible_evidence.len(),
             dissent_items,
         },
         filing: room.latest_filing.clone(),
@@ -1421,77 +1595,95 @@ struct PendingLiveEvent {
     owner_only_principal_id: Option<String>,
 }
 
-async fn ensure_live_room_initialized(
-    service: &LiveNightWireService,
-    room_id: &RoomId,
-    actor_id: &str,
-) {
-    let mut rooms = service.rooms.lock().await;
-    rooms.entry(room_id.as_str().to_owned()).or_insert_with(|| {
-        let title = if room_id.as_str() == service.options.default_room_id {
-            service.options.default_room_title.clone()
-        } else {
-            format!("Live Room {}", room_id.as_str())
-        };
-        let created_at = service
-            .portfolio
-            .now()
-            .to_rfc3339_opts(SecondsFormat::Secs, true);
-        LiveRoomState::new(room_id, title, actor_id.to_owned(), created_at)
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
 fn apply_live_convening_to_room(
     room: &mut LiveRoomState,
     bundle: &StoredLivePortfolioBundle,
     portfolio_evidence_id: &str,
     observations: &LiveObservationBatch,
     result: &LiveNightWireResult,
-    request: &SubmissionRequest,
+    starter_id: Option<&str>,
     now_rfc3339: &str,
-    existing_mandate: Option<&MandateArtifact>,
-) -> (SubmissionResult, Vec<PendingLiveEvent>) {
-    room.revision = room.revision.saturating_add(1);
+) -> Result<(SubmissionResult, Vec<PendingLiveEvent>), FinanceError> {
+    let portfolio_owner = bundle.record.owner_principal_id.as_str();
+    let owner_only_private = result.visibility == PublicationVisibility::OwnerOnly;
+
+    let next_rev = room.revision.saturating_add(1);
+    let next_briefing_version = room.briefing_version.saturating_add(1);
+
+    let book_id = format!("book_live_{next_briefing_version:04}");
+    let book_artifact = build_live_book_artifact(
+        &book_id,
+        &room.room_id,
+        next_briefing_version,
+        now_rfc3339,
+        bundle,
+        result.mandate.risk_band,
+    )?;
+
+    // Build initial MandateArtifact BEFORE mutating room if none exists yet (F-09, F-15).
+    let initial_mandate = if room.mandates.is_empty() {
+        let next_mv = room.mandate_version.saturating_add(1);
+        let mandate = build_live_mandate_artifact(
+            &room.room_id,
+            next_mv,
+            result.mandate,
+            bundle,
+            now_rfc3339,
+        )?;
+        Some((next_mv, mandate))
+    } else {
+        None
+    };
+
+    // All fallible terminalq-finance analytics succeeded; now apply state mutations.
+    room.revision = next_rev;
+    room.briefing_version = next_briefing_version;
     let rev = room.revision;
 
-    // Supersede prior current briefing while preserving full history.
+    if let Some((mv, mandate)) = initial_mandate {
+        room.mandate_version = mv;
+        room.mandates.push(ScopedItem {
+            value: mandate,
+            owner_only_principal_id: owner_only_private.then(|| portfolio_owner.to_owned()),
+        });
+    }
+
+    let briefing_owner_scope = (owner_only_private && result.lede.contains_private_portfolio)
+        .then(|| portfolio_owner.to_owned());
+    let has_private_dissent = result
+        .dispatches
+        .iter()
+        .any(|d| d.dissent && d.contains_private_portfolio);
+    let verdict_owner_scope = (owner_only_private
+        && (result.lede.contains_private_portfolio || has_private_dissent))
+        .then(|| portfolio_owner.to_owned());
+
+    // Supersede prior current artifacts in the same visibility scope while preserving history.
     let prior_briefing_id = room
         .briefings
         .iter_mut()
         .rev()
-        .find(|b| b.status == "current")
+        .find(|b| b.value.status == "current" && b.owner_only_principal_id == briefing_owner_scope)
         .map(|b| {
-            b.status = "superseded".to_owned();
-            b.artifact_id.clone()
+            b.value.status = "superseded".to_owned();
+            b.value.artifact_id.clone()
         });
     for v in &mut room.verdicts {
-        if v.status == "current" {
-            v.status = "superseded".to_owned();
+        if v.value.status == "current" && v.owner_only_principal_id == verdict_owner_scope {
+            v.value.status = "superseded".to_owned();
         }
     }
     for b in &mut room.books {
-        if b.status == "current" {
-            b.status = "superseded".to_owned();
+        if b.value.status == "current"
+            && b.owner_only_principal_id.as_deref() == Some(portfolio_owner)
+        {
+            b.value.status = "superseded".to_owned();
         }
     }
     for l in &mut room.ledgers {
-        if l.status == "current" {
-            l.status = "superseded".to_owned();
+        if l.value.status == "current" {
+            l.value.status = "superseded".to_owned();
         }
-    }
-
-    // Ensure at least one MandateArtifact exists for the active live mandate.
-    if existing_mandate.is_none() && room.mandates.is_empty() {
-        room.mandate_version = room.mandate_version.saturating_add(1);
-        let mandate = build_live_mandate_artifact(
-            &room.room_id,
-            room.mandate_version,
-            result.mandate,
-            bundle,
-            now_rfc3339,
-        );
-        room.mandates.push(mandate);
     }
 
     let submission_id = format!("sub_live_{rev:04}");
@@ -1529,7 +1721,7 @@ fn apply_live_convening_to_room(
         started_at: now_rfc3339.to_owned(),
         completed_at: Some(now_rfc3339.to_owned()),
         scope_explanation: None,
-        starter_id: request.starter_id.clone(),
+        starter_id: starter_id.map(ToOwned::to_owned),
         convened_ms: Some(result.agent_receipts.iter().map(|r| r.elapsed_ms).sum()),
     };
     room.latest_filing = Some(filing.clone());
@@ -1550,8 +1742,7 @@ fn apply_live_convening_to_room(
         owner_only_principal_id: None,
     });
 
-    // 2. Specialist dispatches
-    let owner_only_private = result.visibility == PublicationVisibility::OwnerOnly;
+    // 2. Specialist dispatches (OwnerOnly keyed to submitting portfolio owner, F-03)
     let mut dispatches = Vec::with_capacity(result.dispatches.len());
     let mut contribution_ids = Vec::with_capacity(result.dispatches.len() + 1);
     let mut base_order = room.contributions.len() as u64;
@@ -1561,7 +1752,8 @@ fn apply_live_convening_to_room(
         let ctb_id = format!("ctb_live_{rev:04}_{}", idx + 1);
         let author = agent_attribution(draft.agent);
         let stance = dispatch_stance_str(draft.stance).to_owned();
-        let owner_only = owner_only_private && draft.contains_private_portfolio;
+        let item_owner_scope = (owner_only_private && draft.contains_private_portfolio)
+            .then(|| portfolio_owner.to_owned());
 
         dispatches.push(DispatchSummary {
             contribution_id: ctb_id.clone(),
@@ -1603,9 +1795,9 @@ fn apply_live_convening_to_room(
             dissent: Some(draft.dissent),
             query: None,
         };
-        room.contributions.push(LiveStoredContribution {
-            contribution,
-            owner_only,
+        room.contributions.push(ScopedItem {
+            value: contribution,
+            owner_only_principal_id: item_owner_scope.clone(),
         });
 
         events.push(PendingLiveEvent {
@@ -1626,7 +1818,7 @@ fn apply_live_convening_to_room(
                 "status": "filed",
                 "stance": stance,
             }),
-            owner_only_principal_id: owner_only.then(|| room.owner_principal_id.clone()),
+            owner_only_principal_id: item_owner_scope,
         });
     }
 
@@ -1634,10 +1826,9 @@ fn apply_live_convening_to_room(
     base_order += 1;
     let atlas_ctb_id = format!("ctb_live_{rev:04}_atlas");
     let atlas_author = agent_attribution(NightWireAgent::Atlas);
-    let atlas_owner_only = owner_only_private && result.lede.contains_private_portfolio;
     contribution_ids.push(atlas_ctb_id.clone());
-    room.contributions.push(LiveStoredContribution {
-        contribution: SnapshotContribution {
+    room.contributions.push(ScopedItem {
+        value: SnapshotContribution {
             contribution_id: atlas_ctb_id.clone(),
             room_id: room.room_id.clone(),
             order: base_order,
@@ -1661,7 +1852,7 @@ fn apply_live_convening_to_room(
             dissent: Some(false),
             query: None,
         },
-        owner_only: atlas_owner_only,
+        owner_only_principal_id: briefing_owner_scope.clone(),
     });
     events.push(PendingLiveEvent {
         event_id: format!("evt_live_ctb_{rev:04}_atlas"),
@@ -1681,14 +1872,12 @@ fn apply_live_convening_to_room(
             "status": "filed",
             "stance": "neutral",
         }),
-        owner_only_principal_id: atlas_owner_only.then(|| room.owner_principal_id.clone()),
+        owner_only_principal_id: briefing_owner_scope.clone(),
     });
 
     // 4. Versioned BriefingArtifact + VerdictArtifact + Live BookArtifact + Conflict-first LedgerArtifact
-    room.briefing_version = room.briefing_version.saturating_add(1);
     let briefing_id = format!("brief_live_{:04}", room.briefing_version);
     let verdict_id = format!("verdict_live_{:04}", room.briefing_version);
-    let book_id = format!("book_live_{:04}", room.briefing_version);
     let ledger_id = format!("ledger_live_{:04}", room.briefing_version);
 
     let briefing = BriefingArtifact {
@@ -1705,7 +1894,10 @@ fn apply_live_convening_to_room(
         contribution_ids,
         evidence_ids: result.lede.citations.clone(),
     };
-    room.briefings.push(briefing.clone());
+    room.briefings.push(ScopedItem {
+        value: briefing,
+        owner_only_principal_id: briefing_owner_scope.clone(),
+    });
 
     let dissent_items: Vec<DurableDissentItem> = result
         .dispatches
@@ -1738,17 +1930,16 @@ fn apply_live_convening_to_room(
         window_label: Some(result.mandate.horizon.short().to_owned()),
         foot_note: Some("Grounded live Night Wire synthesis (zero synthetic fallback).".to_owned()),
     };
-    room.verdicts.push(verdict);
+    room.verdicts.push(ScopedItem {
+        value: verdict,
+        owner_only_principal_id: verdict_owner_scope,
+    });
 
-    let book_artifact = build_live_book_artifact(
-        &book_id,
-        &room.room_id,
-        room.briefing_version,
-        now_rfc3339,
-        bundle,
-        result.mandate.risk_band,
-    );
-    room.books.push(book_artifact);
+    // Live private book artifact is ALWAYS scoped to its portfolio owner (F-01, F-03).
+    room.books.push(ScopedItem {
+        value: book_artifact,
+        owner_only_principal_id: Some(portfolio_owner.to_owned()),
+    });
 
     let ledger_artifact = build_live_ledger_artifact(
         &ledger_id,
@@ -1757,16 +1948,29 @@ fn apply_live_convening_to_room(
         now_rfc3339,
         result,
     );
-    room.ledgers.push(ledger_artifact);
+    room.ledgers.push(ScopedItem {
+        value: ledger_artifact,
+        owner_only_principal_id: None,
+    });
 
-    // 5. Evidence items (portfolio + live observation envelopes with additive freshness/cache/provider metadata)
-    room.evidence = build_live_evidence_items(
+    // 5. Merge evidence items preserving other principals' private portfolio evidence (F-01, F-03).
+    let new_evidence = build_live_evidence_items(
         &room.room_id,
         bundle,
         portfolio_evidence_id,
         observations,
         now_rfc3339,
     );
+    for item in new_evidence {
+        if let Some(existing) = room.evidence.iter_mut().find(|e| {
+            e.value.evidence_id == item.value.evidence_id
+                && e.owner_only_principal_id == item.owner_only_principal_id
+        }) {
+            *existing = item;
+        } else {
+            room.evidence.push(item);
+        }
+    }
 
     events.push(PendingLiveEvent {
         event_id: format!("evt_live_brief_{:04}", room.briefing_version),
@@ -1783,7 +1987,7 @@ fn apply_live_convening_to_room(
             "version": room.briefing_version,
             "status": "current",
         }),
-        owner_only_principal_id: atlas_owner_only.then(|| room.owner_principal_id.clone()),
+        owner_only_principal_id: briefing_owner_scope,
     });
 
     let submission_result = SubmissionResult {
@@ -1799,7 +2003,18 @@ fn apply_live_convening_to_room(
         generated_at: now_rfc3339.to_owned(),
     };
 
-    (submission_result, events)
+    Ok((submission_result, events))
+}
+
+fn target_drift_status_label(actual_tenths: i64, target_pct: u8) -> &'static str {
+    let target_tenths = i64::from(target_pct) * 10;
+    if actual_tenths > target_tenths + 10 {
+        "Overweight"
+    } else if actual_tenths < target_tenths - 10 {
+        "Underweight"
+    } else {
+        "On target"
+    }
 }
 
 fn build_live_mandate_artifact(
@@ -1808,11 +2023,10 @@ fn build_live_mandate_artifact(
     mandate: MandateConfig,
     bundle: &StoredLivePortfolioBundle,
     created_at: &str,
-) -> MandateArtifact {
-    let cap_eval: Option<CapEvaluation> =
-        evaluate_cap_policy(&bundle.book.valued_portfolio, mandate.risk_band).ok();
-    let (cap_status, cap_detail) = match cap_eval.as_ref().and_then(|e| e.book_cap_status.as_ref())
-    {
+) -> Result<MandateArtifact, FinanceError> {
+    // Fail closed on finance calculation errors — never collapse Err into `within_cap` (F-09).
+    let cap_eval = evaluate_cap_policy(&bundle.book.valued_portfolio, mandate.risk_band)?;
+    let (cap_status, cap_detail) = match cap_eval.book_cap_status.as_ref() {
         Some(primary) => {
             let status = match primary.status {
                 CapStatusKind::Over => "above_cap",
@@ -1831,67 +2045,56 @@ fn build_live_mandate_artifact(
         .target_mix
         .map(|tm| tm.to_finance_target_mix())
         .unwrap_or_else(|| TargetMix::new(84, 15, 1).expect("default target mix"));
-    let drift = compute_portfolio_drift(&bundle.book.valued_portfolio, target_mix).ok();
-    let targets = match drift {
-        Some(d) => vec![
-            MandateTarget {
-                target_id: "target_equity_live".to_owned(),
-                label: "Equity".to_owned(),
-                target_pct: f64::from(target_mix.equity_pct),
-                target_display: format!("{}%", target_mix.equity_pct),
-                status_label: if d.equity_drift_tenths_pct > 10 {
-                    "Overweight".to_owned()
-                } else if d.equity_drift_tenths_pct < -10 {
-                    "Underweight".to_owned()
-                } else {
-                    "On target".to_owned()
-                },
-                detail: format!(
-                    "{} actual vs {}.0% target ({}).",
-                    format_tenths_pct(d.equity_tenths_pct),
-                    target_mix.equity_pct,
-                    format_signed_pts(d.equity_drift_tenths_pct)
-                ),
-            },
-            MandateTarget {
-                target_id: "target_fi_live".to_owned(),
-                label: "Fixed income".to_owned(),
-                target_pct: f64::from(target_mix.fixed_income_pct),
-                target_display: format!("{}%", target_mix.fixed_income_pct),
-                status_label: if d.fixed_income_tenths_pct
-                    > i64::from(target_mix.fixed_income_pct) * 10 + 10
-                {
-                    "Overweight".to_owned()
-                } else if d.fixed_income_tenths_pct
-                    < i64::from(target_mix.fixed_income_pct) * 10 - 10
-                {
-                    "Underweight".to_owned()
-                } else {
-                    "On target".to_owned()
-                },
-                detail: format!(
-                    "{} actual vs {}.0% target.",
-                    format_tenths_pct(d.fixed_income_tenths_pct),
-                    target_mix.fixed_income_pct
-                ),
-            },
-            MandateTarget {
-                target_id: "target_cash_live".to_owned(),
-                label: "Cash".to_owned(),
-                target_pct: f64::from(target_mix.cash_pct),
-                target_display: format!("{}%", target_mix.cash_pct),
-                status_label: "On target".to_owned(),
-                detail: format!(
-                    "{} actual vs {}.0% target.",
-                    format_tenths_pct(d.cash_tenths_pct),
-                    target_mix.cash_pct
-                ),
-            },
-        ],
-        None => Vec::new(),
-    };
+    let d = compute_portfolio_drift(&bundle.book.valued_portfolio, target_mix)?;
 
-    MandateArtifact {
+    // Compute status_label uniformly across Equity, Fixed Income, and Cash (F-10).
+    let targets = vec![
+        MandateTarget {
+            target_id: "target_equity_live".to_owned(),
+            label: "Equity".to_owned(),
+            target_pct: f64::from(target_mix.equity_pct),
+            target_display: format!("{}%", target_mix.equity_pct),
+            status_label: target_drift_status_label(d.equity_tenths_pct, target_mix.equity_pct)
+                .to_owned(),
+            detail: format!(
+                "{} actual vs {}.0% target ({}).",
+                format_tenths_pct(d.equity_tenths_pct),
+                target_mix.equity_pct,
+                format_signed_pts(d.equity_drift_tenths_pct)
+            ),
+        },
+        MandateTarget {
+            target_id: "target_fi_live".to_owned(),
+            label: "Fixed income".to_owned(),
+            target_pct: f64::from(target_mix.fixed_income_pct),
+            target_display: format!("{}%", target_mix.fixed_income_pct),
+            status_label: target_drift_status_label(
+                d.fixed_income_tenths_pct,
+                target_mix.fixed_income_pct,
+            )
+            .to_owned(),
+            detail: format!(
+                "{} actual vs {}.0% target.",
+                format_tenths_pct(d.fixed_income_tenths_pct),
+                target_mix.fixed_income_pct
+            ),
+        },
+        MandateTarget {
+            target_id: "target_cash_live".to_owned(),
+            label: "Cash".to_owned(),
+            target_pct: f64::from(target_mix.cash_pct),
+            target_display: format!("{}%", target_mix.cash_pct),
+            status_label: target_drift_status_label(d.cash_tenths_pct, target_mix.cash_pct)
+                .to_owned(),
+            detail: format!(
+                "{} actual vs {}.0% target.",
+                format_tenths_pct(d.cash_tenths_pct),
+                target_mix.cash_pct
+            ),
+        },
+    ];
+
+    Ok(MandateArtifact {
         artifact_id: format!("mandate_live_{version:04}"),
         room_id: room_id.to_owned(),
         kind: "mandate".to_owned(),
@@ -1917,7 +2120,7 @@ fn build_live_mandate_artifact(
         coverage: Some(mandate.coverage.value().to_owned()),
         summary: Some(mandate.summary()),
         options: Some(MandateConfig::options()),
-    }
+    })
 }
 
 fn build_live_book_artifact(
@@ -1927,8 +2130,8 @@ fn build_live_book_artifact(
     created_at: &str,
     bundle: &StoredLivePortfolioBundle,
     risk_band: RiskBand,
-) -> BookArtifact {
-    let cap_eval = evaluate_cap_policy(&bundle.book.valued_portfolio, risk_band).ok();
+) -> Result<BookArtifact, FinanceError> {
+    let cap_eval = evaluate_cap_policy(&bundle.book.valued_portfolio, risk_band)?;
     let cap_pct = f64::from(risk_band.cap_pct());
     let positions: Vec<BookPosition> = bundle
         .book
@@ -1964,21 +2167,19 @@ fn build_live_book_artifact(
         })
         .collect();
 
-    let cap_status = cap_eval
-        .and_then(|e| e.book_cap_status)
-        .map(|p| BookCapStatusArtifact {
-            status: match p.status {
-                CapStatusKind::Over => "over".to_owned(),
-                CapStatusKind::Inside => "inside".to_owned(),
-            },
-            text: p.text,
-            symbol: Some(p.symbol),
-            weight_pct: Some(p.weight_pct),
-            cap_pct: Some(f64::from(p.cap_pct)),
-            over_pts: Some(p.over_pts),
-        });
+    let cap_status = cap_eval.book_cap_status.map(|p| BookCapStatusArtifact {
+        status: match p.status {
+            CapStatusKind::Over => "over".to_owned(),
+            CapStatusKind::Inside => "inside".to_owned(),
+        },
+        text: p.text,
+        symbol: Some(p.symbol),
+        weight_pct: Some(p.weight_pct),
+        cap_pct: Some(f64::from(p.cap_pct)),
+        over_pts: Some(p.over_pts),
+    });
 
-    BookArtifact {
+    Ok(BookArtifact {
         artifact_id: artifact_id.to_owned(),
         room_id: room_id.to_owned(),
         kind: "book".to_owned(),
@@ -1995,7 +2196,7 @@ fn build_live_book_artifact(
         status: "current".to_owned(),
         cap_status,
         target_mix_display: bundle.record.target_mix.as_ref().map(|t| t.display.clone()),
-    }
+    })
 }
 
 fn build_live_ledger_artifact(
@@ -2041,148 +2242,135 @@ fn build_live_evidence_items(
     portfolio_evidence_id: &str,
     observations: &LiveObservationBatch,
     now_rfc3339: &str,
-) -> Vec<LiveEvidenceItem> {
+) -> Vec<ScopedItem<LiveEvidenceItem>> {
     let mut items = Vec::new();
-    items.push(LiveEvidenceItem {
-        evidence_id: portfolio_evidence_id.to_owned(),
-        room_id: room_id.to_owned(),
-        source_name: "Local Portfolio Store (Read-Only)".to_owned(),
-        source_kind: "portfolio".to_owned(),
-        title: bundle.record.account_label.clone(),
-        locator: format!("local://portfolio/{}", bundle.record.import_id),
-        excerpt: format!(
-            "{} holdings valued as of {} ({}).",
-            bundle.record.holding_count, bundle.record.as_of, bundle.record.currency
-        ),
-        observation_time: bundle.record.imported_at.clone(),
-        retrieved_at: now_rfc3339.to_owned(),
-        freshness_status: Some(EvidenceFreshnessStatus::Fresh),
-        cache_status: Some(EvidenceCacheStatus::NotApplicable),
-        provider_id: Some("local_portfolio".to_owned()),
-        conflict_group_id: None,
+    // Private local portfolio evidence is strictly scoped to its owning principal (F-01, F-03).
+    items.push(ScopedItem {
+        value: LiveEvidenceItem {
+            evidence_id: portfolio_evidence_id.to_owned(),
+            room_id: room_id.to_owned(),
+            source_name: "Local Portfolio Store (Read-Only)".to_owned(),
+            source_kind: "portfolio".to_owned(),
+            title: bundle.record.account_label.clone(),
+            locator: format!("local://portfolio/{}", bundle.record.import_id),
+            excerpt: format!(
+                "{} holdings valued as of {} ({}).",
+                bundle.record.holding_count, bundle.record.as_of, bundle.record.currency
+            ),
+            observation_time: bundle.record.imported_at.clone(),
+            retrieved_at: now_rfc3339.to_owned(),
+            freshness_status: Some(EvidenceFreshnessStatus::Fresh),
+            cache_status: Some(EvidenceCacheStatus::NotApplicable),
+            provider_id: Some("local_portfolio".to_owned()),
+            conflict_group_id: None,
+        },
+        owner_only_principal_id: Some(bundle.record.owner_principal_id.clone()),
     });
 
     for q in &observations.quotes {
-        items.push(LiveEvidenceItem {
-            evidence_id: q.evidence_id.clone(),
-            room_id: room_id.to_owned(),
-            source_name: q.source_name.clone(),
-            source_kind: "market_data".to_owned(),
-            title: format!("Live market quote ({})", q.provider_id),
-            locator: q.locator.clone(),
-            excerpt: q
-                .diagnostic_summary
-                .clone()
-                .unwrap_or_else(|| "Verified read-only market quote observation.".to_owned()),
-            observation_time: q
-                .observation_time
-                .unwrap_or(q.retrieved_at)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            retrieved_at: q.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            freshness_status: Some(q.freshness_status),
-            cache_status: Some(q.cache_status),
-            provider_id: Some(q.provider_id.clone()),
-            conflict_group_id: None,
+        items.push(ScopedItem {
+            value: LiveEvidenceItem {
+                evidence_id: q.evidence_id.clone(),
+                room_id: room_id.to_owned(),
+                source_name: q.source_name.clone(),
+                source_kind: "market_data".to_owned(),
+                title: format!("Live market quote ({})", q.provider_id),
+                locator: q.locator.clone(),
+                excerpt: q
+                    .diagnostic_summary
+                    .clone()
+                    .unwrap_or_else(|| "Verified read-only market quote observation.".to_owned()),
+                observation_time: q
+                    .observation_time
+                    .unwrap_or(q.retrieved_at)
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                retrieved_at: q.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                freshness_status: Some(q.freshness_status),
+                cache_status: Some(q.cache_status),
+                provider_id: Some(q.provider_id.clone()),
+                conflict_group_id: None,
+            },
+            owner_only_principal_id: None,
         });
     }
     for m in &observations.macro_series {
-        items.push(LiveEvidenceItem {
-            evidence_id: m.evidence_id.clone(),
-            room_id: room_id.to_owned(),
-            source_name: m.source_name.clone(),
-            source_kind: "market_data".to_owned(),
-            title: format!("Live macro series ({})", m.provider_id),
-            locator: m.locator.clone(),
-            excerpt: m
-                .diagnostic_summary
-                .clone()
-                .unwrap_or_else(|| "Verified read-only FRED macro observation.".to_owned()),
-            observation_time: m
-                .observation_time
-                .unwrap_or(m.retrieved_at)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            retrieved_at: m.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            freshness_status: Some(m.freshness_status),
-            cache_status: Some(m.cache_status),
-            provider_id: Some(m.provider_id.clone()),
-            conflict_group_id: None,
+        items.push(ScopedItem {
+            value: LiveEvidenceItem {
+                evidence_id: m.evidence_id.clone(),
+                room_id: room_id.to_owned(),
+                source_name: m.source_name.clone(),
+                source_kind: "market_data".to_owned(),
+                title: format!("Live macro series ({})", m.provider_id),
+                locator: m.locator.clone(),
+                excerpt: m
+                    .diagnostic_summary
+                    .clone()
+                    .unwrap_or_else(|| "Verified read-only FRED macro observation.".to_owned()),
+                observation_time: m
+                    .observation_time
+                    .unwrap_or(m.retrieved_at)
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                retrieved_at: m.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                freshness_status: Some(m.freshness_status),
+                cache_status: Some(m.cache_status),
+                provider_id: Some(m.provider_id.clone()),
+                conflict_group_id: None,
+            },
+            owner_only_principal_id: None,
         });
     }
     for f in &observations.sec_filings {
-        items.push(LiveEvidenceItem {
-            evidence_id: f.evidence_id.clone(),
-            room_id: room_id.to_owned(),
-            source_name: f.source_name.clone(),
-            source_kind: "filing".to_owned(),
-            title: format!("Live SEC filing ({})", f.provider_id),
-            locator: f.locator.clone(),
-            excerpt: f
-                .diagnostic_summary
-                .clone()
-                .unwrap_or_else(|| "Verified read-only SEC EDGAR filing observation.".to_owned()),
-            observation_time: f
-                .observation_time
-                .unwrap_or(f.retrieved_at)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            retrieved_at: f.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            freshness_status: Some(f.freshness_status),
-            cache_status: Some(f.cache_status),
-            provider_id: Some(f.provider_id.clone()),
-            conflict_group_id: None,
+        items.push(ScopedItem {
+            value: LiveEvidenceItem {
+                evidence_id: f.evidence_id.clone(),
+                room_id: room_id.to_owned(),
+                source_name: f.source_name.clone(),
+                source_kind: "filing".to_owned(),
+                title: format!("Live SEC filing ({})", f.provider_id),
+                locator: f.locator.clone(),
+                excerpt: f.diagnostic_summary.clone().unwrap_or_else(|| {
+                    "Verified read-only SEC EDGAR filing observation.".to_owned()
+                }),
+                observation_time: f
+                    .observation_time
+                    .unwrap_or(f.retrieved_at)
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                retrieved_at: f.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                freshness_status: Some(f.freshness_status),
+                cache_status: Some(f.cache_status),
+                provider_id: Some(f.provider_id.clone()),
+                conflict_group_id: None,
+            },
+            owner_only_principal_id: None,
         });
     }
     for c in &observations.consensus_estimates {
-        items.push(LiveEvidenceItem {
-            evidence_id: c.evidence_id.clone(),
-            room_id: room_id.to_owned(),
-            source_name: c.source_name.clone(),
-            source_kind: "filing".to_owned(),
-            title: format!("Live consensus estimate ({})", c.provider_id),
-            locator: c.locator.clone(),
-            excerpt: c
-                .diagnostic_summary
-                .clone()
-                .unwrap_or_else(|| "Verified read-only consensus observation.".to_owned()),
-            observation_time: c
-                .observation_time
-                .unwrap_or(c.retrieved_at)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            retrieved_at: c.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            freshness_status: Some(c.freshness_status),
-            cache_status: Some(c.cache_status),
-            provider_id: Some(c.provider_id.clone()),
-            conflict_group_id: None,
+        items.push(ScopedItem {
+            value: LiveEvidenceItem {
+                evidence_id: c.evidence_id.clone(),
+                room_id: room_id.to_owned(),
+                source_name: c.source_name.clone(),
+                source_kind: "filing".to_owned(),
+                title: format!("Live consensus estimate ({})", c.provider_id),
+                locator: c.locator.clone(),
+                excerpt: c
+                    .diagnostic_summary
+                    .clone()
+                    .unwrap_or_else(|| "Verified read-only consensus observation.".to_owned()),
+                observation_time: c
+                    .observation_time
+                    .unwrap_or(c.retrieved_at)
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                retrieved_at: c.retrieved_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                freshness_status: Some(c.freshness_status),
+                cache_status: Some(c.cache_status),
+                provider_id: Some(c.provider_id.clone()),
+                conflict_group_id: None,
+            },
+            owner_only_principal_id: None,
         });
     }
     items
-}
-
-async fn emit_live_room_events(
-    portfolio: &LivePortfolioService,
-    room_id: &str,
-    actor_id: &str,
-    events: Vec<PendingLiveEvent>,
-) {
-    let Ok(log): Result<LiveEventLog, _> = portfolio.event_log().await else {
-        return;
-    };
-    for evt in events {
-        let _ = log
-            .append_and_publish(
-                room_id,
-                &evt.event_id,
-                &evt.event_type,
-                &evt.entity_id,
-                evt.entity_revision,
-                &evt.cause_kind,
-                actor_id,
-                &evt.request_id,
-                &evt.occurred_at,
-                &evt.payload,
-                evt.owner_only_principal_id.as_deref(),
-            )
-            .await;
-    }
 }
 
 fn dispatch_stance_str(stance: DispatchStance) -> &'static str {
@@ -2253,24 +2441,18 @@ fn compute_submission_fingerprint(
     room_id: &str,
     req: &SubmissionRequest,
 ) -> String {
+    let payload = json!({
+        "version": "terminalq-live-submission-v2",
+        "actor_id": actor_id,
+        "room_id": room_id,
+        "prompt": req.prompt,
+        "expected_revision": expected_revision_fingerprint_value(req.expected_revision),
+        "starter_id": req.starter_id.as_deref(),
+        "addressed_principal_ids": req.addressed_principal_ids.as_deref(),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq-live-submission-v1\n");
-    hasher.update(actor_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(room_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(req.prompt.as_bytes());
-    hasher.update(b"|");
-    if let Some(ref starter) = req.starter_id {
-        hasher.update(starter.as_bytes());
-    }
-    hasher.update(b"|");
-    if let Some(ref addressed) = req.addressed_principal_ids {
-        for p in addressed {
-            hasher.update(p.as_bytes());
-            hasher.update(b",");
-        }
-    }
+    hasher.update(&bytes);
     format!("{:x}", hasher.finalize())
 }
 
@@ -2279,23 +2461,18 @@ fn compute_mandate_fingerprint(
     room_id: &str,
     req: &MandateUpdateRequest,
 ) -> String {
+    let payload = json!({
+        "version": "terminalq-live-mandate-v2",
+        "actor_id": actor_id,
+        "room_id": room_id,
+        "risk_band": req.risk_band.as_deref(),
+        "horizon": req.horizon.as_deref(),
+        "coverage": req.coverage.as_deref(),
+        "expected_revision": expected_revision_fingerprint_value(req.expected_revision),
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq-live-mandate-v1\n");
-    hasher.update(actor_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(room_id.as_bytes());
-    hasher.update(b"|");
-    if let Some(ref rb) = req.risk_band {
-        hasher.update(rb.as_bytes());
-    }
-    hasher.update(b"|");
-    if let Some(ref h) = req.horizon {
-        hasher.update(h.as_bytes());
-    }
-    hasher.update(b"|");
-    if let Some(ref c) = req.coverage {
-        hasher.update(c.as_bytes());
-    }
+    hasher.update(&bytes);
     format!("{:x}", hasher.finalize())
 }
 

@@ -8,7 +8,7 @@
 //!   `LivePortfolioStore` linked to an owner-scoped read-only `ServiceBinding`
 //!   (`auto_granted_bot_count: 0`, `vault_ref` only), enforces principal-scoped
 //!   `idempotency_key`, optimistic concurrency, and `409 PortfolioImportConflictProblem`,
-//!   and emits durable metadata-only `portfolio.imported` SSE frames.
+//!   and atomically persists durable metadata-only `portfolio.imported` SSE frames.
 //! - In `--mode synthetic`: live storage and outbound HTTP adapters remain
 //!   inactive; `POST /api/v1/portfolio/imports` fails closed with HTTP `409`
 //!   `PortfolioImportConflictProblem` (`mode_conflict`), `GET .../latest` returns
@@ -48,7 +48,7 @@ use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::ToSocketAddrs;
@@ -483,6 +483,15 @@ impl LiveSseFrame {
     }
 }
 
+/// Frame staged inside an active SQLite transaction to be broadcast only after commit.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedLiveBroadcast {
+    pub room_id: String,
+    pub seq: i64,
+    pub frame: LiveSseFrame,
+    pub owner_only_principal_id: Option<String>,
+}
+
 const LIVE_RESET_NONE: u8 = 0;
 const LIVE_RESET_QUEUE_OVERFLOW: u8 = 1;
 const LIVE_RESET_AUTH_CHANGED: u8 = 2;
@@ -529,30 +538,13 @@ impl LiveEventLog {
     /// `0600` private permissions on Unix.
     pub async fn open(path: &Path) -> Result<Self, sqlx::Error> {
         let pool = open_private_sidecar_sqlite(path).await?;
+        init_sidecar_tables(&pool).await?;
         Self::from_pool(pool).await
     }
 
     /// Creates an isolated live event log over an initialized SQLite pool.
     pub async fn from_pool(pool: SqlitePool) -> Result<Self, sqlx::Error> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS live_durable_events (
-                room_id TEXT NOT NULL,
-                room_seq INTEGER NOT NULL,
-                event_id TEXT NOT NULL UNIQUE,
-                event_type TEXT NOT NULL,
-                entity_id TEXT NOT NULL,
-                entity_revision INTEGER NOT NULL,
-                cause_kind TEXT NOT NULL,
-                actor_principal_id TEXT NOT NULL,
-                request_id TEXT NOT NULL,
-                occurred_at TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                owner_only_principal_id TEXT,
-                PRIMARY KEY (room_id, room_seq)
-            )",
-        )
-        .execute(&pool)
-        .await?;
+        init_sidecar_tables(&pool).await?;
         Ok(Self {
             pool,
             hub: Arc::new(Mutex::new(LiveSseHubInner::default())),
@@ -566,11 +558,11 @@ impl LiveEventLog {
         self
     }
 
-    /// Atomically appends a durable event with monotonic `room_seq` and
-    /// broadcasts the encoded SSE frame to authorized live subscribers.
+    /// Inserts one durable event inside an existing `BEGIN IMMEDIATE` transaction
+    /// and returns a staged broadcast envelope to emit strictly after `tx.commit()`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn append_and_publish(
-        &self,
+    pub(crate) async fn append_in_tx(
+        tx: &mut Transaction<'_, Sqlite>,
         room_id: &str,
         event_id: &str,
         event_type: &str,
@@ -582,14 +574,13 @@ impl LiveEventLog {
         occurred_at: &str,
         payload: &serde_json::Value,
         owner_only_principal_id: Option<&str>,
-    ) -> Result<LiveSseFrame, sqlx::Error> {
+    ) -> Result<StagedLiveBroadcast, sqlx::Error> {
         let payload_json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(room_seq), 0) FROM live_durable_events WHERE room_id = ?",
         )
         .bind(room_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let next_seq = current_seq.saturating_add(1);
         let entity_rev_i64 = i64::try_from(entity_revision.max(1)).unwrap_or(i64::MAX);
@@ -612,9 +603,8 @@ impl LiveEventLog {
         .bind(occurred_at)
         .bind(&payload_json)
         .bind(owner_only_principal_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
 
         let frame = LiveSseFrame {
             id: Some(next_seq),
@@ -636,8 +626,67 @@ impl LiveEventLog {
             }),
         };
 
-        self.broadcast(room_id, next_seq, &frame, owner_only_principal_id);
-        Ok(frame)
+        Ok(StagedLiveBroadcast {
+            room_id: room_id.to_owned(),
+            seq: next_seq,
+            frame,
+            owner_only_principal_id: owner_only_principal_id.map(ToOwned::to_owned),
+        })
+    }
+
+    /// Publishes staged frames after their owning SQLite transaction committed.
+    pub(crate) fn publish_committed_batch(&self, batch: &[StagedLiveBroadcast]) {
+        for item in batch {
+            self.broadcast(
+                &item.room_id,
+                item.seq,
+                &item.frame,
+                item.owner_only_principal_id.as_deref(),
+            );
+        }
+    }
+
+    /// Atomically appends a durable event with monotonic `room_seq` and
+    /// broadcasts the encoded SSE frame to authorized live subscribers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_and_publish(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event_type: &str,
+        entity_id: &str,
+        entity_revision: u64,
+        cause_kind: &str,
+        actor_principal_id: &str,
+        request_id: &str,
+        occurred_at: &str,
+        payload: &serde_json::Value,
+        owner_only_principal_id: Option<&str>,
+    ) -> Result<LiveSseFrame, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let staged = Self::append_in_tx(
+            &mut tx,
+            room_id,
+            event_id,
+            event_type,
+            entity_id,
+            entity_revision,
+            cause_kind,
+            actor_principal_id,
+            request_id,
+            occurred_at,
+            payload,
+            owner_only_principal_id,
+        )
+        .await?;
+        tx.commit().await?;
+        self.broadcast(
+            &staged.room_id,
+            staged.seq,
+            &staged.frame,
+            staged.owner_only_principal_id.as_deref(),
+        );
+        Ok(staged.frame)
     }
 
     fn broadcast(
@@ -1220,6 +1269,7 @@ pub struct LivePortfolioService {
     revocation_bus: Arc<RuntimeRevocationBus>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     authorized_rooms: Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    room_owners: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl fmt::Debug for LivePortfolioService {
@@ -1236,6 +1286,11 @@ impl LivePortfolioService {
     ///
     /// In `Mode::Synthetic`, no live database or network connection is ever opened.
     pub fn from_config(config: &AppConfig, live_deps: LiveDependencies) -> Self {
+        let mut owners = HashMap::new();
+        owners.insert(
+            LIVE_PORTFOLIO_ROOM_ID.to_owned(),
+            crate::auth::LOCAL_OWNER_PRINCIPAL_ID.to_owned(),
+        );
         Self {
             mode: config.mode,
             live_store_path: config.live_root.join("store.sqlite3"),
@@ -1251,6 +1306,7 @@ impl LivePortfolioService {
             revocation_bus: RuntimeRevocationBus::new(),
             clock: Arc::new(|| DateTime::<Utc>::from(SystemTime::now())),
             authorized_rooms: Arc::new(RwLock::new(HashMap::new())),
+            room_owners: Arc::new(RwLock::new(owners)),
         }
     }
 
@@ -1291,6 +1347,75 @@ impl LivePortfolioService {
 
     pub fn now(&self) -> DateTime<Utc> {
         (self.clock)()
+    }
+
+    /// Registers the authoritative owner principal for a live room and grants
+    /// them membership without allowing non-owner callers to claim ownership.
+    pub fn set_room_owner(&self, room_id: &str, owner_principal_id: &str) {
+        if let Ok(mut guard) = self.room_owners.write() {
+            guard.insert(room_id.to_owned(), owner_principal_id.to_owned());
+        }
+        self.authorize_room_member(room_id, owner_principal_id);
+    }
+
+    /// Resolves the authoritative owner principal of `room_id` from the room
+    /// registry or the isolated live SQLite `rooms` table.
+    pub async fn room_owner(&self, room_id: &str) -> Option<String> {
+        if let Ok(guard) = self.room_owners.read() {
+            if let Some(owner) = guard.get(room_id) {
+                return Some(owner.clone());
+            }
+        }
+        if self.mode == Mode::Live && self.live_store_path.is_file() {
+            if let Ok(pool) = self.open_live_store_pool_readonly().await {
+                let owner: Option<String> =
+                    sqlx::query_scalar("SELECT owner_principal_id FROM rooms WHERE id = ?")
+                        .bind(room_id)
+                        .fetch_optional(&pool)
+                        .await
+                        .ok()
+                        .flatten();
+                pool.close().await;
+                if owner.is_some() {
+                    return owner;
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the sorted set of authorized human member principal IDs for `room_id`.
+    pub async fn room_human_members(&self, room_id: &str) -> Vec<String> {
+        let mut members = BTreeSet::new();
+        if let Some(owner) = self.room_owner(room_id).await {
+            members.insert(owner);
+        }
+        if let Ok(guard) = self.authorized_rooms.read() {
+            if let Some(set) = guard.get(room_id) {
+                for id in set {
+                    members.insert(id.clone());
+                }
+            }
+        }
+        if self.mode == Mode::Live && self.live_store_path.is_file() {
+            if let Ok(pool) = self.open_live_store_pool_readonly().await {
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT rm.principal_id
+                     FROM room_members rm
+                     JOIN principals p ON p.id = rm.principal_id
+                     WHERE rm.room_id = ? AND p.kind = 'human'",
+                )
+                .bind(room_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+                pool.close().await;
+                for id in rows {
+                    members.insert(id);
+                }
+            }
+        }
+        members.into_iter().collect()
     }
 
     /// Registers an authorized room membership set for live routes and SSE delivery.
@@ -1398,7 +1523,7 @@ impl LivePortfolioService {
         Ok(log.clone())
     }
 
-    async fn sidecar_pool(&self) -> Result<SqlitePool, sqlx::Error> {
+    pub(crate) async fn sidecar_pool(&self) -> Result<SqlitePool, sqlx::Error> {
         let path = self.sidecar_db_path.clone();
         let pool = self
             .sidecar_pool
@@ -1604,6 +1729,25 @@ async fn open_private_sidecar_sqlite(path: &Path) -> Result<SqlitePool, sqlx::Er
 
 async fn init_sidecar_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
+        "CREATE TABLE IF NOT EXISTS live_durable_events (
+            room_id TEXT NOT NULL,
+            room_seq INTEGER NOT NULL,
+            event_id TEXT NOT NULL UNIQUE,
+            event_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            entity_revision INTEGER NOT NULL,
+            cause_kind TEXT NOT NULL,
+            actor_principal_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            owner_only_principal_id TEXT,
+            PRIMARY KEY (room_id, room_seq)
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
         "CREATE TABLE IF NOT EXISTS live_portfolio_imports (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             import_id TEXT NOT NULL UNIQUE,
@@ -1627,6 +1771,15 @@ async fn init_sidecar_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             binding_id TEXT NOT NULL PRIMARY KEY,
             owner_principal_id TEXT NOT NULL,
             revoked_at TEXT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS live_night_wire_rooms (
+            room_id TEXT NOT NULL PRIMARY KEY,
+            state_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         )",
     )
     .execute(pool)
@@ -1984,7 +2137,7 @@ async fn commit_single_or_multi_owner_import(
     let now_ms = u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0);
 
     // Ensure principal exists in live_pool so ServiceBindingStore FK constraints succeed.
-    let _ = sqlx::query(
+    if sqlx::query(
         "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
          VALUES (?, 'human', ?, ?)",
     )
@@ -1992,14 +2145,19 @@ async fn commit_single_or_multi_owner_import(
     .bind(session.principal.display_name)
     .bind(&now_rfc3339)
     .execute(live_pool)
-    .await;
+    .await
+    .is_err()
+    {
+        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+        apply_no_store_headers(&mut resp);
+        return resp;
+    }
 
     let binding_store = ServiceBindingStore::new(live_pool.clone(), PolicyMode::Live);
 
     // Check explicit provider_binding_id if supplied (enforcing ownership & revocation).
     let resolved_binding: Option<(String, String)> = match request.provider_binding_id.as_deref() {
         Some(binding_id) => {
-            // Check sidecar revocation ledger first.
             let sidecar_revoked: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM live_revoked_bindings WHERE binding_id = ?",
             )
@@ -2061,7 +2219,7 @@ async fn commit_single_or_multi_owner_import(
         None => None,
     };
 
-    // Compute canonical request fingerprint for principal-scoped idempotency.
+    // Compute canonical JSON request fingerprint including expected_revision (F-07).
     let request_fingerprint = compute_import_fingerprint(
         owner_id,
         request,
@@ -2143,6 +2301,7 @@ async fn commit_single_or_multi_owner_import(
     let import_id = format!("pimp_live_{short_hex}");
 
     // Reuse or create owner-scoped read-only ServiceBinding with zero automatic bot grants.
+    // Fails closed if ServiceBinding persistence fails (never returns a phantom binding_id, F-12).
     let (provider_binding_id, vault_ref) = match resolved_binding {
         Some(pair) => pair,
         None => {
@@ -2173,26 +2332,57 @@ async fn commit_single_or_multi_owner_import(
                 .await
             {
                 Ok(binding) => (binding.binding_id, binding.vault_ref.as_str().to_owned()),
-                Err(_) => (candidate_binding_id, candidate_vault_ref),
+                Err(ServiceBindingError::Unauthorized(_)) => {
+                    let mut resp =
+                        ProblemDetails::forbidden(ForbiddenCode::Forbidden, PORTFOLIO_IMPORTS_PATH)
+                            .into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                Err(ServiceBindingError::Conflict { .. }) => {
+                    match binding_store
+                        .get(caller, &candidate_binding_id, &now_rfc3339, now_ms)
+                        .await
+                    {
+                        Ok(existing)
+                            if existing.provider == ServiceProviderKind::Portfolio
+                                && existing.status == ServiceConnectionStatus::Connected =>
+                        {
+                            (existing.binding_id, existing.vault_ref.as_str().to_owned())
+                        }
+                        Ok(_) => {
+                            return portfolio_import_conflict_response(
+                                PortfolioImportConflictCode::BindingRevoked,
+                                PORTFOLIO_IMPORTS_PATH,
+                            );
+                        }
+                        Err(_) => {
+                            let mut resp =
+                                ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                            apply_no_store_headers(&mut resp);
+                            return resp;
+                        }
+                    }
+                }
+                Err(_) => {
+                    let mut resp =
+                        ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
             }
         }
     };
 
-    // Register active read-only binding on the runtime RevocationBus so live
-    // Night Wire execution enforces immediate revocation barriers fail-closed.
-    if let (Ok(owner_pid), Ok(acct_ref)) = (
-        PrincipalId::parse(owner_id),
-        AccountRef::parse(format!("acct_local_{short_hex}")),
-    ) {
-        let _ = service
-            .revocation_bus()
-            .register_service_binding(ServiceBindingRegistration {
-                binding_id: provider_binding_id.clone(),
-                owner_principal_id: owner_pid,
-                account_ref: acct_ref,
-                policy_version: 1,
-            });
-    }
+    // Prepare durable event log BEFORE committing so SSE failure fails closed (F-04).
+    let event_log = match service.event_log().await {
+        Ok(log) => log,
+        Err(_) => {
+            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+    };
 
     // Commit into isolated `live/store.sqlite3` via `LivePortfolioStore::import_book`.
     if let Some(store) = live_store {
@@ -2275,6 +2465,41 @@ async fn commit_single_or_multi_owner_import(
         return resp;
     };
 
+    // Atomically persist import metadata + durable metadata-only `portfolio.imported`
+    // SSE frame in one BEGIN IMMEDIATE SQLite transaction (F-04).
+    let event_id = format!("evt_pimp_{short_hex}");
+    let request_id = format!("req_pimp_{short_hex}");
+    let event_payload = serde_json::json!({
+        "import_id": record.import_id,
+        "owner_principal_id": record.owner_principal_id,
+        "provider_binding_id": record.provider_binding_id,
+        "source_format": record.source_format,
+        "as_of": record.as_of,
+        "currency": record.currency,
+        "holding_count": record.holding_count,
+        "cap_eligible_count": record.cap_eligible_count,
+        "watchlist_count": record.watchlist_count,
+        "content_sha256": record.content_sha256,
+        "revision": record.revision,
+        "read_only": true,
+        "auto_granted_bot_count": 0,
+        "imported_at": record.imported_at,
+    });
+    let owner_only = if target_room_id == LIVE_PORTFOLIO_ROOM_ID {
+        Some(owner_id)
+    } else {
+        None
+    };
+
+    let mut tx = match sidecar_pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(_) => {
+            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+    };
+
     if sqlx::query(
         "INSERT INTO live_portfolio_imports (
             import_id, owner_principal_id, provider_binding_id, vault_ref,
@@ -2292,58 +2517,63 @@ async fn commit_single_or_multi_owner_import(
     .bind(&record_json)
     .bind(&book_json)
     .bind(&now_rfc3339)
-    .execute(sidecar_pool)
+    .execute(&mut *tx)
     .await
     .is_err()
     {
+        let _ = tx.rollback().await;
         let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
         apply_no_store_headers(&mut resp);
         return resp;
     }
 
-    // Emit durable metadata-only `portfolio.imported` SSE frame (contracts/events.yaml:
-    // ID, digest and count metadata ONLY; never private holdings or dollar values).
-    if let Ok(event_log) = service.event_log().await {
-        let event_id = format!("evt_pimp_{short_hex}");
-        let request_id = format!("req_pimp_{short_hex}");
-        let event_payload = serde_json::json!({
-            "import_id": record.import_id,
-            "owner_principal_id": record.owner_principal_id,
-            "provider_binding_id": record.provider_binding_id,
-            "source_format": record.source_format,
-            "as_of": record.as_of,
-            "currency": record.currency,
-            "holding_count": record.holding_count,
-            "cap_eligible_count": record.cap_eligible_count,
-            "watchlist_count": record.watchlist_count,
-            "content_sha256": record.content_sha256,
-            "revision": record.revision,
-            "read_only": true,
-            "auto_granted_bot_count": 0,
-            "imported_at": record.imported_at,
-        });
-        let owner_only = if target_room_id == LIVE_PORTFOLIO_ROOM_ID {
-            Some(owner_id)
-        } else {
-            None
-        };
-        let _ = event_log
-            .append_and_publish(
-                target_room_id,
-                &event_id,
-                "portfolio.imported",
-                &record.import_id,
-                record.revision,
-                "mutation",
-                owner_id,
-                &request_id,
-                &now_rfc3339,
-                &event_payload,
-                owner_only,
-            )
-            .await;
+    let staged = match LiveEventLog::append_in_tx(
+        &mut tx,
+        target_room_id,
+        &event_id,
+        "portfolio.imported",
+        &record.import_id,
+        record.revision,
+        "mutation",
+        owner_id,
+        &request_id,
+        &now_rfc3339,
+        &event_payload,
+        owner_only,
+    )
+    .await
+    {
+        Ok(staged) => staged,
+        Err(_) => {
+            let _ = tx.rollback().await;
+            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+    };
+
+    if tx.commit().await.is_err() {
+        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+        apply_no_store_headers(&mut resp);
+        return resp;
     }
 
+    // Register active read-only binding on runtime RevocationBus only after commit succeeds.
+    if let (Ok(owner_pid), Ok(acct_ref)) = (
+        PrincipalId::parse(owner_id),
+        AccountRef::parse(format!("acct_local_{short_hex}")),
+    ) {
+        let _ = service
+            .revocation_bus()
+            .register_service_binding(ServiceBindingRegistration {
+                binding_id: provider_binding_id,
+                owner_principal_id: owner_pid,
+                account_ref: acct_ref,
+                policy_version: 1,
+            });
+    }
+
+    event_log.publish_committed_batch(&[staged]);
     json_no_store(StatusCode::CREATED, record)
 }
 
@@ -2771,6 +3001,7 @@ fn validate_and_prepare_import(
     if !errors.is_empty() {
         return Err(errors);
     }
+
     let canonical_json = serde_json::json!({
         "as_of": request.as_of.trim(),
         "currency": request.currency.trim(),
@@ -3195,7 +3426,6 @@ fn ingest_error_to_problem_fields(error: IngestError) -> Vec<ProblemFieldError> 
         IngestError::ValidationFailed { issues } => {
             let mut out = Vec::with_capacity(issues.len());
             for issue in issues {
-                // Use strictly safe, non-echoing static messages so caller input is never reflected.
                 let safe_msg = safe_validation_message_for_code(&issue.code);
                 out.push(ProblemFieldError::sanitized(
                     &issue.field,
@@ -3254,36 +3484,45 @@ fn safe_validation_message_for_code(code: &str) -> &'static str {
     }
 }
 
+/// Canonical JSON encoding of `Option<ExpectedRevision>` so `None`,
+/// `Some(FitsU64(v))`, and `Some(AboveU64)` produce distinct idempotency hashes.
+pub(crate) fn expected_revision_fingerprint_value(
+    expected: Option<ExpectedRevision>,
+) -> serde_json::Value {
+    match expected {
+        None => serde_json::Value::Null,
+        Some(ExpectedRevision::FitsU64(v)) => serde_json::json!({ "u64": v }),
+        Some(ExpectedRevision::AboveU64) => serde_json::json!({ "above_u64": true }),
+    }
+}
+
 fn compute_import_fingerprint(
     owner_principal_id: &str,
     request: &PortfolioImportWireRequest,
     book_sha256: &str,
     target_room_id: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"terminalq-api-portfolio-import-v1\n");
-    hasher.update(owner_principal_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(match request.source_format {
-        PortfolioIngestFormat::Json => b"json".as_slice(),
-        PortfolioIngestFormat::Csv => b"csv".as_slice(),
+    let payload = serde_json::json!({
+        "version": "terminalq-api-portfolio-import-v2",
+        "owner_principal_id": owner_principal_id,
+        "source_format": match request.source_format {
+            PortfolioIngestFormat::Json => "json",
+            PortfolioIngestFormat::Csv => "csv",
+        },
+        "account_label": request.account_label.trim(),
+        "book_sha256": book_sha256,
+        "target_room_id": target_room_id,
+        "provider_binding_id": request.provider_binding_id.as_deref(),
+        "single_name_cap_pct_bits": request
+            .target_mix
+            .as_ref()
+            .and_then(|tm| tm.single_name_cap_pct)
+            .map(f64::to_bits),
+        "expected_revision": expected_revision_fingerprint_value(request.expected_revision),
     });
-    hasher.update(b"|");
-    hasher.update(request.account_label.trim().as_bytes());
-    hasher.update(b"|");
-    hasher.update(book_sha256.as_bytes());
-    hasher.update(b"|");
-    hasher.update(target_room_id.as_bytes());
-    hasher.update(b"|");
-    if let Some(ref b) = request.provider_binding_id {
-        hasher.update(b.as_bytes());
-    }
-    hasher.update(b"|");
-    if let Some(ref tm) = request.target_mix {
-        if let Some(cap) = tm.single_name_cap_pct {
-            hasher.update(cap.to_bits().to_le_bytes());
-        }
-    }
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
     hex_lower(&hasher.finalize())
 }
 

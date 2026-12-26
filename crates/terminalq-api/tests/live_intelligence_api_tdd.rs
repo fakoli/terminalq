@@ -153,6 +153,16 @@ fn second_principal() -> SessionPrincipal {
     }
 }
 
+fn second_owner_principal() -> SessionPrincipal {
+    SessionPrincipal {
+        principal_id: SECOND_OWNER_ID,
+        kind: "human",
+        display_name: "Second Owner",
+        role: "owner",
+        owner_principal_id: None,
+    }
+}
+
 fn test_auth(mode: Mode, principal: SessionPrincipal) -> (AuthState, String) {
     let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
     let auth = AuthState::from_bootstrap_secret_for_principal(&secret, mode, principal);
@@ -935,6 +945,21 @@ async fn live_portfolio_import_emits_durable_sse_enforces_idempotency_and_confli
     assert_eq!(conflict["code"], "conflicting_idempotency_key");
     assert!(conflict.get("errors").is_none());
 
+    // 5b. Same key with identical holdings but DIFFERENT expected_revision -> 409 conflicting_idempotency_key (F-07).
+    let mut rev_conflict_req = csv_req.clone();
+    rev_conflict_req["expected_revision"] = json!(0);
+    let (status, headers, rev_conflict) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(rev_conflict_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(rev_conflict["code"], "conflicting_idempotency_key");
+
     // 6. Stale expected_revision -> 409 PortfolioImportConflictProblem (stale_revision).
     let stale_req = sample_json_import_request("pimp-key:0002", Some(0));
     let (status, headers, stale_conflict) = send_json(
@@ -1009,9 +1034,34 @@ async fn live_portfolio_import_emits_durable_sse_enforces_idempotency_and_confli
     assert_problem_headers(&headers);
     assert_eq!(revoked_conflict["code"], "binding_revoked");
 
-    // 10. Principal-scoped idempotency: second principal can use the SAME key "pimp-key:0001"
-    //     without conflicting with owner's import, and owner's /latest remains untouched.
-    let (auth2, secret2) = test_auth(Mode::Live, second_principal());
+    // 10a. Non-owner (member role) attempting to connect a new portfolio ServiceBinding
+    //      must fail closed with 403 Forbidden (never fabricating a phantom binding_id, F-12).
+    let (auth_member, secret_member) = test_auth(Mode::Live, second_principal());
+    let app_member = router_with_auth_and_live(
+        config.clone(),
+        LiveDependencies::default(),
+        auth_member,
+        portfolio.clone(),
+        None,
+    );
+    let cookie_member = bootstrap_cookie(&app_member, &secret_member).await;
+    let member_req = sample_json_import_request("pimp-key:0001", None);
+    let (status, headers, member_err) = send_json(
+        &app_member,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie_member),
+        Some(member_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_problem_headers(&headers);
+    assert_eq!(member_err["code"], "forbidden");
+
+    // 10b. Principal-scoped idempotency: second owner principal can use the SAME key
+    //      "pimp-key:0001" without conflicting with owner's import, and owner's /latest
+    //      remains untouched.
+    let (auth2, secret2) = test_auth(Mode::Live, second_owner_principal());
     let app2 =
         router_with_auth_and_live(config, LiveDependencies::default(), auth2, portfolio, None);
     let cookie2 = bootstrap_cookie(&app2, &secret2).await;
@@ -1354,6 +1404,30 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     );
     let cookie = bootstrap_cookie(&app, &owner_secret).await;
 
+    // 0. Non-owner hitting GET /snapshot FIRST on a fresh live room MUST NOT hijack ownership (F-02).
+    let (auth_member, member_secret) = test_auth(Mode::Live, second_principal());
+    let app_member = router_with_auth_and_live(
+        config.clone(),
+        live_deps.clone(),
+        auth_member,
+        portfolio.clone(),
+        Some(live_nw.clone()),
+    );
+    let member_cookie = bootstrap_cookie(&app_member, &member_secret).await;
+    let (status, _, pre_snap) = send_json(
+        &app_member,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        pre_snap["room"]["owner_principal_id"], LOCAL_OWNER_PRINCIPAL_ID,
+        "non-owner first caller must never hijack live room ownership"
+    );
+
     // 1. Before importing portfolio: submission fails closed with 503 even though local Anvil is up.
     let (status, _, problem) = send_json(
         &app,
@@ -1465,6 +1539,26 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_problem_headers(&headers);
     assert_eq!(conflict_sub["code"], "conflicting_idempotency_key");
 
+    // 6b. Same key + same prompt but DIFFERENT expected_revision -> 409 conflicting_idempotency_key (F-07).
+    let (status, headers, rev_conflict_sub) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(
+            json!({
+                "prompt": "Review AAPL concentration risk heading into Q4 earnings.",
+                "idempotency_key": "live-sub:0001",
+                "expected_revision": 1
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(rev_conflict_sub["code"], "conflicting_idempotency_key");
+
     // 7. Owner snapshot reflects live book ($100,000, NEVER synthetic $121,890.05) + conflict-first ledger.
     let (status, _, owner_snap) = send_json(
         &app,
@@ -1477,7 +1571,31 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_eq!(status, StatusCode::OK);
     assert_eq!(owner_snap["mode"], "live");
     assert_eq!(owner_snap["synthetic"], false);
+    // Dynamic participant roster & counts include both human members + 5 bots (F-11).
+    assert_eq!(owner_snap["counts"]["human_participants"], 2);
+    assert_eq!(owner_snap["counts"]["bot_participants"], 5);
+    assert_eq!(owner_snap["counts"]["participants"], 7);
+    assert!(
+        owner_snap["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["principal_id"] == SECOND_OWNER_ID)
+    );
     let artifacts = owner_snap["artifacts"].as_array().unwrap();
+    let mandate = artifacts
+        .iter()
+        .find(|a| a["kind"] == "mandate" && a["status"] == "current")
+        .expect("owner sees live mandate artifact");
+    // Cash is 20.0% actual vs 1.0% target -> must report "Overweight", not hardcoded "On target" (F-10).
+    let cash_target = mandate["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["label"] == "Cash")
+        .expect("cash target");
+    assert_eq!(cash_target["status_label"], "Overweight");
+
     let book = artifacts
         .iter()
         .find(|a| a["kind"] == "book" && a["status"] == "current")
@@ -1500,16 +1618,9 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
         "EPS conflict must be pinned in top 3 provenance rows"
     );
 
-    // 8. OwnerOnly disclosure barrier: non-owner room member MUST NOT see private book or private VIGIL/ATLAS outputs.
-    let (auth_member, member_secret) = test_auth(Mode::Live, second_principal());
-    let app_member = router_with_auth_and_live(
-        config,
-        live_deps,
-        auth_member,
-        portfolio,
-        Some(live_nw.clone()),
-    );
-    let member_cookie = bootstrap_cookie(&app_member, &member_secret).await;
+    // 8. OwnerOnly disclosure barrier: non-owner room member MUST NOT see private book,
+    //    private briefing, private verdict, private mandate, private VIGIL/ATLAS outputs,
+    //    or private local_portfolio evidence (F-01).
     let (status, _, member_snap) = send_json(
         &app_member,
         Method::GET,
@@ -1519,22 +1630,36 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !member_snap["artifacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "book"),
-        "non-owner must not see owner's private book"
-    );
+    let member_artifacts = member_snap["artifacts"].as_array().unwrap();
+    for forbidden_kind in ["book", "briefing", "verdict", "mandate"] {
+        assert!(
+            !member_artifacts.iter().any(|a| a["kind"] == forbidden_kind),
+            "non-owner must not see OwnerOnly private `{forbidden_kind}` artifact"
+        );
+    }
     assert!(
         !member_snap["contributions"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["author"]["principal_id"] == "prn_vigil_bot"),
-        "unapproved private VIGIL portfolio dispatch must remain OwnerOnly"
+            .any(|c| matches!(
+                c["author"]["principal_id"].as_str(),
+                Some("prn_vigil_bot" | "prn_atlas_bot")
+            )),
+        "unapproved private VIGIL/ATLAS portfolio outputs must remain OwnerOnly"
     );
+    assert!(
+        !member_snap["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source_kind"] == "portfolio"),
+        "non-owner must not see owner's local_portfolio evidence item"
+    );
+    assert_eq!(member_snap["counts"]["dissent_items"], 0);
+    let member_snap_text = member_snap.to_string();
+    assert!(!member_snap_text.contains("$7,000"));
+    assert!(!member_snap_text.contains("$100,000"));
 
     // 9. No-op PATCH /mandate (already balanced/10y/usdm) -> changed: false, zero LLM calls.
     let (status, _, noop_res) = send_json(
@@ -1612,6 +1737,97 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_eq!(briefings[1]["version"], 2);
     assert_eq!(briefings[1]["supersedes"], "brief_live_0001");
 
+    // 10b. Restart persistence (F-05): recreating LivePortfolioService + LiveNightWireService
+    //      against the same live_root preserves snapshot revision, briefings, idempotency,
+    //      and monotonic event IDs without UNIQUE collisions!
+    let restarted_bus = RuntimeRevocationBus::new();
+    let restarted_portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_revocation_bus(Arc::clone(&restarted_bus))
+        .with_clock(fixed_clock(now_str));
+    let restarted_barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&restarted_bus),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let restarted_orch = Arc::new(
+        LiveNightWireOrchestrator::new(
+            LiveOrchestratorConfig::loopback(&anvil.endpoint_url, TEST_MODEL_ID),
+            restarted_barrier,
+        )
+        .expect("restarted orchestrator"),
+    );
+    let restarted_nw = LiveNightWireService::with_components(
+        restarted_portfolio.clone(),
+        Some(restarted_orch),
+        Arc::new(StaticLiveObservationSource::new(sample_live_observations(
+            now,
+        ))),
+        LiveNightWireOptions::default(),
+    );
+    let (auth_restarted, secret_restarted) = test_auth(Mode::Live, owner_principal());
+    let app_restarted = router_with_auth_and_live(
+        config,
+        live_deps,
+        auth_restarted,
+        restarted_portfolio,
+        Some(restarted_nw),
+    );
+    let cookie_restarted = bootstrap_cookie(&app_restarted, &secret_restarted).await;
+
+    let (status, _, restarted_snap) = send_json(
+        &app_restarted,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie_restarted),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restarted_snap["revision"], 2);
+    assert!(
+        restarted_snap["watermark"]["event_seq"].as_i64().unwrap() > 0,
+        "watermark must reflect committed durable events after restart"
+    );
+
+    // Pre-restart idempotency key replays cleanly after restart with ZERO Anvil calls.
+    let (status, _, replayed_after_restart) = send_json(
+        &app_restarted,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie_restarted),
+        Some(sub_body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        replayed_after_restart["submission_id"],
+        sub_res["submission_id"]
+    );
+    assert_eq!(anvil.calls(), 10);
+
+    // New post-restart submission advances cleanly to revision 3 with zero event_id collisions.
+    let (status, _, post_restart_sub) = send_json(
+        &app_restarted,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie_restarted),
+        Some(
+            json!({
+                "prompt": "Post-restart follow-up under Active 22% cap.",
+                "idempotency_key": "live-sub:post-restart",
+                "expected_revision": 2
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "post-restart submission failed: {post_restart_sub}"
+    );
+    assert_eq!(post_restart_sub["revision"], 3);
+    assert_eq!(anvil.calls(), 15);
+
     // 11. Mid-run RevocationBus barrier blocks subsequent live convening immediately with 403!
     let _ = runtime_bus.revoke_service_binding(&binding_id, now);
     let (status, headers, revoked_res) = send_json(
@@ -1633,7 +1849,7 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_eq!(revoked_res["code"], "forbidden");
     assert_eq!(
         anvil.calls(),
-        10,
+        15,
         "revoked binding must stop execution before calling Anvil"
     );
 }
