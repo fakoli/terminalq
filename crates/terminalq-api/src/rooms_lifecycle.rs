@@ -18,20 +18,21 @@ use crate::policy_guard::{
     apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
 };
 use crate::routes;
-use crate::submission::{
-    ExpectedRevision, INVALID_REVISION_MARKER, deserialize_non_null_revision, valid_idempotency_key,
-};
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use crate::submission::{ExpectedRevision, INVALID_REVISION_MARKER, deserialize_non_null_revision};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Path, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::IdempotencyKey;
@@ -55,6 +56,7 @@ const ROOM_TOMBSTONE_PATH: &str = "/api/v1/rooms/{room_id}/tombstone";
 
 const FALLBACK_ROOM_INSTANCE: &str = "/api/v1/rooms/_";
 const MAX_ROOM_ID_LEN: usize = 240 - "/api/v1/rooms//tombstone".len();
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 
 /// Frozen OpenAPI constants for `components.schemas.RoomConflictProblem` (HTTP 409).
 pub const PROBLEM_SAFE_TYPE_ROOM_CONFLICT: &str = "https://terminalq.local/problems/room-conflict";
@@ -414,7 +416,7 @@ async fn create_room(
     State(state): State<RoomsLifecycleState>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<RoomCreateRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let actor = match authenticate_caller(&state.auth, &headers, ROOMS_COLLECTION_PATH) {
         Ok(actor) => actor,
@@ -436,9 +438,9 @@ async fn create_room(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(ROOMS_COLLECTION_PATH, &rejection),
+    let request: RoomCreateRequest = match parse_strict_json_body(ROOMS_COLLECTION_PATH, body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
 
     let command = match build_create_command(actor, request, state.now_utc_string()) {
@@ -488,7 +490,7 @@ async fn update_room(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<RoomUpdateRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let actor = match authenticate_caller(&state.auth, &headers, FALLBACK_ROOM_INSTANCE) {
         Ok(actor) => actor,
@@ -514,9 +516,9 @@ async fn update_room(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(&instance, &rejection),
+    let request: RoomUpdateRequest = match parse_strict_json_body(&instance, body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
 
     let command = match build_update_command(room_id, actor, request, state.now_utc_string()) {
@@ -535,7 +537,7 @@ async fn archive_room(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<RoomArchiveRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let actor = match authenticate_caller(&state.auth, &headers, "/api/v1/rooms/_/archive") {
         Ok(actor) => actor,
@@ -561,9 +563,9 @@ async fn archive_room(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(&instance, &rejection),
+    let request: RoomArchiveRequest = match parse_strict_json_body(&instance, body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
 
     let command = match build_archive_command(room_id, actor, request, state.now_utc_string()) {
@@ -582,7 +584,7 @@ async fn renew_room(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<RoomRenewRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let actor = match authenticate_caller(&state.auth, &headers, "/api/v1/rooms/_/renew") {
         Ok(actor) => actor,
@@ -608,9 +610,9 @@ async fn renew_room(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(&instance, &rejection),
+    let request: RoomRenewRequest = match parse_strict_json_body(&instance, body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
 
     let command = match build_renew_command(room_id, actor, request, state.now_utc_string()) {
@@ -629,7 +631,7 @@ async fn promote_room(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<RoomPromoteRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let actor = match authenticate_caller(&state.auth, &headers, "/api/v1/rooms/_/promote") {
         Ok(actor) => actor,
@@ -655,9 +657,9 @@ async fn promote_room(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(&instance, &rejection),
+    let request: RoomPromoteRequest = match parse_strict_json_body(&instance, body) {
+        Ok(request) => request,
+        Err(response) => return response,
     };
 
     let command = match build_promote_command(room_id, actor, request, state.now_utc_string()) {
@@ -718,14 +720,14 @@ fn build_create_command(
             "Room title must be non-blank and between 1 and 120 characters.",
         ));
     }
-    if let Some(purpose) = request.purpose.as_deref()
-        && purpose.chars().count() > 500
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "purpose",
-            "invalid_length",
-            "Room purpose must be at most 500 characters.",
-        ));
+    if let Some(purpose) = request.purpose.as_deref() {
+        if purpose.chars().count() > 500 {
+            errors.push(ProblemFieldError::sanitized(
+                "purpose",
+                "invalid_length",
+                "Room purpose must be at most 500 characters.",
+            ));
+        }
     }
 
     let profile = match RoomProfile::parse(&request.profile) {
@@ -753,14 +755,14 @@ fn build_create_command(
         }
     };
 
-    if let Some(preset_id) = request.preset_id.as_deref()
-        && !is_contract_identifier(preset_id)
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "preset_id",
-            "invalid_identifier",
-            "Preset identifier must match the contract identifier format.",
-        ));
+    if let Some(preset_id) = request.preset_id.as_deref() {
+        if !is_contract_identifier(preset_id) {
+            errors.push(ProblemFieldError::sanitized(
+                "preset_id",
+                "invalid_identifier",
+                "Preset identifier must match the contract identifier format.",
+            ));
+        }
     }
 
     let mut initial_bots = Vec::new();
@@ -837,14 +839,14 @@ fn build_create_command(
                     "Temporary room expiry and retention exceptions must be acknowledged before creation.",
                 ));
             }
-            if let Some(ttl) = request.ttl_hours
-                && !(1..=168).contains(&ttl)
-            {
-                errors.push(ProblemFieldError::sanitized(
-                    "ttl_hours",
-                    "out_of_range",
-                    "Temporary room ttl_hours must be between 1 and 168.",
-                ));
+            if let Some(ttl) = request.ttl_hours {
+                if !(1..=168).contains(&ttl) {
+                    errors.push(ProblemFieldError::sanitized(
+                        "ttl_hours",
+                        "out_of_range",
+                        "Temporary room ttl_hours must be between 1 and 168.",
+                    ));
+                }
             }
         }
         None => {}
@@ -904,14 +906,14 @@ fn build_update_command(
         }
     }
 
-    if let Some(Some(purpose)) = request.purpose.as_ref()
-        && purpose.chars().count() > 500
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "purpose",
-            "invalid_length",
-            "Room purpose must be at most 500 characters.",
-        ));
+    if let Some(Some(purpose)) = request.purpose.as_ref() {
+        if purpose.chars().count() > 500 {
+            errors.push(ProblemFieldError::sanitized(
+                "purpose",
+                "invalid_length",
+                "Room purpose must be at most 500 characters.",
+            ));
+        }
     }
 
     let reply_policy = match request.reply_policy {
@@ -968,14 +970,14 @@ fn build_archive_command(
     now: String,
 ) -> Result<ArchiveRoomCommand, Vec<ProblemFieldError>> {
     let mut errors = Vec::new();
-    if let Some(reason) = request.reason.as_deref()
-        && reason.chars().count() > 240
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "reason",
-            "invalid_length",
-            "Archive reason must be at most 240 characters.",
-        ));
+    if let Some(reason) = request.reason.as_deref() {
+        if reason.chars().count() > 240 {
+            errors.push(ProblemFieldError::sanitized(
+                "reason",
+                "invalid_length",
+                "Archive reason must be at most 240 characters.",
+            ));
+        }
     }
     let idempotency_key = request
         .idempotency_key
@@ -1064,32 +1066,32 @@ fn build_promote_command(
             }
         }
     }
-    if let Some(scope) = request.retained_memory_scope.as_deref()
-        && !VALID_MEMORY_SCOPES.contains(&scope)
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "retained_memory_scope",
-            "invalid_enum",
-            "Retained memory scope is invalid.",
-        ));
+    if let Some(scope) = request.retained_memory_scope.as_deref() {
+        if !VALID_MEMORY_SCOPES.contains(&scope) {
+            errors.push(ProblemFieldError::sanitized(
+                "retained_memory_scope",
+                "invalid_enum",
+                "Retained memory scope is invalid.",
+            ));
+        }
     }
-    if let Some(scope) = request.audience_scope.as_deref()
-        && !VALID_AUDIENCE_SCOPES.contains(&scope)
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "audience_scope",
-            "invalid_enum",
-            "Audience scope is invalid.",
-        ));
+    if let Some(scope) = request.audience_scope.as_deref() {
+        if !VALID_AUDIENCE_SCOPES.contains(&scope) {
+            errors.push(ProblemFieldError::sanitized(
+                "audience_scope",
+                "invalid_enum",
+                "Audience scope is invalid.",
+            ));
+        }
     }
-    if let Some(policy) = request.retention_policy.as_deref()
-        && !VALID_RETENTION_POLICIES.contains(&policy)
-    {
-        errors.push(ProblemFieldError::sanitized(
-            "retention_policy",
-            "invalid_enum",
-            "Retention policy is invalid.",
-        ));
+    if let Some(policy) = request.retention_policy.as_deref() {
+        if !VALID_RETENTION_POLICIES.contains(&policy) {
+            errors.push(ProblemFieldError::sanitized(
+                "retention_policy",
+                "invalid_enum",
+                "Retention policy is invalid.",
+            ));
+        }
     }
 
     let idempotency_key = request
@@ -1117,14 +1119,6 @@ fn build_promote_command(
 }
 
 fn parse_idempotency_key(raw: &str, errors: &mut Vec<ProblemFieldError>) -> Option<IdempotencyKey> {
-    if !valid_idempotency_key(raw) {
-        errors.push(ProblemFieldError::sanitized(
-            "idempotency_key",
-            "invalid_format",
-            "Idempotency key must contain 8 to 128 contract-safe characters.",
-        ));
-        return None;
-    }
     match IdempotencyKey::parse(raw) {
         Ok(key) => Some(key),
         Err(_) => {
@@ -1176,8 +1170,7 @@ fn parse_room_path(
             ));
         }
     };
-    if routes::parse_contract_room_id(&raw_room_id).is_err() || raw_room_id.len() > MAX_ROOM_ID_LEN
-    {
+    if raw_room_id.len() > MAX_ROOM_ID_LEN {
         return Err(routes::validation(
             &fallback,
             "room_id",
@@ -1185,18 +1178,18 @@ fn parse_room_path(
             "Room identifier is invalid.",
         ));
     }
-    let instance = match suffix {
-        Some(sub) => format!("/api/v1/rooms/{raw_room_id}/{sub}"),
-        None => format!("/api/v1/rooms/{raw_room_id}"),
-    };
-    let room_id = RoomId::parse(&raw_room_id).map_err(|_| {
-        routes::validation(
+    let Ok(room_id) = routes::parse_contract_room_id(&raw_room_id) else {
+        return Err(routes::validation(
             &fallback,
             "room_id",
             "invalid_identifier",
             "Room identifier is invalid.",
-        )
-    })?;
+        ));
+    };
+    let instance = match suffix {
+        Some(sub) => format!("/api/v1/rooms/{raw_room_id}/{sub}"),
+        None => format!("/api/v1/rooms/{raw_room_id}"),
+    };
     Ok((room_id, instance))
 }
 
@@ -1260,8 +1253,122 @@ fn lifecycle_error_response(
     }
 }
 
-fn json_rejection_problem(instance: &str, rejection: &JsonRejection) -> Response {
-    let text = rejection.body_text();
+struct StrictNoDuplicateKeys;
+
+impl<'de> Deserialize<'de> for StrictNoDuplicateKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictNoDuplicateKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictNoDuplicateKeys>()?.is_some() {}
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate_json_key"));
+                    }
+                    let _: StrictNoDuplicateKeys = map.next_value()?;
+                }
+                Ok(StrictNoDuplicateKeys)
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_strict_json_body<T: DeserializeOwned>(
+    instance: &str,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, Response> {
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(routes::validation(
+                instance,
+                "$body",
+                "invalid_json",
+                "A valid JSON request body is required.",
+            ));
+        }
+    };
+    if bytes.is_empty() || bytes.len() > MAX_JSON_BODY_BYTES {
+        return Err(routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "Request body must be non-empty JSON within the allowed size limit.",
+        ));
+    }
+    if let Err(error) = serde_json::from_slice::<StrictNoDuplicateKeys>(&bytes) {
+        if error.to_string().contains("duplicate_json_key") {
+            return Err(routes::validation(
+                instance,
+                "$body",
+                "duplicate_key",
+                "Request JSON must not contain duplicate object keys.",
+            ));
+        }
+        return Err(routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        ));
+    }
+    serde_json::from_slice::<T>(&bytes).map_err(|error| serde_error_problem(instance, &error))
+}
+
+fn serde_error_problem(instance: &str, error: &serde_json::Error) -> Response {
+    let text = error.to_string();
     if text.contains("unknown field") {
         return routes::validation(
             instance,

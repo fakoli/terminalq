@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{IdempotencyKey, Revision};
-use terminalq_domain::membership::{BotCapabilityDisclosure, RoomMemberStatus, RoomMembershipRole};
+use terminalq_domain::membership::RoomMemberStatus;
 use terminalq_domain::room::RoomId;
 use terminalq_domain::room_policy::{
     DEFAULT_TEMPORARY_RETENTION_NOTICE, DEFAULT_TEMPORARY_TTL_HOURS,
@@ -38,6 +38,16 @@ const MAX_ROOM_TITLE_CHARS: usize = 120;
 const MAX_ROOM_PURPOSE_CHARS: usize = 500;
 const MAX_REASON_CHARS: usize = 240;
 const MAX_EVENT_POLICY_REASON_CHARS: usize = 160;
+const MAX_CONTRACT_IDENTIFIER_BYTES: usize = 128;
+
+const VALID_MEMORY_SCOPES: [&str; 4] = ["user_private", "user_bot", "room_shared", "room_bot"];
+const VALID_AUDIENCE_SCOPES: [&str; 3] = ["owner_only", "room_members", "room_all_participants"];
+const VALID_RETENTION_POLICIES: [&str; 4] = [
+    "room_lifetime",
+    "memory_until_forgotten",
+    "days_90",
+    "custom_expiry",
+];
 
 const OP_ROOMS_CREATE: &str = "roomsCreate";
 const OP_ROOM_UPDATE: &str = "roomUpdate";
@@ -1346,6 +1356,52 @@ impl RoomLifecycleStore {
                 "Explicit owner confirmation is required to promote a temporary room to persistent.",
             ));
         }
+        if let Some(ids) = command.retained_content_ids.as_ref() {
+            let mut seen = BTreeSet::new();
+            for id in ids {
+                if !is_contract_identifier(id) {
+                    return Err(validation_error(
+                        "retained_content_ids",
+                        "invalid_identifier",
+                        "Retained content identifier must match the contract identifier format.",
+                    ));
+                }
+                if !seen.insert(id.as_str()) {
+                    return Err(validation_error(
+                        "retained_content_ids",
+                        "duplicate_items",
+                        "Retained content identifiers must not contain duplicates.",
+                    ));
+                }
+            }
+        }
+        if let Some(scope) = command.retained_memory_scope.as_deref() {
+            if !VALID_MEMORY_SCOPES.contains(&scope) {
+                return Err(validation_error(
+                    "retained_memory_scope",
+                    "invalid_enum",
+                    "Retained memory scope is invalid.",
+                ));
+            }
+        }
+        if let Some(scope) = command.audience_scope.as_deref() {
+            if !VALID_AUDIENCE_SCOPES.contains(&scope) {
+                return Err(validation_error(
+                    "audience_scope",
+                    "invalid_enum",
+                    "Audience scope is invalid.",
+                ));
+            }
+        }
+        if let Some(policy) = command.retention_policy.as_deref() {
+            if !VALID_RETENTION_POLICIES.contains(&policy) {
+                return Err(validation_error(
+                    "retention_policy",
+                    "invalid_enum",
+                    "Retention policy is invalid.",
+                ));
+            }
+        }
         let fingerprint = fingerprint_promote_room(&command);
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1388,6 +1444,35 @@ impl RoomLifecycleStore {
         ensure_room_mutable(&state, now_epoch)?;
         check_expected_revision(command.expected_revision, state.room_revision)?;
 
+        if let Some(ids) = command.retained_content_ids.as_ref() {
+            for content_id in ids {
+                let exists_in_room: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 FROM room_messages WHERE room_id = ? AND contribution_id = ? \
+                     ) OR EXISTS( \
+                         SELECT 1 FROM room_mandate_versions WHERE room_id = ? AND artifact_id = ? \
+                     ) OR EXISTS( \
+                         SELECT 1 FROM resources WHERE room_id = ? AND id = ? \
+                     )",
+                )
+                .bind(command.room_id.as_str())
+                .bind(content_id)
+                .bind(command.room_id.as_str())
+                .bind(content_id)
+                .bind(command.room_id.as_str())
+                .bind(content_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !exists_in_room {
+                    return Err(validation_error(
+                        "retained_content_ids",
+                        "unknown_retained_content_id",
+                        "Retained content identifiers must reference existing items in this room.",
+                    ));
+                }
+            }
+        }
+
         let enable_durable_memory = command.enable_durable_memory.unwrap_or(false);
         let domain_policy = state.to_domain_policy()?;
         let next_policy = domain_policy
@@ -1419,6 +1504,47 @@ impl RoomLifecycleStore {
 
         ensure_room_resource(&mut tx, &command.room_id, &command.now).await?;
         let (room_revision, event_seq) = advance_room_head(&mut tx, &command.room_id).await?;
+
+        // Durably persist confirmed promotion scope/retention decisions when provided.
+        if command.retained_content_ids.is_some()
+            || command.retained_memory_scope.is_some()
+            || command.audience_scope.is_some()
+            || command.retention_policy.is_some()
+        {
+            let promo_resource_id =
+                derive_promotion_record_id(&command.room_id, room_revision, &command.now);
+            sqlx::query(
+                "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+                 VALUES (?, NULL, ?, ?)",
+            )
+            .bind(&promo_resource_id)
+            .bind(command.room_id.as_str())
+            .bind(&command.now)
+            .execute(&mut *tx)
+            .await?;
+            let promo_state_json = serde_json::json!({
+                "kind": "temporary_room_promotion",
+                "room_id": command.room_id.as_str(),
+                "promoted_by_principal_id": command.actor_principal_id.as_str(),
+                "enable_durable_memory": next_policy.durable_memory_enabled(),
+                "retained_content_ids": command.retained_content_ids,
+                "retained_memory_scope": command.retained_memory_scope,
+                "audience_scope": command.audience_scope,
+                "retention_policy": command.retention_policy,
+                "promoted_at": command.now,
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) \
+                 VALUES (?, ?, 1, ?, ?)",
+            )
+            .bind(&promo_resource_id)
+            .bind(command.room_id.as_str())
+            .bind(&promo_state_json)
+            .bind(&command.now)
+            .execute(&mut *tx)
+            .await?;
+        }
         let payload = serde_json::json!({
             "room_id": command.room_id.as_str(),
             "revision": room_revision,
@@ -1772,11 +1898,26 @@ impl RoomLifecycleStore {
             .as_ref()
             .map(|(expired_at, _, _)| expired_at.clone())
             .unwrap_or_else(|| expires_at.clone());
+        let effective_reason = existing_tombstone
+            .as_ref()
+            .map(|(_, _, persisted_reason)| persisted_reason.as_str())
+            .unwrap_or(reason);
+        if effective_reason.trim().is_empty()
+            || effective_reason.chars().count() > MAX_EVENT_POLICY_REASON_CHARS
+        {
+            return Err(RoomLifecycleError::CorruptData(
+                "persisted tombstone policy_reason violates event bounds",
+            ));
+        }
         let expired_at_epoch = parse_utc_epoch_secs(&expired_at_str)?;
         // Validate tombstone invariants via domain type (purged_at >= expired_at).
-        let _domain_tombstone =
-            TemporaryRoomTombstone::new(room_id.clone(), expired_at_epoch, Some(now_epoch), reason)
-                .map_err(map_policy_validation_error)?;
+        let _domain_tombstone = TemporaryRoomTombstone::new(
+            room_id.clone(),
+            expired_at_epoch,
+            Some(now_epoch),
+            effective_reason,
+        )
+        .map_err(map_policy_validation_error)?;
 
         let cancellation = cancel_active_room_work(
             &mut tx,
@@ -1832,7 +1973,7 @@ impl RoomLifecycleStore {
             .bind(room_id.as_str())
             .bind(&expired_at_str)
             .bind(now)
-            .bind(reason)
+            .bind(effective_reason)
             .execute(&mut *tx)
             .await?;
         }
@@ -1852,7 +1993,7 @@ impl RoomLifecycleStore {
             "revision": room_revision,
             "expired_at": expired_at_str,
             "purged_at": now,
-            "policy_reason": reason,
+            "policy_reason": effective_reason,
         });
         append_room_event(
             &mut tx,
@@ -1883,7 +2024,7 @@ impl RoomLifecycleStore {
                 room_id: room_id.as_str().to_owned(),
                 expired_at: expired_at_str,
                 purged_at: Some(now.to_owned()),
-                policy_reason: reason.to_owned(),
+                policy_reason: effective_reason.to_owned(),
             },
             cancelled_turn_ids: cancellation.cancelled_turn_ids,
             cancelled_run_ids: cancellation.cancelled_run_ids,
@@ -1895,14 +2036,17 @@ impl RoomLifecycleStore {
     }
 
     /// Sweeps all temporary rooms that have reached or passed their `expires_at`
-    /// deadline (or have an unpurged tombstone) at `now`.
+    /// deadline (or have an unpurged tombstone ready for purge) at `now`.
+    ///
+    /// Per-room data corruption or validation failures are isolated so one
+    /// malformed room cannot stall expiry purges for healthy temporary rooms.
     pub async fn sweep_expired_temporary_rooms(
         &self,
         now: &str,
     ) -> Result<Vec<RoomExpiryPurgeReport>, RoomLifecycleError> {
         let now_epoch = parse_utc_epoch_secs(now)?;
-        let candidate_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT rs.room_id, rs.room_status, rs.expires_at \
+        let candidate_rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT rs.room_id, rs.room_status, rs.expires_at, rt.expired_at \
              FROM room_settings rs \
              LEFT JOIN room_tombstones rt ON rt.room_id = rs.room_id \
              WHERE rs.room_kind = 'temporary' \
@@ -1916,18 +2060,47 @@ impl RoomLifecycleStore {
         .await?;
 
         let mut reports = Vec::new();
-        for (raw_room_id, status_str, expires_at) in candidate_rows {
-            let status = parse_room_status(&status_str)?;
-            if status == RoomStatus::Active {
-                let Some(exp) = expires_at.as_deref() else {
-                    continue;
-                };
-                if parse_utc_epoch_secs(exp)? > now_epoch {
+        let mut first_room_error: Option<RoomLifecycleError> = None;
+        for (raw_room_id, status_str, expires_at, tombstone_expired_at) in candidate_rows {
+            let status = match parse_room_status(&status_str) {
+                Ok(status) => status,
+                Err(err) => {
+                    if first_room_error.is_none() {
+                        first_room_error = Some(err);
+                    }
                     continue;
                 }
+            };
+            let effective_deadline = match status {
+                RoomStatus::Active => expires_at.as_deref(),
+                RoomStatus::Expired => tombstone_expired_at.as_deref().or(expires_at.as_deref()),
+                RoomStatus::Archived => continue,
+            };
+            let Some(deadline_str) = effective_deadline else {
+                continue;
+            };
+            let deadline_epoch = match parse_utc_epoch_secs(deadline_str) {
+                Ok(epoch) => epoch,
+                Err(err) => {
+                    if first_room_error.is_none() {
+                        first_room_error = Some(err);
+                    }
+                    continue;
+                }
+            };
+            if deadline_epoch > now_epoch {
+                continue;
             }
-            let room_id = RoomId::parse(&raw_room_id)
-                .map_err(|_| RoomLifecycleError::CorruptData("invalid room_id in sweep"))?;
+            let room_id = match RoomId::parse(&raw_room_id) {
+                Ok(room_id) => room_id,
+                Err(_) => {
+                    if first_room_error.is_none() {
+                        first_room_error =
+                            Some(RoomLifecycleError::CorruptData("invalid room_id in sweep"));
+                    }
+                    continue;
+                }
+            };
             match self
                 .expire_temporary_room(&room_id, now, Some(DEFAULT_EXPIRY_POLICY_REASON))
                 .await
@@ -1935,8 +2108,19 @@ impl RoomLifecycleStore {
                 Ok(report) => reports.push(report),
                 // Room may have been promoted/archived/renewed concurrently.
                 Err(RoomLifecycleError::Conflict { .. } | RoomLifecycleError::NotFound) => continue,
+                Err(
+                    err @ (RoomLifecycleError::Validation(_) | RoomLifecycleError::CorruptData(_)),
+                ) => {
+                    if first_room_error.is_none() {
+                        first_room_error = Some(err);
+                    }
+                    continue;
+                }
                 Err(other) => return Err(other),
             }
+        }
+        if let Some(err) = first_room_error {
+            return Err(err);
         }
         Ok(reports)
     }
@@ -2089,26 +2273,9 @@ impl LoadedRoomState {
 
         match self.room_status {
             RoomStatus::Active => Ok(base),
-            RoomStatus::Archived => {
-                let arch_epoch = match self.archived_at.as_deref() {
-                    Some(ts) => parse_utc_epoch_secs(ts)?,
-                    None => 0,
-                };
-                base.archive(arch_epoch)
-                    .map_err(|_| RoomLifecycleError::CorruptData("invalid stored archived state"))
-            }
-            RoomStatus::Expired => {
-                let exp_epoch = match self.expires_at.as_deref() {
-                    Some(ts) => parse_utc_epoch_secs(ts)?,
-                    None => 0,
-                };
-                let rid = RoomId::parse(&self.room_id)
-                    .map_err(|_| RoomLifecycleError::CorruptData("invalid room_id"))?;
-                let (expired, _) = base
-                    .expire(rid, exp_epoch, DEFAULT_EXPIRY_POLICY_REASON)
-                    .map_err(|_| RoomLifecycleError::CorruptData("invalid stored expired state"))?;
-                Ok(expired)
-            }
+            RoomStatus::Archived | RoomStatus::Expired => Err(RoomLifecycleError::CorruptData(
+                "to_domain_policy requires an active room",
+            )),
         }
     }
 
@@ -2353,21 +2520,22 @@ async fn load_room_detail_tx(
     for m in member_rows {
         let is_bot = m.kind == "bot";
         let (availability_status, availability_label, bot_disclosure) = if is_bot {
-            let requested: Vec<String> = m
-                .requested_capabilities_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_else(|| {
-                    DEFAULT_BOT_CAPABILITIES
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect()
-                });
-            let effective: Vec<String> = m
-                .effective_permissions_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_else(|| requested.clone());
+            let requested: Vec<String> = match m.requested_capabilities_json.as_deref() {
+                Some(raw) => serde_json::from_str(raw).map_err(|_| {
+                    RoomLifecycleError::CorruptData("invalid requested_capabilities_json")
+                })?,
+                None => DEFAULT_BOT_CAPABILITIES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            };
+            let effective: Vec<String> = match m.effective_permissions_json.as_deref() {
+                Some(raw) => serde_json::from_str(raw).map_err(|_| {
+                    RoomLifecycleError::CorruptData("invalid effective_permissions_json")
+                })?,
+                // Fail closed: NULL effective permissions never inherit requested capabilities.
+                None => Vec::new(),
+            };
             (
                 Some(
                     m.availability_status
@@ -2517,7 +2685,7 @@ async fn cancel_active_room_work(
     run_failure_reason: &str,
     invite_revoke_reason: &str,
 ) -> Result<CancellationSummary, RoomLifecycleError> {
-    let mut cancelled_turn_ids: Vec<String> = sqlx::query_scalar(
+    let cancelled_turn_ids: Vec<String> = sqlx::query_scalar(
         "SELECT turn_id FROM room_turns \
          WHERE room_id = ? AND status IN ('queued', 'running', 'awaiting_approval') \
          ORDER BY turn_id ASC",
@@ -2570,7 +2738,37 @@ async fn cancel_active_room_work(
         .await?;
     }
 
-    // Cancel any active v5 runtime bot runs, leases, tool calls and approvals for this room.
+    // Always cancel any residual active v5 runtime approvals, tool calls and leases
+    // for this room even if the owning bot_run already reached a terminal state.
+    sqlx::query(
+        "UPDATE approvals SET \
+             status = 'cancelled', \
+             revision = revision + 1, \
+             updated_at = ? \
+         WHERE room_id = ? AND status IN ('pending', 'approved')",
+    )
+    .bind(now)
+    .bind(room_id.as_str())
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query(
+        "UPDATE tool_calls SET \
+             status = 'cancelled', \
+             revision = revision + 1, \
+             completed_at = ? \
+         WHERE room_id = ? AND status IN ('requested', 'awaiting_approval', 'authorized', 'running')",
+    )
+    .bind(now)
+    .bind(room_id.as_str())
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query("DELETE FROM bot_run_leases WHERE room_id = ?")
+        .bind(room_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+
     let runtime_run_ids: Vec<String> = sqlx::query_scalar(
         "SELECT run_id FROM bot_runs \
          WHERE room_id = ? AND status IN ('queued', 'running', 'awaiting_approval')",
@@ -2580,35 +2778,6 @@ async fn cancel_active_room_work(
     .await?;
 
     if !runtime_run_ids.is_empty() {
-        sqlx::query(
-            "UPDATE approvals SET \
-                 status = 'cancelled', \
-                 revision = revision + 1, \
-                 updated_at = ? \
-             WHERE room_id = ? AND status IN ('pending', 'approved')",
-        )
-        .bind(now)
-        .bind(room_id.as_str())
-        .execute(&mut *conn)
-        .await?;
-
-        sqlx::query(
-            "UPDATE tool_calls SET \
-                 status = 'cancelled', \
-                 revision = revision + 1, \
-                 completed_at = ? \
-             WHERE room_id = ? AND status IN ('requested', 'awaiting_approval', 'authorized', 'running')",
-        )
-        .bind(now)
-        .bind(room_id.as_str())
-        .execute(&mut *conn)
-        .await?;
-
-        sqlx::query("DELETE FROM bot_run_leases WHERE room_id = ?")
-            .bind(room_id.as_str())
-            .execute(&mut *conn)
-            .await?;
-
         sqlx::query(
             "UPDATE bot_runs SET \
                  status = 'cancelled', \
@@ -2638,7 +2807,7 @@ async fn cancel_active_room_work(
     .execute(&mut *conn)
     .await?;
 
-    let mut revoked_invitation_ids: Vec<String> = sqlx::query_scalar(
+    let revoked_invitation_ids: Vec<String> = sqlx::query_scalar(
         "SELECT invitation_id FROM room_invitations \
          WHERE room_id = ? AND status = 'pending' \
          ORDER BY invitation_id ASC",
@@ -2663,8 +2832,6 @@ async fn cancel_active_room_work(
         .await?;
     }
 
-    cancelled_turn_ids.sort();
-    revoked_invitation_ids.sort();
     Ok(CancellationSummary {
         cancelled_turn_ids,
         cancelled_run_ids: cancelled_run_ids.into_iter().collect(),
@@ -3331,8 +3498,12 @@ fn parse_reply_policy_mode(value: &str) -> Result<RoomReplyPolicyMode, RoomLifec
     }
 }
 
-/// Validates `^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$` contract identifiers.
+/// Validates `^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$` contract identifiers
+/// bounded to at most 128 ASCII bytes.
 pub fn is_contract_identifier(value: &str) -> bool {
+    if value.len() > MAX_CONTRACT_IDENTIFIER_BYTES {
+        return false;
+    }
     let Some((prefix, suffix)) = value.split_once('_') else {
         return false;
     };
@@ -3353,6 +3524,18 @@ pub fn is_contract_identifier(value: &str) -> bool {
     valid_prefix && valid_suffix
 }
 
+fn derive_promotion_record_id(room_id: &RoomId, room_revision: i64, occurred_at: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:room_promotion_record:v1\0");
+    hasher.update(room_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(room_revision.to_be_bytes());
+    hasher.update(b"\0");
+    hasher.update(occurred_at.as_bytes());
+    let digest = hasher.finalize();
+    format!("prm_{}", encode_hex(&digest[..12]))
+}
+
 fn parse_utc_epoch_secs(value: &str) -> Result<u64, RoomLifecycleError> {
     let bytes = value.as_bytes();
     if bytes.len() < 20
@@ -3369,11 +3552,6 @@ fn parse_utc_epoch_secs(value: &str) -> Result<u64, RoomLifecycleError> {
     }
     let parsed = DateTime::parse_from_rfc3339(value)
         .map_err(|_| RoomLifecycleError::CorruptData("invalid RFC 3339 timestamp"))?;
-    if parsed.offset().local_minus_utc() != 0 {
-        return Err(RoomLifecycleError::CorruptData(
-            "timestamp must use UTC offset",
-        ));
-    }
     u64::try_from(parsed.timestamp())
         .map_err(|_| RoomLifecycleError::CorruptData("timestamp precedes Unix epoch"))
 }
@@ -3396,28 +3574,4 @@ fn non_neg_u32(value: i64, message: &'static str) -> Result<u32, RoomLifecycleEr
 
 const fn bool_to_int(value: bool) -> i64 {
     if value { 1 } else { 0 }
-}
-
-// Re-export RoomMembershipRole and BotCapabilityDisclosure so downstream crates
-// can share membership/disclosure constants without extra imports.
-pub fn default_owner_role() -> RoomMembershipRole {
-    RoomMembershipRole::Owner
-}
-
-pub fn default_bot_disclosure()
--> Result<BotCapabilityDisclosure, terminalq_domain::membership::MembershipError> {
-    BotCapabilityDisclosure::new(
-        DEFAULT_BOT_OPERATOR_NAME,
-        DEFAULT_BOT_PROCESSING_DESTINATION,
-        DEFAULT_BOT_CAPABILITIES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        DEFAULT_BOT_CAPABILITIES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        false,
-        false,
-    )
 }

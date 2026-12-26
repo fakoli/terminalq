@@ -380,6 +380,48 @@ async fn auth_loopback_origin_host_spoofing_and_validation_fail_closed() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_no_store_headers(&headers);
     assert_eq!(body["instance"], "/api/v1/rooms/_");
+
+    // Duplicate JSON object keys fail closed with 400 ValidationProblem (F014).
+    let (status, headers, body) = send_raw(
+        &harness.app,
+        RawRequest {
+            method: Method::POST,
+            uri: "/api/v1/rooms",
+            host: LOOPBACK_HOST,
+            origin: Some(LOOPBACK_ORIGIN),
+            cookie: Some(&harness.cookie),
+            content_type: Some("application/json"),
+            extra_header: None,
+            body: Body::from(
+                r#"{"title":"First","title":"Second","profile":"general","room_kind":"persistent","idempotency_key":"dup-key-test-01"}"#,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_no_store_headers(&headers);
+    assert_eq!(body["code"], "validation_error");
+    assert_eq!(body["errors"][0]["code"], "duplicate_key");
+
+    // Overlong >128-byte preset_id fails closed with 400 ValidationProblem (F007).
+    let overlong_preset = format!("preset_{}", "a".repeat(125));
+    let (status, headers, body) = api_json(
+        &harness.app,
+        Method::POST,
+        "/api/v1/rooms",
+        &harness.cookie,
+        Some(json!({
+            "title": "Overlong Preset",
+            "profile": "general",
+            "room_kind": "persistent",
+            "preset_id": overlong_preset,
+            "idempotency_key": "overlong-preset-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_no_store_headers(&headers);
+    assert_eq!(body["errors"][0]["field"], "preset_id");
 }
 
 #[tokio::test]

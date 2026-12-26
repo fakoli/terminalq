@@ -15,7 +15,7 @@ use terminalq_domain::room_policy::{
 use terminalq_store::room_lifecycle::{
     ArchiveRoomCommand, CreateRoomCommand, DEFAULT_EXPIRY_POLICY_REASON, PromoteRoomCommand,
     RenewRoomCommand, RoomConflictCode, RoomLifecycleError, RoomLifecycleStore, RoomProfile,
-    UpdateRoomCommand, preview_temporary_room_retention,
+    UpdateRoomCommand, is_contract_identifier, preview_temporary_room_retention,
 };
 use terminalq_store::startup;
 
@@ -1068,6 +1068,323 @@ async fn temporary_room_expiry_denies_immediately_and_sweep_purges_content_leavi
         .await
         .expect("idempotent second sweep");
     assert!(second_sweep.is_empty());
+
+    store.pool().close().await;
+}
+
+#[tokio::test]
+async fn promotion_scope_persistence_fail_closed_bot_permissions_tombstone_reason_and_sweep_isolation()
+ {
+    let dir = TestDir::new("hardening-invariants");
+    let store = open_seeded_store(&dir.db_path()).await;
+
+    // 1. Contract identifier helper enforces the 128-byte cap (F007).
+    let exact_128 = format!("preset_{}", "a".repeat(121));
+    let over_128 = format!("preset_{}", "a".repeat(122));
+    assert_eq!(exact_128.len(), 128);
+    assert!(is_contract_identifier(&exact_128));
+    assert!(!is_contract_identifier(&over_128));
+
+    // 2. Promotion validates retained_content_ids belong to the room and durably persists scope metadata (F002).
+    let temp = store
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Scoped Promo".to_owned(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Temporary,
+            preset_id: None,
+            initial_bot_principal_ids: vec![pid("prn_quill_bot")],
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: Some(24),
+            acknowledge_temporary_exceptions: true,
+            idempotency_key: key("promo-scope-0001"),
+            now: "2026-01-10T09:00:00Z".to_owned(),
+        })
+        .await
+        .expect("create temporary room");
+    let promo_room_id = RoomId::parse(&temp.room.room_id).expect("room_id");
+
+    // Unknown retained_content_ids must fail closed without mutating the room.
+    let bad_promo = store
+        .promote_room(PromoteRoomCommand {
+            room_id: promo_room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            confirm_promotion: true,
+            enable_durable_memory: Some(true),
+            retained_content_ids: Some(vec!["ctb_nonexistent".to_owned()]),
+            retained_memory_scope: Some("room_shared".to_owned()),
+            audience_scope: Some("owner_only".to_owned()),
+            retention_policy: Some("room_lifetime".to_owned()),
+            expected_revision: 1,
+            idempotency_key: None,
+            now: "2026-01-10T10:00:00Z".to_owned(),
+        })
+        .await
+        .expect_err("unknown retained content id must fail closed");
+    assert!(matches!(bad_promo, RoomLifecycleError::Validation(_)));
+
+    // Seed a real message in the room and promote with confirmed scope metadata.
+    sqlx::query(
+        "INSERT INTO room_messages ( \
+             contribution_id, room_id, room_seq, message_order, author_principal_id, \
+             contribution_kind, title, body, summary, created_at \
+         ) VALUES ( \
+             'ctb_keep_1', ?, 2, 1, 'prn_owner_human', \
+             'message', '', 'Retained briefing.', 'Retained briefing.', '2026-01-10T09:30:00Z' \
+         )",
+    )
+    .bind(promo_room_id.as_str())
+    .execute(store.pool())
+    .await
+    .expect("seed retained message");
+
+    let promoted = store
+        .promote_room(PromoteRoomCommand {
+            room_id: promo_room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            confirm_promotion: true,
+            enable_durable_memory: Some(true),
+            retained_content_ids: Some(vec!["ctb_keep_1".to_owned()]),
+            retained_memory_scope: Some("room_shared".to_owned()),
+            audience_scope: Some("owner_only".to_owned()),
+            retention_policy: Some("room_lifetime".to_owned()),
+            expected_revision: 1,
+            idempotency_key: Some(key("promo-scope-ok-1")),
+            now: "2026-01-10T10:05:00Z".to_owned(),
+        })
+        .await
+        .expect("valid scoped promotion");
+    assert_eq!(promoted.policy.room_kind, "persistent");
+
+    let stored_promo_json: String = sqlx::query_scalar(
+        "SELECT state_json FROM resource_states WHERE room_id = ? AND resource_id LIKE 'prm_%'",
+    )
+    .bind(promo_room_id.as_str())
+    .fetch_one(store.pool())
+    .await
+    .expect("promotion scope record persisted");
+    let stored_promo: serde_json::Value =
+        serde_json::from_str(&stored_promo_json).expect("valid json");
+    assert_eq!(
+        stored_promo["retained_content_ids"],
+        serde_json::json!(["ctb_keep_1"])
+    );
+    assert_eq!(stored_promo["retained_memory_scope"], "room_shared");
+    assert_eq!(stored_promo["audience_scope"], "owner_only");
+    assert_eq!(stored_promo["retention_policy"], "room_lifetime");
+
+    // 3. Fail-closed bot effective_permissions on NULL or corrupt JSON (F003).
+    sqlx::query(
+        "UPDATE room_member_details SET effective_permissions_json = NULL \
+         WHERE room_id = ? AND principal_id = 'prn_quill_bot'",
+    )
+    .bind(promo_room_id.as_str())
+    .execute(store.pool())
+    .await
+    .expect("null out effective_permissions_json");
+    let detail_null = store
+        .get_room_detail(
+            &pid("prn_owner_human"),
+            &promo_room_id,
+            "2026-01-10T10:10:00Z",
+        )
+        .await
+        .expect("read room detail with null effective perms");
+    let quill = detail_null
+        .members
+        .iter()
+        .find(|m| m.principal_id == "prn_quill_bot")
+        .expect("quill bot");
+    assert!(
+        quill
+            .bot_disclosure
+            .as_ref()
+            .expect("disclosure")
+            .effective_permissions
+            .is_empty(),
+        "NULL effective_permissions_json must fail closed to empty Vec"
+    );
+
+    sqlx::query(
+        "UPDATE room_member_details SET effective_permissions_json = '[123]' \
+         WHERE room_id = ? AND principal_id = 'prn_quill_bot'",
+    )
+    .bind(promo_room_id.as_str())
+    .execute(store.pool())
+    .await
+    .expect("corrupt effective_permissions_json");
+    let corrupt_err = store
+        .get_room_detail(
+            &pid("prn_owner_human"),
+            &promo_room_id,
+            "2026-01-10T10:10:00Z",
+        )
+        .await
+        .expect_err("malformed effective_permissions_json must fail with CorruptData");
+    assert!(matches!(corrupt_err, RoomLifecycleError::CorruptData(_)));
+
+    // 4. Completing purge on a pending tombstone preserves its persisted policy_reason (F005)
+    //    AND future-dated pending tombstones do not block healthy rooms in sweep (F006).
+    let pending_room = store
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Pending Tombstone Room".to_owned(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Temporary,
+            preset_id: None,
+            initial_bot_principal_ids: Vec::new(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: Some(24),
+            acknowledge_temporary_exceptions: true,
+            idempotency_key: key("pending-tomb-0001"),
+            now: "2026-01-10T09:00:00Z".to_owned(),
+        })
+        .await
+        .expect("create pending tombstone room");
+    let pending_room_id = RoomId::parse(&pending_room.room.room_id).expect("room_id");
+    sqlx::query("UPDATE room_settings SET room_status = 'expired' WHERE room_id = ?")
+        .bind(pending_room_id.as_str())
+        .execute(store.pool())
+        .await
+        .expect("mark pending expired");
+    sqlx::query(
+        "INSERT INTO room_tombstones (room_id, expired_at, purged_at, policy_reason) \
+         VALUES (?, '2026-01-11T09:00:00Z', NULL, 'owner_policy_expiry')",
+    )
+    .bind(pending_room_id.as_str())
+    .execute(store.pool())
+    .await
+    .expect("insert pending tombstone with custom reason");
+
+    // Seed a future-dated pending tombstone room that must be skipped without aborting sweep.
+    let future_room = store
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Future Pending Tombstone".to_owned(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Temporary,
+            preset_id: None,
+            initial_bot_principal_ids: Vec::new(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: Some(24),
+            acknowledge_temporary_exceptions: true,
+            idempotency_key: key("future-tomb-0001"),
+            now: "2026-01-10T09:00:00Z".to_owned(),
+        })
+        .await
+        .expect("create future pending room");
+    let future_room_id = RoomId::parse(&future_room.room.room_id).expect("room_id");
+    sqlx::query("UPDATE room_settings SET room_status = 'expired' WHERE room_id = ?")
+        .bind(future_room_id.as_str())
+        .execute(store.pool())
+        .await
+        .expect("mark future room expired");
+    sqlx::query(
+        "INSERT INTO room_tombstones (room_id, expired_at, purged_at, policy_reason) \
+         VALUES (?, '2026-01-12T00:00:00Z', NULL, 'clock_skewed_future')",
+    )
+    .bind(future_room_id.as_str())
+    .execute(store.pool())
+    .await
+    .expect("insert future pending tombstone");
+
+    let swept = store
+        .sweep_expired_temporary_rooms("2026-01-11T09:15:00Z")
+        .await
+        .expect("sweep skips future pending tombstone and purges ready room");
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].tombstone.room_id, pending_room_id.as_str());
+    assert_eq!(swept[0].tombstone.policy_reason, "owner_policy_expiry");
+    let event_payload_json: String = sqlx::query_scalar(
+        "SELECT payload_json FROM durable_events WHERE room_id = ? AND event_type = 'room.expired'",
+    )
+    .bind(pending_room_id.as_str())
+    .fetch_one(store.pool())
+    .await
+    .expect("room.expired event");
+    let event_payload: serde_json::Value =
+        serde_json::from_str(&event_payload_json).expect("valid event json");
+    assert_eq!(event_payload["policy_reason"], "owner_policy_expiry");
+
+    // 5. Poison-pill corrupt room does not stall expiry purge of a healthy room in the same sweep (F006).
+    let poison_room = store
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Poison Room".to_owned(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Temporary,
+            preset_id: None,
+            initial_bot_principal_ids: Vec::new(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: Some(24),
+            acknowledge_temporary_exceptions: true,
+            idempotency_key: key("poison-room-0001"),
+            now: "2026-01-10T09:00:00Z".to_owned(),
+        })
+        .await
+        .expect("create poison room");
+    let poison_room_id = RoomId::parse(&poison_room.room.room_id).expect("room_id");
+    sqlx::query("UPDATE room_settings SET room_status = 'expired' WHERE room_id = ?")
+        .bind(poison_room_id.as_str())
+        .execute(store.pool())
+        .await
+        .expect("mark poison room expired");
+    // 180-char reason satisfies SQLite CHECK (<=240) but exceeds room.expired event bound (<=160).
+    let overlong_reason = "r".repeat(180);
+    sqlx::query(
+        "INSERT INTO room_tombstones (room_id, expired_at, purged_at, policy_reason) \
+         VALUES (?, '2026-01-11T09:00:00Z', NULL, ?)",
+    )
+    .bind(poison_room_id.as_str())
+    .bind(&overlong_reason)
+    .execute(store.pool())
+    .await
+    .expect("insert poison tombstone");
+
+    let healthy_room = store
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Healthy Expired Room".to_owned(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Temporary,
+            preset_id: None,
+            initial_bot_principal_ids: Vec::new(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: Some(24),
+            acknowledge_temporary_exceptions: true,
+            idempotency_key: key("healthy-room-0001"),
+            now: "2026-01-10T09:00:00Z".to_owned(),
+        })
+        .await
+        .expect("create healthy expired room");
+    let healthy_room_id = RoomId::parse(&healthy_room.room.room_id).expect("room_id");
+
+    // Sweep reports the corrupt room's error AFTER purging the healthy room.
+    let sweep_err = store
+        .sweep_expired_temporary_rooms("2026-01-11T09:30:00Z")
+        .await
+        .expect_err("corrupt room surfaces error after isolating healthy rooms");
+    assert!(matches!(sweep_err, RoomLifecycleError::CorruptData(_)));
+
+    // Healthy room MUST still have been purged and tombstoned despite the poison pill!
+    let healthy_tombstone = store
+        .get_room_tombstone(&pid("prn_owner_human"), &healthy_room_id)
+        .await
+        .expect("healthy room purged despite sibling poison pill");
+    assert_eq!(
+        healthy_tombstone.purged_at.as_deref(),
+        Some("2026-01-11T09:30:00Z")
+    );
 
     store.pool().close().await;
 }
