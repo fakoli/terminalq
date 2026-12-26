@@ -1349,3 +1349,206 @@ fn delegation_respects_revocation_bus_during_handoff() {
         Err(ContextAssemblyError::RevocationDenied(_))
     ));
 }
+
+#[test]
+fn derive_for_bot_run_rejects_mismatched_parent_bot_id_and_policy_revision_and_enforces_delegated_tool_cutoff()
+ {
+    let f = setup_fixture();
+    let turn_id = TurnId::parse("turn_bind_01").unwrap();
+    let parent_run_id = BotRunId::parse("run_bind_parent").unwrap();
+    let child_run_id = BotRunId::parse("run_bind_child").unwrap();
+    let parent_budget = TurnBudget::new(30_000, 6_000, 4, 2).unwrap();
+    let child_budget = TurnBudget::new(10_000, 2_000, 2, 0).unwrap();
+
+    // F5: parent_run bound to bot_b cannot derive delegation using bot_a's permissions!
+    let mut wrong_bot_run = BotRun::new_root(
+        parent_run_id.clone(),
+        turn_id.clone(),
+        f.room_id.clone(),
+        f.bot_b_def.bot_id().clone(),
+        f.bot_b_def.version(),
+        parent_budget,
+        f.policy_rev,
+    );
+    wrong_bot_run.transition_to(BotRunState::Running).unwrap();
+    let wrong_bot_err = DelegationContext::derive_for_bot_run(
+        &mut wrong_bot_run,
+        f.bot_c_def.version(),
+        DelegationSpec {
+            handoff_id: HandoffId::parse("hoff_bad_bot").unwrap(),
+            turn_id: turn_id.clone(),
+            room_id: f.room_id.clone(),
+            initiating_user_id: f.alice.id().clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_run_id: child_run_id.clone(),
+            parent_permissions: &f.bot_a_perms,
+            recipient_permissions: &f.bot_c_perms,
+            parent_history_boundary: &f.bot_a_boundary,
+            recipient_history_boundary: &f.bot_c_boundary,
+            requested_history_boundary: None,
+            parent_input_cutoff_seq: 18,
+            requested_input_cutoff_seq: 16,
+            max_handoff_hops: 2,
+            parent_allowed_memory_scopes: BTreeSet::new(),
+            requested_memory_scopes: BTreeSet::new(),
+            requested_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            requested_tools: BTreeSet::new(),
+            parent_delegable_private_evidence_ids: BTreeSet::new(),
+            requested_private_evidence_ids: BTreeSet::new(),
+            parent_budget,
+            requested_budget: child_budget,
+            handoff_brief: "Mismatched parent bot run.".to_owned(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        wrong_bot_err,
+        DelegationError::BindingMismatch {
+            field: "parent_bot_id",
+        }
+    );
+
+    // F5: parent_run at policy revision 4 cannot derive delegation using policy revision 5 permissions!
+    let stale_rev = Revision::new(4).unwrap();
+    let mut wrong_rev_run = BotRun::new_root(
+        parent_run_id.clone(),
+        turn_id.clone(),
+        f.room_id.clone(),
+        f.bot_a_def.bot_id().clone(),
+        f.bot_a_def.version(),
+        parent_budget,
+        stale_rev,
+    );
+    wrong_rev_run.transition_to(BotRunState::Running).unwrap();
+    let wrong_rev_err = DelegationContext::derive_for_bot_run(
+        &mut wrong_rev_run,
+        f.bot_b_def.version(),
+        DelegationSpec {
+            handoff_id: HandoffId::parse("hoff_bad_rev").unwrap(),
+            turn_id: turn_id.clone(),
+            room_id: f.room_id.clone(),
+            initiating_user_id: f.alice.id().clone(),
+            parent_run_id: parent_run_id.clone(),
+            child_run_id: child_run_id.clone(),
+            parent_permissions: &f.bot_a_perms,
+            recipient_permissions: &f.bot_b_perms,
+            parent_history_boundary: &f.bot_a_boundary,
+            recipient_history_boundary: &f.bot_b_boundary,
+            requested_history_boundary: None,
+            parent_input_cutoff_seq: 18,
+            requested_input_cutoff_seq: 16,
+            max_handoff_hops: 2,
+            parent_allowed_memory_scopes: BTreeSet::new(),
+            requested_memory_scopes: BTreeSet::new(),
+            requested_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            requested_tools: BTreeSet::new(),
+            parent_delegable_private_evidence_ids: BTreeSet::new(),
+            requested_private_evidence_ids: BTreeSet::new(),
+            parent_budget,
+            requested_budget: child_budget,
+            handoff_brief: "Mismatched policy revision.".to_owned(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        wrong_rev_err,
+        DelegationError::PolicyRevisionMismatch {
+            expected: stale_rev,
+            actual: f.policy_rev,
+        }
+    );
+
+    // F3: Delegated narrowed cutoff (14) excludes tool evidence with recency_seq 16!
+    let (_rem, del) = DelegationContext::derive_from_parent(DelegationSpec {
+        handoff_id: HandoffId::parse("hoff_cut_14").unwrap(),
+        turn_id: turn_id.clone(),
+        room_id: f.room_id.clone(),
+        initiating_user_id: f.alice.id().clone(),
+        parent_run_id: parent_run_id.clone(),
+        child_run_id: child_run_id.clone(),
+        parent_permissions: &f.bot_a_perms,
+        recipient_permissions: &f.bot_b_perms,
+        parent_history_boundary: &f.bot_a_boundary,
+        recipient_history_boundary: &f.bot_b_boundary,
+        requested_history_boundary: None,
+        parent_input_cutoff_seq: 18,
+        requested_input_cutoff_seq: 14,
+        max_handoff_hops: 2,
+        parent_allowed_memory_scopes: BTreeSet::new(),
+        requested_memory_scopes: BTreeSet::new(),
+        requested_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+        requested_tools: BTreeSet::new(),
+        parent_delegable_private_evidence_ids: BTreeSet::new(),
+        requested_private_evidence_ids: BTreeSet::new(),
+        parent_budget,
+        requested_budget: child_budget,
+        handoff_brief: "Respect narrowed cutoff 14.".to_owned(),
+    })
+    .unwrap();
+
+    let env_post_cutoff = make_envelope(
+        "ev_post_del_cut",
+        "tc_post_del_cut",
+        &parent_run_id,
+        TOOL_ID_DOCUMENT_RETRIEVE,
+        EvidenceVisibility::Room,
+        json!({ "body": "POST_DELEGATION_CUTOFF_TOOL" }),
+    );
+    let bus = RevocationBus::new();
+    let assembler = ContextAssembler::synthetic(bus.clone());
+    let req = ContextAssemblyRequest {
+        run_id: child_run_id,
+        turn_id,
+        execution_generation: ExecutionGeneration::initial(),
+        room_id: f.room_id.clone(),
+        room_status: RoomStatus::Active,
+        input_cutoff_seq: 14,
+        policy_revision: f.policy_rev,
+        now: dt(T1_STR),
+        enqueued_revocation_epoch: bus.epoch(),
+        initiating_user: f.alice.clone(),
+        initiating_session_id: "sess_cut_14".to_owned(),
+        initiating_role: PrincipalRole::Owner,
+        initiating_member: &f.alice_member,
+        acting_bot_principal: f.bot_b_p.clone(),
+        bot_member: &f.bot_b_member,
+        bot_definition: &f.bot_b_def,
+        room_bot_grants: &f.bot_b_grants,
+        room_context: &f.room_context,
+        room_capture_policy: None,
+        requested_destination: None,
+        disclosure_authorization: None,
+        disclosure_data_scope: None,
+        budget: del.budget(),
+        byte_budget_override: None,
+        allow_partial_truncation: true,
+        max_memory_items: 16,
+        delegation: Some(&del),
+        messages: vec![],
+        artifacts: vec![],
+        tool_evidence: vec![ToolEvidenceInput {
+            envelope: env_post_cutoff,
+            owner_principal_id: f.alice.id().clone(),
+            room_id: Some(f.room_id.clone()),
+            allowed_bots: BTreeSet::new(),
+            source_binding_id: None,
+            source_account_ref: None,
+            source_grant_id: None,
+            required_scopes: BTreeSet::new(),
+            source_disclosure_id: None,
+            expected_disclosure_content_sha256: None,
+            expected_disclosure_audience_scope: None,
+            policy_version: Some(f.policy_rev.get()),
+            mandatory_marker: None,
+            recency_seq: 16,
+        }],
+        supplemental_evidence: vec![],
+    };
+    let assembled = assembler.assemble(&f.registry, &req).unwrap();
+    assert!(
+        !assembled
+            .prompt_payload
+            .contains("POST_DELEGATION_CUTOFF_TOOL")
+    );
+    assert_eq!(assembled.excluded_unauthorized_count, 1);
+}

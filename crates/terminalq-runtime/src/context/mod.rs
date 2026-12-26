@@ -31,9 +31,9 @@ use terminalq_domain::memory::{
 };
 use terminalq_domain::policy::{
     AttributionError, BotActionAttribution, CallerIdentity, CallerResolutionInput,
-    ObjectVisibility, OperationKind, PolicyDenial, PolicyMode, PolicyOutcome, PolicyService,
-    PrincipalRole, ProtectedObject, ProtectedSurface, ResolvedCaller, RoomPolicyContext,
-    ServiceScope, contains_sensitive_marker,
+    DestinationCheckRequest, ObjectVisibility, OperationKind, PolicyDenial, PolicyMode,
+    PolicyOutcome, PolicyService, PrincipalRole, ProtectedObject, ProtectedSurface, ResolvedCaller,
+    RoomPolicyContext, ServiceScope, contains_sensitive_marker,
 };
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_domain::room_policy::RoomStatus;
@@ -56,7 +56,8 @@ pub use fence::{
     UNTRUSTED_EVIDENCE_OPEN_TAG, UntrustedEvidenceKind, escape_xml_attribute,
     fence_untrusted_evidence, fence_untrusted_evidence_with_byte_limit,
     render_trusted_policy_section, sanitize_and_escape_untrusted_text,
-    truncate_escaped_body_safely, validate_fence_ref_id, verify_prompt_fencing,
+    truncate_escaped_body_safely, truncate_fenced_block_to_byte_limit, validate_fence_ref_id,
+    verify_prompt_fencing,
 };
 pub use truncation::{
     BudgetCandidate, BudgetedPrompt, BudgetingConfig, ContextPriority, ContextTruncationReceipt,
@@ -673,6 +674,17 @@ impl DelegationContext {
             return Err(DelegationError::RoomMismatch {
                 expected: parent_run.room_id().clone(),
                 actual: spec.room_id,
+            });
+        }
+        if parent_run.bot_id() != spec.parent_permissions.bot_id() {
+            return Err(DelegationError::BindingMismatch {
+                field: "parent_bot_id",
+            });
+        }
+        if parent_run.policy_revision() != spec.parent_permissions.policy_revision() {
+            return Err(DelegationError::PolicyRevisionMismatch {
+                expected: parent_run.policy_revision(),
+                actual: spec.parent_permissions.policy_revision(),
             });
         }
         if parent_run.budget() != spec.parent_budget {
@@ -1495,14 +1507,31 @@ impl ContextAssembler {
             .revocation_bus
             .reauthorize_pre_execution(&bot_auth, request.now)?;
 
-        // 4. Resolve room-narrowed bot permissions and authorize processing destination.
+        // 4. Resolve room-narrowed bot permissions and authorize processing destination
+        //    through PolicyService::evaluate_destination (enforcing external disclosure
+        //    authorizer == initiating_user ownership and v1 paid-API refusal).
         let base_permissions =
             EffectiveBotPermissions::resolve(request.bot_definition, request.room_bot_grants);
-        let authorized_destination = base_permissions.authorize_processing(
-            request.requested_destination.as_ref(),
-            request.disclosure_authorization,
-            request.disclosure_data_scope,
-        )?;
+        let candidate_destination = request.requested_destination.clone().unwrap_or_else(|| {
+            base_permissions
+                .effective_processing_policy()
+                .default_destination()
+                .clone()
+        });
+        let destination_grant =
+            self.policy_service
+                .evaluate_destination(&DestinationCheckRequest {
+                    caller: resolved_caller.clone(),
+                    destination: candidate_destination,
+                    policy: base_permissions.effective_processing_policy().clone(),
+                    requested_data_scope: request.disclosure_data_scope.unwrap_or("").to_owned(),
+                    disclosure_authorization: request.disclosure_authorization.cloned(),
+                    active_policy_revision: request.policy_revision,
+                    room_id: Some(request.room_id.clone()),
+                    object_id: None,
+                    timestamp_epoch_ms: now_epoch_ms,
+                })?;
+        let authorized_destination = destination_grant.destination;
 
         // 5. Enforce delegation bindings and strict non-expansion if this is a handoff run.
         let mut effective_capabilities = base_permissions.effective_capabilities().clone();
@@ -1722,7 +1751,7 @@ impl ContextAssembler {
                     .collect();
             }
 
-            if !allowed_scopes.is_empty() {
+            if !allowed_scopes.is_empty() && request.max_memory_items > 0 {
                 let query = MemoryQueryRequest {
                     room_id: request.room_id.clone(),
                     initiating_user_id: request.initiating_user.id().clone(),
@@ -1730,7 +1759,7 @@ impl ContextAssembler {
                     allowed_scopes: allowed_scopes.clone(),
                     policy_version: request.policy_revision,
                     now_epoch_ms,
-                    max_items: request.max_memory_items.max(1),
+                    max_items: request.max_memory_items,
                 };
                 let recalled_candidates = self.memory_provider.query_memories(&query)?;
                 let recall_ctx = MemoryRecallContext {
@@ -1787,9 +1816,17 @@ impl ContextAssembler {
             }
         }
 
-        // 8e. Authorized tool EvidenceEnvelopes (visibility, revocation & lineage checks).
+        // 8e. Authorized tool EvidenceEnvelopes (cutoff, history, visibility, revocation & lineage checks).
         for tool_ev in &request.tool_evidence {
-            if !self.authorize_tool_evidence(tool_ev, &resolved_caller, request, now_epoch_ms) {
+            if !self.authorize_tool_evidence(
+                tool_ev,
+                &resolved_caller,
+                request,
+                can_read_room,
+                effective_history,
+                effective_cutoff_seq,
+                now_epoch_ms,
+            ) {
                 excluded_unauthorized_count += 1;
                 continue;
             }
@@ -1841,7 +1878,14 @@ impl ContextAssembler {
                 }
                 _ => effective_capabilities.contains(&BotCapability::ReadRoomContext),
             };
+            let room_scoped = matches!(supp.visibility, ObjectVisibility::Room { .. });
+            let history_ok = if room_scoped {
+                can_read_room && effective_history.permits_seq(supp.recency_seq)
+            } else {
+                supp.recency_seq <= effective_cutoff_seq
+            };
             if !cap_ok
+                || !history_ok
                 || supp.revoked
                 || (request.delegation.is_some()
                     && matches!(supp.visibility, ObjectVisibility::Private { .. }))
@@ -1988,11 +2032,15 @@ impl ContextAssembler {
             .is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn authorize_tool_evidence(
         &self,
         input: &ToolEvidenceInput,
         caller: &ResolvedCaller,
         request: &ContextAssemblyRequest<'_>,
+        can_read_room: bool,
+        effective_history: EffectiveHistoryWindow,
+        effective_cutoff_seq: u64,
         now_epoch_ms: u64,
     ) -> bool {
         let env = &input.envelope;
@@ -2002,16 +2050,28 @@ impl ContextAssembler {
         if env.revoked || env.visibility == EvidenceVisibility::RedactedAfterRevocation {
             return false;
         }
+        if input.recency_seq > effective_cutoff_seq {
+            return false;
+        }
+        if let Some(ref bound_room) = input.room_id {
+            if bound_room != &request.room_id {
+                return false;
+            }
+        }
+        if let Some(ver) = input.policy_version {
+            if ver != request.policy_revision.get() {
+                return false;
+            }
+        }
 
         // Reauthorize underlying principal, binding, account, grant, or disclosure on RevocationBus.
+        // Disclosures always bind strictly to request.room_id, active policy_revision, and exact
+        // content digest + audience scope (reauthorize_pre_delivery).
         let auth = WorkAuthorization {
             operation_id: format!("ctx_ev_{}", env.evidence_id),
             owner_principal_id: input.owner_principal_id.clone(),
             acting_bot_id: Some(request.bot_definition.bot_id().clone()),
-            room_id: input
-                .room_id
-                .clone()
-                .or_else(|| Some(request.room_id.clone())),
+            room_id: Some(request.room_id.clone()),
             binding_id: input.source_binding_id.clone(),
             account_ref: input.source_account_ref.clone(),
             grant_id: input.source_grant_id.clone(),
@@ -2019,23 +2079,32 @@ impl ContextAssembler {
             disclosure_id: input.source_disclosure_id.clone(),
             expected_content_sha256: input.expected_disclosure_content_sha256.clone(),
             expected_audience_scope: input.expected_disclosure_audience_scope,
-            policy_version: input
-                .policy_version
-                .unwrap_or_else(|| request.policy_revision.get()),
+            policy_version: request.policy_revision.get(),
             enqueued_epoch: request.enqueued_revocation_epoch,
         };
-        if self
-            .revocation_bus
-            .reauthorize_pre_execution(&auth, request.now)
-            .is_err()
-        {
+        let reauth_result = if input.source_disclosure_id.is_some() {
+            if input.expected_disclosure_content_sha256.is_none()
+                || input.expected_disclosure_audience_scope.is_none()
+            {
+                return false;
+            }
+            self.revocation_bus
+                .reauthorize_pre_delivery(&auth, request.now)
+        } else {
+            self.revocation_bus
+                .reauthorize_pre_execution(&auth, request.now)
+        };
+        if reauth_result.is_err() {
             return false;
         }
 
         match env.visibility {
             EvidenceVisibility::RedactedAfterRevocation => false,
             EvidenceVisibility::Room => {
-                if input.room_id.as_ref() != Some(&request.room_id) {
+                if !can_read_room
+                    || !effective_history.permits_seq(input.recency_seq)
+                    || input.room_id.as_ref() != Some(&request.room_id)
+                {
                     return false;
                 }
                 let visibility = ObjectVisibility::Room {

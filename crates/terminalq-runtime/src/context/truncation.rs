@@ -12,7 +12,7 @@ use terminalq_domain::ids::Revision;
 
 use crate::context::fence::{
     FenceError, FencedEvidenceBlock, FencedEvidenceInput, UntrustedEvidenceKind,
-    fence_untrusted_evidence, fence_untrusted_evidence_with_byte_limit, validate_fence_ref_id,
+    fence_untrusted_evidence, truncate_fenced_block_to_byte_limit, validate_fence_ref_id,
     verify_prompt_fencing,
 };
 use crate::harness::DEFAULT_MAX_PROMPT_BYTES;
@@ -94,7 +94,6 @@ impl fmt::Display for ContextPriority {
 pub enum OmissionReason {
     TokenBudgetExceeded,
     ByteBudgetExceeded,
-    PartialTruncationDisabled,
 }
 
 impl OmissionReason {
@@ -102,7 +101,6 @@ impl OmissionReason {
         match self {
             Self::TokenBudgetExceeded => "token_budget_exceeded",
             Self::ByteBudgetExceeded => "byte_budget_exceeded",
-            Self::PartialTruncationDisabled => "partial_truncation_disabled",
         }
     }
 }
@@ -622,13 +620,11 @@ pub fn select_and_budget_evidence(
             let overhead_start = current_bytes.saturating_add(BLOCK_SEPARATOR.len());
             if effective_max_bytes > overhead_start {
                 let avail_for_block = effective_max_bytes - overhead_start;
-                if let Some((partial_block, omitted_bytes)) =
-                    fence_untrusted_evidence_with_byte_limit(
-                        &candidate.input,
-                        avail_for_block,
-                        config.min_partial_body_bytes,
-                    )?
-                {
+                if let Some((partial_block, omitted_bytes)) = truncate_fenced_block_to_byte_limit(
+                    &full_block,
+                    avail_for_block,
+                    config.min_partial_body_bytes,
+                ) {
                     let partial_bytes = partial_block.rendered.len();
                     let partial_tokens = estimate_tokens(&partial_block.rendered);
                     current_bytes = overhead_start.saturating_add(partial_bytes);

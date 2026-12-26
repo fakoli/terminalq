@@ -25,8 +25,9 @@ pub const MAX_FENCE_REF_ID_LEN: usize = 256;
 /// Maximum ASCII byte length of a metadata attribute key on a fenced block.
 pub const MAX_FENCE_ATTR_KEY_LEN: usize = 64;
 
-/// Maximum UTF-8 character length of a metadata attribute value on a fenced block.
-pub const MAX_FENCE_ATTR_VALUE_LEN: usize = 256;
+/// Maximum UTF-8 character length of a metadata attribute value on a fenced block
+/// (aligned with `MAX_SOURCE_LOCATOR_LEN = 512` in `contracts/openapi.yaml`).
+pub const MAX_FENCE_ATTR_VALUE_LEN: usize = 512;
 
 /// Opening tag prefix for trusted system/operator policy sections.
 pub const TRUSTED_POLICY_OPEN_TAG: &str = "<trusted_policy";
@@ -305,21 +306,31 @@ pub fn escape_xml_attribute(raw: &str) -> String {
 /// close `<untrusted_evidence>`, open `<trusted_policy>`/`<system>`/ChatML tags,
 /// spoof directionality via BiDi controls, or break markdown triple-backtick fences.
 pub fn sanitize_and_escape_untrusted_text(raw: &str) -> SanitizedText {
+    // Pass 1: Normalize line endings and strip BiDi/control characters first so
+    // injected control characters cannot split tag names or triple-backtick runs.
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let lower = normalized.to_ascii_lowercase();
-    let injection_attempt_neutralized = STRUCTURAL_INJECTION_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker));
-
-    let mut escaped = String::with_capacity(normalized.len());
-    let mut chars = normalized.chars().peekable();
+    let mut cleaned = String::with_capacity(normalized.len());
     let mut was_modified = normalized != raw;
 
-    while let Some(ch) = chars.next() {
+    for ch in normalized.chars() {
         if is_bidi_control(ch) || (ch.is_control() && !matches!(ch, '\n' | '\t')) {
             was_modified = true;
             continue;
         }
+        cleaned.push(ch);
+    }
+
+    // Pass 2: Detect structural injection markers on the stripped stream.
+    let lower = cleaned.to_ascii_lowercase();
+    let injection_attempt_neutralized = STRUCTURAL_INJECTION_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker));
+
+    // Pass 3: Escape XML delimiters and neutralize triple-backtick fence runs.
+    let mut escaped = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
+
+    while let Some(ch) = chars.next() {
         match ch {
             '&' => {
                 escaped.push_str("&amp;");
@@ -452,27 +463,31 @@ pub fn fence_untrusted_evidence(
     })
 }
 
-/// Fences an untrusted evidence item to fit strictly within `max_total_bytes`
-/// without ever truncating mid-delimiter, mid-UTF-8 char, or mid-XML entity.
+/// Truncates an already-fenced [`FencedEvidenceBlock`] to fit strictly within
+/// `max_total_bytes` without re-validating metadata, re-sanitizing the body,
+/// or truncating mid-delimiter, mid-UTF-8 char, or mid-XML entity.
 ///
 /// Returns:
-/// - `Ok(Some((block, 0)))` when the full fenced block fits intact.
-/// - `Ok(Some((block, omitted_bytes)))` when the body was cleanly truncated
-///   inside intact opening and closing `<untrusted_evidence>` delimiters with
-///   at least `min_body_bytes` preserved.
-/// - `Ok(None)` when even the fence wrapper + `min_body_bytes` exceeds
-///   `max_total_bytes`, signaling that the caller must omit the item cleanly.
-pub fn fence_untrusted_evidence_with_byte_limit(
-    input: &FencedEvidenceInput,
+/// - `Some((block, 0))` when `full` already fits within `max_total_bytes`.
+/// - `Some((truncated_block, omitted_bytes))` when the body was cleanly
+///   truncated inside intact opening and closing `<untrusted_evidence>`
+///   delimiters with at least `min_body_bytes` preserved.
+/// - `None` when even the fence wrapper + `min_body_bytes` exceeds
+///   `max_total_bytes`.
+pub fn truncate_fenced_block_to_byte_limit(
+    full: &FencedEvidenceBlock,
     max_total_bytes: usize,
     min_body_bytes: usize,
-) -> Result<Option<(FencedEvidenceBlock, usize)>, FenceError> {
-    let full = fence_untrusted_evidence(input)?;
+) -> Option<(FencedEvidenceBlock, usize)> {
     if full.rendered.len() <= max_total_bytes {
-        return Ok(Some((full, 0)));
+        return Some((full.clone(), 0));
     }
 
-    let open_tag = build_open_tag(input.kind, &input.ref_id, &input.metadata);
+    let open_tag = full
+        .rendered
+        .split_once('\n')
+        .map(|(head, _)| head)
+        .unwrap_or("");
     let max_omitted = full.escaped_body.len();
     let max_marker_len = format!("\n[TRUNCATED: omitted {max_omitted} bytes]\n").len();
     let fixed_overhead = open_tag.len()
@@ -481,18 +496,18 @@ pub fn fence_untrusted_evidence_with_byte_limit(
         + UNTRUSTED_EVIDENCE_CLOSE_TAG.len();
 
     if max_total_bytes < fixed_overhead.saturating_add(min_body_bytes) {
-        return Ok(None);
+        return None;
     }
 
     let available_body_bytes = max_total_bytes - fixed_overhead;
     let prefix = truncate_escaped_body_safely(&full.escaped_body, available_body_bytes);
     if prefix.len() < min_body_bytes {
-        return Ok(None);
+        return None;
     }
 
     let omitted_bytes = full.escaped_body.len().saturating_sub(prefix.len());
     if omitted_bytes == 0 {
-        return Ok(Some((full, 0)));
+        return Some((full.clone(), 0));
     }
 
     let rendered = format!(
@@ -500,18 +515,33 @@ pub fn fence_untrusted_evidence_with_byte_limit(
     );
     debug_assert!(rendered.len() <= max_total_bytes);
 
-    Ok(Some((
+    Some((
         FencedEvidenceBlock {
-            ref_id: full.ref_id,
+            ref_id: full.ref_id.clone(),
             kind: full.kind,
-            metadata: full.metadata,
+            metadata: full.metadata.clone(),
             escaped_body: prefix.to_owned(),
             rendered,
             was_escaped: full.was_escaped,
             injection_attempt_neutralized: full.injection_attempt_neutralized,
         },
         omitted_bytes,
-    )))
+    ))
+}
+
+/// Fences an untrusted evidence item to fit strictly within `max_total_bytes`
+/// without ever truncating mid-delimiter, mid-UTF-8 char, or mid-XML entity.
+pub fn fence_untrusted_evidence_with_byte_limit(
+    input: &FencedEvidenceInput,
+    max_total_bytes: usize,
+    min_body_bytes: usize,
+) -> Result<Option<(FencedEvidenceBlock, usize)>, FenceError> {
+    let full = fence_untrusted_evidence(input)?;
+    Ok(truncate_fenced_block_to_byte_limit(
+        &full,
+        max_total_bytes,
+        min_body_bytes,
+    ))
 }
 
 /// Neutralizes any accidental structural fence tags inside trusted operator
@@ -526,13 +556,13 @@ fn neutralize_fence_tags_in_trusted_text(raw: &str) -> String {
         }
         out.push(ch);
     }
-    // Replace any literal top-level boundary tags inside trusted text (case-insensitive)
-    // without touching normal instruction text.
+    // Replace any literal top-level boundary tag prefixes inside trusted text
+    // (case-insensitive, matching verify_prompt_fencing boundary prefixes).
     let mut result = out;
     for literal in [
-        "</trusted_policy>",
+        "</trusted_policy",
         "<trusted_policy",
-        "</untrusted_evidence>",
+        "</untrusted_evidence",
         "<untrusted_evidence",
     ] {
         result = replace_ascii_case_insensitive(&result, literal, "[ESCAPED_FENCE_TAG]");
@@ -591,7 +621,12 @@ pub fn render_trusted_policy_section(
 ///    and balanced, non-nested `<untrusted_evidence ...>\n...\n</untrusted_evidence>`
 ///    blocks whose bodies contain zero unescaped `<` or `>` characters.
 pub fn verify_prompt_fencing(prompt: &str) -> Result<(), FenceError> {
-    if !prompt.starts_with(TRUSTED_POLICY_OPEN_TAG) {
+    if !prompt.starts_with(TRUSTED_POLICY_OPEN_TAG)
+        || !matches!(
+            prompt.as_bytes().get(TRUSTED_POLICY_OPEN_TAG.len()),
+            Some(b' ' | b'>')
+        )
+    {
         return Err(FenceError::VerificationFailed {
             reason: "prompt must begin with a <trusted_policy> section".to_owned(),
         });
@@ -631,7 +666,9 @@ pub fn verify_prompt_fencing(prompt: &str) -> Result<(), FenceError> {
         if rest.is_empty() {
             break;
         }
-        if !rest.starts_with(UNTRUSTED_EVIDENCE_OPEN_TAG) {
+        if !rest.starts_with(UNTRUSTED_EVIDENCE_OPEN_TAG)
+            || rest.as_bytes().get(UNTRUSTED_EVIDENCE_OPEN_TAG.len()) != Some(&b' ')
+        {
             return Err(FenceError::VerificationFailed {
                 reason: "content outside <trusted_policy> must be enclosed in <untrusted_evidence> blocks".to_owned(),
             });
@@ -643,7 +680,7 @@ pub fn verify_prompt_fencing(prompt: &str) -> Result<(), FenceError> {
             });
         };
         let header = &rest[..tag_end];
-        if !header.contains("kind=\"") || !header.contains("ref_id=\"") {
+        if !header.contains(" kind=\"") || !header.contains(" ref_id=\"") {
             return Err(FenceError::VerificationFailed {
                 reason: "<untrusted_evidence> opening tag must carry kind and ref_id attributes"
                     .to_owned(),
