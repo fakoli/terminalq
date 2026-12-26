@@ -1862,6 +1862,313 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     });
   });
 
+  it("does not let an earlier unmounted re-brief completion clear a newer retry key across inspector remounts (F36)", async () => {
+    const threeSyntheses: readonly RebriefSynthesisSnapshot[] = [
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v3",
+        version: 3,
+        status: "current",
+        title: "Synthesis v3 (Current)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v2",
+        version: 2,
+        status: "superseded",
+        title: "Synthesis v2",
+      },
+      {
+        ...SYNTHESES_FIXTURE[1]!,
+        artifact_id: "art_briefing_v1",
+        version: 1,
+        status: "superseded",
+        title: "Synthesis v1",
+      },
+    ];
+
+    let resolveRequestA!: () => void;
+    const onTriggerRebrief = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRequestA = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new Error("Request B timeout"))
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        rebriefProps={{
+          mandateVersions: MANDATE_VERSIONS_FIXTURE,
+          syntheses: threeSyntheses,
+          onTriggerRebrief,
+        }}
+        searchPinsProps={{
+          roomId: "room_night_wire",
+          currentPrincipalId: "prn_owner",
+          currentUserRole: "owner",
+          personalPins: [],
+          roomPins: [],
+        }}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    // Start deferred request A for v1 (select v1 first)
+    fireEvent.click(screen.getByRole("tab", { name: "Re-briefs" }));
+    fireEvent.change(screen.getByLabelText("Original synthesis"), {
+      target: { value: "art_briefing_v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    expect(onTriggerRebrief).toHaveBeenCalledTimes(1);
+    const keyA = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
+
+    // Collapse & reopen inspector (unmounts A's RebriefComparison instance), submit B (v2) which rejects
+    fireEvent.click(screen.getByRole("button", { name: "Hide inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v2/ }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Request B timeout");
+    });
+    const keyB = onTriggerRebrief.mock.calls[1]?.[0]?.idempotencyKey as string;
+    expect(keyB).not.toBe(keyA);
+
+    // Late completion of earlier request A MUST NOT clear request B's saved retry key (F36)
+    await act(async () => {
+      resolveRequestA();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v2/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(3));
+    expect(onTriggerRebrief.mock.calls[2]?.[0]?.idempotencyKey).toBe(keyB);
+  });
+
+  it("ignores late out-of-order completions from unmounted searches across mobile drawer remounts (F37)", async () => {
+    const searchCalls: SearchPanelQuery[] = [];
+    let resolveAlpha!: () => void;
+
+    function OutOfOrderSearchHarness() {
+      const [result, setResult] = useState<SearchPanelResult | null>(null);
+      const onSearch = async (query: SearchPanelQuery) => {
+        searchCalls.push(query);
+        if (query.q === "alpha") {
+          await new Promise<void>((resolve) => {
+            resolveAlpha = resolve;
+          });
+          return;
+        }
+        setResult({
+          room_id: "room_night_wire",
+          query: query.q,
+          history_visible_from_seq: 0,
+          total_hits: 2,
+          next_cursor: query.cursor ? null : "cur_beta_2",
+          hits: [
+            {
+              hit_id: "hit_beta_1",
+              kind: "message",
+              entity_id: "cnt_root_1",
+              room_seq: 1,
+              title: "Beta result",
+              snippet: "Latest beta match",
+              author_display_name: "Risk Desk",
+              created_at: "2026-01-16T14:00:00Z",
+            },
+          ],
+        });
+      };
+
+      return (
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId="room_night_wire"
+          activeRoomTitle="Night Wire"
+          activeRoomProfile="night_wire"
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          searchPinsProps={{
+            roomId: "room_night_wire",
+            currentPrincipalId: "prn_owner",
+            currentUserRole: "owner",
+            availableBots: [
+              { principal_id: "prn_wire_bot", display_name: "Desk Wire", handle: "@wire" },
+              { principal_id: "prn_risk_bot", display_name: "Risk Desk", handle: "@risk" },
+            ],
+            searchResult: result,
+            onSearch,
+            personalPins: [],
+            roomPins: [],
+          }}
+          viewportMode="mobile"
+          onSelectRoom={vi.fn()}
+        />
+      );
+    }
+
+    render(<OutOfOrderSearchHarness />);
+
+    // Start deferred search "alpha"
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    let drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Search & Pins" }));
+    fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
+      target: { value: "alpha" },
+    });
+    fireEvent.change(within(drawer).getByLabelText("Bot filter"), {
+      target: { value: "Desk Wire" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Search room" }));
+    expect(searchCalls).toHaveLength(1);
+
+    // Close & reopen drawer, then run newer search "beta" which completes immediately
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close drawer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
+      target: { value: "beta" },
+    });
+    fireEvent.change(within(drawer).getByLabelText("Bot filter"), {
+      target: { value: "Risk Desk" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Search room" }));
+    await waitFor(() => {
+      expect(within(drawer).getByRole("button", { name: "Load more results" })).toBeTruthy();
+    });
+
+    // Now resolve the stale unmounted "alpha" search late -> MUST NOT overwrite "beta" filters (F37)
+    await act(async () => {
+      resolveAlpha();
+    });
+
+    // Close & reopen drawer -> pagination stays enabled with "beta" + "Risk Desk", NEVER "alpha"
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close drawer" }));
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    const loadMoreBtn = within(drawer).getByRole("button", {
+      name: "Load more results",
+    }) as HTMLButtonElement;
+    expect(loadMoreBtn.disabled).toBe(false);
+
+    fireEvent.click(loadMoreBtn);
+    await waitFor(() => expect(searchCalls).toHaveLength(3));
+    expect(searchCalls[2]).toEqual({
+      q: "beta",
+      bot_name: "Risk Desk",
+      cursor: "cur_beta_2",
+    });
+  });
+
+  it("does not replay a consumed historical artifact jump after viewport resize transitions (F38)", () => {
+    const threeSyntheses: readonly RebriefSynthesisSnapshot[] = [
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v3",
+        version: 3,
+        status: "current",
+        title: "Synthesis v3 (Current)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v2",
+        version: 2,
+        status: "superseded",
+        title: "Synthesis v2 (Default latest historical)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[1]!,
+        artifact_id: "art_briefing_v1",
+        version: 1,
+        status: "superseded",
+        title: "Synthesis v1 (Historical pin target)",
+      },
+    ];
+
+    let setViewport!: (mode: "desktop" | "intermediate" | "mobile") => void;
+
+    function ViewportTransitionHarness() {
+      const [mode, setMode] = useState<"desktop" | "intermediate" | "mobile">("desktop");
+      setViewport = setMode;
+      return (
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId="room_night_wire"
+          activeRoomTitle="Night Wire"
+          activeRoomProfile="night_wire"
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          rebriefProps={{
+            mandateVersions: MANDATE_VERSIONS_FIXTURE,
+            syntheses: threeSyntheses,
+          }}
+          searchPinsProps={{
+            roomId: "room_night_wire",
+            currentPrincipalId: "prn_owner",
+            currentUserRole: "owner",
+            personalPins: [],
+            roomPins: [
+              {
+                pin_id: "pin_hist_v1",
+                room_id: "room_night_wire",
+                scope: "room",
+                target_kind: "artifact",
+                target_id: "art_briefing_v1",
+                target_seq: 1,
+                revision: 1,
+                label: "Historical v1 brief",
+                created_by_principal_id: "prn_owner",
+                created_at: "2026-01-15T22:00:00Z",
+              },
+            ],
+          }}
+          viewportMode={mode}
+          onSelectRoom={vi.fn()}
+        />
+      );
+    }
+
+    render(<ViewportTransitionHarness />);
+
+    // Open historical v1 pin, then manually switch to v2
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    const v1Pin = document.querySelector('li[data-pin-id="pin_hist_v1"]') as HTMLElement;
+    fireEvent.click(within(v1Pin).getByRole("button", { name: "Open" }));
+    expect(screen.getByRole("article", { name: "Original synthesis v1" }).textContent).toContain(
+      "Synthesis v1 (Historical pin target)",
+    );
+
+    fireEvent.change(screen.getByLabelText("Original synthesis"), {
+      target: { value: "art_briefing_v2" },
+    });
+    expect(screen.getByRole("article", { name: "Original synthesis v2" }).textContent).toContain(
+      "Synthesis v2 (Default latest historical)",
+    );
+
+    // Transition desktop -> intermediate (collapses/unmounts inspector), then reopen inspector
+    act(() => {
+      setViewport("intermediate");
+    });
+    expect(screen.queryByTestId("room-inspector")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show inspector" }));
+    // Must NOT replay the already-consumed v1 pin jump (F38)
+    expect(screen.getByRole("article", { name: "Original synthesis v2" }).textContent).toContain(
+      "Synthesis v2 (Default latest historical)",
+    );
+  });
+
   it("preserves per-room drafts & reading position on switch, resets inspector state across rooms (F06), never steals focus/scroll on SSE reconnects (F27), and cancels delayed timers on immediate flush (F25)", () => {
     vi.useFakeTimers();
     const transport = createStubComposerTransport();

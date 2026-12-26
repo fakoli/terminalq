@@ -97,8 +97,12 @@ export interface RebriefComparisonProps {
   readonly rebriefError?: string | null;
   readonly comparisonSummary?: RebriefPairComparisonSummary | null;
   readonly focusedArtifactRequest?: RebriefArtifactFocusRequest | null;
+  readonly onConsumeFocusedArtifactRequest?: (requestId: number) => void;
   readonly pendingRetryKey?: RebriefPendingRetryKey | null;
-  readonly onPendingRetryKeyChange?: (entry: RebriefPendingRetryKey | null) => void;
+  readonly onPendingRetryKeyChange?: (
+    entry: RebriefPendingRetryKey | null,
+    clearedKey?: string,
+  ) => void;
   readonly onTriggerRebrief?: (request: RebriefActionRequest) => Promise<void> | void;
   readonly onSelectEvidence?: (evidenceId: string) => void;
   readonly onSelectMandateVersion?: (artifactId: string) => void;
@@ -744,6 +748,7 @@ export function RebriefComparison(props: RebriefComparisonProps) {
       return;
     }
     lastConsumedFocusRequestIdRef.current = request.requestId;
+    props.onConsumeFocusedArtifactRequest?.(request.requestId);
     if (matched.status === "current") {
       setSelectedRevisedId(matched.artifact_id);
     } else {
@@ -786,8 +791,9 @@ export function RebriefComparison(props: RebriefComparisonProps) {
         });
         if (pendingKeyRef.current?.key === idempotencyKey) {
           pendingKeyRef.current = null;
-          props.onPendingRetryKeyChange?.(null);
         }
+        // Pass the completed key so workspace state clears only a matching pending entry (F36).
+        props.onPendingRetryKeyChange?.(null, idempotencyKey);
       } catch (error: unknown) {
         setLocalError(
           error instanceof Error && error.message.trim()

@@ -66,7 +66,8 @@ export interface RoomSearchPinsPanelProps {
   readonly availableBots?: readonly SearchBotOption[];
   readonly searchResult?: SearchPanelResult | null;
   readonly initialSuccessfulQuery?: SearchPanelQuery | null;
-  readonly onSuccessfulQueryChange?: (query: SearchPanelQuery | null) => void;
+  readonly onBeginSearchEpoch?: () => number;
+  readonly onSuccessfulQueryChange?: (query: SearchPanelQuery | null, epoch?: number) => void;
   readonly searchLoading?: boolean;
   readonly searchError?: string | null;
   readonly onSearch?: (query: SearchPanelQuery) => Promise<void> | void;
@@ -788,6 +789,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
   const [localPinError, setLocalPinError] = useState<string | null>(null);
 
   // Independent operation epochs for search vs. pin mutations (F30).
+  const isMountedRef = useRef(true);
   const searchEpochRef = useRef(0);
   const pinEpochRef = useRef(0);
   const prevScopeRef = useRef<{ readonly roomId: string; readonly principalId: string | null }>({
@@ -795,6 +797,19 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     principalId: props.currentPrincipalId,
   });
   const prevTargetIdRef = useRef(props.activePinTarget?.target_id ?? null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (props.initialSuccessfulQuery !== undefined) {
+      setSuccessfulQuery(props.initialSuccessfulQuery);
+    }
+  }, [props.initialSuccessfulQuery]);
 
   // Reset all drafts, queries, and in-flight epochs on room OR principal transitions (F02, F06, F32).
   useEffect(() => {
@@ -808,13 +823,14 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
       };
       searchEpochRef.current += 1;
       pinEpochRef.current += 1;
+      const resetEpoch = props.onBeginSearchEpoch?.();
       setQueryText("");
       setBotFilter("");
       setFromUtc("");
       setToUtc("");
       setCustomPinLabel("");
       setSuccessfulQuery(null);
-      props.onSuccessfulQueryChange?.(null);
+      props.onSuccessfulQueryChange?.(null, resetEpoch);
       setValidationError(null);
       setLocalSearchPending(false);
       setLocalSearchError(null);
@@ -836,12 +852,13 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
       return;
     }
     const opEpoch = (searchEpochRef.current += 1);
+    const workspaceEpoch = recordAsBaseQuery ? props.onBeginSearchEpoch?.() : undefined;
     setLocalSearchPending(true);
     setLocalSearchError(null);
     void (async () => {
       try {
         await props.onSearch?.(nextQuery);
-        // Only bind pagination to the new query after it actually succeeds (F09, F31).
+        // Only bind pagination to the new query after it actually succeeds (F09, F31, F37).
         if (searchEpochRef.current === opEpoch && recordAsBaseQuery) {
           const baseQuery: SearchPanelQuery = {
             q: nextQuery.q,
@@ -849,11 +866,13 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
             ...(nextQuery.from_utc ? { from_utc: nextQuery.from_utc } : {}),
             ...(nextQuery.to_utc ? { to_utc: nextQuery.to_utc } : {}),
           };
-          setSuccessfulQuery(baseQuery);
-          props.onSuccessfulQueryChange?.(baseQuery);
+          if (isMountedRef.current) {
+            setSuccessfulQuery(baseQuery);
+          }
+          props.onSuccessfulQueryChange?.(baseQuery, workspaceEpoch);
         }
       } catch (error: unknown) {
-        if (searchEpochRef.current === opEpoch) {
+        if (isMountedRef.current && searchEpochRef.current === opEpoch) {
           setLocalSearchError(
             error instanceof Error && error.message.trim()
               ? error.message
@@ -861,7 +880,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
           );
         }
       } finally {
-        if (searchEpochRef.current === opEpoch) {
+        if (isMountedRef.current && searchEpochRef.current === opEpoch) {
           setLocalSearchPending(false);
         }
       }
@@ -912,14 +931,15 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
   };
 
   const handleResetSearch = () => {
-    // Only invalidate search epoch; never cancel an active pin mutation cleanup (F30).
+    // Only invalidate search epoch; never cancel an active pin mutation cleanup (F30, F37).
     searchEpochRef.current += 1;
+    const clearEpoch = props.onBeginSearchEpoch?.();
     setQueryText("");
     setBotFilter("");
     setFromUtc("");
     setToUtc("");
     setSuccessfulQuery(null);
-    props.onSuccessfulQueryChange?.(null);
+    props.onSuccessfulQueryChange?.(null, clearEpoch);
     setValidationError(null);
     setLocalSearchPending(false);
     setLocalSearchError(null);

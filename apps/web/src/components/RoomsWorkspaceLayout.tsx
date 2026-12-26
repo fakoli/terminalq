@@ -168,13 +168,17 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly onReply: (contribution: ThreadContribution) => void;
   readonly onClearReplyParent: () => void;
   readonly onMarkAllRead: (roomId: string, highestVisibleSeq: number) => void;
+  readonly onConsumeFocusedArtifactRequest: (requestId: number) => void;
   readonly onUpdatePendingRebriefKey: (
     scopeKey: string,
     entry: RebriefPendingRetryKey | null,
+    clearedKey?: string,
   ) => void;
+  readonly onBeginSearchEpoch: (scopeKey: string) => number;
   readonly onUpdateSuccessfulSearchQuery: (
     scopeKey: string,
     query: SearchPanelQuery | null,
+    epoch?: number,
   ) => void;
 }
 
@@ -461,7 +465,9 @@ export function RoomsWorkspaceLayoutView({
   onReply,
   onClearReplyParent,
   onMarkAllRead,
+  onConsumeFocusedArtifactRequest,
   onUpdatePendingRebriefKey,
+  onBeginSearchEpoch,
   onUpdateSuccessfulSearchQuery,
   onDraftChange,
   onMessageSent,
@@ -512,13 +518,17 @@ export function RoomsWorkspaceLayoutView({
         ...rebriefProps,
         focusedArtifactRequest:
           focusedArtifactRequest ?? rebriefProps.focusedArtifactRequest ?? null,
+        onConsumeFocusedArtifactRequest: (requestId) => {
+          rebriefProps.onConsumeFocusedArtifactRequest?.(requestId);
+          onConsumeFocusedArtifactRequest(requestId);
+        },
         pendingRetryKey:
           rebriefProps.pendingRetryKey !== undefined
             ? rebriefProps.pendingRetryKey
             : (pendingRebriefKeyByScope[inspectorScopeKey] ?? null),
-        onPendingRetryKeyChange: (entry) => {
-          rebriefProps.onPendingRetryKeyChange?.(entry);
-          onUpdatePendingRebriefKey(inspectorScopeKey, entry);
+        onPendingRetryKeyChange: (entry, clearedKey) => {
+          rebriefProps.onPendingRetryKeyChange?.(entry, clearedKey);
+          onUpdatePendingRebriefKey(inspectorScopeKey, entry, clearedKey);
         },
       }
     : null;
@@ -532,9 +542,15 @@ export function RoomsWorkspaceLayoutView({
             : searchPinsProps.searchResult?.room_id === activeRoomId
               ? (successfulSearchQueryByScope[inspectorScopeKey] ?? null)
               : null,
-        onSuccessfulQueryChange: (query) => {
-          searchPinsProps.onSuccessfulQueryChange?.(query);
-          onUpdateSuccessfulSearchQuery(inspectorScopeKey, query);
+        onBeginSearchEpoch:
+          searchPinsProps.onBeginSearchEpoch !== undefined
+            ? searchPinsProps.onBeginSearchEpoch
+            : () => onBeginSearchEpoch(inspectorScopeKey),
+        onSuccessfulQueryChange: (query, epoch) => {
+          searchPinsProps.onSuccessfulQueryChange?.(query, epoch);
+          if (searchPinsProps.onBeginSearchEpoch === undefined) {
+            onUpdateSuccessfulSearchQuery(inspectorScopeKey, query, epoch);
+          }
         },
         canJumpToTarget:
           searchPinsProps.onJumpToTarget !== undefined
@@ -973,7 +989,10 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const drawerNeedsInitialFocusRef = useRef(false);
   const prevViewportRef = useRef<WorkspaceViewportMode>(props.viewportMode ?? detectViewportMode());
   const prevRoomIdRef = useRef<string | null>(props.activeRoomId);
+  const prevPrincipalIdRef = useRef<string | null>(props.searchPinsProps?.currentPrincipalId ?? null);
   const artifactFocusSeqRef = useRef(0);
+  const searchEpochSeqRef = useRef(0);
+  const searchGenByScopeRef = useRef<Record<string, number>>({});
   const readOpEpochRef = useRef(0);
   const localReadingPositionsRef = useRef<
     Record<string, { readonly contributionId: string | null; readonly scrollTop: number }>
@@ -1023,6 +1042,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       setDetectedViewport(next);
       if (prevViewportRef.current !== next) {
         prevViewportRef.current = next;
+        // Never replay an already-consumed artifact jump across viewport-driven remounts (F38).
+        setFocusedArtifactRequest(null);
         if (next === "intermediate") {
           setInspectorCollapsed(true);
           setOpenMobileDrawer(null);
@@ -1047,6 +1068,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     const prev = prevViewportRef.current;
     prevViewportRef.current = props.viewportMode;
     if (prev !== props.viewportMode) {
+      // Never replay an already-consumed artifact jump across viewport-driven remounts (F38).
+      setFocusedArtifactRequest(null);
       if (props.viewportMode === "intermediate") {
         setInspectorCollapsed(true);
         setOpenMobileDrawer(null);
@@ -1128,6 +1151,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setReplyParent(null);
     setHighlightedEvidenceId(null);
     setFocusedArtifactRequest(null);
+    searchGenByScopeRef.current = {};
     setSuccessfulSearchQueryByScope({});
     setMarkingRead(false);
     setReadStateError(null);
@@ -1141,6 +1165,16 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       wireScrollRef.current.scrollTop = saved.scrollTop;
     }
   }, [props.activeRoomId, props.readingPosition]);
+
+  // Invalidate search pagination generations across principal changes (F32, F37).
+  useEffect(() => {
+    const nextPrincipal = props.searchPinsProps?.currentPrincipalId ?? null;
+    if (prevPrincipalIdRef.current !== nextPrincipal) {
+      prevPrincipalIdRef.current = nextPrincipal;
+      searchGenByScopeRef.current = {};
+      setSuccessfulSearchQueryByScope({});
+    }
+  }, [props.searchPinsProps?.currentPrincipalId]);
 
   const handleCloseDrawer = () => {
     const restoreButton = drawerRestoreFocusRef.current;
@@ -1333,17 +1367,40 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setReplyParent(null);
   };
 
+  const handleConsumeFocusedArtifactRequest = (requestId: number) => {
+    setFocusedArtifactRequest((prev) => (prev?.requestId === requestId ? null : prev));
+  };
+
   const handleUpdatePendingRebriefKey = (
     scopeKey: string,
     entry: RebriefPendingRetryKey | null,
+    clearedKey?: string,
   ) => {
-    setPendingRebriefKeyByScope((prev) => ({ ...prev, [scopeKey]: entry }));
+    setPendingRebriefKeyByScope((prev) => {
+      if (entry === null && clearedKey !== undefined) {
+        const existing = prev[scopeKey];
+        if (!existing || existing.key !== clearedKey) {
+          return prev;
+        }
+      }
+      return { ...prev, [scopeKey]: entry };
+    });
+  };
+
+  const handleBeginSearchEpoch = (scopeKey: string): number => {
+    const nextEpoch = (searchEpochSeqRef.current += 1);
+    searchGenByScopeRef.current[scopeKey] = nextEpoch;
+    return nextEpoch;
   };
 
   const handleUpdateSuccessfulSearchQuery = (
     scopeKey: string,
     query: SearchPanelQuery | null,
+    epoch?: number,
   ) => {
+    if (epoch !== undefined && searchGenByScopeRef.current[scopeKey] !== epoch) {
+      return;
+    }
     setSuccessfulSearchQueryByScope((prev) => ({ ...prev, [scopeKey]: query }));
   };
 
@@ -1389,7 +1446,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onReply={setReplyParent}
       onClearReplyParent={handleClearReplyParent}
       onMarkAllRead={handleMarkAllRead}
+      onConsumeFocusedArtifactRequest={handleConsumeFocusedArtifactRequest}
       onUpdatePendingRebriefKey={handleUpdatePendingRebriefKey}
+      onBeginSearchEpoch={handleBeginSearchEpoch}
       onUpdateSuccessfulSearchQuery={handleUpdateSuccessfulSearchQuery}
     />
   );
