@@ -256,18 +256,24 @@ export function usePrivacyServices(
     };
   }, []);
 
-  // Separate client identity changes from room selection changes (F13, F14)
+  // Separate client identity changes from room selection changes (F13, F14, F30)
   useEffect(() => {
     clientVersionRef.current += 1;
     serviceListGenRef.current += 1;
+    setServices([]);
+    setServicesTotal(0);
+    setSelectedBindingId(null);
+    setConflictByBindingId({});
+    setLastRevokeResult(null);
   }, [client]);
 
-  // Invalidate outstanding disclosure reads whenever client or room scope changes (F8, F25, F27)
+  // Invalidate outstanding disclosure reads and active refresh whenever client or room scope changes (F8, F25, F27, F29)
   useEffect(() => {
     roomScopeVersionRef.current += 1;
     disclosureListGenRef.current += 1;
     activeRefreshAbortRef.current?.abort();
     activeRefreshAbortRef.current = null;
+    setRefreshing(false);
     setDisclosures([]);
     setPendingDisclosureCount(0);
     setConflictByDisclosureId({});
@@ -390,9 +396,7 @@ export function usePrivacyServices(
       if (
         isAbortError(err) ||
         !mountedRef.current ||
-        activeRefreshAbortRef.current !== controller ||
-        clientVersion !== clientVersionRef.current ||
-        roomScopeVersion !== roomScopeVersionRef.current
+        activeRefreshAbortRef.current !== controller
       ) {
         return;
       }

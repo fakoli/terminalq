@@ -1013,6 +1013,7 @@ export function ServicesPanelView({
                     <button
                       ref={onRestrictToggleRef}
                       type="button"
+                      data-binding-id={selectedService.binding_id}
                       style={SECONDARY_BUTTON_STYLE}
                       aria-expanded={restrictOpen}
                       disabled={selectedBusy || Boolean(selectedConflict)}
@@ -1027,6 +1028,7 @@ export function ServicesPanelView({
                   <button
                     ref={onDisconnectToggleRef}
                     type="button"
+                    data-binding-id={selectedService.binding_id}
                     style={DANGER_BUTTON_STYLE}
                     aria-expanded={disconnectOpen}
                     disabled={selectedBusy || Boolean(selectedConflict)}
@@ -1291,10 +1293,10 @@ export function ServicesPanel({
   const [disconnectReason, setDisconnectReason] = useState("");
   const [disconnectValidationError, setDisconnectValidationError] = useState<string | null>(null);
 
-  // Active draft refs so late async completions never clear/focus an unrelated binding's editor (F18, F26)
+  // Active draft refs so late async completions never clear/focus an unrelated binding's editor (F18, F26, F31)
   const activeRestrictTargetRef = useRef<PanelDraftTarget | null>(null);
   const activeDisconnectTargetRef = useRef<PanelDraftTarget | null>(null);
-  const servicesRef = useRef(services);
+  const uncontrolledSelectedIdRef = useRef<string | null>(services[0]?.binding_id ?? null);
 
   const setRestrictDraftTarget = (next: PanelDraftTarget | null) => {
     activeRestrictTargetRef.current = next;
@@ -1365,41 +1367,43 @@ export function ServicesPanel({
     setDisconnectValidationError(null);
   }, [selectedBindingId]);
 
-  // Clear stale draft refs/state if services prop removes the drafted binding or advances its revision (F26)
+  // Clear stale draft refs/state if effective selection, binding existence, or revision changes (F26, F31)
   useEffect(() => {
-    servicesRef.current = services;
+    const requestedId =
+      selectedBindingId ?? uncontrolledSelectedIdRef.current ?? services[0]?.binding_id ?? null;
+    const effectiveSelected =
+      services.find((item) => item.binding_id === requestedId) ?? services[0] ?? null;
+
     const activeRestrict = activeRestrictTargetRef.current;
     if (
       activeRestrict &&
-      !services.some(
-        (item) =>
-          item.binding_id === activeRestrict.bindingId &&
-          item.revision === activeRestrict.revision &&
-          item.status !== "revoked",
-      )
+      (!effectiveSelected ||
+        effectiveSelected.binding_id !== activeRestrict.bindingId ||
+        effectiveSelected.revision !== activeRestrict.revision ||
+        effectiveSelected.status === "revoked")
     ) {
       activeRestrictTargetRef.current = null;
       setRestrictTarget(null);
       setRestrictValidationError(null);
     }
+
     const activeDisconnect = activeDisconnectTargetRef.current;
     if (
       activeDisconnect &&
-      !services.some(
-        (item) =>
-          item.binding_id === activeDisconnect.bindingId &&
-          item.revision === activeDisconnect.revision &&
-          item.status !== "revoked",
-      )
+      (!effectiveSelected ||
+        effectiveSelected.binding_id !== activeDisconnect.bindingId ||
+        effectiveSelected.revision !== activeDisconnect.revision ||
+        effectiveSelected.status === "revoked")
     ) {
       activeDisconnectTargetRef.current = null;
       setDisconnectTarget(null);
       setDisconnectReason("");
       setDisconnectValidationError(null);
     }
-  }, [services]);
+  }, [selectedBindingId, services]);
 
   const handleSelectBinding = (bindingId: string) => {
+    uncontrolledSelectedIdRef.current = bindingId;
     setUncontrolledSelectedId(bindingId);
     setRestrictDraftTarget(null);
     setDisconnectDraftTarget(null);
@@ -1562,13 +1566,8 @@ export function ServicesPanel({
           }
           if (activeRestrictTargetRef.current === capturedTarget) {
             setRestrictDraftTarget(null);
-            if (
-              servicesRef.current.some(
-                (item) =>
-                  item.binding_id === capturedTarget.bindingId && item.status !== "revoked",
-              )
-            ) {
-              restrictToggleRef.current?.focus();
+            if (restrictToggleRef.current?.dataset.bindingId === capturedTarget.bindingId) {
+              restrictToggleRef.current.focus();
             }
           }
         } catch {
@@ -1628,13 +1627,8 @@ export function ServicesPanel({
         if (activeDisconnectTargetRef.current === capturedTarget) {
           setDisconnectDraftTarget(null);
           setDisconnectReason("");
-          if (
-            servicesRef.current.some(
-              (item) =>
-                item.binding_id === capturedTarget.bindingId && item.status !== "revoked",
-            )
-          ) {
-            disconnectToggleRef.current?.focus();
+          if (disconnectToggleRef.current?.dataset.bindingId === capturedTarget.bindingId) {
+            disconnectToggleRef.current.focus();
           }
         }
       } catch {

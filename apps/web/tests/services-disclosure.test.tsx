@@ -998,4 +998,151 @@ describe("Round 1 review regression guards (F1-F12)", () => {
     expect(revokeOutcome).not.toBeNull();
     expect(latestState.lastRevokeResult?.revocation_epoch).toBe(9);
   });
+
+  it("clears manual refresh busy state on scope change (F29), resets services on client swap (F30), and prevents focus steal on uncontrolled list reorder (F26)", async () => {
+    // 1. F29: manual refresh with autoLoad=false clears refreshing when roomId changes mid-flight
+    const neverResolvingFetch = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        }),
+    );
+
+    let probeState!: ReturnType<typeof usePrivacyServices>;
+    function RefreshProbeView({ refreshing }: { readonly refreshing: boolean }) {
+      return <div data-testid="refresh-state">{refreshing ? "busy" : "idle"}</div>;
+    }
+    function RefreshProbe({
+      roomId,
+      fetchImpl,
+      autoLoad = false,
+    }: {
+      readonly roomId: string;
+      readonly fetchImpl: typeof neverResolvingFetch;
+      readonly autoLoad?: boolean;
+    }) {
+      const state = usePrivacyServices({
+        fetchImplementation: fetchImpl,
+        roomId,
+        autoLoad,
+      });
+      probeState = state;
+      return <RefreshProbeView refreshing={state.refreshing} />;
+    }
+
+    const refreshRender = render(
+      <RefreshProbe roomId="room_alpha" fetchImpl={neverResolvingFetch} autoLoad={false} />,
+    );
+    expect(screen.getByTestId("refresh-state").textContent).toBe("idle");
+
+    act(() => {
+      void probeState.refresh();
+    });
+    expect(screen.getByTestId("refresh-state").textContent).toBe("busy");
+
+    refreshRender.rerender(
+      <RefreshProbe roomId="room_beta" fetchImpl={neverResolvingFetch} autoLoad={false} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("refresh-state").textContent).toBe("idle");
+    });
+    refreshRender.unmount();
+
+    // 2. F30: switching API clients with overlapping binding IDs and lower revision replaces previous client's binding
+    const clientA = createServicesPrivacyClient({
+      fetchImplementation: vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/me/services")) {
+          return jsonResponse({
+            principal_id: "prn_owner_demo",
+            items: [makeServiceBinding({ binding_id: "srv_shared", account_label: "Client A Account", revision: 5 })],
+            next_cursor: null,
+            total: 1,
+          });
+        }
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          pending_count: 0,
+          next_cursor: null,
+          total: 0,
+        });
+      }),
+    });
+    const clientB = createServicesPrivacyClient({
+      fetchImplementation: vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/me/services")) {
+          return jsonResponse({
+            principal_id: "prn_owner_demo",
+            items: [makeServiceBinding({ binding_id: "srv_shared", account_label: "Client B Account", revision: 1 })],
+            next_cursor: null,
+            total: 1,
+          });
+        }
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          pending_count: 0,
+          next_cursor: null,
+          total: 0,
+        });
+      }),
+    });
+
+    function ClientProbeView({ label }: { readonly label: string }) {
+      return <div data-testid="client-label">{label}</div>;
+    }
+    function ClientProbe({ client }: { readonly client: ReturnType<typeof createServicesPrivacyClient> }) {
+      const state = usePrivacyServices({ client });
+      return <ClientProbeView label={state.services[0]?.account_label ?? ""} />;
+    }
+
+    const clientRender = render(<ClientProbe client={clientA} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("client-label").textContent).toBe("Client A Account");
+    });
+
+    clientRender.rerender(<ClientProbe client={clientB} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("client-label").textContent).toBe("Client B Account");
+    });
+    clientRender.unmount();
+
+    // 3. F26: reordering uncontrolled services while A's update is in flight must not focus B's toggle
+    let resolveUpdate!: () => void;
+    const onUpdateDeferred = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve;
+        }),
+    );
+    const bindingA = makeServiceBinding({ binding_id: "srv_a", account_label: "Account A", revision: 2 });
+    const bindingB = makeServiceBinding({ binding_id: "srv_b", account_label: "Account B", revision: 1 });
+
+    const panelRender = render(<ServicesPanel services={[]} onUpdateService={onUpdateDeferred} />);
+    panelRender.rerender(<ServicesPanel services={[bindingA]} onUpdateService={onUpdateDeferred} />);
+
+    const detail = screen.getByTestId("service-detail-card");
+    fireEvent.click(within(detail).getByRole("button", { name: "Restrict access" }));
+    const restrictForm = screen.getByRole("form", {
+      name: "Restrict service scopes, bots, and rooms",
+    });
+    fireEvent.submit(restrictForm);
+
+    // Reorder list to [B, A] while A's update is still in flight
+    panelRender.rerender(
+      <ServicesPanel services={[bindingB, bindingA]} onUpdateService={onUpdateDeferred} />,
+    );
+    const bRestrictToggle = within(screen.getByTestId("service-detail-card")).getByRole("button", {
+      name: "Restrict access",
+    });
+    expect(document.activeElement).not.toBe(bRestrictToggle);
+
+    await act(async () => {
+      resolveUpdate();
+      await Promise.resolve();
+    });
+    expect(document.activeElement).not.toBe(bRestrictToggle);
+  });
 });
