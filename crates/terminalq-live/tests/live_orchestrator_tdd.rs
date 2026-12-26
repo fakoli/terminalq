@@ -2489,7 +2489,9 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: VIGIL — none",
         "DISSENT: VIGIL: n/a",
         "DISSENT: VIGIL: no dissent.",
+        "DISSENT: VIGIL — no objections.",
         "DISSENT: VIGIL MARA",
+        "DISSENT: VIGIL/MARA",
         "DISSENT: MARA — raised a rate risk note.",
     ] {
         let sentinel_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
@@ -2618,6 +2620,12 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         chief_prompt
             .system_instructions
             .contains("mandatory 'DISSENT: <CALLSIGN>")
+    );
+    assert!(
+        lede_draft_schema()["properties"]["interpretations"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("required 'DISSENT: <CALLSIGN>")
     );
 
     let vigil_only_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(

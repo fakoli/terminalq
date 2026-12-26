@@ -194,7 +194,7 @@ pub fn lede_draft_schema() -> Value {
             "interpretations": {
                 "type": ["array", "null"],
                 "items": { "type": "string" },
-                "description": "Mandate rationale plus optional metadata prefixes HEADLINE:, VERDICT:, VERDICT_CODE:, CONFIDENCE:, DISSENT:."
+                "description": "Mandate rationale plus a required 'DISSENT: <CALLSIGN> — <reason>' entry for every specialist with dissent=true and optional metadata prefixes HEADLINE:, VERDICT:, VERDICT_CODE:, CONFIDENCE:."
             },
             "citations": {
                 "type": "array",
@@ -774,7 +774,7 @@ fn contains_sensitive_or_vault_marker(value: &str) -> bool {
     contains_sensitive_marker(value) || value.to_ascii_lowercase().contains("vlt_")
 }
 
-fn is_absent_or_negated_dissent(raw: &str) -> bool {
+pub(crate) fn is_absent_or_negated_dissent(raw: &str) -> bool {
     let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     norm.is_empty()
         || matches!(
@@ -784,9 +784,12 @@ fn is_absent_or_negated_dissent(raw: &str) -> bool {
                 | "true"
                 | "yes"
                 | "no"
+                | "ok"
                 | "n/a"
+                | "n a"
                 | "na"
                 | "no dissent"
+                | "without dissent"
                 | "no objection"
                 | "no objections"
                 | "unanimous"

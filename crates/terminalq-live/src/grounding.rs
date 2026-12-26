@@ -1589,9 +1589,12 @@ fn structured_dissent_acknowledges(dissent_summary: Option<&str>, agent: NightWi
         if !contains_word_token(&lower, &callsign) {
             continue;
         }
+        // Use the exact same ASCII-alphanumeric word boundaries as
+        // `contains_word_token` so slash-separated bare callsigns (e.g.,
+        // `VIGIL/MARA`) cannot survive callsign stripping, while reusing
+        // `prompts::is_absent_or_negated_dissent` as the single sentinel check.
         let non_callsign_tokens: Vec<&str> = lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '\'')
-            .map(|tok| tok.trim_matches(|c| c == '/' || c == '\''))
+            .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|tok| {
                 !tok.is_empty() && !matches!(*tok, "mara" | "vigil" | "quill" | "ledger" | "atlas")
             })
@@ -1600,21 +1603,7 @@ fn structured_dissent_acknowledges(dissent_summary: Option<&str>, agent: NightWi
             continue;
         }
         let content = non_callsign_tokens.join(" ");
-        if matches!(
-            content.as_str(),
-            "none"
-                | "n/a"
-                | "na"
-                | "false"
-                | "true"
-                | "yes"
-                | "no"
-                | "ok"
-                | "no dissent"
-                | "no objection"
-                | "without dissent"
-                | "unanimous"
-        ) {
+        if crate::prompts::is_absent_or_negated_dissent(&content) {
             continue;
         }
         return true;
