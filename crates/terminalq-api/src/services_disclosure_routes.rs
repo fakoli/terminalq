@@ -1,0 +1,3066 @@
+//! Authenticated `/api/v1/me/services*`, `/api/v1/me/disclosures*`,
+//! `/api/v1/rooms/{room_id}/privacy-policy`, temporary-room promotion privacy
+//! hook, and per-principal authorized SSE delivery/replay
+//! (`terminalq-04-memory-services:T405`).
+//!
+//! Enforces R006, R007, R016 and D005/D007/D009:
+//! - Strict `cookieAuth`, loopback `Host`/`Origin`, `Cache-Control: no-store`,
+//!   `X-Content-Type-Options: nosniff`, and duplicate-key JSON rejection (`400`).
+//! - Read-only personal services (`portfolio`, `watchlist`, `market_data`) with
+//!   zero automatic grants; invalid write/trading scopes fail closed with HTTP
+//!   `400` (never `422`); stale revisions fail closed with HTTP `409`
+//!   `PrivacyConflictProblem`.
+//! - Immediate (`<=1s`) service revocation fires [`RevocationBus`], invalidates
+//!   dependent grants/disclosures/partitioned cache entries, emits per-principal
+//!   authorized SSE notifications (`service.revoked`), and emits
+//!   `reset (reason: authorization_changed)` on replay across the revocation
+//!   boundary without exposing revoked resources or client-side filtering.
+//! - Read-versus-disclosure proposals remain owner-visible only until owner
+//!   explicitly approves exact `(content_sha256, destination_room_id,
+//!   audience_scope, policy_version, expected_revision)`; bot self-approval
+//!   fails closed with HTTP `403`; drift or races return HTTP `409`
+//!   `PrivacyConflictProblem`.
+//! - Temporary rooms surface pre-creation expiry/survival rules, default memory
+//!   capture to `disabled` (with optional recall disablement), refuse expired
+//!   access, and retain only explicitly confirmed content, audience and
+//!   retention policy via [`RoomPromotionPrivacyHook`].
+
+#![forbid(unsafe_code)]
+
+use crate::auth::{AuthState, Session};
+use crate::errors::{
+    CACHE_CONTROL_NO_STORE, ForbiddenCode, NotFoundCode, PROBLEM_MEDIA_TYPE, ProblemDetails,
+    ProblemFieldError, sanitize_problem_instance,
+};
+use crate::policy_guard::{
+    apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
+};
+use crate::rooms_lifecycle::{RoomPromotionHookContext, RoomPromotionPrivacyHook};
+use crate::routes;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::{Path, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::stream;
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use terminalq_domain::bot::BotId;
+use terminalq_domain::bot_run::BotRunId;
+use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
+use terminalq_domain::ids::{IdempotencyKey, Revision};
+use terminalq_domain::policy::{
+    BotActionAttribution, CallerIdentity, CallerResolutionInput, OperationKind, PolicyService,
+    PrincipalRole, ProtectedSurface, ResolvedCaller,
+};
+use terminalq_domain::room::RoomId;
+use terminalq_runtime::revocation_bus::{AccountRef, RevocationBus, ServiceBindingRegistration};
+use terminalq_store::disclosures::{
+    DecideDisclosureRequest, DisclosureAudienceScope, DisclosureDecisionKind, DisclosureList,
+    DisclosureStatus, DisclosureStore, DisclosureStoreError, ListDisclosuresFilter,
+    MemoryCaptureMode, PRIVACY_DURABLE_EVENT_TYPES, PrivacyDurableEvent, PromotionRetentionPolicy,
+    RecordPromotionConfirmationRequest, RoomPrivacyPolicy, TemporaryRoomPrivacyRules,
+    UpdateRoomPrivacyPolicyRequest, default_temporary_room_privacy_rules,
+};
+use terminalq_store::events::{EventStore, EventStoreError, ReplayCursor};
+use terminalq_store::room_lifecycle::RoomDetailRecord;
+use terminalq_store::service_bindings::{
+    ConnectServiceBindingRequest, PrivacyConflictCode, RevokeServiceBindingRequest, ServiceBinding,
+    ServiceBindingError, ServiceBindingStore, ServiceConnectionStatus, ServiceProcessingPolicy,
+    ServiceProviderKind, UpdateServiceBindingRequest, VaultStatus,
+};
+use tokio::sync::mpsc;
+
+const ME_SERVICES_PATH: &str = "/api/v1/me/services";
+const ME_SERVICE_ITEM_PATH: &str = "/api/v1/me/services/{binding_id}";
+const ME_SERVICE_REVOKE_PATH: &str = "/api/v1/me/services/{binding_id}/revoke";
+const ME_DISCLOSURES_PATH: &str = "/api/v1/me/disclosures";
+const ME_DISCLOSURE_DECIDE_PATH: &str = "/api/v1/me/disclosures/{disclosure_id}/decide";
+const ROOM_PRIVACY_POLICY_PATH: &str = "/api/v1/rooms/{room_id}/privacy-policy";
+const ROOM_EVENTS_PATH: &str = "/api/v1/rooms/{room_id}/events";
+
+const FALLBACK_SERVICES_INSTANCE: &str = "/api/v1/me/services";
+const FALLBACK_DISCLOSURES_INSTANCE: &str = "/api/v1/me/disclosures";
+const FALLBACK_PRIVACY_INSTANCE: &str = "/api/v1/rooms/_/privacy-policy";
+const FALLBACK_EVENTS_INSTANCE: &str = "/api/v1/rooms/_/events";
+
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+const MAX_IDENTIFIER_LEN: usize = 128;
+const DEFAULT_LIST_LIMIT: usize = 50;
+const MAX_LIST_LIMIT: usize = 100;
+const SSE_SUBSCRIBER_QUEUE_BOUND: usize = 64;
+const SSE_REPLAY_EVENT_CAP: usize = 10_000;
+const SSE_SUBSCRIBER_CAP: usize = 1_024;
+
+/// Frozen OpenAPI constants for `components.schemas.PrivacyConflictProblem` (HTTP 409).
+pub const PROBLEM_SAFE_TYPE_PRIVACY_CONFLICT: &str =
+    "https://terminalq.local/problems/privacy-conflict";
+pub const PROBLEM_SAFE_TITLE_PRIVACY_CONFLICT: &str = "Conflict";
+pub const PROBLEM_SAFE_DETAIL_PRIVACY_CONFLICT: &str =
+    "The privacy operation could not be completed because of a conflict.";
+
+/// Closed RFC 9457 `409 PrivacyConflictProblem` payload matching `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrivacyConflictProblem {
+    #[serde(rename = "type")]
+    pub problem_type: &'static str,
+    pub title: &'static str,
+    pub status: u16,
+    pub detail: &'static str,
+    pub code: &'static str,
+    pub instance: String,
+}
+
+impl PrivacyConflictProblem {
+    pub fn new(code: PrivacyConflictCode, instance: impl Into<String>) -> Self {
+        Self {
+            problem_type: PROBLEM_SAFE_TYPE_PRIVACY_CONFLICT,
+            title: PROBLEM_SAFE_TITLE_PRIVACY_CONFLICT,
+            status: StatusCode::CONFLICT.as_u16(),
+            detail: PROBLEM_SAFE_DETAIL_PRIVACY_CONFLICT,
+            code: code.as_str(),
+            instance: sanitize_problem_instance(&instance.into()),
+        }
+    }
+}
+
+/// Serializes an exact RFC 9457 `409 PrivacyConflictProblem` response with
+/// `application/problem+json` and `Cache-Control: no-store`.
+pub fn privacy_conflict_response(code: PrivacyConflictCode, instance: &str) -> Response {
+    let problem = PrivacyConflictProblem::new(code, instance);
+    let Ok(body) = serde_json::to_vec(&problem) else {
+        return routes::internal_problem(instance);
+    };
+    let mut response = (StatusCode::CONFLICT, body).into_response();
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(PROBLEM_MEDIA_TYPE));
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+    );
+    apply_no_store_headers(&mut response);
+    response
+}
+
+/// Returns the server-authored temporary-room expiry and survival rules surfaced
+/// before creating or contributing to a temporary room (R016, D005).
+pub fn temporary_room_privacy_rules_preview(
+    ttl_hours: Option<u32>,
+) -> Result<TemporaryRoomPrivacyRules, DisclosureStoreError> {
+    default_temporary_room_privacy_rules(ttl_hours)
+}
+
+// ============================================================================
+// Wire response & request models matching contracts/openapi.yaml
+// ============================================================================
+
+/// Wire response matching `components.schemas.ServiceBindingList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceBindingListResponse {
+    pub principal_id: String,
+    pub items: Vec<ServiceBinding>,
+    pub next_cursor: Option<String>,
+    pub total: u64,
+}
+
+/// Wire response matching `components.schemas.ServiceRevokeResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRevokeResultResponse {
+    pub binding: ServiceBinding,
+    pub revocation_epoch: u64,
+    pub policy_version: u64,
+    pub invalidated_disclosure_count: u64,
+    pub invalidated_cache_entries: u64,
+    pub revoked_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceConnectWireRequest {
+    provider: String,
+    account_ref: String,
+    account_label: String,
+    granted_scopes: Vec<String>,
+    vault_ref: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceUpdateWireRequest {
+    expected_revision: u64,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    account_label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string_vec")]
+    granted_scopes: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string_vec")]
+    permitted_bot_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string_vec")]
+    permitted_room_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_non_null_processing_policy")]
+    processing_policy: Option<ServiceProcessingPolicy>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    expires_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_non_null_bool")]
+    renew_binding: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRevokeWireRequest {
+    expected_revision: u64,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisclosureDecisionWireRequest {
+    decision: String,
+    expected_revision: u64,
+    expected_content_sha256: String,
+    expected_destination_room_id: String,
+    expected_audience_scope: String,
+    expected_policy_version: u64,
+    #[serde(default, deserialize_with = "deserialize_non_null_bool")]
+    acknowledge_non_recallable: Option<bool>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoomPrivacyPolicyUpdateWireRequest {
+    expected_policy_version: u64,
+    memory_capture_mode: String,
+    memory_recall_enabled: bool,
+    allow_service_invocations: bool,
+    allowed_service_providers: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_bool")]
+    local_only_processing: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    idempotency_key: Option<String>,
+}
+
+// ============================================================================
+// Per-principal authorized SSE hub, stream and replay
+// ============================================================================
+
+/// Encoded SSE frame matching `contracts/events.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedSseFrame {
+    pub id: Option<i64>,
+    pub event: String,
+    pub data: serde_json::Value,
+}
+
+impl AuthorizedSseFrame {
+    pub fn encode(&self) -> String {
+        let data = serde_json::to_string(&self.data).expect("SSE JSON frame is serializable");
+        match self.id {
+            Some(id) => format!("id: {id}\nevent: {}\ndata: {data}\n\n", self.event),
+            None => format!("event: {}\ndata: {data}\n\n", self.event),
+        }
+    }
+
+    fn reset(room_id: &RoomId, reason: &'static str) -> Self {
+        Self {
+            id: None,
+            event: "reset".to_owned(),
+            data: serde_json::json!({
+                "required": true,
+                "reason": reason,
+                "snapshot_url": format!("/api/v1/rooms/{}/snapshot", room_id.as_str()),
+            }),
+        }
+    }
+}
+
+const RESET_NONE: u8 = 0;
+const RESET_AUTH_CHANGED: u8 = 1;
+const RESET_QUEUE_OVERFLOW: u8 = 2;
+
+struct AuthorizedSubscriber {
+    room_id: String,
+    principal_id: String,
+    sender: mpsc::Sender<AuthorizedSseFrame>,
+    reset_signal: Arc<AtomicU8>,
+}
+
+#[derive(Default)]
+struct AuthorizedSseHubInner {
+    next_id: u64,
+    subscribers: HashMap<u64, AuthorizedSubscriber>,
+    /// Per `(room_id, principal_id)` watermark sequence at which authorization
+    /// changed (service revocation, room policy tightening, member removal).
+    /// Any replay request with `Last-Event-ID < watermark` receives
+    /// `reset (reason: authorization_changed)` instead of replaying stale events.
+    auth_change_watermarks: HashMap<(String, String), i64>,
+    /// Revoked service binding IDs tracked for defense-in-depth replay filtering.
+    revoked_binding_ids: HashSet<String>,
+}
+
+/// Per-principal authorized SSE delivery and replay service.
+///
+/// Ensures:
+/// - Server-side per-principal filtering on both live delivery and `Last-Event-ID`
+///   replay (no client-side filtering; non-owners never observe another user's
+///   `service.revoked`, `disclosure.requested`, `disclosure.resolved`,
+///   `memory.updated` or `deletion.progressed` events).
+/// - Expired temporary rooms are refused before opening a stream.
+/// - Revocation / authorization changes emit `reset (reason: authorization_changed)`
+///   to affected streams and on replay across the revocation boundary without
+///   exposing revoked resources.
+#[derive(Clone)]
+pub struct AuthorizedPrivacySseService {
+    event_store: EventStore,
+    disclosure_store: DisclosureStore,
+    inner: Arc<Mutex<AuthorizedSseHubInner>>,
+}
+
+impl AuthorizedPrivacySseService {
+    pub fn new(event_store: EventStore, disclosure_store: DisclosureStore) -> Self {
+        Self {
+            event_store,
+            disclosure_store,
+            inner: Arc::new(Mutex::new(AuthorizedSseHubInner::default())),
+        }
+    }
+
+    /// Publishes a committed durable event strictly to authorized live
+    /// subscribers of `event.room_id()`. Privacy events with
+    /// `payload.owner_principal_id` are delivered ONLY to that owner.
+    pub fn publish_authorized(&self, event: &PrivacyDurableEvent) -> usize {
+        let Ok(envelope) = event.envelope() else {
+            return 0;
+        };
+        let owner_only = extract_privacy_event_owner(event.event_type(), &envelope);
+        let frame = AuthorizedSseFrame {
+            id: Some(event.room_sequence()),
+            event: event.event_type().to_owned(),
+            data: envelope,
+        };
+        let room_id = event.room_id().as_str();
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let mut delivered = 0_usize;
+        inner.subscribers.retain(|_, sub| {
+            if sub.room_id != room_id {
+                return true;
+            }
+            if let Some(required_owner) = owner_only.as_deref() {
+                if sub.principal_id != required_owner {
+                    return true;
+                }
+            }
+            match sub.sender.try_send(frame.clone()) {
+                Ok(()) => {
+                    delivered += 1;
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    sub.reset_signal
+                        .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        });
+        delivered
+    }
+
+    /// Records a service revocation boundary on `room_id`:
+    /// 1. Delivers the authorized `service.revoked` notification to active
+    ///    streams belonging strictly to `owner_principal_id` (never to others).
+    /// 2. Marks the revocation watermark for `(room_id, owner_principal_id)` and
+    ///    records `binding_id` as revoked so any replay with `Last-Event-ID`
+    ///    before this boundary emits `reset (reason: authorization_changed)`
+    ///    without exposing revoked resources.
+    /// 3. Signals `reset (reason: authorization_changed)` to any non-owner live
+    ///    subscribers in `room_id` whose effective authorization may have changed,
+    ///    without sending them the owner's `service.revoked` frame.
+    pub fn notify_service_revoked(
+        &self,
+        owner_principal_id: &PrincipalId,
+        binding_id: &str,
+        revoked_event: &PrivacyDurableEvent,
+    ) -> usize {
+        let delivered = self.publish_authorized(revoked_event);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.revoked_binding_ids.insert(binding_id.to_owned());
+            let room_key = revoked_event.room_id().as_str().to_owned();
+            let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
+            let seq = revoked_event.room_sequence();
+            let entry = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
+            *entry = (*entry).max(seq);
+
+            // Signal non-owner subscribers in the affected room to reset without
+            // exposing the owner's private service.revoked payload.
+            let mut other_principals = Vec::new();
+            inner.subscribers.retain(|_, sub| {
+                if sub.room_id == room_key && sub.principal_id != owner_principal_id.as_str() {
+                    sub.reset_signal
+                        .store(RESET_AUTH_CHANGED, Ordering::Release);
+                    other_principals.push(sub.principal_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for other in other_principals {
+                let entry = inner
+                    .auth_change_watermarks
+                    .entry((room_key.clone(), other))
+                    .or_insert(0);
+                *entry = (*entry).max(seq);
+            }
+        }
+        delivered
+    }
+
+    /// Signals `reset (reason: authorization_changed)` to active streams for
+    /// `(room_id, principal_id)` and records the replay watermark so stale
+    /// `Last-Event-ID` replays emit `reset (reason: authorization_changed)`.
+    pub fn signal_authorization_changed(
+        &self,
+        room_id: &RoomId,
+        principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let key = (
+            room_id.as_str().to_owned(),
+            principal_id.as_str().to_owned(),
+        );
+        let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
+        *entry = (*entry).max(watermark_seq.max(1));
+
+        let mut reset_count = 0_usize;
+        inner.subscribers.retain(|_, sub| {
+            if sub.room_id == room_id.as_str() && sub.principal_id == principal_id.as_str() {
+                sub.reset_signal
+                    .store(RESET_AUTH_CHANGED, Ordering::Release);
+                reset_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        reset_count
+    }
+
+    /// Opens an authorized per-principal SSE stream for `(principal_id, room_id)`.
+    pub async fn subscribe(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+        last_event_id: Option<&str>,
+        now: &str,
+    ) -> Result<AuthorizedSseStream, AuthorizedSseError> {
+        match self.disclosure_store.is_room_expired(room_id, now).await {
+            Ok(true) => return Err(AuthorizedSseError::Unauthorized),
+            Ok(false) => {}
+            Err(DisclosureStoreError::NotFound) => return Err(AuthorizedSseError::RoomNotFound),
+            Err(_) => return Err(AuthorizedSseError::Unavailable),
+        }
+
+        self.event_store
+            .authorize_room(principal_id, room_id)
+            .await
+            .map_err(|err| match err {
+                EventStoreError::RoomNotFound => AuthorizedSseError::RoomNotFound,
+                EventStoreError::Unauthorized => AuthorizedSseError::Unauthorized,
+                _ => AuthorizedSseError::Unavailable,
+            })?;
+
+        let cursor = last_event_id.map(parse_last_event_id).transpose()?;
+        let cursor_seq = match cursor {
+            Some(ReplayCursor::Sequence(s)) => Some(s),
+            Some(ReplayCursor::AheadOfStore) => None,
+            None => None,
+        };
+
+        // Check authorization-change watermark BEFORE replaying any durable rows:
+        // a client replaying from before a revocation/auth-change boundary MUST
+        // receive `reset (reason: authorization_changed)` without exposing
+        // revoked resources.
+        let auth_change_watermark = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| AuthorizedSseError::Unavailable)?;
+            inner
+                .auth_change_watermarks
+                .get(&(
+                    room_id.as_str().to_owned(),
+                    principal_id.as_str().to_owned(),
+                ))
+                .copied()
+        };
+        if let Some(watermark) = auth_change_watermark {
+            let needs_reset = match cursor_seq {
+                Some(seq) => seq < watermark,
+                None => cursor.is_none(),
+            };
+            if needs_reset {
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    "authorization_changed",
+                ));
+            }
+        }
+
+        // Register subscriber before replaying so live events emitted during
+        // replay are not missed.
+        let (sub_id, receiver, reset_signal) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AuthorizedSseError::Unavailable)?;
+            if inner.subscribers.len() >= SSE_SUBSCRIBER_CAP {
+                return Err(AuthorizedSseError::Unavailable);
+            }
+            let (sender, receiver) = mpsc::channel(SSE_SUBSCRIBER_QUEUE_BOUND);
+            let reset_signal = Arc::new(AtomicU8::new(RESET_NONE));
+            let id = inner.next_id;
+            inner.next_id = inner.next_id.wrapping_add(1);
+            inner.subscribers.insert(
+                id,
+                AuthorizedSubscriber {
+                    room_id: room_id.as_str().to_owned(),
+                    principal_id: principal_id.as_str().to_owned(),
+                    sender,
+                    reset_signal: Arc::clone(&reset_signal),
+                },
+            );
+            (id, receiver, reset_signal)
+        };
+
+        let after_seq = match cursor {
+            Some(ReplayCursor::Sequence(s)) => s,
+            Some(ReplayCursor::AheadOfStore) => i64::MAX,
+            None => 0,
+        };
+        let (first_retained, latest_sequence, replayed_events) = match self
+            .disclosure_store
+            .replay_room_events(room_id, after_seq.min(i64::MAX - 1), SSE_REPLAY_EVENT_CAP)
+            .await
+        {
+            Ok(data) => data,
+            Err(_) => {
+                self.unregister(sub_id);
+                return Err(AuthorizedSseError::Unavailable);
+            }
+        };
+
+        if matches!(cursor, Some(ReplayCursor::AheadOfStore))
+            || cursor_seq.is_some_and(|s| s > latest_sequence)
+        {
+            self.unregister(sub_id);
+            return Ok(AuthorizedSseStream::terminal_reset(
+                room_id.clone(),
+                "sequence_gap",
+            ));
+        }
+        if first_retained > 1 && cursor_seq.is_none_or(|s| s < first_retained - 1) {
+            self.unregister(sub_id);
+            return Ok(AuthorizedSseStream::terminal_reset(
+                room_id.clone(),
+                "replay_expired",
+            ));
+        }
+
+        let mut initial_frames = VecDeque::new();
+        let mut last_replayed_seq = cursor_seq.unwrap_or(0);
+        for event in replayed_events {
+            last_replayed_seq = event.room_sequence();
+            let Ok(envelope) = event.envelope() else {
+                continue;
+            };
+            // Strict server-side per-principal authorization filter:
+            if let Some(required_owner) = extract_privacy_event_owner(event.event_type(), &envelope)
+            {
+                if required_owner != principal_id.as_str() {
+                    continue;
+                }
+            }
+            initial_frames.push_back(AuthorizedSseFrame {
+                id: Some(event.room_sequence()),
+                event: event.event_type().to_owned(),
+                data: envelope,
+            });
+        }
+
+        Ok(AuthorizedSseStream {
+            room_id: room_id.clone(),
+            initial: initial_frames,
+            close_after_initial: false,
+            closed: false,
+            last_delivered_seq: last_replayed_seq,
+            receiver: Some(receiver),
+            reset_signal,
+            sub_id: Some(sub_id),
+            hub: Some(Arc::clone(&self.inner)),
+        })
+    }
+
+    fn unregister(&self, sub_id: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.subscribers.remove(&sub_id);
+        }
+    }
+}
+
+/// Errors opening an authorized SSE stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizedSseError {
+    InvalidLastEventId,
+    Unauthorized,
+    RoomNotFound,
+    Unavailable,
+}
+
+/// Live + replay per-principal authorized SSE stream.
+pub struct AuthorizedSseStream {
+    room_id: RoomId,
+    initial: VecDeque<AuthorizedSseFrame>,
+    close_after_initial: bool,
+    closed: bool,
+    last_delivered_seq: i64,
+    receiver: Option<mpsc::Receiver<AuthorizedSseFrame>>,
+    reset_signal: Arc<AtomicU8>,
+    sub_id: Option<u64>,
+    hub: Option<Arc<Mutex<AuthorizedSseHubInner>>>,
+}
+
+impl AuthorizedSseStream {
+    fn terminal_reset(room_id: RoomId, reason: &'static str) -> Self {
+        Self {
+            initial: VecDeque::from([AuthorizedSseFrame::reset(&room_id, reason)]),
+            room_id,
+            close_after_initial: true,
+            closed: false,
+            last_delivered_seq: 0,
+            receiver: None,
+            reset_signal: Arc::new(AtomicU8::new(RESET_NONE)),
+            sub_id: None,
+            hub: None,
+        }
+    }
+
+    /// Returns the next authorized SSE frame, or `None` once closed.
+    pub async fn next_frame(&mut self) -> Option<AuthorizedSseFrame> {
+        loop {
+            if self.closed {
+                return None;
+            }
+            if let Some(frame) = self.initial.pop_front() {
+                if self.close_after_initial && self.initial.is_empty() {
+                    self.close();
+                }
+                return Some(frame);
+            }
+            if let Some(reason) = self.take_reset_reason() {
+                self.close();
+                return Some(AuthorizedSseFrame::reset(&self.room_id, reason));
+            }
+            let Some(rx) = self.receiver.as_mut() else {
+                self.close();
+                return None;
+            };
+            match rx.recv().await {
+                Some(frame) => {
+                    if let Some(seq) = frame.id {
+                        if seq <= self.last_delivered_seq {
+                            continue;
+                        }
+                        self.last_delivered_seq = seq;
+                    }
+                    return Some(frame);
+                }
+                None => {
+                    if let Some(reason) = self.take_reset_reason() {
+                        self.close();
+                        return Some(AuthorizedSseFrame::reset(&self.room_id, reason));
+                    }
+                    self.close();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn take_reset_reason(&self) -> Option<&'static str> {
+        match self.reset_signal.swap(RESET_NONE, Ordering::AcqRel) {
+            RESET_AUTH_CHANGED => Some("authorization_changed"),
+            RESET_QUEUE_OVERFLOW => Some("queue_overflow"),
+            _ => None,
+        }
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.receiver = None;
+        if let (Some(sub_id), Some(hub)) = (self.sub_id.take(), self.hub.take()) {
+            if let Ok(mut inner) = hub.lock() {
+                inner.subscribers.remove(&sub_id);
+            }
+        }
+    }
+}
+
+impl Drop for AuthorizedSseStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn extract_privacy_event_owner(event_type: &str, envelope: &serde_json::Value) -> Option<String> {
+    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) {
+        return None;
+    }
+    envelope
+        .get("payload")
+        .and_then(|p| p.get("owner_principal_id"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_last_event_id(raw: &str) -> Result<ReplayCursor, AuthorizedSseError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AuthorizedSseError::InvalidLastEventId);
+    }
+    match raw.parse::<i64>() {
+        Ok(seq) => Ok(ReplayCursor::Sequence(seq)),
+        Err(_) => Ok(ReplayCursor::AheadOfStore),
+    }
+}
+
+// ============================================================================
+// Shared route state & RoomPromotionPrivacyHook implementation
+// ============================================================================
+
+#[derive(Clone)]
+struct CachedIdempotencyEntry {
+    fingerprint: [u8; 32],
+    status: StatusCode,
+    body_json: serde_json::Value,
+}
+
+type ServiceIdempotencyCache =
+    Arc<Mutex<HashMap<(String, String, String), CachedIdempotencyEntry>>>;
+
+/// Shared state for `/api/v1/me/services*`, `/api/v1/me/disclosures*`,
+/// `/api/v1/rooms/{room_id}/privacy-policy` and authorized privacy SSE routes.
+#[derive(Clone)]
+pub struct ServicesDisclosureState {
+    auth: AuthState,
+    service_store: ServiceBindingStore,
+    disclosure_store: DisclosureStore,
+    revocation_bus: Arc<RevocationBus>,
+    sse: AuthorizedPrivacySseService,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    service_idempotency: ServiceIdempotencyCache,
+}
+
+impl ServicesDisclosureState {
+    pub fn new(
+        auth: AuthState,
+        service_store: ServiceBindingStore,
+        disclosure_store: DisclosureStore,
+        revocation_bus: Arc<RevocationBus>,
+    ) -> Self {
+        let event_store = EventStore::new(disclosure_store.pool().clone());
+        let sse = AuthorizedPrivacySseService::new(event_store, disclosure_store.clone());
+        Self {
+            auth,
+            service_store,
+            disclosure_store,
+            revocation_bus,
+            sse,
+            clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+            service_idempotency: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Overrides the wall clock for deterministic expiry and revocation tests.
+    pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub fn service_store(&self) -> &ServiceBindingStore {
+        &self.service_store
+    }
+
+    pub fn disclosure_store(&self) -> &DisclosureStore {
+        &self.disclosure_store
+    }
+
+    pub fn revocation_bus(&self) -> &Arc<RevocationBus> {
+        &self.revocation_bus
+    }
+
+    pub fn sse(&self) -> &AuthorizedPrivacySseService {
+        &self.sse
+    }
+
+    /// Returns a [`RoomPromotionPrivacyHook`] backed by this state's
+    /// [`DisclosureStore`], [`RevocationBus`] and [`AuthorizedPrivacySseService`]
+    /// for wiring into [`crate::rooms_lifecycle::RoomsLifecycleState::with_promotion_privacy_hook`].
+    pub fn promotion_privacy_hook(&self) -> Arc<dyn RoomPromotionPrivacyHook> {
+        Arc::new(DisclosurePromotionPrivacyHook {
+            disclosure_store: self.disclosure_store.clone(),
+            revocation_bus: Arc::clone(&self.revocation_bus),
+            sse: self.sse.clone(),
+        })
+    }
+
+    fn now_utc(&self) -> DateTime<Utc> {
+        (self.clock)()
+    }
+
+    fn now_utc_string(&self) -> String {
+        self.now_utc().to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    fn now_epoch_ms(&self) -> u64 {
+        u64::try_from(self.now_utc().timestamp_millis().max(0)).unwrap_or(0)
+    }
+}
+
+struct DisclosurePromotionPrivacyHook {
+    disclosure_store: DisclosureStore,
+    revocation_bus: Arc<RevocationBus>,
+    sse: AuthorizedPrivacySseService,
+}
+
+impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
+    fn before_promote<'a>(
+        &'a self,
+        ctx: &'a RoomPromotionHookContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if ctx.actor_is_bot {
+                return Err(
+                    ProblemDetails::forbidden(ForbiddenCode::Forbidden, &ctx.instance)
+                        .into_response(),
+                );
+            }
+
+            let mut errors = Vec::new();
+            if ctx.retained_content_ids.is_none() {
+                errors.push(ProblemFieldError::sanitized(
+                    "retained_content_ids",
+                    "confirmation_required",
+                    "Explicit retained_content_ids confirmation is required when promoting a temporary room.",
+                ));
+            }
+            if ctx.audience_scope.is_none() {
+                errors.push(ProblemFieldError::sanitized(
+                    "audience_scope",
+                    "confirmation_required",
+                    "Explicit audience_scope confirmation is required when promoting a temporary room.",
+                ));
+            }
+            if ctx.retention_policy.is_none() {
+                errors.push(ProblemFieldError::sanitized(
+                    "retention_policy",
+                    "confirmation_required",
+                    "Explicit retention_policy confirmation is required when promoting a temporary room.",
+                ));
+            }
+            if !errors.is_empty() {
+                return Err(ProblemDetails::validation(&ctx.instance, errors).into_response());
+            }
+
+            // Allow idempotent replay of an already-promoted room to reach
+            // RoomLifecycleStore::promote_room's idempotency check.
+            let timestamp_ms = DateTime::parse_from_rfc3339(&ctx.now)
+                .ok()
+                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                .unwrap_or(0);
+            match self
+                .disclosure_store
+                .verify_active_temporary_room_for_owner(
+                    &ctx.actor_principal_id,
+                    &ctx.room_id,
+                    &ctx.now,
+                    timestamp_ms,
+                )
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(DisclosureStoreError::Conflict { .. }) if ctx.idempotency_key.is_some() => {
+                    Ok(())
+                }
+                Err(DisclosureStoreError::RoomExpired) => Err(privacy_conflict_response(
+                    PrivacyConflictCode::PolicyChanged,
+                    &ctx.instance,
+                )),
+                Err(error) => Err(disclosure_error_response(&ctx.instance, error, true)),
+            }
+        })
+    }
+
+    fn after_promote<'a>(
+        &'a self,
+        ctx: &'a RoomPromotionHookContext,
+        promoted: &'a RoomDetailRecord,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let audience_scope = ctx
+                .audience_scope
+                .as_deref()
+                .ok_or_else(|| {
+                    routes::validation(
+                        &ctx.instance,
+                        "audience_scope",
+                        "confirmation_required",
+                        "Explicit audience_scope confirmation is required.",
+                    )
+                })
+                .and_then(|raw| {
+                    DisclosureAudienceScope::parse(raw)
+                        .map_err(|err| disclosure_error_response(&ctx.instance, err, true))
+                })?;
+            let retention_policy = ctx
+                .retention_policy
+                .as_deref()
+                .ok_or_else(|| {
+                    routes::validation(
+                        &ctx.instance,
+                        "retention_policy",
+                        "confirmation_required",
+                        "Explicit retention_policy confirmation is required.",
+                    )
+                })
+                .and_then(|raw| {
+                    PromotionRetentionPolicy::parse(raw)
+                        .map_err(|err| disclosure_error_response(&ctx.instance, err, true))
+                })?;
+
+            let now_dt = DateTime::parse_from_rfc3339(&ctx.now)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| DateTime::<Utc>::from(std::time::SystemTime::now()));
+            let timestamp_ms = u64::try_from(now_dt.timestamp_millis().max(0)).unwrap_or(0);
+            let caller = resolve_owner_caller(
+                self.disclosure_store.policy(),
+                &ctx.actor_principal_id,
+                timestamp_ms,
+            )
+            .map_err(|_| {
+                ProblemDetails::forbidden(ForbiddenCode::Forbidden, &ctx.instance).into_response()
+            })?;
+
+            let outcome = self
+                .disclosure_store
+                .record_promotion_confirmation(
+                    &caller,
+                    &ctx.room_id,
+                    RecordPromotionConfirmationRequest {
+                        retained_content_ids: ctx.retained_content_ids.clone().unwrap_or_default(),
+                        retained_memory_scope: ctx.retained_memory_scope.clone(),
+                        audience_scope,
+                        retention_policy,
+                        enable_durable_memory: promoted.policy.durable_memory_enabled,
+                        now: ctx.now.clone(),
+                        timestamp_epoch_ms: timestamp_ms,
+                    },
+                )
+                .await
+                .map_err(|err| disclosure_error_response(&ctx.instance, err, true))?;
+
+            let _ = self.revocation_bus.advance_policy_version(
+                &ctx.actor_principal_id,
+                outcome.policy.policy_version,
+                now_dt,
+            );
+            for evt in &outcome.invalidated_disclosure_events {
+                self.sse.publish_authorized(evt);
+            }
+            Ok(())
+        })
+    }
+}
+
+// ============================================================================
+// Routers
+// ============================================================================
+
+/// Builds the authenticated, loopback-guarded REST router for
+/// `/api/v1/me/services*`, `/api/v1/me/disclosures*`, and
+/// `/api/v1/rooms/{room_id}/privacy-policy`.
+pub fn router(state: ServicesDisclosureState) -> Router {
+    Router::new()
+        .route(ME_SERVICES_PATH, get(list_services).post(connect_service))
+        .route(ME_SERVICE_ITEM_PATH, get(get_service).patch(update_service))
+        .route(ME_SERVICE_REVOKE_PATH, post(revoke_service))
+        .route(ME_DISCLOSURES_PATH, get(list_disclosures))
+        .route(ME_DISCLOSURE_DECIDE_PATH, post(decide_disclosure))
+        .route(
+            ROOM_PRIVACY_POLICY_PATH,
+            get(get_room_privacy_policy).put(update_room_privacy_policy),
+        )
+        .layer(middleware::from_fn(enforce_privacy_request_safety))
+        .with_state(state)
+}
+
+/// Builds the authenticated, loopback-guarded per-principal authorized SSE
+/// router for `GET /api/v1/rooms/{room_id}/events`.
+pub fn authorized_sse_router(state: ServicesDisclosureState) -> Router {
+    Router::new()
+        .route(ROOM_EVENTS_PATH, get(room_authorized_events))
+        .layer(middleware::from_fn(enforce_privacy_request_safety))
+        .with_state(state)
+}
+
+/// Builds the combined REST + per-principal authorized SSE router.
+pub fn router_with_authorized_sse(state: ServicesDisclosureState) -> Router {
+    router(state.clone()).merge(authorized_sse_router(state))
+}
+
+async fn enforce_privacy_request_safety(request: Request, next: Next) -> Response {
+    let instance = safe_privacy_request_instance(request.uri().path());
+    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+        let mut response = ProblemDetails::forbidden(code, &instance).into_response();
+        apply_no_store_headers(&mut response);
+        return response;
+    }
+    let mut response = next.run(request).await;
+    apply_no_store_headers(&mut response);
+    response
+}
+
+// ============================================================================
+// Service Binding handlers (/api/v1/me/services*)
+// ============================================================================
+
+async fn list_services(
+    State(state): State<ServicesDisclosureState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.service_store.policy(),
+        &headers,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        ME_SERVICES_PATH,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+
+    let params = match parse_query_params(
+        uri.query(),
+        &["provider", "status", "vault_status", "limit", "cursor"],
+        ME_SERVICES_PATH,
+    ) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+
+    let provider_filter = match params.get("provider").map(String::as_str) {
+        Some(raw) => match ServiceProviderKind::parse(raw) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return routes::validation(
+                    ME_SERVICES_PATH,
+                    "provider",
+                    "invalid_enum",
+                    "Provider must be portfolio, watchlist or market_data.",
+                );
+            }
+        },
+        None => None,
+    };
+    let status_filter = match params.get("status").map(String::as_str) {
+        Some(raw) => match ServiceConnectionStatus::parse(raw) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return routes::validation(
+                    ME_SERVICES_PATH,
+                    "status",
+                    "invalid_enum",
+                    "Status must be connected, expired, revoked or unavailable.",
+                );
+            }
+        },
+        None => None,
+    };
+    let vault_status_filter = match params.get("vault_status").map(String::as_str) {
+        Some(raw) => match VaultStatus::parse(raw) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return routes::validation(
+                    ME_SERVICES_PATH,
+                    "vault_status",
+                    "invalid_enum",
+                    "Vault status must be available, unavailable or revoked.",
+                );
+            }
+        },
+        None => None,
+    };
+    let limit = match parse_limit_param(params.get("limit").map(String::as_str), ME_SERVICES_PATH) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let offset =
+        match parse_cursor_param(params.get("cursor").map(String::as_str), ME_SERVICES_PATH) {
+            Ok(offset) => offset,
+            Err(response) => return response,
+        };
+
+    let now = state.now_utc_string();
+    let all = match state
+        .service_store
+        .list_for_owner(&caller, &now, state.now_epoch_ms())
+        .await
+    {
+        Ok(items) => items,
+        Err(err) => return service_error_response(ME_SERVICES_PATH, err),
+    };
+
+    let filtered: Vec<ServiceBinding> = all
+        .into_iter()
+        .filter(|b| {
+            provider_filter.is_none_or(|p| b.provider == p)
+                && status_filter.is_none_or(|s| b.status == s)
+                && vault_status_filter.is_none_or(|v| b.vault_status == v)
+        })
+        .collect();
+
+    let total = filtered.len() as u64;
+    let end = offset.saturating_add(limit).min(filtered.len());
+    let page = if offset < filtered.len() {
+        filtered[offset..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let next_cursor = if end < filtered.len() {
+        Some(format!("off_{end}"))
+    } else {
+        None
+    };
+
+    routes::json_response(
+        StatusCode::OK,
+        ServiceBindingListResponse {
+            principal_id: caller.initiating_user_id().as_str().to_owned(),
+            items: page,
+            next_cursor,
+            total,
+        },
+    )
+}
+
+async fn connect_service(
+    State(state): State<ServicesDisclosureState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.service_store.policy(),
+        &headers,
+        OperationKind::Write,
+        state.now_epoch_ms(),
+        ME_SERVICES_PATH,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            ME_SERVICES_PATH,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            ME_SERVICES_PATH,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let req: ServiceConnectWireRequest = match parse_strict_json_body(ME_SERVICES_PATH, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if IdempotencyKey::parse(key).is_err() {
+            return routes::validation(
+                ME_SERVICES_PATH,
+                "idempotency_key",
+                "invalid_format",
+                "Idempotency key must contain 8 to 128 contract-safe characters.",
+            );
+        }
+    }
+
+    let provider = match ServiceProviderKind::parse(&req.provider) {
+        Ok(p) => p,
+        Err(err) => return service_error_response(ME_SERVICES_PATH, err),
+    };
+
+    if caller.bot_attribution().is_some() {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, ME_SERVICES_PATH)
+            .into_response();
+    }
+
+    let fingerprint = fingerprint_service_connect(&req);
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Some(cached_resp) = check_service_idempotency(
+            &state.service_idempotency,
+            caller.initiating_user_id().as_str(),
+            "service_connect",
+            key,
+            &fingerprint,
+            ME_SERVICES_PATH,
+        ) {
+            return cached_resp;
+        }
+    }
+
+    let now = state.now_utc_string();
+    let binding_id = derive_service_binding_id(
+        caller.initiating_user_id().as_str(),
+        provider,
+        &req.account_ref,
+        &req.vault_ref,
+    );
+
+    let binding = match state
+        .service_store
+        .connect(
+            &caller,
+            ConnectServiceBindingRequest {
+                binding_id,
+                provider,
+                account_ref: req.account_ref,
+                account_label: req.account_label,
+                granted_scopes: req.granted_scopes,
+                vault_ref: req.vault_ref,
+                vault_status: VaultStatus::Available,
+                processing_policy: None,
+                expires_at: req.expires_at,
+                now,
+                timestamp_epoch_ms: state.now_epoch_ms(),
+            },
+        )
+        .await
+    {
+        Ok(binding) => binding,
+        Err(err) => return service_error_response(ME_SERVICES_PATH, err),
+    };
+
+    // Register binding on RevocationBus so immediate <=1s revocation propagates.
+    if let Ok(account_ref) = AccountRef::parse(&binding.account_ref) {
+        let _ = state
+            .revocation_bus
+            .register_service_binding(ServiceBindingRegistration {
+                binding_id: binding.binding_id.clone(),
+                owner_principal_id: caller.initiating_user_id().clone(),
+                account_ref,
+                policy_version: binding.policy_version,
+            });
+    }
+
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Ok(value) = serde_json::to_value(&binding) {
+            store_service_idempotency(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_connect",
+                key,
+                fingerprint,
+                StatusCode::CREATED,
+                value,
+            );
+        }
+    }
+
+    routes::json_response(StatusCode::CREATED, binding)
+}
+
+async fn get_service(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (binding_id, instance) = match parse_prefixed_path(
+        path,
+        "binding_id",
+        "/api/v1/me/services/",
+        None,
+        "/api/v1/me/services/_",
+    ) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.service_store.policy(),
+        &headers,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+
+    let now = state.now_utc_string();
+    match state
+        .service_store
+        .get(&caller, &binding_id, &now, state.now_epoch_ms())
+        .await
+    {
+        Ok(binding) => routes::json_response(StatusCode::OK, binding),
+        Err(err) => service_error_response(&instance, err),
+    }
+}
+
+async fn update_service(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let (binding_id, instance) = match parse_prefixed_path(
+        path,
+        "binding_id",
+        "/api/v1/me/services/",
+        None,
+        "/api/v1/me/services/_",
+    ) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.service_store.policy(),
+        &headers,
+        OperationKind::Write,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            &instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let req: ServiceUpdateWireRequest = match parse_strict_json_body(&instance, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+
+    if req.expected_revision == 0 {
+        return routes::validation(
+            &instance,
+            "expected_revision",
+            "out_of_range",
+            "Expected revision must be at least 1.",
+        );
+    }
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if IdempotencyKey::parse(key).is_err() {
+            return routes::validation(
+                &instance,
+                "idempotency_key",
+                "invalid_format",
+                "Idempotency key must contain 8 to 128 contract-safe characters.",
+            );
+        }
+    }
+
+    if caller.bot_attribution().is_some() {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
+    }
+
+    let fingerprint = fingerprint_service_update(&binding_id, &req);
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Some(cached_resp) = check_service_idempotency(
+            &state.service_idempotency,
+            caller.initiating_user_id().as_str(),
+            "service_update",
+            key,
+            &fingerprint,
+            &instance,
+        ) {
+            return cached_resp;
+        }
+    }
+
+    let expected_revision = match Revision::new(req.expected_revision) {
+        Ok(rev) => rev,
+        Err(_) => {
+            return routes::validation(
+                &instance,
+                "expected_revision",
+                "out_of_range",
+                "Expected revision is invalid.",
+            );
+        }
+    };
+
+    let permitted_bot_ids = match req.permitted_bot_ids {
+        Some(raw_bots) => {
+            let mut seen = BTreeSet::new();
+            let mut parsed = Vec::with_capacity(raw_bots.len());
+            for raw in raw_bots {
+                if !is_prefixed_identifier(&raw) || !seen.insert(raw.clone()) {
+                    return routes::validation(
+                        &instance,
+                        "permitted_bot_ids",
+                        "invalid_identifier",
+                        "Permitted bot identifiers must be unique contract identifiers.",
+                    );
+                }
+                match BotId::parse(raw) {
+                    Ok(id) => parsed.push(id),
+                    Err(_) => {
+                        return routes::validation(
+                            &instance,
+                            "permitted_bot_ids",
+                            "invalid_identifier",
+                            "Permitted bot identifier is invalid.",
+                        );
+                    }
+                }
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let permitted_room_ids = match req.permitted_room_ids {
+        Some(raw_rooms) => {
+            let mut seen = BTreeSet::new();
+            let mut parsed = Vec::with_capacity(raw_rooms.len());
+            for raw in raw_rooms {
+                if !is_prefixed_identifier(&raw) || !seen.insert(raw.clone()) {
+                    return routes::validation(
+                        &instance,
+                        "permitted_room_ids",
+                        "invalid_identifier",
+                        "Permitted room identifiers must be unique contract identifiers.",
+                    );
+                }
+                match RoomId::parse(raw) {
+                    Ok(id) => parsed.push(id),
+                    Err(_) => {
+                        return routes::validation(
+                            &instance,
+                            "permitted_room_ids",
+                            "invalid_identifier",
+                            "Permitted room identifier is invalid.",
+                        );
+                    }
+                }
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let now_dt = state.now_utc();
+    let now = state.now_utc_string();
+    let prior_rooms: BTreeSet<String> = state
+        .service_store
+        .get(&caller, &binding_id, &now, state.now_epoch_ms())
+        .await
+        .ok()
+        .map(|b| b.permitted_room_ids.into_iter().collect())
+        .unwrap_or_default();
+
+    let updated = match state
+        .service_store
+        .update(
+            &caller,
+            &binding_id,
+            UpdateServiceBindingRequest {
+                expected_revision,
+                account_label: req.account_label,
+                granted_scopes: req.granted_scopes,
+                bot_grants: None,
+                permitted_bot_ids,
+                permitted_room_ids,
+                processing_policy: req.processing_policy,
+                expires_at: req.expires_at,
+                vault_status: None,
+                renew_binding: req.renew_binding.unwrap_or(false),
+                now,
+                timestamp_epoch_ms: state.now_epoch_ms(),
+            },
+        )
+        .await
+    {
+        Ok(binding) => binding,
+        Err(err) => return service_error_response(&instance, err),
+    };
+
+    let _ = state.revocation_bus.advance_policy_version(
+        caller.initiating_user_id(),
+        updated.policy_version,
+        now_dt,
+    );
+
+    // Signal authorization_changed on any room removed from permitted_room_ids.
+    let next_rooms: BTreeSet<&str> = updated
+        .permitted_room_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for removed_room in prior_rooms {
+        if !next_rooms.contains(removed_room.as_str()) {
+            if let Ok(rid) = RoomId::parse(removed_room) {
+                let watermark = state
+                    .disclosure_store
+                    .current_room_event_sequence(&rid)
+                    .await
+                    .unwrap_or(0)
+                    .max(1);
+                state.sse.signal_authorization_changed(
+                    &rid,
+                    caller.initiating_user_id(),
+                    watermark,
+                );
+            }
+        }
+    }
+
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Ok(value) = serde_json::to_value(&updated) {
+            store_service_idempotency(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_update",
+                key,
+                fingerprint,
+                StatusCode::OK,
+                value,
+            );
+        }
+    }
+
+    routes::json_response(StatusCode::OK, updated)
+}
+
+async fn revoke_service(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let (binding_id, instance) = match parse_prefixed_path(
+        path,
+        "binding_id",
+        "/api/v1/me/services/",
+        Some("revoke"),
+        "/api/v1/me/services/_/revoke",
+    ) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.service_store.policy(),
+        &headers,
+        OperationKind::Delete,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            &instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let req: ServiceRevokeWireRequest = match parse_strict_json_body(&instance, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+
+    if req.expected_revision == 0 {
+        return routes::validation(
+            &instance,
+            "expected_revision",
+            "out_of_range",
+            "Expected revision must be at least 1.",
+        );
+    }
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if IdempotencyKey::parse(key).is_err() {
+            return routes::validation(
+                &instance,
+                "idempotency_key",
+                "invalid_format",
+                "Idempotency key must contain 8 to 128 contract-safe characters.",
+            );
+        }
+    }
+
+    if caller.bot_attribution().is_some() {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
+    }
+
+    let fingerprint = fingerprint_service_revoke(&binding_id, &req);
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Some(cached_resp) = check_service_idempotency(
+            &state.service_idempotency,
+            caller.initiating_user_id().as_str(),
+            "service_revoke",
+            key,
+            &fingerprint,
+            &instance,
+        ) {
+            return cached_resp;
+        }
+    }
+
+    let expected_revision = match Revision::new(req.expected_revision) {
+        Ok(rev) => rev,
+        Err(_) => {
+            return routes::validation(
+                &instance,
+                "expected_revision",
+                "out_of_range",
+                "Expected revision is invalid.",
+            );
+        }
+    };
+
+    let now_dt = state.now_utc();
+    let now = state.now_utc_string();
+
+    // Capture previously permitted rooms before revocation clears grants.
+    let mut affected_rooms: BTreeSet<String> = state
+        .service_store
+        .get(&caller, &binding_id, &now, state.now_epoch_ms())
+        .await
+        .ok()
+        .map(|b| b.permitted_room_ids.into_iter().collect())
+        .unwrap_or_default();
+    if let Ok(owner_rooms) = state
+        .disclosure_store
+        .list_owner_room_ids(caller.initiating_user_id())
+        .await
+    {
+        for room_id in owner_rooms {
+            affected_rooms.insert(room_id.as_str().to_owned());
+        }
+    }
+
+    let revoked = match state
+        .service_store
+        .revoke(
+            &caller,
+            &binding_id,
+            RevokeServiceBindingRequest {
+                expected_revision,
+                reason: req.reason,
+                now: now.clone(),
+                timestamp_epoch_ms: state.now_epoch_ms(),
+            },
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => return service_error_response(&instance, err),
+    };
+
+    // Immediately (<=1s) fire RevocationBus to invalidate grants, pending
+    // disclosures and attached AuthPartitionedCache entries synchronously.
+    let bus_receipt = state
+        .revocation_bus
+        .revoke_service_binding(&binding_id, now_dt)
+        .ok();
+    let invalidated_cache_entries = bus_receipt
+        .as_ref()
+        .map(|r| u64::try_from(r.invalidated_cache_entries).unwrap_or(0))
+        .unwrap_or(0);
+    let bus_invalidated_disclosures = bus_receipt
+        .as_ref()
+        .map(|r| u64::try_from(r.invalidated_disclosure_ids.len()).unwrap_or(0))
+        .unwrap_or(0);
+    let effective_revocation_epoch = bus_receipt
+        .as_ref()
+        .map(|r| r.revocation_epoch.max(revoked.revocation_epoch))
+        .unwrap_or(revoked.revocation_epoch)
+        .max(1);
+    let invalidated_disclosure_count = revoked
+        .invalidated_disclosure_count
+        .max(bus_invalidated_disclosures);
+
+    // Emit durable metadata-only `service.revoked` events to affected rooms and
+    // push per-principal authorized SSE notifications + replay reset boundaries.
+    for room_id_str in affected_rooms {
+        let Ok(room_id) = RoomId::parse(room_id_str) else {
+            continue;
+        };
+        if let Ok(event) = state
+            .disclosure_store
+            .append_service_revoked_event(
+                &room_id,
+                caller.initiating_user_id(),
+                &revoked.binding.binding_id,
+                revoked.binding.provider,
+                revoked.binding.vault_status,
+                revoked.binding.status,
+                effective_revocation_epoch,
+                revoked.policy_version.get(),
+                revoked.binding.revision,
+                invalidated_disclosure_count,
+                &revoked.revoked_at,
+            )
+            .await
+        {
+            state.sse.notify_service_revoked(
+                caller.initiating_user_id(),
+                &revoked.binding.binding_id,
+                &event,
+            );
+        }
+    }
+
+    let response_payload = ServiceRevokeResultResponse {
+        binding: revoked.binding,
+        revocation_epoch: effective_revocation_epoch,
+        policy_version: revoked.policy_version.get(),
+        invalidated_disclosure_count,
+        invalidated_cache_entries,
+        revoked_at: revoked.revoked_at,
+    };
+
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if let Ok(value) = serde_json::to_value(&response_payload) {
+            store_service_idempotency(
+                &state.service_idempotency,
+                caller.initiating_user_id().as_str(),
+                "service_revoke",
+                key,
+                fingerprint,
+                StatusCode::OK,
+                value,
+            );
+        }
+    }
+
+    routes::json_response(StatusCode::OK, response_payload)
+}
+
+// ============================================================================
+// Disclosure handlers (/api/v1/me/disclosures*)
+// ============================================================================
+
+async fn list_disclosures(
+    State(state): State<ServicesDisclosureState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.disclosure_store.policy(),
+        &headers,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        ME_DISCLOSURES_PATH,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+
+    let params = match parse_query_params(
+        uri.query(),
+        &["status", "room_id", "limit", "cursor"],
+        ME_DISCLOSURES_PATH,
+    ) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+
+    let status = match params.get("status").map(String::as_str) {
+        Some(raw) => match DisclosureStatus::parse(raw) {
+            Ok(st) => Some(st),
+            Err(err) => return disclosure_error_response(ME_DISCLOSURES_PATH, err, false),
+        },
+        None => None,
+    };
+    let room_id = match params.get("room_id").map(String::as_str) {
+        Some(raw) => {
+            if !is_prefixed_identifier(raw) {
+                return routes::validation(
+                    ME_DISCLOSURES_PATH,
+                    "room_id",
+                    "invalid_identifier",
+                    "Room identifier is invalid.",
+                );
+            }
+            match RoomId::parse(raw) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return routes::validation(
+                        ME_DISCLOSURES_PATH,
+                        "room_id",
+                        "invalid_identifier",
+                        "Room identifier is invalid.",
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    let limit =
+        match parse_limit_param(params.get("limit").map(String::as_str), ME_DISCLOSURES_PATH) {
+            Ok(limit) => Some(limit),
+            Err(response) => return response,
+        };
+    if let Some(raw_cursor) = params.get("cursor").map(String::as_str) {
+        if parse_cursor_param(Some(raw_cursor), ME_DISCLOSURES_PATH).is_err() {
+            return routes::validation(
+                ME_DISCLOSURES_PATH,
+                "cursor",
+                "invalid_cursor",
+                "Cursor format is invalid.",
+            );
+        }
+    }
+
+    let filter = ListDisclosuresFilter {
+        status,
+        room_id,
+        limit,
+        cursor: params.get("cursor").cloned(),
+        now: state.now_utc_string(),
+        timestamp_epoch_ms: state.now_epoch_ms(),
+    };
+
+    match state.disclosure_store.list_proposals(&caller, filter).await {
+        Ok(list) => {
+            let list: DisclosureList = list;
+            routes::json_response(StatusCode::OK, list)
+        }
+        Err(err) => disclosure_error_response(ME_DISCLOSURES_PATH, err, false),
+    }
+}
+
+async fn decide_disclosure(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let (disclosure_id, instance) = match parse_prefixed_path(
+        path,
+        "disclosure_id",
+        "/api/v1/me/disclosures/",
+        Some("decide"),
+        "/api/v1/me/disclosures/_/decide",
+    ) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.disclosure_store.policy(),
+        &headers,
+        OperationKind::Write,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            &instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let req: DisclosureDecisionWireRequest = match parse_strict_json_body(&instance, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+
+    let decision = match DisclosureDecisionKind::parse(&req.decision) {
+        Ok(d) => d,
+        Err(err) => return disclosure_error_response(&instance, err, true),
+    };
+    let expected_revision = match Revision::new(req.expected_revision) {
+        Ok(rev) if rev.get() >= 1 => rev,
+        _ => {
+            return routes::validation(
+                &instance,
+                "expected_revision",
+                "out_of_range",
+                "Expected revision must be at least 1.",
+            );
+        }
+    };
+    if !is_prefixed_identifier(&req.expected_destination_room_id) {
+        return routes::validation(
+            &instance,
+            "expected_destination_room_id",
+            "invalid_identifier",
+            "Expected destination room identifier is invalid.",
+        );
+    }
+    let expected_destination_room_id = match RoomId::parse(req.expected_destination_room_id) {
+        Ok(id) => id,
+        Err(_) => {
+            return routes::validation(
+                &instance,
+                "expected_destination_room_id",
+                "invalid_identifier",
+                "Expected destination room identifier is invalid.",
+            );
+        }
+    };
+    let expected_audience_scope = match DisclosureAudienceScope::parse(&req.expected_audience_scope)
+    {
+        Ok(scope) => scope,
+        Err(err) => return disclosure_error_response(&instance, err, true),
+    };
+    let idempotency_key = match req.idempotency_key.as_deref() {
+        Some(raw) => match IdempotencyKey::parse(raw) {
+            Ok(key) => Some(key),
+            Err(_) => {
+                return routes::validation(
+                    &instance,
+                    "idempotency_key",
+                    "invalid_format",
+                    "Idempotency key must contain 8 to 128 contract-safe characters.",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let outcome = match state
+        .disclosure_store
+        .decide_proposal(
+            &caller,
+            &disclosure_id,
+            DecideDisclosureRequest {
+                decision,
+                expected_revision,
+                expected_content_sha256: req.expected_content_sha256,
+                expected_destination_room_id,
+                expected_audience_scope,
+                expected_policy_version: req.expected_policy_version,
+                acknowledge_non_recallable: req.acknowledge_non_recallable,
+                note: req.note,
+                idempotency_key,
+                now: state.now_utc_string(),
+                timestamp_epoch_ms: state.now_epoch_ms(),
+            },
+        )
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => return disclosure_error_response(&instance, err, true),
+    };
+
+    // Publish metadata-only `disclosure.resolved` strictly to owner's SSE stream.
+    state.sse.publish_authorized(&outcome.event);
+
+    routes::json_response(StatusCode::OK, outcome.result)
+}
+
+// ============================================================================
+// Room Privacy Policy handlers (/api/v1/rooms/{room_id}/privacy-policy)
+// ============================================================================
+
+async fn get_room_privacy_policy(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (room_id, instance) = match parse_room_id_path(path, "privacy-policy") {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.disclosure_store.policy(),
+        &headers,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+
+    let now = state.now_utc_string();
+    match state
+        .disclosure_store
+        .get_room_privacy_policy(&caller, &room_id, &now, state.now_epoch_ms())
+        .await
+    {
+        Ok(policy) => {
+            let policy: RoomPrivacyPolicy = policy;
+            routes::json_response(StatusCode::OK, policy)
+        }
+        Err(err) => disclosure_error_response(&instance, err, false),
+    }
+}
+
+async fn update_room_privacy_policy(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let (room_id, instance) = match parse_room_id_path(path, "privacy-policy") {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.disclosure_store.policy(),
+        &headers,
+        OperationKind::Write,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    if !routes::is_application_json(&headers) {
+        return routes::validation(
+            &instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        );
+    }
+    let req: RoomPrivacyPolicyUpdateWireRequest = match parse_strict_json_body(&instance, body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+
+    let memory_capture_mode = match MemoryCaptureMode::parse(&req.memory_capture_mode) {
+        Ok(mode) => mode,
+        Err(err) => return disclosure_error_response(&instance, err, true),
+    };
+    let mut allowed_service_providers = Vec::with_capacity(req.allowed_service_providers.len());
+    for raw in &req.allowed_service_providers {
+        match ServiceProviderKind::parse(raw) {
+            Ok(p) => allowed_service_providers.push(p),
+            Err(_) => {
+                return routes::validation(
+                    &instance,
+                    "allowed_service_providers",
+                    "invalid_enum",
+                    "Allowed service provider must be portfolio, watchlist or market_data.",
+                );
+            }
+        }
+    }
+    let idempotency_key = match req.idempotency_key.as_deref() {
+        Some(raw) => match IdempotencyKey::parse(raw) {
+            Ok(key) => Some(key),
+            Err(_) => {
+                return routes::validation(
+                    &instance,
+                    "idempotency_key",
+                    "invalid_format",
+                    "Idempotency key must contain 8 to 128 contract-safe characters.",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let now_dt = state.now_utc();
+    let outcome = match state
+        .disclosure_store
+        .update_room_privacy_policy(
+            &caller,
+            &room_id,
+            UpdateRoomPrivacyPolicyRequest {
+                expected_policy_version: req.expected_policy_version,
+                memory_capture_mode,
+                memory_recall_enabled: req.memory_recall_enabled,
+                allow_service_invocations: req.allow_service_invocations,
+                allowed_service_providers,
+                local_only_processing: req.local_only_processing,
+                idempotency_key,
+                now: state.now_utc_string(),
+                timestamp_epoch_ms: state.now_epoch_ms(),
+            },
+        )
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => return disclosure_error_response(&instance, err, true),
+    };
+
+    let _ = state.revocation_bus.advance_policy_version(
+        caller.initiating_user_id(),
+        outcome.policy.policy_version,
+        now_dt,
+    );
+    for event in &outcome.invalidated_disclosure_events {
+        state.sse.publish_authorized(event);
+    }
+
+    routes::json_response(StatusCode::OK, outcome.policy)
+}
+
+// ============================================================================
+// Per-principal authorized SSE handler (GET /api/v1/rooms/{room_id}/events)
+// ============================================================================
+
+async fn room_authorized_events(
+    State(state): State<ServicesDisclosureState>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let (room_id, instance) = match parse_room_id_path(path, "events") {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let caller = match authenticate_resolved_caller(
+        &state.auth,
+        state.disclosure_store.policy(),
+        &headers,
+        OperationKind::Read,
+        state.now_epoch_ms(),
+        &instance,
+    ) {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() {
+        return routes::validation(
+            &instance,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed for this operation.",
+        );
+    }
+    let last_event_id_header = HeaderName::from_static("last-event-id");
+    let mut cursors = headers.get_all(&last_event_id_header).iter();
+    let last_event_id = match cursors.next() {
+        Some(value) => match value.to_str() {
+            Ok(v) if cursors.next().is_none() => Some(v),
+            _ => {
+                return routes::validation(
+                    &instance,
+                    "Last-Event-ID",
+                    "invalid_format",
+                    "Last-Event-ID must be one decimal value.",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let stream = match state
+        .sse
+        .subscribe(
+            caller.initiating_user_id(),
+            &room_id,
+            last_event_id,
+            &state.now_utc_string(),
+        )
+        .await
+    {
+        Ok(stream) => stream,
+        Err(AuthorizedSseError::InvalidLastEventId) => {
+            return routes::validation(
+                &instance,
+                "Last-Event-ID",
+                "invalid_format",
+                "Last-Event-ID must be one decimal value.",
+            );
+        }
+        Err(AuthorizedSseError::Unauthorized) => {
+            return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
+        }
+        Err(AuthorizedSseError::RoomNotFound) => {
+            return ProblemDetails::not_found(NotFoundCode::RoomNotFound, &instance)
+                .into_response();
+        }
+        Err(AuthorizedSseError::Unavailable) => {
+            return ProblemDetails::unavailable(&instance).into_response();
+        }
+    };
+
+    let frames = stream::unfold(stream, |mut stream| async move {
+        stream.next_frame().await.map(|frame| {
+            let bytes = Bytes::from(frame.encode());
+            (Ok::<Bytes, std::convert::Infallible>(bytes), stream)
+        })
+    });
+    let mut response = Response::new(Body::from_stream(frames));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+    );
+    response
+}
+
+// ============================================================================
+// Authentication, error mapping, query & strict JSON helpers
+// ============================================================================
+
+#[allow(clippy::result_large_err)]
+fn authenticate_resolved_caller(
+    auth: &AuthState,
+    policy: PolicyService,
+    headers: &HeaderMap,
+    operation: OperationKind,
+    timestamp_epoch_ms: u64,
+    instance: &str,
+) -> Result<ResolvedCaller, Response> {
+    let session = routes::authenticated_session(auth, headers);
+    let supplied = extract_client_supplied_principals(headers);
+    let caller_identity = session.as_ref().and_then(session_to_caller_identity);
+    let resolution = policy.resolve_caller(CallerResolutionInput {
+        authenticated_session: caller_identity,
+        client_supplied_principal_ids: &supplied,
+        surface: ProtectedSurface::Rest,
+        operation,
+        policy_revision: Revision::new(1).expect("revision 1"),
+        timestamp_epoch_ms,
+    });
+    match resolution {
+        Ok((caller, _audit)) => Ok(caller),
+        Err(denial) => {
+            if session.is_none()
+                && denial.reason == terminalq_domain::policy::PolicyDenialReason::Unauthenticated
+            {
+                Err(routes::unauthorized(instance))
+            } else {
+                Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response())
+            }
+        }
+    }
+}
+
+fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
+    let principal_id = PrincipalId::parse(session.principal.principal_id).ok()?;
+    match session.principal.kind {
+        "human" => {
+            let principal = Principal::new(
+                principal_id,
+                PrincipalKind::Human,
+                session.principal.display_name,
+            )
+            .ok()?;
+            let role = match session.principal.role {
+                "owner" => PrincipalRole::Owner,
+                "member" => PrincipalRole::Member,
+                "reader" => PrincipalRole::Reader,
+                _ => return None,
+            };
+            CallerIdentity::authenticated_human(principal, session.session_id.clone(), role).ok()
+        }
+        "bot" => {
+            let bot_principal = Principal::new(
+                principal_id,
+                PrincipalKind::Bot,
+                session.principal.display_name,
+            )
+            .ok()?;
+            let owner_id = PrincipalId::parse(
+                session
+                    .principal
+                    .owner_principal_id
+                    .unwrap_or("prn_owner_human"),
+            )
+            .ok()?;
+            let owner_principal =
+                Principal::new(owner_id, PrincipalKind::Human, "Workspace Owner").ok()?;
+            let bot_id = BotId::parse(session.principal.principal_id).ok()?;
+            let room_id = RoomId::parse("room_bot_session").ok()?;
+            let run_id = BotRunId::parse("run_bot_session").ok()?;
+            let attr = BotActionAttribution::new(
+                bot_principal,
+                bot_id,
+                owner_principal,
+                session.session_id.clone(),
+                PrincipalRole::Owner,
+                room_id,
+                run_id,
+            )
+            .ok()?;
+            Some(CallerIdentity::Bot(attr))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_owner_caller(
+    policy: PolicyService,
+    owner_id: &PrincipalId,
+    timestamp_epoch_ms: u64,
+) -> Result<ResolvedCaller, ()> {
+    let principal = Principal::new(owner_id.clone(), PrincipalKind::Human, "Workspace Owner")
+        .map_err(|_| ())?;
+    let caller_identity =
+        CallerIdentity::authenticated_human(principal, "ses_hook_promotion", PrincipalRole::Owner)
+            .map_err(|_| ())?;
+    policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(caller_identity),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Rest,
+            operation: OperationKind::Write,
+            policy_revision: Revision::new(1).expect("revision 1"),
+            timestamp_epoch_ms,
+        })
+        .map(|(caller, _)| caller)
+        .map_err(|_| ())
+}
+
+fn service_error_response(instance: &str, error: ServiceBindingError) -> Response {
+    match error {
+        ServiceBindingError::Validation(err) => ProblemDetails::validation(
+            instance,
+            vec![ProblemFieldError::sanitized(
+                err.field, err.code, err.detail,
+            )],
+        )
+        .into_response(),
+        ServiceBindingError::Unauthorized(_) => {
+            ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response()
+        }
+        ServiceBindingError::Conflict { code, .. } => privacy_conflict_response(code, instance),
+        ServiceBindingError::NotFound => {
+            ProblemDetails::not_found(NotFoundCode::NotFound, instance).into_response()
+        }
+        ServiceBindingError::Storage(_) => ProblemDetails::unavailable(instance).into_response(),
+        ServiceBindingError::CorruptData(_) => routes::internal_problem(instance),
+    }
+}
+
+fn disclosure_error_response(
+    instance: &str,
+    error: DisclosureStoreError,
+    conflict_on_expired: bool,
+) -> Response {
+    match error {
+        DisclosureStoreError::Validation(err) => ProblemDetails::validation(
+            instance,
+            vec![ProblemFieldError::sanitized(
+                err.field, err.code, err.detail,
+            )],
+        )
+        .into_response(),
+        DisclosureStoreError::Unauthorized(_) => {
+            ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response()
+        }
+        DisclosureStoreError::Conflict { code, .. } => privacy_conflict_response(code, instance),
+        DisclosureStoreError::RoomExpired => {
+            if conflict_on_expired {
+                privacy_conflict_response(PrivacyConflictCode::PolicyChanged, instance)
+            } else {
+                ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response()
+            }
+        }
+        DisclosureStoreError::NotFound => {
+            ProblemDetails::not_found(NotFoundCode::NotFound, instance).into_response()
+        }
+        DisclosureStoreError::Storage(_) => ProblemDetails::unavailable(instance).into_response(),
+        DisclosureStoreError::CorruptData(_) => routes::internal_problem(instance),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_prefixed_path(
+    path: Result<Path<String>, PathRejection>,
+    field: &'static str,
+    prefix: &str,
+    suffix: Option<&str>,
+    fallback: &str,
+) -> Result<(String, String), Response> {
+    let raw = match path {
+        Ok(Path(val)) => val,
+        Err(_) => {
+            return Err(routes::validation(
+                fallback,
+                field,
+                "invalid_identifier",
+                "Identifier is invalid.",
+            ));
+        }
+    };
+    if !is_prefixed_identifier(&raw) {
+        return Err(routes::validation(
+            fallback,
+            field,
+            "invalid_identifier",
+            "Identifier is invalid.",
+        ));
+    }
+    let instance = match suffix {
+        Some(sub) => format!("{prefix}{raw}/{sub}"),
+        None => format!("{prefix}{raw}"),
+    };
+    Ok((raw, instance))
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_room_id_path(
+    path: Result<Path<String>, PathRejection>,
+    suffix: &str,
+) -> Result<(RoomId, String), Response> {
+    let fallback = format!("/api/v1/rooms/_/{suffix}");
+    let raw = match path {
+        Ok(Path(val)) => val,
+        Err(_) => {
+            return Err(routes::validation(
+                &fallback,
+                "room_id",
+                "invalid_identifier",
+                "Room identifier is invalid.",
+            ));
+        }
+    };
+    if !is_prefixed_identifier(&raw) {
+        return Err(routes::validation(
+            &fallback,
+            "room_id",
+            "invalid_identifier",
+            "Room identifier is invalid.",
+        ));
+    }
+    let Ok(room_id) = RoomId::parse(raw.clone()) else {
+        return Err(routes::validation(
+            &fallback,
+            "room_id",
+            "invalid_identifier",
+            "Room identifier is invalid.",
+        ));
+    };
+    Ok((room_id, format!("/api/v1/rooms/{raw}/{suffix}")))
+}
+
+fn safe_privacy_request_instance(path: &str) -> String {
+    if path == ME_SERVICES_PATH {
+        return ME_SERVICES_PATH.to_owned();
+    }
+    if path == ME_DISCLOSURES_PATH {
+        return ME_DISCLOSURES_PATH.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/me/services/") {
+        let mut parts = rest.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        if parts.next().is_none() && is_prefixed_identifier(first) {
+            return match second {
+                None => format!("/api/v1/me/services/{first}"),
+                Some("revoke") => format!("/api/v1/me/services/{first}/revoke"),
+                _ => FALLBACK_SERVICES_INSTANCE.to_owned(),
+            };
+        }
+        return FALLBACK_SERVICES_INSTANCE.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/me/disclosures/") {
+        let mut parts = rest.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        if parts.next().is_none() && is_prefixed_identifier(first) && second == Some("decide") {
+            return format!("/api/v1/me/disclosures/{first}/decide");
+        }
+        return FALLBACK_DISCLOSURES_INSTANCE.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/rooms/") {
+        let mut parts = rest.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next();
+        if parts.next().is_none() && is_prefixed_identifier(first) {
+            return match second {
+                Some("privacy-policy") => format!("/api/v1/rooms/{first}/privacy-policy"),
+                Some("events") => format!("/api/v1/rooms/{first}/events"),
+                _ => FALLBACK_PRIVACY_INSTANCE.to_owned(),
+            };
+        }
+        if rest.ends_with("/events") {
+            return FALLBACK_EVENTS_INSTANCE.to_owned();
+        }
+    }
+    FALLBACK_PRIVACY_INSTANCE.to_owned()
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_query_params(
+    query: Option<&str>,
+    allowed: &[&str],
+    instance: &str,
+) -> Result<HashMap<String, String>, Response> {
+    let mut map = HashMap::new();
+    let Some(query) = query else {
+        return Ok(map);
+    };
+    if query.is_empty() {
+        return Ok(map);
+    }
+    for pair in query.split('&') {
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            return Err(routes::validation(
+                instance,
+                "$query",
+                "invalid_query",
+                "Query parameters must be key=value pairs.",
+            ));
+        };
+        if !allowed.contains(&raw_k) {
+            return Err(routes::validation(
+                instance,
+                "$query",
+                "unknown_parameter",
+                "Unknown query parameter is not allowed.",
+            ));
+        }
+        if map.contains_key(raw_k) {
+            return Err(routes::validation(
+                instance,
+                "$query",
+                "duplicate_parameter",
+                "Duplicate query parameters are not allowed.",
+            ));
+        }
+        let decoded_v = percent_decode_simple(raw_v).ok_or_else(|| {
+            routes::validation(
+                instance,
+                "$query",
+                "invalid_query",
+                "Query parameter value encoding is invalid.",
+            )
+        })?;
+        map.insert(raw_k.to_owned(), decoded_v);
+    }
+    Ok(map)
+}
+
+fn percent_decode_simple(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = from_hex_digit(bytes[i + 1])?;
+            let lo = from_hex_digit(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn from_hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_limit_param(raw: Option<&str>, instance: &str) -> Result<usize, Response> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_LIST_LIMIT);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        routes::validation(
+            instance,
+            "limit",
+            "out_of_range",
+            "Limit must be an integer between 1 and 100.",
+        )
+    })?;
+    if !(1..=MAX_LIST_LIMIT).contains(&parsed) {
+        return Err(routes::validation(
+            instance,
+            "limit",
+            "out_of_range",
+            "Limit must be an integer between 1 and 100.",
+        ));
+    }
+    Ok(parsed)
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_cursor_param(raw: Option<&str>, instance: &str) -> Result<usize, Response> {
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    if raw.is_empty()
+        || raw.len() > MAX_IDENTIFIER_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'=' | b'-'))
+    {
+        return Err(routes::validation(
+            instance,
+            "cursor",
+            "invalid_cursor",
+            "Cursor format is invalid.",
+        ));
+    }
+    let Some(rest) = raw.strip_prefix("off_") else {
+        return Err(routes::validation(
+            instance,
+            "cursor",
+            "invalid_cursor",
+            "Cursor format is invalid.",
+        ));
+    };
+    rest.parse::<usize>().map_err(|_| {
+        routes::validation(
+            instance,
+            "cursor",
+            "invalid_cursor",
+            "Cursor format is invalid.",
+        )
+    })
+}
+
+fn is_prefixed_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(underscore) = value.find('_') else {
+        return false;
+    };
+    let valid_len = (3..=MAX_IDENTIFIER_LEN).contains(&bytes.len());
+    let valid_prefix = underscore >= 1
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..underscore]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let suffix = &bytes[underscore + 1..];
+    let valid_suffix = !suffix.is_empty()
+        && (suffix[0].is_ascii_lowercase() || suffix[0].is_ascii_digit())
+        && suffix.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        });
+    valid_len && valid_prefix && valid_suffix
+}
+
+fn derive_service_binding_id(
+    owner_principal_id: &str,
+    provider: ServiceProviderKind,
+    account_ref: &str,
+    vault_ref: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:service_binding:v1\0");
+    hasher.update(owner_principal_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(provider.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(account_ref.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(vault_ref.as_bytes());
+    let digest = hasher.finalize();
+    format!("bnd_{}", encode_hex(&digest[..12]))
+}
+
+fn fingerprint_service_connect(req: &ServiceConnectWireRequest) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:svc_connect:v1\0");
+    hasher.update(req.provider.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.account_ref.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.account_label.as_bytes());
+    hasher.update(b"\0");
+    for s in &req.granted_scopes {
+        hasher.update(s.as_bytes());
+        hasher.update(b",");
+    }
+    hasher.update(b"\0");
+    hasher.update(req.vault_ref.as_bytes());
+    hasher.update(b"\0");
+    if let Some(exp) = req.expires_at.as_deref() {
+        hasher.update(exp.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn fingerprint_service_update(binding_id: &str, req: &ServiceUpdateWireRequest) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:svc_update:v1\0");
+    hasher.update(binding_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.expected_revision.to_be_bytes());
+    hasher.update(b"\0");
+    if let Some(label) = req.account_label.as_deref() {
+        hasher.update(label.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(scopes) = req.granted_scopes.as_ref() {
+        for s in scopes {
+            hasher.update(s.as_bytes());
+            hasher.update(b",");
+        }
+    }
+    hasher.update(b"\0");
+    if let Some(bots) = req.permitted_bot_ids.as_ref() {
+        for b in bots {
+            hasher.update(b.as_bytes());
+            hasher.update(b",");
+        }
+    }
+    hasher.update(b"\0");
+    if let Some(rooms) = req.permitted_room_ids.as_ref() {
+        for r in rooms {
+            hasher.update(r.as_bytes());
+            hasher.update(b",");
+        }
+    }
+    hasher.update(b"\0");
+    hasher.update([u8::from(req.renew_binding.unwrap_or(false))]);
+    hasher.finalize().into()
+}
+
+fn fingerprint_service_revoke(binding_id: &str, req: &ServiceRevokeWireRequest) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:svc_revoke:v1\0");
+    hasher.update(binding_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.expected_revision.to_be_bytes());
+    hasher.update(b"\0");
+    if let Some(reason) = req.reason.as_deref() {
+        hasher.update(reason.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn check_service_idempotency(
+    cache: &ServiceIdempotencyCache,
+    principal_id: &str,
+    operation: &str,
+    key: &str,
+    fingerprint: &[u8; 32],
+    instance: &str,
+) -> Option<Response> {
+    let guard = cache.lock().ok()?;
+    let entry = guard.get(&(
+        principal_id.to_owned(),
+        operation.to_owned(),
+        key.to_owned(),
+    ))?;
+    if entry.fingerprint != *fingerprint {
+        return Some(privacy_conflict_response(
+            PrivacyConflictCode::ConflictingIdempotencyKey,
+            instance,
+        ));
+    }
+    Some(routes::json_response(entry.status, entry.body_json.clone()))
+}
+
+fn store_service_idempotency(
+    cache: &ServiceIdempotencyCache,
+    principal_id: &str,
+    operation: &str,
+    key: &str,
+    fingerprint: [u8; 32],
+    status: StatusCode,
+    body_json: serde_json::Value,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            (
+                principal_id.to_owned(),
+                operation.to_owned(),
+                key.to_owned(),
+            ),
+            CachedIdempotencyEntry {
+                fingerprint,
+                status,
+                body_json,
+            },
+        );
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+// ============================================================================
+// Strict duplicate-key JSON parser & non-null deserializers
+// ============================================================================
+
+struct StrictNoDuplicateKeys;
+
+impl<'de> Deserialize<'de> for StrictNoDuplicateKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictNoDuplicateKeys;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictNoDuplicateKeys>()?.is_some() {}
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key) {
+                        return Err(serde::de::Error::custom("duplicate_json_key"));
+                    }
+                    let _: StrictNoDuplicateKeys = map.next_value()?;
+                }
+                Ok(StrictNoDuplicateKeys)
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn parse_strict_json_body<T: DeserializeOwned>(
+    instance: &str,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, Response> {
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(routes::validation(
+                instance,
+                "$body",
+                "invalid_json",
+                "A valid JSON request body is required.",
+            ));
+        }
+    };
+    if bytes.is_empty() || bytes.len() > MAX_JSON_BODY_BYTES {
+        return Err(routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "Request body must be non-empty JSON within the allowed size limit.",
+        ));
+    }
+    if let Err(error) = serde_json::from_slice::<StrictNoDuplicateKeys>(&bytes) {
+        if error.to_string().contains("duplicate_json_key") {
+            return Err(routes::validation(
+                instance,
+                "$body",
+                "duplicate_key",
+                "Request JSON must not contain duplicate object keys.",
+            ));
+        }
+        return Err(routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        ));
+    }
+    serde_json::from_slice::<T>(&bytes).map_err(|_| {
+        routes::validation(
+            instance,
+            "$body",
+            "invalid_json",
+            "A valid JSON request body is required.",
+        )
+    })
+}
+
+fn deserialize_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_non_null_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_non_null_string_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_non_null_processing_policy<'de, D>(
+    deserializer: D,
+) -> Result<Option<ServiceProcessingPolicy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    ServiceProcessingPolicy::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}

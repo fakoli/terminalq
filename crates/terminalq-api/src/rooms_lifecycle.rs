@@ -42,7 +42,7 @@ use terminalq_domain::room_policy::{
 };
 use terminalq_store::room_lifecycle::{
     ArchiveRoomCommand, CreateRoomCommand, PromoteRoomCommand, RenewRoomCommand, RoomConflictCode,
-    RoomLifecycleError, RoomLifecycleStore, RoomProfile, RoomSummaryRecord,
+    RoomDetailRecord, RoomLifecycleError, RoomLifecycleStore, RoomProfile, RoomSummaryRecord,
     TemporaryRoomRetentionRecord, UpdateRoomCommand, is_contract_identifier,
     preview_temporary_room_retention,
 };
@@ -87,12 +87,48 @@ const INVALID_RETENTION_POLICY_TYPE_MARKER: &str = "retention_policy must be a s
 const INVALID_POLICY_REVISION_MARKER: &str =
     "expected_policy_revision must be a non-negative integer";
 
+/// Context passed to [`RoomPromotionPrivacyHook`] around
+/// `POST /api/v1/rooms/{room_id}/promote`.
+#[derive(Debug, Clone)]
+pub struct RoomPromotionHookContext {
+    pub room_id: RoomId,
+    pub actor_principal_id: PrincipalId,
+    pub actor_is_bot: bool,
+    pub confirm_promotion: bool,
+    pub enable_durable_memory: Option<bool>,
+    pub retained_content_ids: Option<Vec<String>>,
+    pub retained_memory_scope: Option<String>,
+    pub audience_scope: Option<String>,
+    pub retention_policy: Option<String>,
+    pub expected_revision: u64,
+    pub idempotency_key: Option<String>,
+    pub now: String,
+    pub instance: String,
+}
+
+/// Optional privacy-confirmation hook invoked by `POST /api/v1/rooms/{room_id}/promote`
+/// so PRD-4 enforces retained-content, audience and retention confirmation without
+/// duplicating the route path.
+pub trait RoomPromotionPrivacyHook: Send + Sync {
+    fn before_promote<'a>(
+        &'a self,
+        ctx: &'a RoomPromotionHookContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>;
+
+    fn after_promote<'a>(
+        &'a self,
+        ctx: &'a RoomPromotionHookContext,
+        promoted: &'a RoomDetailRecord,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>;
+}
+
 /// Shared state for `/api/v1/rooms` lifecycle handlers.
 #[derive(Clone)]
 pub struct RoomsLifecycleState {
     auth: AuthState,
     store: RoomLifecycleStore,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
 }
 
 impl RoomsLifecycleState {
@@ -101,12 +137,20 @@ impl RoomsLifecycleState {
             auth,
             store,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+            promotion_privacy_hook: None,
         }
     }
 
     /// Overrides the wall clock for deterministic lifecycle and expiry tests.
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Attaches an optional privacy-confirmation hook invoked around
+    /// `POST /api/v1/rooms/{room_id}/promote`.
+    pub fn with_promotion_privacy_hook(mut self, hook: Arc<dyn RoomPromotionPrivacyHook>) -> Self {
+        self.promotion_privacy_hook = Some(hook);
         self
     }
 
@@ -667,8 +711,46 @@ async fn promote_room(
         Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
     };
 
+    let hook_ctx = state.promotion_privacy_hook.as_ref().map(|_| {
+        let actor_is_bot = routes::authenticated_session(&state.auth, &headers)
+            .is_some_and(|session| session.principal.kind == "bot");
+        RoomPromotionHookContext {
+            room_id: command.room_id.clone(),
+            actor_principal_id: command.actor_principal_id.clone(),
+            actor_is_bot,
+            confirm_promotion: command.confirm_promotion,
+            enable_durable_memory: command.enable_durable_memory,
+            retained_content_ids: command.retained_content_ids.clone(),
+            retained_memory_scope: command.retained_memory_scope.clone(),
+            audience_scope: command.audience_scope.clone(),
+            retention_policy: command.retention_policy.clone(),
+            expected_revision: command.expected_revision,
+            idempotency_key: command
+                .idempotency_key
+                .as_ref()
+                .map(|k| k.as_str().to_owned()),
+            now: command.now.clone(),
+            instance: instance.clone(),
+        }
+    });
+
+    if let (Some(hook), Some(ctx)) = (state.promotion_privacy_hook.as_ref(), hook_ctx.as_ref()) {
+        if let Err(response) = hook.before_promote(ctx).await {
+            return response;
+        }
+    }
+
     match state.store.promote_room(command).await {
-        Ok(detail) => routes::json_response(StatusCode::OK, detail),
+        Ok(detail) => {
+            if let (Some(hook), Some(ctx)) =
+                (state.promotion_privacy_hook.as_ref(), hook_ctx.as_ref())
+            {
+                if let Err(response) = hook.after_promote(ctx, &detail).await {
+                    return response;
+                }
+            }
+            routes::json_response(StatusCode::OK, detail)
+        }
         Err(error) => lifecycle_error_response(&instance, error, true),
     }
 }

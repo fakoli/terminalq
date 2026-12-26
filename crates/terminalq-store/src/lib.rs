@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod disclosures;
 pub mod dispatch;
 pub mod events;
 pub mod idempotency;

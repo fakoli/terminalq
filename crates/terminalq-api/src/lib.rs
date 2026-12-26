@@ -17,6 +17,7 @@ pub mod rooms_lifecycle;
 pub mod rooms_membership;
 pub mod routes;
 pub mod server;
+pub mod services_disclosure_routes;
 pub mod sse;
 pub mod submission;
 
