@@ -177,8 +177,32 @@ function mergeDisclosureProposal(
   return next;
 }
 
-function countPending(items: readonly DisclosureProposal[]): number {
-  return items.reduce((acc, item) => (item.status === "pending" ? acc + 1 : acc), 0);
+function mergeServiceBindingList(
+  current: readonly ServiceBinding[],
+  incoming: readonly ServiceBinding[],
+): readonly ServiceBinding[] {
+  const existingById = new Map(current.map((item) => [item.binding_id, item]));
+  return incoming.map((item) => {
+    const existing = existingById.get(item.binding_id);
+    if (existing && item.revision < existing.revision) {
+      return existing;
+    }
+    return item;
+  });
+}
+
+function mergeDisclosureList(
+  current: readonly DisclosureProposal[],
+  incoming: readonly DisclosureProposal[],
+): readonly DisclosureProposal[] {
+  const existingById = new Map(current.map((item) => [item.disclosure_id, item]));
+  return incoming.map((item) => {
+    const existing = existingById.get(item.disclosure_id);
+    if (existing && item.revision < existing.revision) {
+      return existing;
+    }
+    return item;
+  });
 }
 
 export function usePrivacyServices(
@@ -213,8 +237,12 @@ export function usePrivacyServices(
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  const refreshGenerationRef = useRef(0);
+  const scopeVersionRef = useRef(0);
+  const serviceListGenRef = useRef(0);
+  const disclosureListGenRef = useRef(0);
   const activeRefreshAbortRef = useRef<AbortController | null>(null);
+  const bindingBusyCountsRef = useRef<Map<string, number>>(new Map());
+  const disclosureBusyCountsRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -224,35 +252,91 @@ export function usePrivacyServices(
     };
   }, []);
 
+  // Invalidate outstanding disclosure/service list reads whenever client or room scope changes
+  useEffect(() => {
+    scopeVersionRef.current += 1;
+    serviceListGenRef.current += 1;
+    disclosureListGenRef.current += 1;
+    activeRefreshAbortRef.current?.abort();
+    setDisclosures([]);
+    setPendingDisclosureCount(0);
+    setConflictByDisclosureId({});
+  }, [client, roomId]);
+
   const setBindingBusy = useCallback((bindingId: string, busy: boolean) => {
-    setBusyBindingIds((prev) => {
-      const next = new Set(prev);
-      if (busy) {
-        next.add(bindingId);
-      } else {
-        next.delete(bindingId);
-      }
-      return next;
-    });
+    const counts = bindingBusyCountsRef.current;
+    const prev = counts.get(bindingId) ?? 0;
+    const nextCount = busy ? prev + 1 : Math.max(0, prev - 1);
+    if (nextCount === 0) {
+      counts.delete(bindingId);
+    } else {
+      counts.set(bindingId, nextCount);
+    }
+    setBusyBindingIds(new Set(counts.keys()));
   }, []);
 
   const setDisclosureBusy = useCallback((disclosureId: string, busy: boolean) => {
-    setBusyDisclosureIds((prev) => {
-      const next = new Set(prev);
-      if (busy) {
-        next.add(disclosureId);
-      } else {
-        next.delete(disclosureId);
-      }
-      return next;
-    });
+    const counts = disclosureBusyCountsRef.current;
+    const prev = counts.get(disclosureId) ?? 0;
+    const nextCount = busy ? prev + 1 : Math.max(0, prev - 1);
+    if (nextCount === 0) {
+      counts.delete(disclosureId);
+    } else {
+      counts.set(disclosureId, nextCount);
+    }
+    setBusyDisclosureIds(new Set(counts.keys()));
   }, []);
+
+  const syncServicesList = useCallback(
+    async (scopeVersion: number, signal?: AbortSignal): Promise<void> => {
+      const generation = ++serviceListGenRef.current;
+      const serviceList = await client.listServices(undefined, signal);
+      if (
+        !mountedRef.current ||
+        scopeVersion !== scopeVersionRef.current ||
+        generation !== serviceListGenRef.current
+      ) {
+        return;
+      }
+      setServices((prev) => mergeServiceBindingList(prev, serviceList.items));
+      setServicesTotal(serviceList.total);
+      setSelectedBindingId((prev) => {
+        if (prev && serviceList.items.some((item) => item.binding_id === prev)) {
+          return prev;
+        }
+        return serviceList.items[0]?.binding_id ?? null;
+      });
+    },
+    [client],
+  );
+
+  const syncDisclosuresList = useCallback(
+    async (scopeVersion: number, signal?: AbortSignal): Promise<void> => {
+      const generation = ++disclosureListGenRef.current;
+      const disclosureList = await client.listDisclosures(
+        roomId ? { room_id: roomId } : undefined,
+        signal,
+      );
+      if (
+        !mountedRef.current ||
+        scopeVersion !== scopeVersionRef.current ||
+        generation !== disclosureListGenRef.current
+      ) {
+        return;
+      }
+      setDisclosures((prev) => mergeDisclosureList(prev, disclosureList.items));
+      setPendingDisclosureCount(disclosureList.pending_count);
+    },
+    [client, roomId],
+  );
 
   const refresh = useCallback(async () => {
     activeRefreshAbortRef.current?.abort();
     const controller = new AbortController();
     activeRefreshAbortRef.current = controller;
-    const generation = ++refreshGenerationRef.current;
+    const scopeVersion = scopeVersionRef.current;
+    const serviceGen = ++serviceListGenRef.current;
+    const disclosureGen = ++disclosureListGenRef.current;
 
     setRefreshing(true);
     setError(null);
@@ -261,29 +345,33 @@ export function usePrivacyServices(
         client.listServices(undefined, controller.signal),
         client.listDisclosures(roomId ? { room_id: roomId } : undefined, controller.signal),
       ]);
-      if (!mountedRef.current || generation !== refreshGenerationRef.current) {
+      if (!mountedRef.current || scopeVersion !== scopeVersionRef.current) {
         return;
       }
-      setServices(serviceList.items);
-      setServicesTotal(serviceList.total);
-      setSelectedBindingId((prev) => {
-        if (prev && serviceList.items.some((item) => item.binding_id === prev)) {
-          return prev;
-        }
-        return serviceList.items[0]?.binding_id ?? null;
-      });
-      setDisclosures(disclosureList.items);
-      setPendingDisclosureCount(disclosureList.pending_count);
-      setConflictByBindingId({});
-      setConflictByDisclosureId({});
+      if (serviceGen === serviceListGenRef.current) {
+        setServices(serviceList.items);
+        setServicesTotal(serviceList.total);
+        setSelectedBindingId((prev) => {
+          if (prev && serviceList.items.some((item) => item.binding_id === prev)) {
+            return prev;
+          }
+          return serviceList.items[0]?.binding_id ?? null;
+        });
+        setConflictByBindingId({});
+      }
+      if (disclosureGen === disclosureListGenRef.current) {
+        setDisclosures(disclosureList.items);
+        setPendingDisclosureCount(disclosureList.pending_count);
+        setConflictByDisclosureId({});
+      }
       setAnnouncement("Services and disclosure state refreshed.");
     } catch (err) {
-      if (isAbortError(err) || !mountedRef.current || generation !== refreshGenerationRef.current) {
+      if (isAbortError(err) || !mountedRef.current || scopeVersion !== scopeVersionRef.current) {
         return;
       }
       setError(toSurfaceError(err));
     } finally {
-      if (mountedRef.current && generation === refreshGenerationRef.current) {
+      if (mountedRef.current && scopeVersion === scopeVersionRef.current) {
         setLoading(false);
         setRefreshing(false);
       }
@@ -333,30 +421,48 @@ export function usePrivacyServices(
 
   const connectService = useCallback(
     async (request: ServiceConnectRequest): Promise<ServiceBinding | null> => {
+      const scopeVersion = scopeVersionRef.current;
       setConnecting(true);
       setError(null);
+      let created: ServiceBinding;
       try {
-        const created = await client.connectService(request);
-        if (!mountedRef.current) {
-          return null;
-        }
-        setServices((prev) => mergeServiceBinding(prev, created));
-        setServicesTotal((prev) => prev + 1);
-        setSelectedBindingId(created.binding_id);
-        setAnnouncement(`Connected read-only service ${created.account_label}.`);
-        return created;
+        created = await client.connectService(request);
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && scopeVersion === scopeVersionRef.current) {
           setError(toSurfaceError(err));
         }
+        if (mountedRef.current) {
+          setConnecting(false);
+        }
         return null;
+      }
+
+      if (!mountedRef.current || scopeVersion !== scopeVersionRef.current) {
+        return null;
+      }
+      serviceListGenRef.current += 1;
+      setServices((prev) => mergeServiceBinding(prev, created));
+      setSelectedBindingId(created.binding_id);
+      setAnnouncement(`Connected read-only service ${created.account_label}.`);
+
+      try {
+        await syncServicesList(scopeVersion);
+      } catch (refreshErr) {
+        if (
+          !isAbortError(refreshErr) &&
+          mountedRef.current &&
+          scopeVersion === scopeVersionRef.current
+        ) {
+          setError(toSurfaceError(refreshErr));
+        }
       } finally {
         if (mountedRef.current) {
           setConnecting(false);
         }
       }
+      return created;
     },
-    [client],
+    [client, syncServicesList],
   );
 
   const updateService = useCallback(
@@ -416,37 +522,14 @@ export function usePrivacyServices(
       bindingId: Identifier,
       request: ServiceRevokeRequest,
     ): Promise<ServiceRevokeResult | null> => {
+      const scopeVersion = scopeVersionRef.current;
       setBindingBusy(bindingId, true);
       setError(null);
+      let result: ServiceRevokeResult;
       try {
-        const result = await client.revokeService(bindingId, request);
-        if (!mountedRef.current) {
-          return null;
-        }
-        setServices((prev) => mergeServiceBinding(prev, result.binding));
-        setLastRevokeResult(result);
-        setConflictByBindingId((prev) => {
-          if (!(bindingId in prev)) {
-            return prev;
-          }
-          const { [bindingId]: _removed, ...rest } = prev;
-          return rest;
-        });
-        setAnnouncement(
-          `Disconnected ${result.binding.account_label}. Revocation epoch ${result.revocation_epoch}.`,
-        );
-        if (result.invalidated_disclosure_count > 0) {
-          const updatedDisclosures = await client.listDisclosures(
-            roomId ? { room_id: roomId } : undefined,
-          );
-          if (mountedRef.current) {
-            setDisclosures(updatedDisclosures.items);
-            setPendingDisclosureCount(updatedDisclosures.pending_count);
-          }
-        }
-        return result;
+        result = await client.revokeService(bindingId, request);
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && scopeVersion === scopeVersionRef.current) {
           if (isPrivacyConflictProblemError(err)) {
             setConflictByBindingId((prev) => ({
               ...prev,
@@ -461,14 +544,53 @@ export function usePrivacyServices(
             setError(toSurfaceError(err));
           }
         }
-        return null;
-      } finally {
         if (mountedRef.current) {
           setBindingBusy(bindingId, false);
         }
+        return null;
       }
+
+      if (!mountedRef.current || scopeVersion !== scopeVersionRef.current) {
+        if (mountedRef.current) {
+          setBindingBusy(bindingId, false);
+        }
+        return result;
+      }
+
+      serviceListGenRef.current += 1;
+      setServices((prev) => mergeServiceBinding(prev, result.binding));
+      setLastRevokeResult(result);
+      setConflictByBindingId((prev) => {
+        if (!(bindingId in prev)) {
+          return prev;
+        }
+        const { [bindingId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      setAnnouncement(
+        `Disconnected ${result.binding.account_label}. Revocation epoch ${result.revocation_epoch}.`,
+      );
+
+      if (result.invalidated_disclosure_count > 0) {
+        try {
+          await syncDisclosuresList(scopeVersion);
+        } catch (refreshErr) {
+          if (
+            !isAbortError(refreshErr) &&
+            mountedRef.current &&
+            scopeVersion === scopeVersionRef.current
+          ) {
+            setError(toSurfaceError(refreshErr));
+          }
+        }
+      }
+
+      if (mountedRef.current) {
+        setBindingBusy(bindingId, false);
+      }
+      return result;
     },
-    [client, roomId, setBindingBusy],
+    [client, setBindingBusy, syncDisclosuresList],
   );
 
   const decideDisclosure = useCallback(
@@ -476,33 +598,14 @@ export function usePrivacyServices(
       disclosureId: Identifier,
       request: DisclosureDecisionRequest,
     ): Promise<DisclosureDecisionResult | null> => {
+      const scopeVersion = scopeVersionRef.current;
       setDisclosureBusy(disclosureId, true);
       setError(null);
+      let result: DisclosureDecisionResult;
       try {
-        const result = await client.decideDisclosure(disclosureId, request);
-        if (!mountedRef.current) {
-          return null;
-        }
-        setDisclosures((prev) => {
-          const next = mergeDisclosureProposal(prev, result.disclosure);
-          setPendingDisclosureCount(countPending(next));
-          return next;
-        });
-        setConflictByDisclosureId((prev) => {
-          if (!(disclosureId in prev)) {
-            return prev;
-          }
-          const { [disclosureId]: _removed, ...rest } = prev;
-          return rest;
-        });
-        setAnnouncement(
-          request.decision === "approve_once"
-            ? "Disclosure approved once."
-            : "Disclosure denied.",
-        );
-        return result;
+        result = await client.decideDisclosure(disclosureId, request);
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && scopeVersion === scopeVersionRef.current) {
           if (isPrivacyConflictProblemError(err)) {
             setConflictByDisclosureId((prev) => ({
               ...prev,
@@ -519,27 +622,64 @@ export function usePrivacyServices(
             setError(toSurfaceError(err));
           }
         }
+        if (mountedRef.current) {
+          setDisclosureBusy(disclosureId, false);
+        }
         return null;
+      }
+
+      if (!mountedRef.current || scopeVersion !== scopeVersionRef.current) {
+        if (mountedRef.current) {
+          setDisclosureBusy(disclosureId, false);
+        }
+        return result;
+      }
+
+      disclosureListGenRef.current += 1;
+      setDisclosures((prev) => mergeDisclosureProposal(prev, result.disclosure));
+      setConflictByDisclosureId((prev) => {
+        if (!(disclosureId in prev)) {
+          return prev;
+        }
+        const { [disclosureId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      setAnnouncement(
+        request.decision === "approve_once"
+          ? "Disclosure approved once."
+          : "Disclosure denied.",
+      );
+
+      try {
+        await syncDisclosuresList(scopeVersion);
+      } catch (refreshErr) {
+        if (
+          !isAbortError(refreshErr) &&
+          mountedRef.current &&
+          scopeVersion === scopeVersionRef.current
+        ) {
+          setError(toSurfaceError(refreshErr));
+        }
       } finally {
         if (mountedRef.current) {
           setDisclosureBusy(disclosureId, false);
         }
       }
+      return result;
     },
-    [client, setDisclosureBusy],
+    [client, setDisclosureBusy, syncDisclosuresList],
   );
 
   const refreshDisclosure = useCallback(
     async (disclosureId: Identifier): Promise<void> => {
+      const scopeVersion = scopeVersionRef.current;
       setDisclosureBusy(disclosureId, true);
       setError(null);
       try {
-        const list = await client.listDisclosures(roomId ? { room_id: roomId } : undefined);
-        if (!mountedRef.current) {
+        await syncDisclosuresList(scopeVersion);
+        if (!mountedRef.current || scopeVersion !== scopeVersionRef.current) {
           return;
         }
-        setDisclosures(list.items);
-        setPendingDisclosureCount(list.pending_count);
         setConflictByDisclosureId((prev) => {
           if (!(disclosureId in prev)) {
             return prev;
@@ -549,7 +689,7 @@ export function usePrivacyServices(
         });
         setAnnouncement("Disclosure proposal refreshed.");
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && scopeVersion === scopeVersionRef.current) {
           setError(toSurfaceError(err));
         }
       } finally {
@@ -558,7 +698,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, roomId, setDisclosureBusy],
+    [setDisclosureBusy, syncDisclosuresList],
   );
 
   const refreshService = useCallback(

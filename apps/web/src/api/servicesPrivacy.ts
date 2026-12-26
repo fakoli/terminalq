@@ -106,7 +106,8 @@ const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
 const MAX_PROBLEM_INSTANCE_LENGTH = 240;
 const VAULT_REF_PATTERN = /^vlt_[a-z0-9][a-z0-9_.-]*$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
-const RUNTIME_SLUG_PATTERN = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+const RUNTIME_SLUG_PATTERN = /^[a-z][a-z0-9_.-]{0,127}$/;
+const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 const MAX_PRIVACY_PAYLOAD_BYTES = 1_000_000;
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 
@@ -370,6 +371,20 @@ function isSha256Hex(value: unknown): value is Sha256Hex {
   return typeof value === "string" && SHA256_HEX_PATTERN.test(value);
 }
 
+function hasUniqueStrings(values: readonly string[]): boolean {
+  return new Set(values).size === values.length;
+}
+
+function isSpendingPolicyShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["max_spend_micros", "currency"]) &&
+    isSafeIntegerAtLeast(value.max_spend_micros, 1) &&
+    typeof value.currency === "string" &&
+    CURRENCY_PATTERN.test(value.currency)
+  );
+}
+
 function isProcessingDestinationShape(value: unknown): value is ProcessingDestination {
   if (
     !isRecord(value) ||
@@ -377,14 +392,30 @@ function isProcessingDestinationShape(value: unknown): value is ProcessingDestin
   ) {
     return false;
   }
-  if (value.kind !== "local" && value.kind !== "external" && value.kind !== "paid_api") {
-    return false;
+  const hasNullOrAbsent = (field: unknown): boolean => field === undefined || field === null;
+  if (value.kind === "local") {
+    return (
+      typeof value.endpoint_id === "string" &&
+      RUNTIME_SLUG_PATTERN.test(value.endpoint_id) &&
+      hasNullOrAbsent(value.destination_id) &&
+      hasNullOrAbsent(value.provider_id)
+    );
   }
-  return (
-    isNullableString(value.endpoint_id, 128) &&
-    isNullableString(value.destination_id, 128) &&
-    isNullableString(value.provider_id, 128)
-  );
+  if (value.kind === "external") {
+    return (
+      isNonEmptyBoundedString(value.destination_id, 128) &&
+      hasNullOrAbsent(value.endpoint_id) &&
+      hasNullOrAbsent(value.provider_id)
+    );
+  }
+  if (value.kind === "paid_api") {
+    return (
+      isNonEmptyBoundedString(value.provider_id, 128) &&
+      isNonEmptyBoundedString(value.destination_id, 128) &&
+      hasNullOrAbsent(value.endpoint_id)
+    );
+  }
+  return false;
 }
 
 function isProcessingPolicyShape(value: unknown): value is ProcessingPolicy {
@@ -404,16 +435,28 @@ function isProcessingPolicyShape(value: unknown): value is ProcessingPolicy {
   ) {
     return false;
   }
+  const localEndpointsValid =
+    Array.isArray(value.allowed_local_endpoints) &&
+    value.allowed_local_endpoints.length >= 1 &&
+    value.allowed_local_endpoints.every(
+      (entry): entry is string => typeof entry === "string" && RUNTIME_SLUG_PATTERN.test(entry),
+    ) &&
+    hasUniqueStrings(value.allowed_local_endpoints);
+  const externalDestinationsValid =
+    Array.isArray(value.selected_external_destinations) &&
+    value.selected_external_destinations.every((entry): entry is string =>
+      isNonEmptyBoundedString(entry, 128),
+    ) &&
+    hasUniqueStrings(value.selected_external_destinations);
+  const spendingPolicyValid =
+    value.spending_policy === undefined || isSpendingPolicyShape(value.spending_policy);
   return (
     isProcessingDestinationShape(value.default_destination) &&
-    Array.isArray(value.allowed_local_endpoints) &&
-    value.allowed_local_endpoints.every(
-      (entry) => typeof entry === "string" && RUNTIME_SLUG_PATTERN.test(entry),
-    ) &&
-    Array.isArray(value.selected_external_destinations) &&
-    value.selected_external_destinations.every((entry) => typeof entry === "string") &&
+    localEndpointsValid &&
+    externalDestinationsValid &&
     typeof value.paid_api_opt_in === "boolean" &&
-    value.paid_api_disabled_in_v1 === true
+    value.paid_api_disabled_in_v1 === true &&
+    spendingPolicyValid
   );
 }
 
@@ -557,9 +600,9 @@ function isDisclosureDecisionRecordShape(value: unknown): value is DisclosureDec
     isIdentifier(value.decider_principal_id) &&
     typeof value.decision === "string" &&
     DISCLOSURE_DECISION_KINDS.has(value.decision) &&
-    isSafeIntegerAtLeast(value.policy_version, 0) &&
+    isSafeIntegerAtLeast(value.policy_version, 1) &&
     typeof value.non_recallable_acknowledged === "boolean" &&
-    isNullableString(value.note, 500) &&
+    isNullableString(value.note, 240) &&
     typeof value.decided_at === "string" &&
     isUtcTimestamp(value.decided_at)
   );
@@ -606,11 +649,11 @@ function isDisclosureProposalShape(value: unknown): value is DisclosureProposal 
     isIdentifier(value.destination_room_id) &&
     typeof value.audience_scope === "string" &&
     DISCLOSURE_AUDIENCE_SCOPES.has(value.audience_scope) &&
-    isNonEmptyBoundedString(value.proposed_summary, 8000) &&
+    isNonEmptyBoundedString(value.proposed_summary, 4000) &&
     isSha256Hex(value.content_sha256) &&
-    isNonEmptyBoundedString(value.non_recallable_notice, 500) &&
+    isNonEmptyBoundedString(value.non_recallable_notice, 300) &&
     isProcessingDestinationShape(value.processing_destination) &&
-    isSafeIntegerAtLeast(value.policy_version, 0) &&
+    isSafeIntegerAtLeast(value.policy_version, 1) &&
     typeof value.status === "string" &&
     DISCLOSURE_STATUSES.has(value.status) &&
     isSafeIntegerAtLeast(value.revision, 1) &&
@@ -618,7 +661,7 @@ function isDisclosureProposalShape(value: unknown): value is DisclosureProposal 
     isUtcTimestamp(value.expires_at) &&
     (value.decision === undefined || isDisclosureDecisionRecordShape(value.decision)) &&
     isNullableIdentifier(value.published_contribution_id) &&
-    isNullableString(value.invalidation_reason, 500) &&
+    isNullableString(value.invalidation_reason, 200) &&
     typeof value.created_at === "string" &&
     isUtcTimestamp(value.created_at) &&
     typeof value.updated_at === "string" &&

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type {
   CSSProperties,
   FormEvent,
@@ -470,6 +470,11 @@ function vaultBadgeStyle(status: PanelVaultStatus): CSSProperties {
   };
 }
 
+export interface PanelDraftTarget {
+  readonly bindingId: string;
+  readonly revision: number;
+}
+
 export interface ServicesPanelViewProps {
   readonly headingId: string;
   readonly connectPanelId: string;
@@ -496,13 +501,14 @@ export interface ServicesPanelViewProps {
   readonly connectVaultRef: string;
   readonly connectScopes: readonly PanelServiceScope[];
   readonly connectValidationError: string | null;
-  readonly restrictOpen: boolean;
+  readonly restrictTarget: PanelDraftTarget | null;
   readonly draftScopes: readonly PanelServiceScope[];
   readonly draftBots: readonly string[];
   readonly draftRooms: readonly string[];
   readonly restrictValidationError: string | null;
-  readonly disconnectOpen: boolean;
+  readonly disconnectTarget: PanelDraftTarget | null;
   readonly disconnectReason: string;
+  readonly disconnectValidationError: string | null;
   readonly onConnectToggleRef: (element: HTMLButtonElement | null) => void;
   readonly onConnectLabelInputRef: (element: HTMLInputElement | null) => void;
   readonly onRestrictToggleRef: (element: HTMLButtonElement | null) => void;
@@ -529,7 +535,7 @@ export interface ServicesPanelViewProps {
   readonly onToggleDraftBot: (botId: string) => void;
   readonly onToggleDraftRoom: (roomId: string) => void;
   readonly onRestrictSubmit: (service: PanelServiceBinding) => FormEventHandler<HTMLElement>;
-  readonly onToggleDisconnect: () => void;
+  readonly onToggleDisconnect: (service: PanelServiceBinding) => void;
   readonly onCloseDisconnect: () => void;
   readonly onDisconnectReasonChange: (value: string) => void;
   readonly onDisconnectConfirm: (service: PanelServiceBinding) => void;
@@ -561,13 +567,14 @@ export function ServicesPanelView({
   connectVaultRef,
   connectScopes,
   connectValidationError,
-  restrictOpen,
+  restrictTarget,
   draftScopes,
   draftBots,
   draftRooms,
   restrictValidationError,
-  disconnectOpen,
+  disconnectTarget,
   disconnectReason,
+  disconnectValidationError,
   onConnectToggleRef,
   onConnectLabelInputRef,
   onRestrictToggleRef,
@@ -609,6 +616,22 @@ export function ServicesPanelView({
   const selectedConflict = selectedService
     ? (conflictByBindingId?.[selectedService.binding_id] ?? null)
     : null;
+  const restrictOpen = Boolean(
+    selectedService &&
+      restrictTarget &&
+      restrictTarget.bindingId === selectedService.binding_id &&
+      restrictTarget.revision === selectedService.revision &&
+      selectedService.status !== "revoked" &&
+      !selectedConflict,
+  );
+  const disconnectOpen = Boolean(
+    selectedService &&
+      disconnectTarget &&
+      disconnectTarget.bindingId === selectedService.binding_id &&
+      disconnectTarget.revision === selectedService.revision &&
+      selectedService.status !== "revoked" &&
+      !selectedConflict,
+  );
 
   const botLabelMap = new Map<string, string>();
   for (const bot of availableBots) {
@@ -1007,7 +1030,7 @@ export function ServicesPanelView({
                     style={DANGER_BUTTON_STYLE}
                     aria-expanded={disconnectOpen}
                     disabled={selectedBusy || Boolean(selectedConflict)}
-                    onClick={onToggleDisconnect}
+                    onClick={() => onToggleDisconnect(selectedService)}
                   >
                     Disconnect service
                   </button>
@@ -1128,6 +1151,11 @@ export function ServicesPanelView({
                     Revocation takes effect immediately, blocks subsequent bot calls, and
                     invalidates pending disclosures sourced from this service.
                   </span>
+                  {disconnectValidationError ? (
+                    <div role="alert" style={ALERT_STYLE}>
+                      {disconnectValidationError}
+                    </div>
+                  ) : null}
                   <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                     <span style={DT_STYLE}>Optional reason</span>
                     <input
@@ -1251,18 +1279,19 @@ export function ServicesPanel({
   );
   const [connectValidationError, setConnectValidationError] = useState<string | null>(null);
 
-  // Restrict editor state
-  const [restrictOpen, setRestrictOpen] = useState(false);
+  // Restrict editor state (bound to captured binding ID + revision)
+  const [restrictTarget, setRestrictTarget] = useState<PanelDraftTarget | null>(null);
   const [draftScopes, setDraftScopes] = useState<PanelServiceScope[]>([]);
   const [draftBots, setDraftBots] = useState<string[]>([]);
   const [draftRooms, setDraftRooms] = useState<string[]>([]);
   const [restrictValidationError, setRestrictValidationError] = useState<string | null>(null);
 
-  // Disconnect confirmation state
-  const [disconnectOpen, setDisconnectOpen] = useState(false);
+  // Disconnect confirmation state (bound to captured binding ID + revision)
+  const [disconnectTarget, setDisconnectTarget] = useState<PanelDraftTarget | null>(null);
   const [disconnectReason, setDisconnectReason] = useState("");
+  const [disconnectValidationError, setDisconnectValidationError] = useState<string | null>(null);
 
-  // Focus management refs
+  // Focus management refs (stable callbacks so typing/rerenders never steal focus)
   const connectToggleRef = useRef<HTMLButtonElement | null>(null);
   const connectLabelInputRef = useRef<HTMLInputElement | null>(null);
   const restrictToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -1271,19 +1300,61 @@ export function ServicesPanel({
   const disconnectConfirmRef = useRef<HTMLButtonElement | null>(null);
   const serviceItemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
+  const handleConnectToggleRef = useCallback((node: HTMLButtonElement | null) => {
+    connectToggleRef.current = node;
+  }, []);
+
+  const handleConnectLabelInputRef = useCallback((node: HTMLInputElement | null) => {
+    if (node && node !== connectLabelInputRef.current) {
+      node.focus();
+    }
+    connectLabelInputRef.current = node;
+  }, []);
+
+  const handleRestrictToggleRef = useCallback((node: HTMLButtonElement | null) => {
+    restrictToggleRef.current = node;
+  }, []);
+
+  const handleRestrictFirstControlRef = useCallback((node: HTMLInputElement | null) => {
+    if (node && node !== restrictFirstControlRef.current) {
+      node.focus();
+    }
+    restrictFirstControlRef.current = node;
+  }, []);
+
+  const handleDisconnectToggleRef = useCallback((node: HTMLButtonElement | null) => {
+    disconnectToggleRef.current = node;
+  }, []);
+
+  const handleDisconnectConfirmRef = useCallback((node: HTMLButtonElement | null) => {
+    if (node && node !== disconnectConfirmRef.current) {
+      node.focus();
+    }
+    disconnectConfirmRef.current = node;
+  }, []);
+
+  const handleServiceItemRef = useCallback(
+    (bindingId: string, node: HTMLButtonElement | null) => {
+      serviceItemRefs.current[bindingId] = node;
+    },
+    [],
+  );
+
   useEffect(() => {
-    setRestrictOpen(false);
-    setDisconnectOpen(false);
+    setRestrictTarget(null);
+    setDisconnectTarget(null);
     setDisconnectReason("");
     setRestrictValidationError(null);
+    setDisconnectValidationError(null);
   }, [selectedBindingId]);
 
   const handleSelectBinding = (bindingId: string) => {
     setUncontrolledSelectedId(bindingId);
-    setRestrictOpen(false);
-    setDisconnectOpen(false);
+    setRestrictTarget(null);
+    setDisconnectTarget(null);
     setDisconnectReason("");
     setRestrictValidationError(null);
+    setDisconnectValidationError(null);
     onSelectService?.(bindingId);
     void onInspectService?.(bindingId);
   };
@@ -1360,32 +1431,47 @@ export function ServicesPanel({
 
     setConnectValidationError(null);
     void (async () => {
-      await onConnectService?.({
-        provider: connectProvider,
-        account_label: label,
-        account_ref: accountRef,
-        vault_ref: vaultRef,
-        granted_scopes: [...connectScopes],
-      });
-      setConnectLabel("");
-      setConnectAccountRef("");
-      setConnectVaultRef("");
-      setConnectOpen(false);
-      connectToggleRef.current?.focus();
+      try {
+        const result = await onConnectService?.({
+          provider: connectProvider,
+          account_label: label,
+          account_ref: accountRef,
+          vault_ref: vaultRef,
+          granted_scopes: [...connectScopes],
+        });
+        if (result === null || result === false) {
+          return;
+        }
+        setConnectLabel("");
+        setConnectAccountRef("");
+        setConnectVaultRef("");
+        setConnectOpen(false);
+        connectToggleRef.current?.focus();
+      } catch {
+        setConnectValidationError("Unable to connect service. Check your inputs and try again.");
+      }
     })();
   };
 
   const openRestrictEditor = (service: PanelServiceBinding) => {
+    if (
+      service.status === "revoked" ||
+      busyBindingIds?.has(service.binding_id) ||
+      Boolean(conflictByBindingId?.[service.binding_id])
+    ) {
+      return;
+    }
     setDraftScopes([...service.granted_scopes]);
     setDraftBots([...service.permitted_bot_ids]);
     setDraftRooms([...service.permitted_room_ids]);
     setRestrictValidationError(null);
-    setDisconnectOpen(false);
-    setRestrictOpen(true);
+    setDisconnectTarget(null);
+    setDisconnectValidationError(null);
+    setRestrictTarget({ bindingId: service.binding_id, revision: service.revision });
   };
 
   const closeRestrictEditor = () => {
-    setRestrictOpen(false);
+    setRestrictTarget(null);
     setRestrictValidationError(null);
     restrictToggleRef.current?.focus();
   };
@@ -1393,25 +1479,59 @@ export function ServicesPanel({
   const handleRestrictSubmit =
     (service: PanelServiceBinding): FormEventHandler<HTMLElement> =>
     (event: FormEvent<HTMLElement>) => {
-    event.preventDefault();
-    if (draftScopes.length === 0) {
-      setRestrictValidationError("Keep at least one read-only scope, or disconnect the service.");
-      return;
-    }
-    setRestrictValidationError(null);
-    void (async () => {
-      await onUpdateService?.(service.binding_id, {
-        expected_revision: service.revision,
-        granted_scopes: [...draftScopes],
-        permitted_bot_ids: [...draftBots],
-        permitted_room_ids: [...draftRooms],
-      });
-      setRestrictOpen(false);
-      restrictToggleRef.current?.focus();
-    })();
-  };
+      event.preventDefault();
+      if (
+        !restrictTarget ||
+        restrictTarget.bindingId !== service.binding_id ||
+        restrictTarget.revision !== service.revision ||
+        service.status === "revoked" ||
+        busyBindingIds?.has(service.binding_id) ||
+        Boolean(conflictByBindingId?.[service.binding_id])
+      ) {
+        setRestrictTarget(null);
+        return;
+      }
+      if (draftScopes.length === 0) {
+        setRestrictValidationError("Keep at least one read-only scope, or disconnect the service.");
+        return;
+      }
+      const capturedTarget = restrictTarget;
+      setRestrictValidationError(null);
+      void (async () => {
+        try {
+          const result = await onUpdateService?.(capturedTarget.bindingId, {
+            expected_revision: capturedTarget.revision,
+            granted_scopes: [...draftScopes],
+            permitted_bot_ids: [...draftBots],
+            permitted_room_ids: [...draftRooms],
+          });
+          if (result === null || result === false) {
+            return;
+          }
+          setRestrictTarget((prev) =>
+            prev &&
+            prev.bindingId === capturedTarget.bindingId &&
+            prev.revision === capturedTarget.revision
+              ? null
+              : prev,
+          );
+          restrictToggleRef.current?.focus();
+        } catch {
+          setRestrictValidationError(
+            "Unable to save restrictions. Your selections have been preserved.",
+          );
+        }
+      })();
+    };
 
   const handleReauthorize = (service: PanelServiceBinding) => {
+    if (
+      service.status === "revoked" ||
+      busyBindingIds?.has(service.binding_id) ||
+      Boolean(conflictByBindingId?.[service.binding_id])
+    ) {
+      return;
+    }
     void onUpdateService?.(service.binding_id, {
       expected_revision: service.revision,
       renew_binding: true,
@@ -1419,20 +1539,49 @@ export function ServicesPanel({
   };
 
   const closeDisconnectConfirm = () => {
-    setDisconnectOpen(false);
+    setDisconnectTarget(null);
     setDisconnectReason("");
+    setDisconnectValidationError(null);
     disconnectToggleRef.current?.focus();
   };
 
   const handleDisconnectConfirm = (service: PanelServiceBinding) => {
+    if (
+      !disconnectTarget ||
+      disconnectTarget.bindingId !== service.binding_id ||
+      disconnectTarget.revision !== service.revision ||
+      service.status === "revoked" ||
+      busyBindingIds?.has(service.binding_id) ||
+      Boolean(conflictByBindingId?.[service.binding_id])
+    ) {
+      setDisconnectTarget(null);
+      return;
+    }
+    const capturedTarget = disconnectTarget;
+    setDisconnectValidationError(null);
     void (async () => {
-      await onRevokeService?.(service.binding_id, {
-        expected_revision: service.revision,
-        reason: disconnectReason.trim() || null,
-      });
-      setDisconnectOpen(false);
-      setDisconnectReason("");
-      disconnectToggleRef.current?.focus();
+      try {
+        const result = await onRevokeService?.(capturedTarget.bindingId, {
+          expected_revision: capturedTarget.revision,
+          reason: disconnectReason.trim() || null,
+        });
+        if (result === null || result === false) {
+          return;
+        }
+        setDisconnectTarget((prev) =>
+          prev &&
+          prev.bindingId === capturedTarget.bindingId &&
+          prev.revision === capturedTarget.revision
+            ? null
+            : prev,
+        );
+        setDisconnectReason("");
+        disconnectToggleRef.current?.focus();
+      } catch {
+        setDisconnectValidationError(
+          "Unable to disconnect service. Refresh state or try again.",
+        );
+      }
     })();
   };
 
@@ -1463,43 +1612,21 @@ export function ServicesPanel({
       connectVaultRef={connectVaultRef}
       connectScopes={connectScopes}
       connectValidationError={connectValidationError}
-      restrictOpen={restrictOpen}
+      restrictTarget={restrictTarget}
       draftScopes={draftScopes}
       draftBots={draftBots}
       draftRooms={draftRooms}
       restrictValidationError={restrictValidationError}
-      disconnectOpen={disconnectOpen}
+      disconnectTarget={disconnectTarget}
       disconnectReason={disconnectReason}
-      onConnectToggleRef={(node) => {
-        connectToggleRef.current = node;
-      }}
-      onConnectLabelInputRef={(node) => {
-        if (node && node !== connectLabelInputRef.current) {
-          node.focus();
-        }
-        connectLabelInputRef.current = node;
-      }}
-      onRestrictToggleRef={(node) => {
-        restrictToggleRef.current = node;
-      }}
-      onRestrictFirstControlRef={(node) => {
-        if (node && node !== restrictFirstControlRef.current) {
-          node.focus();
-        }
-        restrictFirstControlRef.current = node;
-      }}
-      onDisconnectToggleRef={(node) => {
-        disconnectToggleRef.current = node;
-      }}
-      onDisconnectConfirmRef={(node) => {
-        if (node && node !== disconnectConfirmRef.current) {
-          node.focus();
-        }
-        disconnectConfirmRef.current = node;
-      }}
-      onServiceItemRef={(bindingId, node) => {
-        serviceItemRefs.current[bindingId] = node;
-      }}
+      disconnectValidationError={disconnectValidationError}
+      onConnectToggleRef={handleConnectToggleRef}
+      onConnectLabelInputRef={handleConnectLabelInputRef}
+      onRestrictToggleRef={handleRestrictToggleRef}
+      onRestrictFirstControlRef={handleRestrictFirstControlRef}
+      onDisconnectToggleRef={handleDisconnectToggleRef}
+      onDisconnectConfirmRef={handleDisconnectConfirmRef}
+      onServiceItemRef={handleServiceItemRef}
       onRefreshAll={() => void onRefreshAll?.()}
       onToggleConnect={() => {
         if (connectOpen) {
@@ -1520,7 +1647,11 @@ export function ServicesPanel({
       onRefreshSelectedService={(bindingId) => void onRefreshService?.(bindingId)}
       onReauthorize={handleReauthorize}
       onToggleRestrict={(service) => {
-        if (restrictOpen) {
+        if (
+          restrictTarget &&
+          restrictTarget.bindingId === service.binding_id &&
+          restrictTarget.revision === service.revision
+        ) {
           closeRestrictEditor();
         } else {
           openRestrictEditor(service);
@@ -1543,12 +1674,17 @@ export function ServicesPanel({
         )
       }
       onRestrictSubmit={handleRestrictSubmit}
-      onToggleDisconnect={() => {
-        if (disconnectOpen) {
+      onToggleDisconnect={(service) => {
+        if (
+          disconnectTarget &&
+          disconnectTarget.bindingId === service.binding_id &&
+          disconnectTarget.revision === service.revision
+        ) {
           closeDisconnectConfirm();
         } else {
-          setRestrictOpen(false);
-          setDisconnectOpen(true);
+          setRestrictTarget(null);
+          setDisconnectValidationError(null);
+          setDisconnectTarget({ bindingId: service.binding_id, revision: service.revision });
         }
       }}
       onCloseDisconnect={closeDisconnectConfirm}

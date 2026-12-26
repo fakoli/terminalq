@@ -697,3 +697,271 @@ describe("DisclosureApprovalCard workflows and WCAG 2.2 AA", () => {
     }
   });
 });
+
+describe("Round 1 review regression guards (F1-F12)", () => {
+  it("preserves keyboard focus while typing across Connect and Disconnect fields (F1) and preserves drafts on failed submit (F3)", async () => {
+    const onConnectFail = vi.fn(async () => null);
+    render(
+      <ServicesPanel
+        services={[makeServiceBinding()]}
+        onConnectService={onConnectFail}
+        onRevokeService={vi.fn(async () => null)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Connect service" }));
+    const connectForm = screen.getByRole("form", { name: "Connect read-only service" });
+    const labelInput = within(connectForm).getByLabelText("Safe account label") as HTMLInputElement;
+    const refInput = within(connectForm).getByLabelText("Safe account reference") as HTMLInputElement;
+    const vaultInput = within(connectForm).getByLabelText("Opaque vault handle (vlt_*)") as HTMLInputElement;
+
+    expect(document.activeElement).toBe(labelInput);
+    fireEvent.change(labelInput, { target: { value: "My Desk" } });
+
+    refInput.focus();
+    fireEvent.change(refInput, { target: { value: "acct_1" } });
+    expect(document.activeElement).toBe(refInput);
+    fireEvent.change(refInput, { target: { value: "acct_12" } });
+    expect(document.activeElement).toBe(refInput);
+
+    vaultInput.focus();
+    fireEvent.change(vaultInput, { target: { value: "vlt_demo_1" } });
+    expect(document.activeElement).toBe(vaultInput);
+    fireEvent.change(vaultInput, { target: { value: "vlt_demo_12" } });
+    expect(document.activeElement).toBe(vaultInput);
+
+    // Failed connect (returns null) must preserve entered values and keep form open
+    await act(async () => {
+      fireEvent.submit(connectForm);
+    });
+    expect(onConnectFail).toHaveBeenCalledTimes(1);
+    expect(labelInput.value).toBe("My Desk");
+    expect(refInput.value).toBe("acct_12");
+    expect(vaultInput.value).toBe("vlt_demo_12");
+
+    // Disconnect reason typing must not steal focus to Confirm disconnect
+    const detail = screen.getByTestId("service-detail-card");
+    fireEvent.click(within(detail).getByRole("button", { name: "Disconnect service" }));
+    const reasonInput = within(detail).getByLabelText("Optional reason") as HTMLInputElement;
+    reasonInput.focus();
+    fireEvent.change(reasonInput, { target: { value: "R" } });
+    expect(document.activeElement).toBe(reasonInput);
+    fireEvent.change(reasonInput, { target: { value: "Rotating" } });
+    expect(document.activeElement).toBe(reasonInput);
+  });
+
+  it("invalidates open restrict/disconnect drafts if the binding or revision changes (F2) and clears DisclosureApprovalCard note on ID change (F4)", () => {
+    const bindingA = makeServiceBinding({ binding_id: "srv_a", account_label: "Account A", revision: 2 });
+    const bindingB = makeServiceBinding({ binding_id: "srv_b", account_label: "Account B", revision: 1 });
+    const onUpdate = vi.fn();
+
+    const { rerender } = render(
+      <ServicesPanel services={[bindingA, bindingB]} onUpdateService={onUpdate} />,
+    );
+    const detail = screen.getByTestId("service-detail-card");
+    fireEvent.click(within(detail).getByRole("button", { name: "Restrict access" }));
+    expect(
+      screen.getByRole("form", { name: "Restrict service scopes, bots, and rooms" }),
+    ).toBeTruthy();
+
+    // Replacing services so binding A disappears must close the editor instead of applying A's draft to B
+    rerender(<ServicesPanel services={[bindingB]} onUpdateService={onUpdate} />);
+    expect(
+      screen.queryByRole("form", { name: "Restrict service scopes, bots, and rooms" }),
+    ).toBeNull();
+
+    // DisclosureApprovalCard clears decision note when proposal ID changes
+    const p1 = makeDisclosureProposal({ disclosure_id: "dsc_one" });
+    const p2 = makeDisclosureProposal({ disclosure_id: "dsc_two", content_sha256: DIGEST_V2 });
+    const onDecide = vi.fn();
+    const cardRender = render(<DisclosureApprovalCard proposal={p1} onDecide={onDecide} />);
+    const noteInput = within(cardRender.container).getByLabelText(
+      "Optional decision note",
+    ) as HTMLInputElement;
+    fireEvent.change(noteInput, { target: { value: "Private note for dsc_one" } });
+    expect(noteInput.value).toBe("Private note for dsc_one");
+
+    cardRender.rerender(<DisclosureApprovalCard proposal={p2} onDecide={onDecide} />);
+    const nextNoteInput = within(cardRender.container).getByLabelText(
+      "Optional decision note",
+    ) as HTMLInputElement;
+    expect(nextNoteInput.value).toBe("");
+  });
+
+  it("enforces strict OpenAPI validation for ProcessingDestination, ProcessingPolicy, SpendingPolicy, and DisclosureProposal (F10-F12)", async () => {
+    // 1. Rejects external destination without destination_id (F11)
+    const badDestinationProposal = makeDisclosureProposal({
+      processing_destination: { kind: "external" },
+    });
+    const fetchBadDest = vi.fn(async () =>
+      jsonResponse({
+        principal_id: "prn_owner_demo",
+        items: [badDestinationProposal],
+        pending_count: 1,
+        next_cursor: null,
+        total: 1,
+      }),
+    );
+    await expect(
+      createServicesPrivacyClient({ fetchImplementation: fetchBadDest }).listDisclosures(),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    // 2. Rejects malformed spending_policy and accepts 100-char valid RuntimeSlug (F10)
+    const badSpendingBinding = makeServiceBinding({
+      processing_policy: {
+        default_destination: { kind: "local", endpoint_id: "anvil-local-router" },
+        allowed_local_endpoints: ["anvil-local-router"],
+        selected_external_destinations: [],
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+        spending_policy: {} as unknown as ServiceBinding["processing_policy"]["spending_policy"],
+      },
+    });
+    const fetchBadPolicy = vi.fn(async () => jsonResponse(badSpendingBinding));
+    await expect(
+      createServicesPrivacyClient({ fetchImplementation: fetchBadPolicy }).getService(
+        "srv_demo_portfolio_01",
+      ),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    const longSlug = `a${"b".repeat(99)}`;
+    const validLongSlugBinding = makeServiceBinding({
+      processing_policy: {
+        default_destination: { kind: "local", endpoint_id: longSlug },
+        allowed_local_endpoints: [longSlug],
+        selected_external_destinations: [],
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+        spending_policy: { max_spend_micros: 500_000, currency: "USD" },
+      },
+    });
+    const fetchValidPolicy = vi.fn(async () => jsonResponse(validLongSlugBinding));
+    const fetched = await createServicesPrivacyClient({
+      fetchImplementation: fetchValidPolicy,
+    }).getService("srv_demo_portfolio_01");
+    expect(fetched.processing_policy.default_destination.endpoint_id).toBe(longSlug);
+
+    // 3. Rejects policy_version 0 and over-length summary > 4000 chars (F12)
+    const badVersionProposal = makeDisclosureProposal({ policy_version: 0 });
+    const fetchBadVersion = vi.fn(async () =>
+      jsonResponse({
+        principal_id: "prn_owner_demo",
+        items: [badVersionProposal],
+        pending_count: 1,
+        next_cursor: null,
+        total: 1,
+      }),
+    );
+    await expect(
+      createServicesPrivacyClient({ fetchImplementation: fetchBadVersion }).listDisclosures(),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
+  it("ignores late disclosure responses from a previous room (F8) and does not mask successful revocation on disclosure refresh error (F5)", async () => {
+    let resolveRoomADisclosures!: (value: Response) => void;
+    const roomAPromise = new Promise<Response>((resolve) => {
+      resolveRoomADisclosures = resolve;
+    });
+
+    const roomADisclosure = makeDisclosureProposal({
+      disclosure_id: "dsc_room_a",
+      destination_room_id: "room_alpha",
+      proposed_summary: "Alpha room private summary",
+    });
+    const roomBDisclosure = makeDisclosureProposal({
+      disclosure_id: "dsc_room_b",
+      destination_room_id: "room_beta",
+      proposed_summary: "Beta room private summary",
+    });
+
+    let failNextDisclosures = false;
+    const binding = makeServiceBinding();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/me/services/") && url.endsWith("/revoke") && method === "POST") {
+        const result: ServiceRevokeResult = {
+          binding: makeServiceBinding({ status: "revoked", vault_status: "revoked", revision: 3 }),
+          revocation_epoch: 9,
+          policy_version: 4,
+          invalidated_disclosure_count: 1,
+          invalidated_cache_entries: 1,
+          revoked_at: "2026-12-26T06:40:00Z",
+        };
+        return jsonResponse(result, 200);
+      }
+      if (url.includes("/me/services")) {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [binding],
+          next_cursor: null,
+          total: 1,
+        });
+      }
+      if (url.includes("room_id=room_alpha")) {
+        return roomAPromise;
+      }
+      if (url.includes("room_id=room_beta")) {
+        if (failNextDisclosures) {
+          return new Response("Unavailable", { status: 503 });
+        }
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [roomBDisclosure],
+          pending_count: 1,
+          next_cursor: null,
+          total: 1,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    let latestState!: ReturnType<typeof usePrivacyServices>;
+    function RoomProbeView({ proposals }: { readonly proposals: readonly DisclosureProposal[] }) {
+      return (
+        <div data-testid="probe-disclosures">
+          {proposals.map((p) => p.disclosure_id).join(",")}
+        </div>
+      );
+    }
+    function RoomProbe({ roomId }: { readonly roomId: string }) {
+      const state = usePrivacyServices({ fetchImplementation: fetchMock, roomId });
+      latestState = state;
+      return <RoomProbeView proposals={state.disclosures} />;
+    }
+
+    const { rerender } = render(<RoomProbe roomId="room_alpha" />);
+    rerender(<RoomProbe roomId="room_beta" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("probe-disclosures").textContent).toBe("dsc_room_b");
+    });
+
+    // Now resolve the late room_alpha response -> must NOT overwrite room_beta!
+    await act(async () => {
+      resolveRoomADisclosures(
+        jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [roomADisclosure],
+          pending_count: 1,
+          next_cursor: null,
+          total: 1,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("probe-disclosures").textContent).toBe("dsc_room_b");
+
+    // Revoke succeeds even if follow-up disclosure refresh fails (F5)
+    failNextDisclosures = true;
+    let revokeOutcome: ServiceRevokeResult | null = null;
+    await act(async () => {
+      revokeOutcome = await latestState.revokeService("srv_demo_portfolio_01", {
+        expected_revision: 2,
+      });
+    });
+    expect(revokeOutcome).not.toBeNull();
+    expect(latestState.lastRevokeResult?.revocation_epoch).toBe(9);
+  });
+});

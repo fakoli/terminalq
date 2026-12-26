@@ -573,6 +573,11 @@ export function DisclosureApprovalCard({
     setValidationError(null);
   }, [proposal.disclosure_id, proposal.content_sha256, proposal.revision]);
 
+  // Clear decision note when switching to a different disclosure proposal (prevents carryover)
+  useEffect(() => {
+    setNote("");
+  }, [proposal.disclosure_id]);
+
   // Preserve keyboard focus onto the refresh action when a 409 conflict appears
   useEffect(() => {
     if (conflict) {
