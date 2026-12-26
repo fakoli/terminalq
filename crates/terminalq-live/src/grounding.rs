@@ -1573,43 +1573,53 @@ fn contains_word_token(haystack_lower: &str, needle_lower: &str) -> bool {
 ///
 /// Deterministic grounding enforces structured `DISSENT:` callsign attribution
 /// (paired with server-authoritative linked dissenting `DispatchDraft` records)
-/// rather than free-form English semantic contradiction parsing. When a
-/// specialist sets `dissent == true`, `LedeDraft::dissent_summary` must be
-/// non-empty, not a sentinel (`"none"`, `"n/a"`, `"no dissent"`, `"false"`,
-/// `"true"`, etc.), contain substantive text beyond a bare callsign, and
-/// explicitly name that specialist's callsign (`MARA`, `VIGIL`, `QUILL`, or
-/// `LEDGER`) at a word boundary.
+/// rather than free-form English semantic contradiction parsing. Each joined
+/// `DISSENT:` entry (separated by `;` or `\n`) is validated independently:
+/// when a specialist sets `dissent == true`, at least one entry must attribute
+/// that specialist's callsign (`MARA`, `VIGIL`, `QUILL`, or `LEDGER`) at a word
+/// boundary AND carry non-empty, non-punctuation, non-sentinel content beyond
+/// specialist callsigns alone.
 fn structured_dissent_acknowledges(dissent_summary: Option<&str>, agent: NightWireAgent) -> bool {
     let Some(raw) = dissent_summary else {
         return false;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let normalized = lower.trim_end_matches('.');
-    if matches!(
-        normalized,
-        "none"
-            | "n/a"
-            | "na"
-            | "false"
-            | "true"
-            | "yes"
-            | "no"
-            | "no dissent"
-            | "no objection"
-            | "without dissent"
-            | "unanimous"
-    ) {
-        return false;
-    }
-    if normalized.split_whitespace().count() < 2 {
-        return false;
-    }
     let callsign = agent.callsign().to_ascii_lowercase();
-    contains_word_token(&lower, &callsign)
+    for entry in raw.split([';', '\n']) {
+        let lower = entry.trim().to_ascii_lowercase();
+        if !contains_word_token(&lower, &callsign) {
+            continue;
+        }
+        let non_callsign_tokens: Vec<&str> = lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != '\'')
+            .map(|tok| tok.trim_matches(|c| c == '/' || c == '\''))
+            .filter(|tok| {
+                !tok.is_empty() && !matches!(*tok, "mara" | "vigil" | "quill" | "ledger" | "atlas")
+            })
+            .collect();
+        if non_callsign_tokens.is_empty() {
+            continue;
+        }
+        let content = non_callsign_tokens.join(" ");
+        if matches!(
+            content.as_str(),
+            "none"
+                | "n/a"
+                | "na"
+                | "false"
+                | "true"
+                | "yes"
+                | "no"
+                | "ok"
+                | "no dissent"
+                | "no objection"
+                | "without dissent"
+                | "unanimous"
+        ) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn push_fact(

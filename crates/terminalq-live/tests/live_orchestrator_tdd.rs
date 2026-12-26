@@ -2405,10 +2405,7 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
     );
     assert!(dup_stance.is_err());
 
-    // 6. F08: Clause-level dissent verification:
-    //    - bare `DISSENT: true` on ATLAS fails SuppressedDissent
-    //    - mixed prose ("VIGIL dissents on concentration while MARA concurs on rates") PASSES
-    //    - two dissenters (VIGIL + MARA) where ATLAS only names VIGIL fails for MARA
+    // 6. Strict deterministic structured dissent preservation tests.
     let obs = sample_observations(now);
     let ledger = terminalq_live::conflict_ledger::aggregate_conflict_ledger(
         &obs,
@@ -2488,6 +2485,11 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: false",
         "DISSENT: true",
         "DISSENT: VIGIL",
+        "DISSENT: VIGIL —",
+        "DISSENT: VIGIL — none",
+        "DISSENT: VIGIL: n/a",
+        "DISSENT: VIGIL: no dissent.",
+        "DISSENT: VIGIL MARA",
         "DISSENT: MARA — raised a rate risk note.",
     ] {
         let sentinel_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
@@ -2515,6 +2517,108 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
             sentinel_rep.discrepancies
         );
     }
+
+    // Joined bare callsigns (`DISSENT: VIGIL` + `DISSENT: MARA`) and empty VIGIL entry paired
+    // with substantive MARA entry must still fail SuppressedDissent for VIGIL!
+    let joined_bare_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
+            "observations": ["AAPL is $200.00 and DGS10 is 4.32%."],
+            "interpretations": ["DISSENT: VIGIL", "DISSENT: MARA"],
+            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let joined_bare_rep = validate_lede_draft(
+        &joined_bare_lede,
+        &auth,
+        &[vigil_dissent.clone(), mara_dissent.clone()],
+    );
+    assert!(joined_bare_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
+    assert!(joined_bare_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Mara,
+            ..
+        }
+    )));
+
+    let mixed_empty_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
+            "observations": ["AAPL is $200.00 and DGS10 is 4.32%."],
+            "interpretations": [
+                "DISSENT: VIGIL —",
+                "DISSENT: MARA — challenges rate duration risk."
+            ],
+            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let mixed_empty_rep = validate_lede_draft(
+        &mixed_empty_lede,
+        &auth,
+        &[vigil_dissent.clone(), mara_dissent.clone()],
+    );
+    assert!(mixed_empty_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
+    assert!(!mixed_empty_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Mara,
+            ..
+        }
+    )));
+
+    // F02 (Round 8): ATLAS system prompt mandates `DISSENT: <CALLSIGN>` whenever any specialist dissents.
+    let quill_dispatch = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Quill,
+        &grounded_specialist_payload("QUILL", false),
+        false,
+        None,
+    )
+    .unwrap();
+    let ledger_dispatch = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Ledger,
+        &grounded_specialist_payload("LEDGER", false),
+        false,
+        None,
+    )
+    .unwrap();
+    let chief_prompt = terminalq_live::prompts::build_chief_prompt(
+        "Review AAPL exposure",
+        mandate,
+        &[
+            mara_dissent.clone(),
+            vigil_dissent.clone(),
+            quill_dispatch,
+            ledger_dispatch,
+        ],
+        &obs,
+        &ledger,
+        None,
+    )
+    .unwrap();
+    assert!(
+        chief_prompt
+            .system_instructions
+            .contains("mandatory 'DISSENT: <CALLSIGN>")
+    );
 
     let vigil_only_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
         &json!({

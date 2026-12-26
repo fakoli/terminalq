@@ -345,13 +345,17 @@ pub fn build_chief_prompt(
          2. Output ONLY a single JSON object matching the Contribution schema keys \
          [summary, observations, interpretations, citations] with no extra keys.\n\
          3. Synthesize all four grounded specialist dispatches (MARA, VIGIL, QUILL, LEDGER). \
-         Preserve any VIGIL dissent explicitly; never fabricate false consensus.\n\
+         Preserve every specialist's explicit dissent (any dispatch with dissent=true) via a \
+         dedicated 'DISSENT: <CALLSIGN> — <grounded reason>' interpretation; never fabricate \
+         false consensus.\n\
          4. Cite ONLY exact authorized evidence_id strings listed below. Never invent citations.\n\
          5. Use ONLY exact numeric values present in authorized EvidenceEnvelopes or terminalq-finance \
          calculations. Never estimate or substitute synthetic demo numbers.\n\
-         6. You may include optional metadata lines in interpretations: \
+         6. Include a mandatory 'DISSENT: <CALLSIGN> — <grounded reason>' line in interpretations \
+         for every specialist whose dispatch sets dissent=true (omit 'DISSENT:' only when no \
+         specialist dissents). You may also include optional metadata lines in interpretations: \
          'HEADLINE: <headline>', 'VERDICT: <verdict>', 'VERDICT_CODE: <code>', \
-         'CONFIDENCE: <label>', 'DISSENT: <dissent summary>'.",
+         'CONFIDENCE: <label>'.",
         NightWireAgent::Atlas.specialty(),
         NightWireAgent::Atlas.remit(),
         LIVE_PROMPT_SCHEMA_VERSION,
