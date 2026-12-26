@@ -13,6 +13,7 @@ pub mod errors;
 pub mod health;
 pub mod live_night_wire;
 pub mod live_portfolio;
+pub mod memory_routes;
 pub mod night_wire_mandate;
 pub mod policy_guard;
 pub mod rooms_lifecycle;
