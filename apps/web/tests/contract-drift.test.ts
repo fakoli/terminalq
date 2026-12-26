@@ -15,6 +15,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import {
+  parseNightWireSnapshotText,
+} from "../src/nightwire/api";
+import {
   ApiPayloadError,
   createApiClient,
   type Artifact,
@@ -51,10 +54,14 @@ const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
 
 const EXPECTED_GOLDEN_FIXTURES = [
+  "approval-decision.json",
   "events.stream.txt",
   "health.json",
   "mandate-update.json",
   "memories.json",
+  "message-create.json",
+  "message-preview.json",
+  "mode-status.json",
   "night-wire-snapshot.json",
   "portfolio-import.json",
   "preferences.json",
@@ -105,6 +112,8 @@ type ExactType<Actual, Expected> =
 
 type ExpectedOperationIds =
   | "healthGet"
+  | "diagnosticsGet"
+  | "modeGet"
   | "sessionBootstrap"
   | "sessionCurrent"
   | "roomsList"
@@ -189,6 +198,8 @@ type ExpectedOperationIds =
 
 type ExpectedApiPaths =
   | "/api/v1/health"
+  | "/api/v1/diagnostics"
+  | "/api/v1/mode"
   | "/api/v1/session/bootstrap"
   | "/api/v1/session"
   | "/api/v1/rooms"
@@ -963,6 +974,24 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const providerStatus = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "provider-status.json"), "utf8"),
     ) as components["schemas"]["LiveProvidersStatus"];
+    const modeStatus = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "mode-status.json"), "utf8"),
+    ) as components["schemas"]["ModeStatus"];
+    const messagePreview = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "message-preview.json"), "utf8"),
+    ) as components["schemas"]["RoomMessagePreviewResult"];
+    const messageCreate = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "message-create.json"), "utf8"),
+    ) as components["schemas"]["RoomMessageCreateResult"];
+    const approvalDecision = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "approval-decision.json"), "utf8"),
+    ) as components["schemas"]["ApprovalDecisionResult"];
+
+    expect(modeStatus.mode).toBe("synthetic");
+    expect(modeStatus.synthetic).toBe(true);
+    expect(messagePreview.room_id).toBe(snapshot.room.room_id);
+    expect(messageCreate.contribution.room_id).toBe(snapshot.room.room_id);
+    expect(approvalDecision.approval.status).toBe("consumed");
 
     expect(health.status).toBe("ok");
     expect(health.mode).toBe("synthetic");
@@ -1266,5 +1295,53 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(webJobCommands).toContain("npm --prefix apps/web test");
     expect(webJobCommands).toContain("npm --prefix apps/web run build");
     expect(webJobCommands).toContain("npm --prefix apps/web audit --audit-level=low");
+  });
+
+  it("accepts additive Night Wire v2 snapshot fields and rejects malformed optional values", () => {
+    const rawSnapshot = readFileSync(resolve(EXAMPLES_DIR, "night-wire-snapshot.json"), "utf8");
+    const parsed = parseNightWireSnapshotText(rawSnapshot, "room_night_wire");
+    expect(parsed.thread_summaries?.length).toBe(1);
+    expect(parsed.thread_summaries?.[0]?.default_collapsed).toBe(true);
+    expect(parsed.pins?.length).toBe(1);
+    expect(parsed.pins?.[0]?.summary_pill).toContain("PINNED");
+    expect(parsed.starters?.[0]?.action_mode).toBe("submit");
+    expect(
+      parsed.contributions.some((contribution) => contribution.in_collapsed_thread === true),
+    ).toBe(true);
+
+    const base = JSON.parse(rawSnapshot) as Record<string, unknown>;
+    const starters = base.starters as Array<Record<string, unknown>>;
+    const threadSummaries = base.thread_summaries as Array<Record<string, unknown>>;
+
+    const invalidCases: Array<{ readonly label: string; readonly payload: string }> = [
+      {
+        label: "unknown starter action_mode",
+        payload: JSON.stringify({
+          ...base,
+          starters: [{ ...starters[0], action_mode: "auto_run" }, ...starters.slice(1)],
+        }),
+      },
+      {
+        label: "unexpected extra key in thread_summaries",
+        payload: JSON.stringify({
+          ...base,
+          thread_summaries: [{ ...threadSummaries[0], unexpected_key: true }],
+        }),
+      },
+      {
+        label: "negative reply_count in thread_summaries",
+        payload: JSON.stringify({
+          ...base,
+          thread_summaries: [{ ...threadSummaries[0], reply_count: -1 }],
+        }),
+      },
+    ];
+
+    for (const invalidCase of invalidCases) {
+      expect(
+        () => parseNightWireSnapshotText(invalidCase.payload, "room_night_wire"),
+        invalidCase.label,
+      ).toThrow(ApiPayloadError);
+    }
   });
 });

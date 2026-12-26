@@ -1,0 +1,97 @@
+{
+  "contribution": {
+    "contribution_id": "ctb_nw_0101",
+    "room_id": "room_night_wire",
+    "order": 8,
+    "author": {
+      "principal_id": "prn_owner_human",
+      "kind": "human",
+      "display_name": "Demo Owner",
+      "handle": "@owner"
+    },
+    "kind": "message",
+    "title": "AAPL trim check",
+    "summary": "@desk Should I add to AAPL ahead of Thursday's earnings?",
+    "body": "@desk Should I add to AAPL ahead of Thursday's earnings?",
+    "status": "filed",
+    "stance": null,
+    "revision": 1,
+    "created_at": "2026-12-22T22:41:08Z",
+    "evidence_ids": [],
+    "in_collapsed_thread": false,
+    "turn_id": "trn_nw_0101"
+  },
+  "turn": {
+    "turn_id": "trn_nw_0101",
+    "room_id": "room_night_wire",
+    "revision": 2,
+    "initiator_principal_id": "prn_owner_human",
+    "trigger_contribution_id": "ctb_nw_0101",
+    "root_contribution_id": "ctb_nw_0101",
+    "status": "complete",
+    "input_cutoff_seq": 48,
+    "policy_revision": 2,
+    "roster_revision": 3,
+    "planned_bot_principal_ids": [
+      "prn_mara_bot",
+      "prn_vigil_bot",
+      "prn_quill_bot",
+      "prn_ledger_bot",
+      "prn_atlas_bot"
+    ],
+    "runs": [],
+    "handoffs": [],
+    "missing_contributions": [],
+    "budget_usage": {
+      "bot_replies_used": 5,
+      "max_bot_replies": 6,
+      "max_hop_depth_used": 1,
+      "max_handoff_hops": 2,
+      "runs_used": 5,
+      "max_runs": 6,
+      "tool_calls_used": 4,
+      "max_tool_calls": 16,
+      "tokens_used": 4120,
+      "token_budget": 32000,
+      "elapsed_ms": 900,
+      "run_timeout_seconds": 60
+    },
+    "wall_time_ms": 900,
+    "convened_display": "Convened in 0.9s",
+    "thread_summary": {
+      "turn_id": "trn_nw_0101",
+      "trigger_contribution_id": "ctb_nw_0101",
+      "synthesis_contribution_id": "ctb_nw_0007",
+      "briefing_artifact_id": "brief_nw_0001",
+      "participant_marks": [
+        { "principal_id": "prn_mara_bot", "callsign": "MARA", "mark": "M", "dissent": false },
+        { "principal_id": "prn_vigil_bot", "callsign": "VIGIL", "mark": "V", "dissent": true },
+        { "principal_id": "prn_quill_bot", "callsign": "QUILL", "mark": "Q", "dissent": false },
+        { "principal_id": "prn_ledger_bot", "callsign": "LEDGER", "mark": "L", "dissent": false }
+      ],
+      "reply_count": 4,
+      "handoff_count": 1,
+      "dissent_count": 1,
+      "wall_time_ms": 900,
+      "convened_display": "Convened in 0.9s",
+      "summary_label": "4 specialist replies + 1 handoff",
+      "status": "complete",
+      "default_collapsed": true,
+      "dispatch_contribution_ids": [
+        "ctb_nw_0002",
+        "ctb_nw_0003",
+        "ctb_nw_0004",
+        "ctb_nw_0005"
+      ]
+    },
+    "created_at": "2026-12-22T22:41:08Z",
+    "updated_at": "2026-12-22T22:41:09Z",
+    "settled_at": "2026-12-22T22:41:09Z"
+  },
+  "room_revision": 9,
+  "watermark": {
+    "event_seq": 50,
+    "captured_at": "2026-12-22T22:41:09Z"
+  },
+  "idempotent_replay": false
+}

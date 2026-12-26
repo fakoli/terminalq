@@ -51,7 +51,7 @@ room-native `/api/v1` contract (`contracts/openapi.yaml` and
 | 7 | Errors (RFC 9457 `application/problem+json`, field errors, 404/409) | **Revised** | Retains RFC 9457 `application/problem+json`, `404` (`NotFoundProblem`), and `409` (`SubmissionConflictProblem`, `StaleRevisionConflictProblem`). Revises validation errors from `422` to `400` (`ValidationProblem`) and adds strict status-to-code schema contracts plus non-echoing guarantees (`R011`). |
 | 8 | SSE (<= 15s heartbeat, monotonic ids, >= 24h / 10,000 events replay, reset) | **Revised** | Retains `<= 15s` heartbeat, monotonic `id`, `Last-Event-ID` replay, and `>= 24h` / `10,000` event retention. Revises stream to room-scoped `/api/v1/rooms/{room_id}/events` (no global stream or `thread_id` query filter), structured `heartbeat` / `reset` control frames, and explicit bounded subscriber queue (`64`) with non-blocking writers (`R010`). |
 | 9 | Privacy & local binding (`127.0.0.1:8787`, no secrets in logs/URLs, `Authorization: Bearer`) | **Revised** | Retains loopback-only binding (default `127.0.0.1:7313`) and zero secrets/holdings/chat text in logs, URLs, or bundles. **Retires** `Authorization: Bearer` in favor of a one-time bootstrap secret exchanged via `POST /api/v1/session/bootstrap` for an `HttpOnly, SameSite=Strict, Path=/api/v1` `tq_session` cookie plus host/origin validation (`R002`, `D003`). |
-| 10 | Response hygiene (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, UTF-8 JSON, UTC `Z`) | **Revised** | `Cache-Control: no-store` (declared on every `/api/v1` response in `contracts/openapi.yaml`), UTF-8 JSON, and RFC 3339 UTC `Z` timestamps are retained and enforced by `contracts/validate.py`. `X-Content-Type-Options: nosniff` is not declared in `contracts/openapi.yaml` or emitted by `terminalq-api` in `/api/v1` (retired from the `/api/v1` contract header spec). |
+| 10 | Response hygiene (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, UTF-8 JSON, UTC `Z`) | **Revised** | `Cache-Control: no-store` (declared on every `/api/v1` response in `contracts/openapi.yaml`), UTF-8 JSON, and RFC 3339 UTC `Z` timestamps are retained and enforced by `contracts/validate.py`. Optional `X-Content-Type-Options: nosniff` is declared as `components/headers/XContentTypeOptions` on additive endpoints (`diagnosticsGet`, `modeGet`) to match runtime middleware headers. |
 
 ## Predecessor Backend Obligations — SHOULD (#1–#5)
 
@@ -80,3 +80,39 @@ exist in the predecessor matrix:
    Breaking schema, event, authorization, or behavioral changes are rejected by
    `./scripts/validate-contracts` unless a new major interface version
    (`/api/v2`) is declared (`R016`).
+
+## Night Wire v2 Chat-Room & Collapsed-Thread Alignment (Additive `/api/v1`)
+
+1. **Canonical room chat & Slack-style collapsed threads (`D-C1`, `D-C2`):**
+   `POST /api/v1/rooms/{room_id}/messages` and `/messages/preview` remain the
+   canonical chat endpoints under `/api/v1` with zero breaking changes to
+   `v1-baseline.json`. Additive optional fields model collapsed `@desk`
+   specialist threads (`CollapsedThreadSummary`, `ThreadParticipantMark`,
+   `Contribution.in_collapsed_thread`, `RoomTurn.wall_time_ms`,
+   `RoomTurn.convened_display`, `RoomTurn.thread_summary`), unknown-handle
+   pre-send warnings (`RoomMessagePreviewResult.unknown_mentions`,
+   `convened_via_desk`), inline Brief cards (`linked_briefing_artifact_id`,
+   `BriefingArtifact.{mandate,verdict}_artifact_id`, `trigger_contribution_id`),
+   channel-header pinned Brief jump pills (`RoomPin.summary_pill`), and
+   editable-first shared-room starters (`StarterPrompt.action_mode`).
+2. **Row-aligned mandate re-brief delta (`RebriefComparisonSummary`):**
+   Optional `comparison` on `MandateUpdateResult` and `RoomRebriefResult` (and
+   `rebrief_comparisons` on `RoomSnapshot`) carries server-computed `v(N-1) → vN`
+   delta rows without mutating or deleting prior briefings.
+3. **Approval auto-resumption to main chat (`D-C3`):**
+   Optional `resumed_turn_id`, `resumed_run_id`, and `published_contribution_id`
+   on `ApprovalDecisionResult` and `approval.resolved` / `disclosure.resolved`
+   events guarantee that approving an inline action card atomically records the
+   grant, resumes the blocked run, and publishes the follow-up contribution in
+   the main chat stream.
+4. **Operational readiness & security header alignment (`TQ-122`):**
+   `Health` adds optional `instance_id`, `domain_model_version`,
+   `store_configured`, and `synthetic_isolated`; authenticated
+   `GET /api/v1/diagnostics` (`diagnosticsGet`) and `GET /api/v1/mode`
+   (`modeGet`) are documented with optional `X-Content-Type-Options: nosniff`.
+5. **Portfolio FX normalization provenance (`PRD-09 D004`):**
+   `PortfolioCurrency` covers either a portfolio base currency or an individual
+   holding currency, and `PortfolioImportedHolding` adds four optional
+   nullable fields (`source_currency`, `source_market_value`, `fx_rate_applied`,
+   `fx_as_of`) so mixed-currency books normalize deterministically into the base
+   currency while preserving full original-value provenance.

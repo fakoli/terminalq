@@ -106,6 +106,66 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/diagnostics:
+    get:
+      operationId: diagnosticsGet
+      tags: [health]
+      summary: Return detailed authenticated diagnostics matching the Health schema.
+      description: |
+        Protected. Requires a valid `tq_session` cookie and allowed host and
+        origin. Returns no credentials, private prompts or holdings.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Diagnostic readiness report for the running local application.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/XContentTypeOptions'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/mode:
+    get:
+      operationId: modeGet
+      tags: [health]
+      summary: Return the active operating mode for the running instance.
+      description: |
+        Protected. Requires a valid `tq_session` cookie and allowed host and
+        origin. Always agrees with `GET /api/v1/health`.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Current operating mode status.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/XContentTypeOptions'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModeStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/session/bootstrap:
     post:
       operationId: sessionBootstrap
@@ -3910,6 +3970,12 @@ components:
       schema:
         type: string
         const: 'no-store'
+    XContentTypeOptions:
+      description: Optional response header disabling MIME sniffing on JSON responses.
+      required: false
+      schema:
+        type: string
+        const: 'nosniff'
   parameters:
     RoomId:
       name: room_id
@@ -4473,6 +4539,22 @@ components:
           description: Optional additive readiness summaries for configured live read-only financial data and local Anvil inference providers; omitted in synthetic mode.
           items:
             $ref: '#/components/schemas/ProviderHealthSummary'
+        instance_id:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Opaque home-bound instance identifier used to distinguish running TerminalQ homes.
+        domain_model_version:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Domain schema/model version reported alongside store schema version.
+        store_configured:
+          type: boolean
+          description: True when the selected mode's local SQLite store is initialized and accessible.
+        synthetic_isolated:
+          type: boolean
+          description: True when synthetic state is strictly isolated from live-mode storage and feeds.
       additionalProperties: false
     BootstrapRequest:
       type: object
@@ -5035,6 +5117,33 @@ components:
           description: Optional additive visibility-safe memory recall citations referenced by this contribution.
           items:
             $ref: '#/components/schemas/MemoryCitation'
+        in_collapsed_thread:
+          type: boolean
+          description: True when this specialist dispatch renders tucked inside a Slack-style collapsed turn thread by default.
+        linked_briefing_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Linked BriefingArtifact rendered inline as a compact Brief card inside this chat turn.
+        parent_summary:
+          $ref: '#/components/schemas/ParentMessageSummary'
+        linked_approval_ids:
+          type: array
+          uniqueItems: true
+          description: Optional tool-execution approvals attached to this chat turn.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        linked_disclosure_ids:
+          type: array
+          uniqueItems: true
+          description: Optional redacted disclosure proposals attached to this chat turn.
+          items:
+            $ref: '#/components/schemas/Identifier'
+        linked_tool_call_ids:
+          type: array
+          uniqueItems: true
+          description: Optional bounded ToolCallReceipt identifiers attached to this chat turn.
+          items:
+            $ref: '#/components/schemas/Identifier'
       additionalProperties: false
     BriefingArtifact:
       type: object
@@ -5077,6 +5186,18 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Identifier'
+        mandate_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: MandateArtifact version governing this briefing.
+        verdict_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Linked VerdictArtifact rendered inside the compact Brief card.
+        trigger_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Initiating room message that triggered this briefing.
       additionalProperties: false
     MandateCap:
       type: object
@@ -5282,6 +5403,8 @@ components:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
           description: Artifact identifier of the newly published linked briefing version, if any.
+        comparison:
+          $ref: '#/components/schemas/RebriefComparisonSummary'
       allOf:
       - if:
           properties:
@@ -5810,6 +5933,26 @@ components:
           description: Pending personal invocation-bound tool-execution approvals visible to the caller for this room.
           items:
             $ref: '#/components/schemas/ApprovalRequestSummary'
+        turns:
+          type: array
+          description: Authoritative room turns visible to the caller (active and recent settled turns).
+          items:
+            $ref: '#/components/schemas/RoomTurn'
+        thread_summaries:
+          type: array
+          description: Server-computed Slack-style collapsed thread summaries keyed by trigger_contribution_id.
+          items:
+            $ref: '#/components/schemas/CollapsedThreadSummary'
+        pending_disclosures:
+          type: array
+          description: Pending redacted disclosure proposals visible to the owner in this room.
+          items:
+            $ref: '#/components/schemas/DisclosureProposal'
+        rebrief_comparisons:
+          type: array
+          description: Row-aligned v(N-1) to vN mandate re-brief delta summaries for inline Brief rendering.
+          items:
+            $ref: '#/components/schemas/RebriefComparisonSummary'
       additionalProperties: false
     StarterPrompt:
       type: object
@@ -5827,6 +5970,14 @@ components:
           type: string
           minLength: 1
           example: How exposed am I to AAPL into the earnings print?
+        action_mode:
+          type: string
+          enum: [submit, populate_draft]
+          description: Personal rooms may submit directly; shared rooms populate an editable draft first.
+        addressing_hint:
+          type: [string, 'null']
+          maxLength: 64
+          description: Optional handle or @desk routing hint inserted with the starter prompt.
     SubmissionRequest:
       type: object
       required: [prompt, idempotency_key]
@@ -6977,6 +7128,9 @@ components:
             pattern: '^@[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
         broadcast_confirmed:
           type: boolean
+        desk_convened:
+          type: boolean
+          description: True when explicit @desk addressing convenes the configured specialist team into a collapsed RoomTurn thread plus Brief.
     ResolvedRecipient:
       type: object
       additionalProperties: false
@@ -7094,6 +7248,16 @@ components:
           minimum: 0
         parent_summary:
           $ref: '#/components/schemas/ParentMessageSummary'
+        unknown_mentions:
+          type: array
+          uniqueItems: true
+          description: Unrecognized @handles echoed strictly for pre-send amber warning chips; ignored for execution routing.
+          items:
+            type: string
+            pattern: '^@[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$'
+        convened_via_desk:
+          type: boolean
+          description: True when @desk (or opt-in coordinator policy) will convene a collapsed multi-specialist thread and Brief.
     RoomMessageCreateRequest:
       type: object
       additionalProperties: false
@@ -7459,6 +7623,16 @@ components:
           type: [string, 'null']
           format: date-time
           pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        wall_time_ms:
+          type: [integer, 'null']
+          minimum: 0
+          description: Parallel wall-clock duration in milliseconds from trigger to settlement (not sum of individual run latencies).
+        convened_display:
+          type: [string, 'null']
+          maxLength: 80
+          description: Server-formatted convening summary label rendered verbatim on the collapsed thread bar.
+        thread_summary:
+          $ref: '#/components/schemas/CollapsedThreadSummary'
     RoomTurnList:
       type: object
       additionalProperties: false
@@ -7653,6 +7827,8 @@ components:
         room_revision:
           type: integer
           minimum: 0
+        comparison:
+          $ref: '#/components/schemas/RebriefComparisonSummary'
     RoomSearchHit:
       type: object
       additionalProperties: false
@@ -7744,6 +7920,10 @@ components:
           $ref: '#/components/schemas/Identifier'
         created_at:
           $ref: '#/components/schemas/Timestamp'
+        summary_pill:
+          type: [string, 'null']
+          maxLength: 120
+          description: Concise server-authored channel header pill label (for example, 'PINNED · Trim 40 AAPL (v1)').
     RoomPinList:
       type: object
       additionalProperties: false
@@ -9420,6 +9600,18 @@ components:
           $ref: '#/components/schemas/Timestamp'
         updated_at:
           $ref: '#/components/schemas/Timestamp'
+        originating_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Main-chat contribution carrying this inline owner-only approval card.
+        disclosed_fields_summary:
+          type: [string, 'null']
+          maxLength: 400
+          description: Safe summary of exact fields exposed if approved once.
+        redacted_fields_summary:
+          type: [string, 'null']
+          maxLength: 400
+          description: Safe summary of fields guaranteed redacted/excluded even when approved.
       allOf:
       - if:
           properties:
@@ -9505,6 +9697,18 @@ components:
           $ref: '#/components/schemas/ApprovalRequestSummary'
         idempotent_replay:
           type: boolean
+        resumed_turn_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Turn identifier resumed automatically when an approve decision unlocks blocked work.
+        resumed_run_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: BotRun identifier resumed automatically upon approval.
+        published_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Main-chat follow-up Contribution published after auto-resumed execution completes.
     RuntimeAuditEvent:
       type: object
       additionalProperties: false
@@ -10083,6 +10287,18 @@ components:
         invalidation_reason:
           type: [string, 'null']
           maxLength: 200
+        originating_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+          description: Main-chat contribution carrying this inline disclosure proposal.
+        disclosed_fields_summary:
+          type: [string, 'null']
+          maxLength: 400
+          description: Safe summary of redacted fields disclosed if approved once.
+        redacted_fields_summary:
+          type: [string, 'null']
+          maxLength: 400
+          description: Safe summary of source fields guaranteed redacted from the published summary.
         created_at:
           $ref: '#/components/schemas/Timestamp'
         updated_at:
@@ -11326,7 +11542,7 @@ components:
     PortfolioCurrency:
       type: string
       pattern: '^[A-Z]{3}$'
-      description: Three-letter uppercase ISO 4217 currency code shared across all holdings in one imported book.
+      description: Three-letter uppercase ISO 4217 currency code for a portfolio base currency or an individual holding.
       example: USD
     PortfolioDate:
       type: string
@@ -11568,6 +11784,22 @@ components:
             type: string
             minLength: 1
             maxLength: 32
+        source_currency:
+          type: [string, 'null']
+          pattern: '^[A-Z]{3}$'
+          description: Original holding ISO 4217 currency code prior to FX normalization into the portfolio base currency.
+        source_market_value:
+          type: [number, 'null']
+          minimum: 0
+          description: Original holding market value in source_currency prior to FX normalization.
+        fx_rate_applied:
+          type: [number, 'null']
+          minimum: 0
+          description: Deterministic FX multiplier applied to normalize source_market_value into the portfolio base currency.
+        fx_as_of:
+          type: [string, 'null']
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+          description: Observation date (YYYY-MM-DD) of the FX rate applied during portfolio normalization.
       allOf:
       - if:
           properties:
@@ -11693,3 +11925,153 @@ components:
         idempotency_replayed:
           type: boolean
           description: True when an identical idempotency_key replay returned the already-committed import record.
+    ThreadParticipantMark:
+      type: object
+      additionalProperties: false
+      description: Compact square sigil entry displayed inside a collapsed specialist thread summary bar.
+      required: [principal_id, callsign, mark, dissent]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        callsign:
+          type: string
+          minLength: 1
+          maxLength: 24
+        mark:
+          type: string
+          minLength: 1
+          maxLength: 4
+        dissent:
+          type: boolean
+    CollapsedThreadSummary:
+      type: object
+      additionalProperties: false
+      description: Server-computed Slack-style collapsed summary for a coordinated @desk or multi-bot specialist turn.
+      required:
+      - turn_id
+      - trigger_contribution_id
+      - participant_marks
+      - reply_count
+      - handoff_count
+      - dissent_count
+      - summary_label
+      - status
+      - default_collapsed
+      - dispatch_contribution_ids
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        trigger_contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        synthesis_contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        briefing_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        participant_marks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ThreadParticipantMark'
+        reply_count:
+          type: integer
+          minimum: 0
+        handoff_count:
+          type: integer
+          minimum: 0
+        dissent_count:
+          type: integer
+          minimum: 0
+        wall_time_ms:
+          type: [integer, 'null']
+          minimum: 0
+        convened_display:
+          type: [string, 'null']
+          maxLength: 80
+        summary_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        status:
+          $ref: '#/components/schemas/TurnStatus'
+        default_collapsed:
+          type: boolean
+        dispatch_contribution_ids:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Identifier'
+    RebriefDeltaRow:
+      type: object
+      additionalProperties: false
+      description: One row in a side-by-side mandate re-brief comparison table.
+      required: [field_key, field_label, previous_value, current_value, changed]
+      properties:
+        field_key:
+          type: string
+          enum: [mandate, stance, move, window, cap_breach, dissent]
+        field_label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        previous_value:
+          type: string
+          maxLength: 400
+        current_value:
+          type: string
+          maxLength: 400
+        changed:
+          type: boolean
+        delta_badge:
+          type: [string, 'null']
+          maxLength: 32
+    RebriefComparisonSummary:
+      type: object
+      additionalProperties: false
+      description: Server-computed non-destructive v(N-1) to vN delta rendered inline above a re-briefed Brief card.
+      required:
+      - comparison_id
+      - room_id
+      - previous_briefing_artifact_id
+      - current_briefing_artifact_id
+      - previous_version
+      - current_version
+      - mandate_artifact_id
+      - rows
+      - created_at
+      properties:
+        comparison_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        previous_briefing_artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        current_briefing_artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        previous_version:
+          type: integer
+          minimum: 1
+        current_version:
+          type: integer
+          minimum: 2
+        mandate_artifact_id:
+          $ref: '#/components/schemas/Identifier'
+        rows:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items:
+            $ref: '#/components/schemas/RebriefDeltaRow'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    ModeStatus:
+      type: object
+      additionalProperties: false
+      description: Active operating mode returned by authenticated GET /api/v1/mode.
+      required: [mode, synthetic]
+      properties:
+        mode:
+          type: string
+          enum: [synthetic, live]
+        synthetic:
+          type: boolean

@@ -1,0 +1,58 @@
+{
+  "approval": {
+    "approval_id": "appr_tax_lots",
+    "room_id": "room_night_wire",
+    "turn_id": "trn_nw_0102",
+    "run_id": "run_vigil_0102",
+    "tool_call_id": "tc_tax_lots_01",
+    "requester_bot_id": "bot_vigil",
+    "requester_bot_version": 1,
+    "requester_display_name": "Vigil",
+    "owner_principal_id": "prn_owner_human",
+    "purpose": "Rank AAPL tax lots by short-term vs long-term realized gain.",
+    "action_summary": "Read AAPL lot acquisition dates and cost basis once.",
+    "affected_resource_summary": "Local tax-lot table (AAPL only)",
+    "safe_input_summary": "symbol=AAPL; fields=[lot_date, cost_basis]",
+    "originating_contribution_id": "ctb_nw_0104",
+    "disclosed_fields_summary": "AAPL lot acquisition dates and cost basis only.",
+    "redacted_fields_summary": "Account numbers, holder name and non-AAPL tickers.",
+    "binding": {
+      "binding_ref": "bind_tax_lots_01",
+      "tool_id": "tool_brokerage_lots",
+      "tool_version": "1.0.0",
+      "canonical_args_digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "target_resource_id": "res_portfolio_aapl",
+      "acting_principal_id": "prn_vigil_bot",
+      "disclosure_audience": {
+        "kind": "private_owner",
+        "principal_id": "prn_owner_human",
+        "room_id": null
+      },
+      "destination": {
+        "kind": "local",
+        "endpoint_id": "local_anvil",
+        "destination_id": null,
+        "provider_id": null
+      },
+      "policy_revision": 2,
+      "max_uses": 1,
+      "expires_at": "2026-12-22T22:52:00Z"
+    },
+    "status": "consumed",
+    "revision": 3,
+    "uses_consumed": 1,
+    "decision": {
+      "authorizer_principal_id": "prn_owner_human",
+      "decision": "approve",
+      "policy_revision": 2,
+      "note": "Approved once for AAPL lot comparison.",
+      "decided_at": "2026-12-22T22:42:18Z"
+    },
+    "created_at": "2026-12-22T22:42:16Z",
+    "updated_at": "2026-12-22T22:42:18Z"
+  },
+  "idempotent_replay": false,
+  "resumed_turn_id": "trn_nw_0102",
+  "resumed_run_id": "run_vigil_0102",
+  "published_contribution_id": "ctb_nw_0105"
+}

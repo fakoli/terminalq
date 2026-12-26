@@ -1,0 +1,45 @@
+{
+  "room_id": "room_night_wire",
+  "roster_revision": 3,
+  "policy_revision": 2,
+  "addressing_mode": "explicit_selection",
+  "audience": [
+    {
+      "principal_id": "prn_owner_human",
+      "kind": "human",
+      "display_name": "Demo Owner",
+      "handle": "@owner",
+      "room_role": "owner",
+      "reason": "room_member",
+      "eligible_to_respond": false
+    },
+    {
+      "principal_id": "prn_vigil_bot",
+      "kind": "bot",
+      "display_name": "Vigil",
+      "handle": "@vigil",
+      "room_role": "member",
+      "reason": "mention",
+      "eligible_to_respond": true
+    }
+  ],
+  "responders": [
+    {
+      "principal_id": "prn_vigil_bot",
+      "kind": "bot",
+      "display_name": "Vigil",
+      "handle": "@vigil",
+      "room_role": "member",
+      "reason": "mention",
+      "eligible_to_respond": true
+    }
+  ],
+  "ambiguous_mentions": [],
+  "unknown_mentions": [
+    "@macro_typo"
+  ],
+  "convened_via_desk": false,
+  "broadcast_bound_exceeded": false,
+  "display_filter_ignored": true,
+  "estimated_bot_runs": 1
+}

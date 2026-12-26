@@ -42,7 +42,7 @@ outcome.
 
 ## Contract Operation and Event Coverage Index
 
-All 82 OpenAPI operations and all 28 SSE frame types declared in
+All 84 OpenAPI operations and all 28 SSE frame types declared in
 `contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
 Operations and additive SSE events without a dedicated golden payload or
 transcript frame yet are explicitly marked as schema-validated only until their
@@ -51,6 +51,8 @@ route/parser consumer tasks land:
 | Surface | Identifier | Golden fixture / validation status |
 |---|---|---|
 | OpenAPI operation | `healthGet` (`GET /api/v1/health`) | `contracts/examples/health.json` |
+| OpenAPI operation | `diagnosticsGet` (`GET /api/v1/diagnostics`) | `contracts/examples/health.json` (`Health`, authenticated) |
+| OpenAPI operation | `modeGet` (`GET /api/v1/mode`) | `contracts/examples/mode-status.json` (`ModeStatus`, authenticated) |
 | OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
 | OpenAPI operation | `sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` |
 | OpenAPI operation | `roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` |
@@ -73,9 +75,9 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomInvitationRevoke` (`POST /api/v1/rooms/{room_id}/invitations/{invitation_id}/revoke`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitation`; no dedicated golden fixture yet) |
 | OpenAPI operation | `invitationGet` (`GET /api/v1/invitations/{invitation_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationPreview`; no dedicated golden fixture yet) |
 | OpenAPI operation | `invitationAccept` (`POST /api/v1/invitations/{invitation_id}/accept`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationAcceptResult`; no dedicated golden fixture yet) |
-| OpenAPI operation | `roomMessagePreview` (`POST /api/v1/rooms/{room_id}/messages/preview`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessagePreviewResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMessagePreview` (`POST /api/v1/rooms/{room_id}/messages/preview`) | `contracts/examples/message-preview.json` (`RoomMessagePreviewResult`) |
 | OpenAPI operation | `roomMessagesList` (`GET /api/v1/rooms/{room_id}/messages`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessageList`; no dedicated golden fixture yet) |
-| OpenAPI operation | `roomMessageCreate` (`POST /api/v1/rooms/{room_id}/messages`) | Schema-validated in `contracts/openapi.yaml` (`RoomMessageCreateResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMessageCreate` (`POST /api/v1/rooms/{room_id}/messages`) | `contracts/examples/message-create.json` (`RoomMessageCreateResult`) |
 | OpenAPI operation | `roomTurnsList` (`GET /api/v1/rooms/{room_id}/turns`) | Schema-validated in `contracts/openapi.yaml` (`RoomTurnList`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomTurnGet` (`GET /api/v1/rooms/{room_id}/turns/{turn_id}`) | `contracts/examples/room-turn.json` (`RoomTurn`) |
 | OpenAPI operation | `roomTurnCancel` (`POST /api/v1/rooms/{room_id}/turns/{turn_id}/cancel`) | `contracts/examples/room-turn.json` (`RoomTurn` response schema shape; no cancelled-turn state fixture yet) |
@@ -108,7 +110,7 @@ route/parser consumer tasks land:
 | OpenAPI operation | `toolVersionUpdate` (`PATCH /api/v1/tools/{tool_id}/versions/{version}`) | Schema-validated in `contracts/openapi.yaml` (`ToolManifest`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomToolCallGet` (`GET /api/v1/rooms/{room_id}/tool-calls/{tool_call_id}`) | Schema-validated in `contracts/openapi.yaml` (`ToolCallReceipt`; no dedicated golden fixture yet) |
 | OpenAPI operation | `meApprovalsList` (`GET /api/v1/me/approvals`) | `contracts/examples/runtime-approvals.json` (`ApprovalList`) |
-| OpenAPI operation | `meApprovalDecide` (`POST /api/v1/me/approvals/{approval_id}/decision`) | Schema-validated in `contracts/openapi.yaml` (`ApprovalDecisionResult`; no dedicated golden fixture yet) |
+| OpenAPI operation | `meApprovalDecide` (`POST /api/v1/me/approvals/{approval_id}/decision`) | `contracts/examples/approval-decision.json` (`ApprovalDecisionResult`) |
 | OpenAPI operation | `auditEventsList` (`GET /api/v1/audit/events`) | Schema-validated in `contracts/openapi.yaml` (`RuntimeAuditEventList`; no dedicated golden fixture yet) |
 | OpenAPI operation | `servicesList` (`GET /api/v1/me/services`) | `contracts/examples/services.json` (`ServiceBindingList`) |
 | OpenAPI operation | `serviceConnect` (`POST /api/v1/me/services`) | Schema-validated in `contracts/openapi.yaml` (`ServiceBinding`; no dedicated connect-response fixture yet) |

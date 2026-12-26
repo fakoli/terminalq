@@ -26,6 +26,48 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Return detailed authenticated diagnostics matching the Health schema.
+         * @description Protected. Requires a valid `tq_session` cookie and allowed host and
+         *     origin. Returns no credentials, private prompts or holdings.
+         */
+        get: operations["diagnosticsGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Return the active operating mode for the running instance.
+         * @description Protected. Requires a valid `tq_session` cookie and allowed host and
+         *     origin. Always agrees with `GET /api/v1/health`.
+         */
+        get: operations["modeGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/session/bootstrap": {
         parameters: {
             query?: never;
@@ -1838,6 +1880,14 @@ export interface components {
             generated_at: components["schemas"]["Timestamp"];
             /** @description Optional additive readiness summaries for configured live read-only financial data and local Anvil inference providers; omitted in synthetic mode. */
             live_providers?: components["schemas"]["ProviderHealthSummary"][];
+            /** @description Opaque home-bound instance identifier used to distinguish running TerminalQ homes. */
+            instance_id?: string;
+            /** @description Domain schema/model version reported alongside store schema version. */
+            domain_model_version?: string;
+            /** @description True when the selected mode's local SQLite store is initialized and accessible. */
+            store_configured?: boolean;
+            /** @description True when synthetic state is strictly isolated from live-mode storage and feeds. */
+            synthetic_isolated?: boolean;
         };
         BootstrapRequest: {
             /** @description One-time bootstrap secret presented by tq start; consumed on exchange. */
@@ -2136,6 +2186,17 @@ export interface components {
             pinned_in_room?: boolean;
             /** @description Optional additive visibility-safe memory recall citations referenced by this contribution. */
             memory_citations?: components["schemas"]["MemoryCitation"][];
+            /** @description True when this specialist dispatch renders tucked inside a Slack-style collapsed turn thread by default. */
+            in_collapsed_thread?: boolean;
+            /** @description Linked BriefingArtifact rendered inline as a compact Brief card inside this chat turn. */
+            linked_briefing_artifact_id?: string | null;
+            parent_summary?: components["schemas"]["ParentMessageSummary"];
+            /** @description Optional tool-execution approvals attached to this chat turn. */
+            linked_approval_ids?: components["schemas"]["Identifier"][];
+            /** @description Optional redacted disclosure proposals attached to this chat turn. */
+            linked_disclosure_ids?: components["schemas"]["Identifier"][];
+            /** @description Optional bounded ToolCallReceipt identifiers attached to this chat turn. */
+            linked_tool_call_ids?: components["schemas"]["Identifier"][];
         };
         BriefingArtifact: {
             artifact_id: components["schemas"]["Identifier"];
@@ -2158,6 +2219,12 @@ export interface components {
             supersedes?: string | null;
             contribution_ids: components["schemas"]["Identifier"][];
             evidence_ids: components["schemas"]["Identifier"][];
+            /** @description MandateArtifact version governing this briefing. */
+            mandate_artifact_id?: string | null;
+            /** @description Linked VerdictArtifact rendered inside the compact Brief card. */
+            verdict_artifact_id?: string | null;
+            /** @description Initiating room message that triggered this briefing. */
+            trigger_contribution_id?: string | null;
         };
         MandateCap: {
             /** @description Server-provided concentration cap percentage. */
@@ -2258,6 +2325,7 @@ export interface components {
             superseded_artifact_id?: string | null;
             /** @description Artifact identifier of the newly published linked briefing version, if any. */
             briefing_artifact_id?: string | null;
+            comparison?: components["schemas"]["RebriefComparisonSummary"];
         } & (unknown & unknown & unknown);
         Position: {
             position_id: components["schemas"]["Identifier"];
@@ -2487,6 +2555,14 @@ export interface components {
             tool_receipts?: components["schemas"]["ToolCallReceipt"][];
             /** @description Pending personal invocation-bound tool-execution approvals visible to the caller for this room. */
             pending_approvals?: components["schemas"]["ApprovalRequestSummary"][];
+            /** @description Authoritative room turns visible to the caller (active and recent settled turns). */
+            turns?: components["schemas"]["RoomTurn"][];
+            /** @description Server-computed Slack-style collapsed thread summaries keyed by trigger_contribution_id. */
+            thread_summaries?: components["schemas"]["CollapsedThreadSummary"][];
+            /** @description Pending redacted disclosure proposals visible to the owner in this room. */
+            pending_disclosures?: components["schemas"]["DisclosureProposal"][];
+            /** @description Row-aligned v(N-1) to vN mandate re-brief delta summaries for inline Brief rendering. */
+            rebrief_comparisons?: components["schemas"]["RebriefComparisonSummary"][];
         };
         /** @description Authoritative starter prompt chip for a room profile. */
         StarterPrompt: {
@@ -2495,6 +2571,13 @@ export interface components {
             label: string;
             /** @example How exposed am I to AAPL into the earnings print? */
             prompt: string;
+            /**
+             * @description Personal rooms may submit directly; shared rooms populate an editable draft first.
+             * @enum {string}
+             */
+            action_mode?: "submit" | "populate_draft";
+            /** @description Optional handle or @desk routing hint inserted with the starter prompt. */
+            addressing_hint?: string | null;
         };
         SubmissionRequest: {
             /** @description Editable starter prompt submitted by the reader. */
@@ -2894,6 +2977,8 @@ export interface components {
             selected_principal_ids?: components["schemas"]["Identifier"][];
             mention_handles?: string[];
             broadcast_confirmed?: boolean;
+            /** @description True when explicit @desk addressing convenes the configured specialist team into a collapsed RoomTurn thread plus Brief. */
+            desk_convened?: boolean;
         };
         ResolvedRecipient: {
             principal_id: components["schemas"]["Identifier"];
@@ -2935,6 +3020,10 @@ export interface components {
             display_filter_ignored: true;
             estimated_bot_runs: number;
             parent_summary?: components["schemas"]["ParentMessageSummary"];
+            /** @description Unrecognized @handles echoed strictly for pre-send amber warning chips; ignored for execution routing. */
+            unknown_mentions?: string[];
+            /** @description True when @desk (or opt-in coordinator policy) will convene a collapsed multi-specialist thread and Brief. */
+            convened_via_desk?: boolean;
         };
         RoomMessageCreateRequest: {
             body: string;
@@ -3051,6 +3140,11 @@ export interface components {
             updated_at: components["schemas"]["Timestamp"];
             /** Format: date-time */
             settled_at?: string | null;
+            /** @description Parallel wall-clock duration in milliseconds from trigger to settlement (not sum of individual run latencies). */
+            wall_time_ms?: number | null;
+            /** @description Server-formatted convening summary label rendered verbatim on the collapsed thread bar. */
+            convened_display?: string | null;
+            thread_summary?: components["schemas"]["CollapsedThreadSummary"];
         };
         RoomTurnList: {
             room_id: components["schemas"]["Identifier"];
@@ -3114,6 +3208,7 @@ export interface components {
             mandate_artifact_id: components["schemas"]["Identifier"];
             changed_inputs: string[];
             room_revision: number;
+            comparison?: components["schemas"]["RebriefComparisonSummary"];
         };
         RoomSearchHit: {
             hit_id: components["schemas"]["Identifier"];
@@ -3150,6 +3245,8 @@ export interface components {
             label?: string | null;
             created_by_principal_id: components["schemas"]["Identifier"];
             created_at: components["schemas"]["Timestamp"];
+            /** @description Concise server-authored channel header pill label (for example, 'PINNED · Trim 40 AAPL (v1)'). */
+            summary_pill?: string | null;
         };
         RoomPinList: {
             room_id: components["schemas"]["Identifier"];
@@ -3706,6 +3803,12 @@ export interface components {
             decision?: components["schemas"]["ApprovalDecisionRecord"];
             created_at: components["schemas"]["Timestamp"];
             updated_at: components["schemas"]["Timestamp"];
+            /** @description Main-chat contribution carrying this inline owner-only approval card. */
+            originating_contribution_id?: string | null;
+            /** @description Safe summary of exact fields exposed if approved once. */
+            disclosed_fields_summary?: string | null;
+            /** @description Safe summary of fields guaranteed redacted/excluded even when approved. */
+            redacted_fields_summary?: string | null;
         } & (unknown & unknown & unknown);
         /** @description Paginated list of personal tool-execution approvals owned by the authenticated human principal. */
         ApprovalList: {
@@ -3727,6 +3830,12 @@ export interface components {
         ApprovalDecisionResult: {
             approval: components["schemas"]["ApprovalRequestSummary"];
             idempotent_replay: boolean;
+            /** @description Turn identifier resumed automatically when an approve decision unlocks blocked work. */
+            resumed_turn_id?: string | null;
+            /** @description BotRun identifier resumed automatically upon approval. */
+            resumed_run_id?: string | null;
+            /** @description Main-chat follow-up Contribution published after auto-resumed execution completes. */
+            published_contribution_id?: string | null;
         };
         /** @description Append-only redacted runtime audit entry linking principal, bot, authorizer, policy decision, tool version, run and outcome without prompt bodies, private reasoning, raw streams or credentials. */
         RuntimeAuditEvent: {
@@ -3922,6 +4031,12 @@ export interface components {
             decision?: components["schemas"]["DisclosureDecisionRecord"];
             published_contribution_id?: string | null;
             invalidation_reason?: string | null;
+            /** @description Main-chat contribution carrying this inline disclosure proposal. */
+            originating_contribution_id?: string | null;
+            /** @description Safe summary of redacted fields disclosed if approved once. */
+            disclosed_fields_summary?: string | null;
+            /** @description Safe summary of source fields guaranteed redacted from the published summary. */
+            redacted_fields_summary?: string | null;
             created_at: components["schemas"]["Timestamp"];
             updated_at: components["schemas"]["Timestamp"];
         };
@@ -4399,7 +4514,7 @@ export interface components {
          */
         PortfolioAssetClass: "single_name_equity" | "equity_etf" | "fixed_income_etf" | "bond" | "cash";
         /**
-         * @description Three-letter uppercase ISO 4217 currency code shared across all holdings in one imported book.
+         * @description Three-letter uppercase ISO 4217 currency code for a portfolio base currency or an individual holding.
          * @example USD
          */
         PortfolioCurrency: string;
@@ -4484,6 +4599,14 @@ export interface components {
             cost_basis?: number | null;
             sector?: string | null;
             flags: string[];
+            /** @description Original holding ISO 4217 currency code prior to FX normalization into the portfolio base currency. */
+            source_currency?: string | null;
+            /** @description Original holding market value in source_currency prior to FX normalization. */
+            source_market_value?: number | null;
+            /** @description Deterministic FX multiplier applied to normalize source_market_value into the portfolio base currency. */
+            fx_rate_applied?: number | null;
+            /** @description Observation date (YYYY-MM-DD) of the FX rate applied during portfolio normalization. */
+            fx_as_of?: string | null;
         } & (unknown & unknown);
         /** @description Owner-scoped committed local live portfolio import linked to a read-only ServiceBinding with zero automatic bot grants. */
         PortfolioImportRecord: {
@@ -4522,6 +4645,58 @@ export interface components {
             imported_at: components["schemas"]["Timestamp"];
             /** @description True when an identical idempotency_key replay returned the already-committed import record. */
             idempotency_replayed?: boolean;
+        };
+        /** @description Compact square sigil entry displayed inside a collapsed specialist thread summary bar. */
+        ThreadParticipantMark: {
+            principal_id: components["schemas"]["Identifier"];
+            callsign: string;
+            mark: string;
+            dissent: boolean;
+        };
+        /** @description Server-computed Slack-style collapsed summary for a coordinated @desk or multi-bot specialist turn. */
+        CollapsedThreadSummary: {
+            turn_id: components["schemas"]["Identifier"];
+            trigger_contribution_id: components["schemas"]["Identifier"];
+            synthesis_contribution_id?: string | null;
+            briefing_artifact_id?: string | null;
+            participant_marks: components["schemas"]["ThreadParticipantMark"][];
+            reply_count: number;
+            handoff_count: number;
+            dissent_count: number;
+            wall_time_ms?: number | null;
+            convened_display?: string | null;
+            summary_label: string;
+            status: components["schemas"]["TurnStatus"];
+            default_collapsed: boolean;
+            dispatch_contribution_ids: components["schemas"]["Identifier"][];
+        };
+        /** @description One row in a side-by-side mandate re-brief comparison table. */
+        RebriefDeltaRow: {
+            /** @enum {string} */
+            field_key: "mandate" | "stance" | "move" | "window" | "cap_breach" | "dissent";
+            field_label: string;
+            previous_value: string;
+            current_value: string;
+            changed: boolean;
+            delta_badge?: string | null;
+        };
+        /** @description Server-computed non-destructive v(N-1) to vN delta rendered inline above a re-briefed Brief card. */
+        RebriefComparisonSummary: {
+            comparison_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            previous_briefing_artifact_id: components["schemas"]["Identifier"];
+            current_briefing_artifact_id: components["schemas"]["Identifier"];
+            previous_version: number;
+            current_version: number;
+            mandate_artifact_id: components["schemas"]["Identifier"];
+            rows: components["schemas"]["RebriefDeltaRow"][];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Active operating mode returned by authenticated GET /api/v1/mode. */
+        ModeStatus: {
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            synthetic: boolean;
         };
     };
     responses: {
@@ -4634,6 +4809,8 @@ export interface components {
     headers: {
         /** @description Sensitive responses must never be cached; Cache-Control is always no-store. */
         CacheControlNoStore: "no-store";
+        /** @description Optional response header disabling MIME sniffing on JSON responses. */
+        XContentTypeOptions: "nosniff";
     };
     pathItems: never;
 }
@@ -4658,6 +4835,58 @@ export interface operations {
                     "application/json": components["schemas"]["Health"];
                 };
             };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    diagnosticsGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Diagnostic readiness report for the running local application. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    "X-Content-Type-Options": components["headers"]["XContentTypeOptions"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Health"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    modeGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current operating mode status. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    "X-Content-Type-Options": components["headers"]["XContentTypeOptions"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModeStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

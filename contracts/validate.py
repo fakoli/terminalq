@@ -401,6 +401,10 @@ EXAMPLE_SCHEMA_MAP = {
     "memories": "MemoryList",
     "portfolio-import": "PortfolioImportRecord",
     "provider-status": "LiveProvidersStatus",
+    "message-preview": "RoomMessagePreviewResult",
+    "message-create": "RoomMessageCreateResult",
+    "approval-decision": "ApprovalDecisionResult",
+    "mode-status": "ModeStatus",
 }
 
 REQUIRED_EVENT_TOP_LEVEL = [

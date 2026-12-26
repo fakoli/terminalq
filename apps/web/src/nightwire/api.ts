@@ -150,6 +150,13 @@ export type MandateConflictProblem = components["schemas"]["MandateConflictProbl
 export type BookCapStatus = components["schemas"]["BookCapStatus"];
 export type ProvenanceLedgerEntry = components["schemas"]["ProvenanceLedgerEntry"];
 export type StarterPrompt = components["schemas"]["StarterPrompt"];
+export type CollapsedThreadSummary = components["schemas"]["CollapsedThreadSummary"];
+export type ThreadParticipantMark = components["schemas"]["ThreadParticipantMark"];
+export type RebriefDeltaRow = components["schemas"]["RebriefDeltaRow"];
+export type RebriefComparisonSummary = components["schemas"]["RebriefComparisonSummary"];
+export type RoomPin = components["schemas"]["RoomPin"];
+export type ParentMessageSummary = components["schemas"]["ParentMessageSummary"];
+export type TurnStatus = components["schemas"]["TurnStatus"];
 export type ParticipantActivityStatus = NonNullable<Participant["activity_status"]>;
 export type NightWireMode = RoomSnapshot["mode"];
 
@@ -200,6 +207,25 @@ const participantActivityStatuses: ReadonlySet<string> = new Set<ParticipantActi
   "unavailable",
 ]);
 
+const turnStatuses: ReadonlySet<string> = new Set<TurnStatus>([
+  "queued",
+  "running",
+  "awaiting_approval",
+  "complete",
+  "partial",
+  "failed",
+  "cancelled",
+]);
+
+const rebriefDeltaFieldKeys: ReadonlySet<string> = new Set<RebriefDeltaRow["field_key"]>([
+  "mandate",
+  "stance",
+  "move",
+  "window",
+  "cap_breach",
+  "dissent",
+]);
+
 const PROBLEM_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
 
 const snapshotIntegerKeys: ReadonlySet<string> = new Set([
@@ -210,9 +236,19 @@ const snapshotIntegerKeys: ReadonlySet<string> = new Set([
   "position_count",
   "source_count",
   "conflict_count",
+  "reply_count",
+  "handoff_count",
+  "dissent_count",
+  "target_seq",
+  "previous_version",
+  "current_version",
 ]);
 
-const snapshotNullableIntegerKeys: ReadonlySet<string> = new Set(["latency_ms", "convened_ms"]);
+const snapshotNullableIntegerKeys: ReadonlySet<string> = new Set([
+  "latency_ms",
+  "convened_ms",
+  "wall_time_ms",
+]);
 
 const snapshotCountsIntegerKeys: ReadonlySet<string> = new Set([
   "participants",
@@ -226,7 +262,12 @@ const snapshotCountsIntegerKeys: ReadonlySet<string> = new Set([
   "dissent_items",
 ]);
 
-const mandateUpdateIntegerKeys: ReadonlySet<string> = new Set(["room_revision", "revision"]);
+const mandateUpdateIntegerKeys: ReadonlySet<string> = new Set([
+  "room_revision",
+  "revision",
+  "previous_version",
+  "current_version",
+]);
 const submissionResultIntegerKeys: ReadonlySet<string> = new Set(["revision"]);
 const submissionResultNullableIntegerKeys: ReadonlySet<string> = new Set(["convened_ms"]);
 const problemStatusIntegerKeys: ReadonlySet<string> = new Set(["status"]);
@@ -763,6 +804,178 @@ function isIdentifierArray(value: unknown): value is Identifier[] {
   return Array.isArray(value) && value.every(isIdentifier);
 }
 
+function isUniqueIdentifierArray(value: unknown): value is Identifier[] {
+  return isIdentifierArray(value) && new Set(value).size === value.length;
+}
+
+function isNullableIdentifier(value: unknown): value is Identifier | null {
+  return value === null || isIdentifier(value);
+}
+
+function isOptionalNullableIdentifier(value: unknown): value is Identifier | null | undefined {
+  return value === undefined || isNullableIdentifier(value);
+}
+
+function isOptionalBoundedNullableString(value: unknown, maxChars: number): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "string" && unicodeScalarLength(value) <= maxChars)
+  );
+}
+
+function isParentMessageSummary(value: unknown): value is ParentMessageSummary {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["contribution_id", "root_contribution_id", "restricted_by_history_boundary"],
+      ["author", "excerpt"],
+    ) &&
+    isIdentifier(value.contribution_id) &&
+    isIdentifier(value.root_contribution_id) &&
+    typeof value.restricted_by_history_boundary === "boolean" &&
+    (value.author === undefined || isPrincipalSummary(value.author)) &&
+    isOptionalBoundedNullableString(value.excerpt, 240)
+  );
+}
+
+function isThreadParticipantMark(value: unknown): value is ThreadParticipantMark {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["principal_id", "callsign", "mark", "dissent"]) &&
+    isIdentifier(value.principal_id) &&
+    isBoundedNonEmptyString(value.callsign, 24) &&
+    isBoundedNonEmptyString(value.mark, MAX_PARTICIPANT_MARK_LENGTH) &&
+    typeof value.dissent === "boolean"
+  );
+}
+
+function isCollapsedThreadSummary(value: unknown): value is CollapsedThreadSummary {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "turn_id",
+        "trigger_contribution_id",
+        "participant_marks",
+        "reply_count",
+        "handoff_count",
+        "dissent_count",
+        "summary_label",
+        "status",
+        "default_collapsed",
+        "dispatch_contribution_ids",
+      ],
+      ["synthesis_contribution_id", "briefing_artifact_id", "wall_time_ms", "convened_display"],
+    ) &&
+    isIdentifier(value.turn_id) &&
+    isIdentifier(value.trigger_contribution_id) &&
+    isOptionalNullableIdentifier(value.synthesis_contribution_id) &&
+    isOptionalNullableIdentifier(value.briefing_artifact_id) &&
+    Array.isArray(value.participant_marks) &&
+    value.participant_marks.every(isThreadParticipantMark) &&
+    isSafeIntegerAtLeast(value.reply_count, 0) &&
+    isSafeIntegerAtLeast(value.handoff_count, 0) &&
+    isSafeIntegerAtLeast(value.dissent_count, 0) &&
+    (value.wall_time_ms === undefined ||
+      value.wall_time_ms === null ||
+      isSafeIntegerAtLeast(value.wall_time_ms, 0)) &&
+    isOptionalBoundedNullableString(value.convened_display, 80) &&
+    isBoundedNonEmptyString(value.summary_label, 160) &&
+    typeof value.status === "string" &&
+    turnStatuses.has(value.status) &&
+    typeof value.default_collapsed === "boolean" &&
+    isUniqueIdentifierArray(value.dispatch_contribution_ids)
+  );
+}
+
+function isNightWireRoomPin(value: unknown, roomId: Identifier): value is RoomPin {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "pin_id",
+        "room_id",
+        "scope",
+        "target_kind",
+        "target_id",
+        "target_seq",
+        "revision",
+        "created_by_principal_id",
+        "created_at",
+      ],
+      ["label", "summary_pill"],
+    ) &&
+    isIdentifier(value.pin_id) &&
+    value.room_id === roomId &&
+    (value.scope === "personal" || value.scope === "room") &&
+    (value.target_kind === "contribution" || value.target_kind === "artifact") &&
+    isIdentifier(value.target_id) &&
+    isSafeIntegerAtLeast(value.target_seq, 1) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    isOptionalBoundedNullableString(value.label, 120) &&
+    isOptionalBoundedNullableString(value.summary_pill, 120) &&
+    isIdentifier(value.created_by_principal_id) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at)
+  );
+}
+
+function isRebriefDeltaRow(value: unknown): value is RebriefDeltaRow {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["field_key", "field_label", "previous_value", "current_value", "changed"],
+      ["delta_badge"],
+    ) &&
+    typeof value.field_key === "string" &&
+    rebriefDeltaFieldKeys.has(value.field_key) &&
+    isBoundedNonEmptyString(value.field_label, 64) &&
+    typeof value.previous_value === "string" &&
+    unicodeScalarLength(value.previous_value) <= 400 &&
+    typeof value.current_value === "string" &&
+    unicodeScalarLength(value.current_value) <= 400 &&
+    typeof value.changed === "boolean" &&
+    isOptionalBoundedNullableString(value.delta_badge, 32)
+  );
+}
+
+function isRebriefComparisonSummary(
+  value: unknown,
+  roomId: Identifier,
+): value is RebriefComparisonSummary {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, [
+      "comparison_id",
+      "room_id",
+      "previous_briefing_artifact_id",
+      "current_briefing_artifact_id",
+      "previous_version",
+      "current_version",
+      "mandate_artifact_id",
+      "rows",
+      "created_at",
+    ]) &&
+    isIdentifier(value.comparison_id) &&
+    value.room_id === roomId &&
+    isIdentifier(value.previous_briefing_artifact_id) &&
+    isIdentifier(value.current_briefing_artifact_id) &&
+    isSafeIntegerAtLeast(value.previous_version, 1) &&
+    isSafeIntegerAtLeast(value.current_version, 2) &&
+    isIdentifier(value.mandate_artifact_id) &&
+    Array.isArray(value.rows) &&
+    value.rows.length >= 1 &&
+    value.rows.every(isRebriefDeltaRow) &&
+    typeof value.created_at === "string" &&
+    isUtcTimestamp(value.created_at)
+  );
+}
+
 function isNullableTimestamp(value: unknown): value is string | null {
   return value === null || (typeof value === "string" && isUtcTimestamp(value));
 }
@@ -857,6 +1070,18 @@ function isNightWireContribution(value: unknown, roomId: Identifier): value is C
         "latency_display",
         "dissent",
         "query",
+        "in_collapsed_thread",
+        "linked_briefing_artifact_id",
+        "parent_summary",
+        "linked_approval_ids",
+        "linked_disclosure_ids",
+        "linked_tool_call_ids",
+        "root_contribution_id",
+        "parent_contribution_id",
+        "turn_id",
+        "bot_run_id",
+        "pinned_by_me",
+        "pinned_in_room",
       ],
     ) &&
     isIdentifier(value.contribution_id) &&
@@ -886,7 +1111,22 @@ function isNightWireContribution(value: unknown, roomId: Identifier): value is C
       value.latency_display === null ||
       typeof value.latency_display === "string") &&
     (value.dissent === undefined || typeof value.dissent === "boolean") &&
-    (value.query === undefined || value.query === null || typeof value.query === "string")
+    (value.query === undefined || value.query === null || typeof value.query === "string") &&
+    (value.in_collapsed_thread === undefined || typeof value.in_collapsed_thread === "boolean") &&
+    isOptionalNullableIdentifier(value.linked_briefing_artifact_id) &&
+    (value.parent_summary === undefined || isParentMessageSummary(value.parent_summary)) &&
+    (value.linked_approval_ids === undefined ||
+      isUniqueIdentifierArray(value.linked_approval_ids)) &&
+    (value.linked_disclosure_ids === undefined ||
+      isUniqueIdentifierArray(value.linked_disclosure_ids)) &&
+    (value.linked_tool_call_ids === undefined ||
+      isUniqueIdentifierArray(value.linked_tool_call_ids)) &&
+    isOptionalNullableIdentifier(value.root_contribution_id) &&
+    isOptionalNullableIdentifier(value.parent_contribution_id) &&
+    isOptionalNullableIdentifier(value.turn_id) &&
+    isOptionalNullableIdentifier(value.bot_run_id) &&
+    (value.pinned_by_me === undefined || typeof value.pinned_by_me === "boolean") &&
+    (value.pinned_in_room === undefined || typeof value.pinned_in_room === "boolean")
   );
 }
 
@@ -927,14 +1167,20 @@ function isBriefingArtifact(value: Record<string, unknown>): boolean {
         "contribution_ids",
         "evidence_ids",
       ],
-      ["supersedes"],
+      [
+        "supersedes",
+        "mandate_artifact_id",
+        "verdict_artifact_id",
+        "trigger_contribution_id",
+      ],
     ) &&
     typeof value.title === "string" &&
     typeof value.lede === "string" &&
     isSafeIntegerAtLeast(value.version, 1) &&
-    (value.supersedes === undefined ||
-      value.supersedes === null ||
-      isIdentifier(value.supersedes)) &&
+    isOptionalNullableIdentifier(value.supersedes) &&
+    isOptionalNullableIdentifier(value.mandate_artifact_id) &&
+    isOptionalNullableIdentifier(value.verdict_artifact_id) &&
+    isOptionalNullableIdentifier(value.trigger_contribution_id) &&
     isIdentifierArray(value.contribution_ids) &&
     isIdentifierArray(value.evidence_ids)
   );
@@ -1423,12 +1669,16 @@ function isNightWireFilingProgress(value: unknown): value is FilingProgress {
 function isStarterPrompt(value: unknown): value is StarterPrompt {
   return (
     isRecord(value) &&
-    hasExactKeys(value, ["starter_id", "label", "prompt"]) &&
+    hasAllowedKeys(value, ["starter_id", "label", "prompt"], ["action_mode", "addressing_hint"]) &&
     isIdentifier(value.starter_id) &&
     typeof value.label === "string" &&
     value.label.length >= 1 &&
     typeof value.prompt === "string" &&
-    value.prompt.length >= 1
+    value.prompt.length >= 1 &&
+    (value.action_mode === undefined ||
+      value.action_mode === "submit" ||
+      value.action_mode === "populate_draft") &&
+    isOptionalBoundedNullableString(value.addressing_hint, 64)
   );
 }
 
@@ -1453,7 +1703,7 @@ export function isValidNightWireSnapshot(
         "counts",
         "generated_at",
       ],
-      ["filing", "starters"],
+      ["filing", "starters", "thread_summaries", "pins", "rebrief_comparisons"],
     ) ||
     !isRoomDescriptor(value.room, expectedRoomId)
   ) {
@@ -1481,6 +1731,17 @@ export function isValidNightWireSnapshot(
       (Array.isArray(value.starters) &&
         value.starters.length <= MAX_STARTERS_COUNT &&
         value.starters.every(isStarterPrompt))) &&
+    (value.thread_summaries === undefined ||
+      (Array.isArray(value.thread_summaries) &&
+        value.thread_summaries.every(isCollapsedThreadSummary))) &&
+    (value.pins === undefined ||
+      (Array.isArray(value.pins) &&
+        value.pins.every((pin) => isNightWireRoomPin(pin, roomId)))) &&
+    (value.rebrief_comparisons === undefined ||
+      (Array.isArray(value.rebrief_comparisons) &&
+        value.rebrief_comparisons.every((comparison) =>
+          isRebriefComparisonSummary(comparison, roomId),
+        ))) &&
     typeof value.generated_at === "string" &&
     isUtcTimestamp(value.generated_at)
   );
@@ -1602,7 +1863,7 @@ export function parseNightWireMandateUpdateResultText(
     !hasAllowedKeys(
       parsed,
       ["mandate", "room_revision", "changed", "rebrief_status"],
-      ["superseded_artifact_id", "briefing_artifact_id"],
+      ["superseded_artifact_id", "briefing_artifact_id", "comparison"],
     ) ||
     !isRecord(parsed.mandate) ||
     !isIdentifier(parsed.mandate.room_id) ||
@@ -1614,12 +1875,10 @@ export function parseNightWireMandateUpdateResultText(
     (parsed.rebrief_status !== "queued" &&
       parsed.rebrief_status !== "completed" &&
       parsed.rebrief_status !== "unchanged") ||
-    (parsed.superseded_artifact_id !== undefined &&
-      parsed.superseded_artifact_id !== null &&
-      !isIdentifier(parsed.superseded_artifact_id)) ||
-    (parsed.briefing_artifact_id !== undefined &&
-      parsed.briefing_artifact_id !== null &&
-      !isIdentifier(parsed.briefing_artifact_id))
+    !isOptionalNullableIdentifier(parsed.superseded_artifact_id) ||
+    !isOptionalNullableIdentifier(parsed.briefing_artifact_id) ||
+    (parsed.comparison !== undefined &&
+      !isRebriefComparisonSummary(parsed.comparison, parsed.mandate.room_id))
   ) {
     throw new ApiPayloadError();
   }
@@ -1627,7 +1886,8 @@ export function parseNightWireMandateUpdateResultText(
     if (
       parsed.rebrief_status !== "unchanged" ||
       (parsed.superseded_artifact_id !== undefined && parsed.superseded_artifact_id !== null) ||
-      (parsed.briefing_artifact_id !== undefined && parsed.briefing_artifact_id !== null)
+      (parsed.briefing_artifact_id !== undefined && parsed.briefing_artifact_id !== null) ||
+      parsed.comparison !== undefined
     ) {
       throw new ApiPayloadError();
     }
