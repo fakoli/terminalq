@@ -19,6 +19,7 @@ pub mod os_keyring;
 pub mod submission;
 pub mod synthetic;
 pub mod synthetic_vault;
+pub mod tools;
 
 /// Short identifier of the runtime crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-runtime";
