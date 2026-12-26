@@ -467,7 +467,7 @@
 }
 
 /* ---------- Responsive Right Rail Refinements ---------- */
-/* Note: .nightwire-panel max-width: 1120px padding is owned by layout.css */
+/* Note: .nightwire-panel responsive padding (<= 1120px and <= 350px) is owned by layout.css */
 @media (max-width: 1120px) {
   .nightwire-panel-head {
     gap: 2px 6px;
@@ -475,10 +475,6 @@
 }
 
 @media (max-width: 350px) {
-  .nightwire-panel {
-    padding: 10px 10px;
-  }
-
   .nightwire-book-table {
     font-size: var(--nw-size-label);
   }

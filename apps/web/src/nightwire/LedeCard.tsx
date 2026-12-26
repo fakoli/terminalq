@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 
 import {
   formatWireUtcTimestamp,
+  matchVerdictForBriefing,
   resolveEvidenceForIds,
   type WireBriefingArtifact,
   type WireDissentItem,
@@ -314,46 +315,6 @@ function formatDissentLine(
   return `${speaker} dissents — ${combined}`;
 }
 
-function pickVerdictForBriefing(
-  briefing: WireBriefingArtifact,
-  verdicts: readonly WireVerdictArtifact[],
-  fallbackVerdict: WireVerdictArtifact | null | undefined,
-): WireVerdictArtifact | null {
-  if (briefing.artifact_id.startsWith("brief_")) {
-    const pairedVerdictId = `verdict_${briefing.artifact_id.slice("brief_".length)}`;
-    const byId = verdicts.find(
-      (v) => v.artifact_id === pairedVerdictId && v.status === briefing.status,
-    );
-    if (byId) {
-      return byId;
-    }
-  }
-  const byTimestamp = verdicts.find(
-    (v) =>
-      v.status === briefing.status &&
-      v.revision === briefing.revision &&
-      v.created_at === briefing.created_at,
-  );
-  if (byTimestamp) {
-    return byTimestamp;
-  }
-  const byRevision = verdicts.filter(
-    (v) => v.status === briefing.status && v.revision === briefing.revision,
-  );
-  if (byRevision.length === 1) {
-    return byRevision[0]!;
-  }
-  if (briefing.status === "current") {
-    const currentVerdict = verdicts.find((v) => v.status === "current");
-    if (currentVerdict) {
-      return currentVerdict;
-    }
-    return fallbackVerdict?.status === "current" ? fallbackVerdict : null;
-  }
-  // Never project a current verdict or an unrelated superseded verdict onto an archived briefing.
-  return null;
-}
-
 export interface LedeCardProps {
   /** Authoritative current briefing artifact (nullable while convening, idle, or unsupported). */
   readonly briefing: WireBriefingArtifact | null;
@@ -524,7 +485,7 @@ export function LedeCardView({
   }
 
   const allVerdicts = verdicts ?? (verdict ? [verdict] : []);
-  const activeVerdict = pickVerdictForBriefing(activeBriefing, allVerdicts, verdict);
+  const activeVerdict = matchVerdictForBriefing(activeBriefing, allVerdicts, verdict);
   const { items: ledeEvidence, missingIds: missingLedeEvidenceIds } = resolveEvidenceForIds(
     activeBriefing.evidence_ids,
     evidence,
@@ -541,7 +502,7 @@ export function LedeCardView({
       null
     : null;
   const compareTargetVerdict = compareTarget
-    ? pickVerdictForBriefing(compareTarget, allVerdicts, null)
+    ? matchVerdictForBriefing(compareTarget, allVerdicts, null)
     : null;
 
   const formattedStamp = formatWireUtcTimestamp(activeBriefing.created_at);

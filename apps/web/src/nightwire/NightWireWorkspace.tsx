@@ -31,6 +31,7 @@ import type {
 } from "./api";
 import {
   buildAskSubmitPayload,
+  matchVerdictForBriefing,
   type AskZoneSubmitPayload,
   type WireBriefingArtifact,
   type WireContribution,
@@ -418,48 +419,6 @@ function resolveMandateBandLabel(
   return matched ? matched.label : target;
 }
 
-function pickVerdictForBriefing(
-  briefing: WireBriefingArtifact | null,
-  verdicts: readonly WireVerdictArtifact[],
-  fallbackVerdict: WireVerdictArtifact | null,
-): WireVerdictArtifact | null {
-  if (!briefing) {
-    return null;
-  }
-  if (briefing.artifact_id.startsWith("brief_")) {
-    const pairedVerdictId = `verdict_${briefing.artifact_id.slice("brief_".length)}`;
-    const byId = verdicts.find(
-      (verdict) => verdict.artifact_id === pairedVerdictId && verdict.status === briefing.status,
-    );
-    if (byId) {
-      return byId;
-    }
-  }
-  const byTimestamp = verdicts.find(
-    (verdict) =>
-      verdict.status === briefing.status &&
-      verdict.revision === briefing.revision &&
-      verdict.created_at === briefing.created_at,
-  );
-  if (byTimestamp) {
-    return byTimestamp;
-  }
-  const byRevision = verdicts.filter(
-    (verdict) => verdict.status === briefing.status && verdict.revision === briefing.revision,
-  );
-  if (byRevision.length === 1) {
-    return byRevision[0]!;
-  }
-  if (briefing.status === "current") {
-    const currentVerdict = verdicts.find((verdict) => verdict.status === "current");
-    if (currentVerdict) {
-      return currentVerdict;
-    }
-    return fallbackVerdict?.status === "current" ? fallbackVerdict : null;
-  }
-  return null;
-}
-
 function selectDispatchesForBriefing(
   contributions: readonly WireContribution[],
   activeBriefing: WireBriefingArtifact | null,
@@ -675,7 +634,7 @@ export function NightWireWorkspacePresentation({
       activeBriefing.status === "superseded",
   );
 
-  const activeVerdict = pickVerdictForBriefing(activeBriefing, allVerdicts, desk.currentVerdict);
+  const activeVerdict = matchVerdictForBriefing(activeBriefing, allVerdicts, desk.currentVerdict);
 
   const participants = snapshot?.participants ?? [];
   const chief = participants.find(
@@ -1301,7 +1260,7 @@ export function NightWireWorkspaceView({
             (artifact): artifact is WireVerdictArtifact => artifact.kind === "verdict",
           )
         : [];
-      const matchedVerdict = pickVerdictForBriefing(
+      const matchedVerdict = matchVerdictForBriefing(
         desk.currentBriefing,
         verdicts,
         desk.currentVerdict,
