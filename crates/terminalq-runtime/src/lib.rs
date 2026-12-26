@@ -20,6 +20,7 @@ pub mod night_wire_desk;
 pub mod night_wire_mandate;
 pub mod os_keyring;
 pub mod revocation_bus;
+pub mod scheduler;
 pub mod submission;
 pub mod synthetic;
 pub mod synthetic_vault;
