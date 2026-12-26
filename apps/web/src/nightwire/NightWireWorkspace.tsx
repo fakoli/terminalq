@@ -1,9 +1,9 @@
 import "./fonts.css";
 import "./tokens.css";
-import "./layout.css";
 import "./desk-rail.css";
 import "./wire.css";
 import "./side-rail.css";
+import "./layout.css";
 
 import { useEffect, useRef, useState } from "react";
 
@@ -31,6 +31,7 @@ import type {
 } from "./api";
 import {
   buildAskSubmitPayload,
+  matchVerdictForBriefing,
   type AskZoneSubmitPayload,
   type WireBriefingArtifact,
   type WireContribution,
@@ -418,30 +419,6 @@ function resolveMandateBandLabel(
   return matched ? matched.label : target;
 }
 
-function pickVerdictForBriefing(
-  briefing: WireBriefingArtifact | null,
-  verdicts: readonly WireVerdictArtifact[],
-  fallbackVerdict: WireVerdictArtifact | null,
-): WireVerdictArtifact | null {
-  if (!briefing) {
-    return null;
-  }
-  const exact = verdicts.find(
-    (verdict) => verdict.status === briefing.status && verdict.revision === briefing.revision,
-  );
-  if (exact) {
-    return exact;
-  }
-  if (briefing.status === "current") {
-    const currentVerdict = verdicts.find((verdict) => verdict.status === "current");
-    if (currentVerdict) {
-      return currentVerdict;
-    }
-    return fallbackVerdict?.status === "current" ? fallbackVerdict : null;
-  }
-  return null;
-}
-
 function selectDispatchesForBriefing(
   contributions: readonly WireContribution[],
   activeBriefing: WireBriefingArtifact | null,
@@ -657,7 +634,7 @@ export function NightWireWorkspacePresentation({
       activeBriefing.status === "superseded",
   );
 
-  const activeVerdict = pickVerdictForBriefing(activeBriefing, allVerdicts, desk.currentVerdict);
+  const activeVerdict = matchVerdictForBriefing(activeBriefing, allVerdicts, desk.currentVerdict);
 
   const participants = snapshot?.participants ?? [];
   const chief = participants.find(
@@ -1283,7 +1260,7 @@ export function NightWireWorkspaceView({
             (artifact): artifact is WireVerdictArtifact => artifact.kind === "verdict",
           )
         : [];
-      const matchedVerdict = pickVerdictForBriefing(
+      const matchedVerdict = matchVerdictForBriefing(
         desk.currentBriefing,
         verdicts,
         desk.currentVerdict,

@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "profile": "night-wire",
+  "max_diff_pixel_ratio": 0.005,
+  "update_snapshots": "none",
+  "reflow_width_css_px": 320,
+  "masked_ephemeral_selectors": [
+    ".nightwire-session",
+    ".nightwire-thread-id",
+    ".nightwire-session-meta"
+  ],
+  "baselines": [
+    {
+      "id": "night-wire-1440x900",
+      "file": "night-wire-1440x900-chromium.png",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "layout": "desktop",
+      "bytes": 191308,
+      "sha256": "f7fe06ab5bb08cbda5041c1f2c8a04447f39ad2d2057e2b1f82957062cfdca1b",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    },
+    {
+      "id": "night-wire-1120x800",
+      "file": "night-wire-1120x800-chromium.png",
+      "viewport": {
+        "width": 1120,
+        "height": 800
+      },
+      "layout": "medium",
+      "bytes": 166781,
+      "sha256": "5d4bed9868c29aeac8424a0e15f93d81b0527ae012e6f626eb32c1affce96b0b",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    },
+    {
+      "id": "night-wire-960x720",
+      "file": "night-wire-960x720-chromium.png",
+      "viewport": {
+        "width": 960,
+        "height": 720
+      },
+      "layout": "medium",
+      "bytes": 142788,
+      "sha256": "5648939d8aed691d736997c5d0cf0f769a56f49014e42dd8ba41b70b55f429bd",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    },
+    {
+      "id": "night-wire-390x844",
+      "file": "night-wire-390x844-chromium.png",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "layout": "mobile",
+      "bytes": 61538,
+      "sha256": "8d148fdc3b9b91cb49391940bb1c3ee25af147bc9d0d5e46f969dac8f4aa7daf",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    }
+  ]
+}

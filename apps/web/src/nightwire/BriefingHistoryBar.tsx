@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import {
   formatWireUtcTimestamp,
+  matchVerdictForBriefing,
   resolveEvidenceForIds,
   type WireBriefingArtifact,
   type WireContribution,
@@ -56,22 +57,6 @@ function sortBriefingsNewestFirst(
     }
     return right.revision - left.revision;
   });
-}
-
-function matchVerdictForBriefing(
-  briefing: WireBriefingArtifact,
-  verdicts: readonly WireVerdictArtifact[],
-): WireVerdictArtifact | null {
-  const exact = verdicts.find(
-    (verdict) => verdict.status === briefing.status && verdict.revision === briefing.revision,
-  );
-  if (exact) {
-    return exact;
-  }
-  if (briefing.status === "current") {
-    return verdicts.find((verdict) => verdict.status === "current") ?? null;
-  }
-  return null;
 }
 
 function countPreservedDispatches(

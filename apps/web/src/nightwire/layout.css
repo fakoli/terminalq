@@ -590,6 +590,10 @@
     padding-left: 10px;
     padding-right: 10px;
   }
+
+  .nightwire-panel {
+    padding: 10px 10px;
+  }
 }
 
 /* Reduced motion preference: disable filing blur, pulse, and transitions */

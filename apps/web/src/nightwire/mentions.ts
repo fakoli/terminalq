@@ -424,3 +424,60 @@ export function parseAddressedMentions(
     (participant) => participant.principal_id,
   );
 }
+
+/**
+ * Pair a briefing artifact with its corresponding verdict artifact without projecting
+ * an ambiguous historical verdict onto an archived briefing.
+ *
+ * Resolution order:
+ * 1. Exact paired ID (`brief_<suffix>` -> `verdict_<suffix>`) with matching status.
+ * 2. Unambiguous match by `status`, `revision`, and `created_at` (requires exactly 1 match).
+ * 3. Unambiguous match by `status` and `revision` (requires exactly 1 match).
+ * 4. For `status === "current"`, fall back to the current verdict (or current `fallbackVerdict`).
+ */
+export function matchVerdictForBriefing(
+  briefing: WireBriefingArtifact | null,
+  verdicts: readonly WireVerdictArtifact[],
+  fallbackVerdict?: WireVerdictArtifact | null,
+): WireVerdictArtifact | null {
+  if (!briefing) {
+    return null;
+  }
+
+  if (briefing.artifact_id.startsWith("brief_")) {
+    const pairedVerdictId = `verdict_${briefing.artifact_id.slice("brief_".length)}`;
+    const byId = verdicts.find(
+      (verdict) => verdict.artifact_id === pairedVerdictId && verdict.status === briefing.status,
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+
+  const byTimestamp = verdicts.filter(
+    (verdict) =>
+      verdict.status === briefing.status &&
+      verdict.revision === briefing.revision &&
+      verdict.created_at === briefing.created_at,
+  );
+  if (byTimestamp.length === 1) {
+    return byTimestamp[0]!;
+  }
+
+  const byRevision = verdicts.filter(
+    (verdict) => verdict.status === briefing.status && verdict.revision === briefing.revision,
+  );
+  if (byRevision.length === 1) {
+    return byRevision[0]!;
+  }
+
+  if (briefing.status === "current") {
+    const currentVerdict = verdicts.find((verdict) => verdict.status === "current");
+    if (currentVerdict) {
+      return currentVerdict;
+    }
+    return fallbackVerdict?.status === "current" ? fallbackVerdict : null;
+  }
+
+  return null;
+}

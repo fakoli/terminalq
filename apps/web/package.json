@@ -17,7 +17,7 @@
     "pretest:e2e": "npm run prepare:deps",
     "test:e2e": "playwright test",
     "pretypecheck": "npm run prepare:deps",
-    "typecheck:e2e": "tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --skipLibCheck --types node playwright.config.ts e2e/fixtures.ts e2e/synthetic-journeys.spec.ts e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts",
+    "typecheck:e2e": "tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --skipLibCheck --types node playwright.config.ts e2e/fixtures.ts e2e/synthetic-journeys.spec.ts e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts e2e/night-wire.playwright.config.ts e2e/night-wire-parity.spec.ts e2e/night-wire-interactions.spec.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tools.json && npm run typecheck:e2e",
     "preview": "vite preview"
   },
