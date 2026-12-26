@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,9 +25,9 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::Revision;
 use terminalq_domain::policy::{
     OperationKind, PolicyAuditRecord, PolicyDenial, PolicyDenialReason, PolicyEvalContext,
-    PolicyMode, PolicyOutcome, PolicyService, ProtectedObject, ProtectedSurface, ResolvedCaller,
-    ServiceAuthorizationRequest, ServiceScope as DomainServiceScope, contains_sensitive_marker,
-    redact_diagnostic_text,
+    PolicyMode, PolicyOutcome, PolicyService, PrincipalRole, ProtectedObject, ProtectedSurface,
+    ResolvedCaller, ServiceAuthorizationRequest, ServiceScope as DomainServiceScope,
+    contains_sensitive_marker, redact_diagnostic_text,
 };
 use terminalq_domain::room::{ResourceId, RoomId};
 
@@ -435,6 +435,15 @@ impl ServiceProcessingPolicy {
                 detail: "default processing destination must remain local in v1",
             }));
         }
+        if self.default_destination.destination_id.is_some()
+            || self.default_destination.provider_id.is_some()
+        {
+            return Err(ServiceBindingError::Validation(ServiceValidationError {
+                field: "processing_policy",
+                code: "invalid_local_destination_fields",
+                detail: "local processing destinations must leave destination_id and provider_id null",
+            }));
+        }
         let Some(endpoint_id) = self.default_destination.endpoint_id.as_deref() else {
             return Err(ServiceBindingError::Validation(ServiceValidationError {
                 field: "processing_policy",
@@ -467,6 +476,25 @@ impl ServiceProcessingPolicy {
                 field: "processing_policy",
                 code: "invalid_destination_identifier",
                 detail: "destination identifiers must be valid lowercase ASCII identifiers",
+            }));
+        }
+        let unique_local: BTreeSet<&str> = self
+            .allowed_local_endpoints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let unique_external: BTreeSet<&str> = self
+            .selected_external_destinations
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if unique_local.len() != self.allowed_local_endpoints.len()
+            || unique_external.len() != self.selected_external_destinations.len()
+        {
+            return Err(ServiceBindingError::Validation(ServiceValidationError {
+                field: "processing_policy",
+                code: "duplicate_destination_entries",
+                detail: "allowed_local_endpoints and selected_external_destinations must not contain duplicates",
             }));
         }
         Ok(())
@@ -718,14 +746,29 @@ impl ServiceBindingStore {
                 req.timestamp_epoch_ms,
             ));
         }
+        if !caller.role().satisfies(PrincipalRole::Owner) {
+            return Err(deny_direct(
+                self.policy.mode(),
+                PolicyDenialReason::InsufficientRole,
+                ProtectedSurface::Rest,
+                OperationKind::Write,
+                Some(caller.initiating_user_id().clone()),
+                None,
+                None,
+                None,
+                None,
+                initial_revision(),
+                req.timestamp_epoch_ms,
+            ));
+        }
 
         validate_prefixed_identifier(&req.binding_id, "binding_id")?;
         validate_account_ref(&req.account_ref)?;
         validate_account_label(&req.account_label)?;
-        validate_utc_timestamp(&req.now, "now")?;
+        let now_dt = validate_utc_timestamp(&req.now, "now")?;
         if let Some(expires_at) = req.expires_at.as_deref() {
-            validate_utc_timestamp(expires_at, "expires_at")?;
-            if expires_at <= req.now.as_str() {
+            let expires_dt = validate_utc_timestamp(expires_at, "expires_at")?;
+            if expires_dt <= now_dt {
                 return Err(ServiceBindingError::Validation(ServiceValidationError {
                     field: "expires_at",
                     code: "expiry_in_past",
@@ -764,7 +807,7 @@ impl ServiceBindingStore {
         .await?;
 
         let (policy_version, revocation_epoch) =
-            ensure_policy_epoch(&mut tx, owner_id, &req.now).await?;
+            advance_policy_epoch(&mut tx, owner_id, false, false, &req.now).await?;
 
         let duplicate_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM service_bindings WHERE binding_id = ? OR vault_ref = ?)",
@@ -807,7 +850,7 @@ impl ServiceBindingStore {
         .execute(&mut *tx)
         .await?;
 
-        let binding = load_binding_by_id(&mut tx, &req.binding_id, Some(&req.now))
+        let binding = load_binding_by_id(&mut tx, &req.binding_id, Some(now_dt))
             .await?
             .ok_or(ServiceBindingError::CorruptData(
                 "connected binding missing after insert",
@@ -827,16 +870,16 @@ impl ServiceBindingStore {
         timestamp_epoch_ms: u64,
     ) -> Result<ServiceBinding, ServiceBindingError> {
         validate_prefixed_identifier(binding_id, "binding_id")?;
-        validate_utc_timestamp(now, "now")?;
+        let now_dt = validate_utc_timestamp(now, "now")?;
 
         let mut connection = self.pool.acquire().await?;
-        let Some(binding) = load_binding_by_id(&mut connection, binding_id, Some(now)).await?
+        let Some(header) = load_binding_header(&mut connection, binding_id, Some(now_dt)).await?
         else {
             return Err(ServiceBindingError::NotFound);
         };
 
-        let object = binding_protected_object(&binding, false)?;
-        let policy_rev = Revision::new(binding.policy_version)
+        let object = header_protected_object(&header, false)?;
+        let policy_rev = Revision::new(header.policy_version)
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding policy_version"))?;
         self.policy
             .authorize_object_access(
@@ -849,7 +892,7 @@ impl ServiceBindingStore {
             )
             .map_err(|denial| ServiceBindingError::Unauthorized(Box::new(denial)))?;
 
-        Ok(binding)
+        hydrate_binding(&mut connection, header).await
     }
 
     /// Lists all service bindings owned by the authenticated human caller,
@@ -860,7 +903,7 @@ impl ServiceBindingStore {
         now: &str,
         timestamp_epoch_ms: u64,
     ) -> Result<Vec<ServiceBinding>, ServiceBindingError> {
-        validate_utc_timestamp(now, "now")?;
+        let now_dt = validate_utc_timestamp(now, "now")?;
         if let Some(bot_attr) = caller.bot_attribution() {
             return Err(deny_direct(
                 self.policy.mode(),
@@ -878,24 +921,14 @@ impl ServiceBindingStore {
         }
 
         let mut connection = self.pool.acquire().await?;
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT binding_id
-             FROM service_bindings
-             WHERE owner_principal_id = ?
-             ORDER BY created_at ASC, binding_id ASC",
+        let headers = load_owner_binding_headers(
+            &mut connection,
+            caller.initiating_user_id().as_str(),
+            Some(now_dt),
         )
-        .bind(caller.initiating_user_id().as_str())
-        .fetch_all(&mut *connection)
         .await?;
 
-        let mut items = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(binding) = load_binding_by_id(&mut connection, &id, Some(now)).await? {
-                items.push(binding);
-            }
-        }
-
-        let policy_rev = items
+        let policy_rev = headers
             .first()
             .and_then(|b| Revision::new(b.policy_version).ok())
             .unwrap_or_else(initial_revision);
@@ -905,13 +938,18 @@ impl ServiceBindingStore {
             policy_revision: policy_rev,
             timestamp_epoch_ms,
         };
-        let authorized = self
+        let authorized_headers = self
             .policy
-            .filter_authorized(caller, items, ctx, |binding| {
-                binding_protected_object(binding, false)
-                    .unwrap_or_else(|_| deleted_placeholder_object(&binding.binding_id))
+            .filter_authorized(caller, headers, ctx, |header| {
+                header_protected_object(header, false)
+                    .unwrap_or_else(|_| deleted_placeholder_object(&header.binding_id))
             });
-        Ok(authorized)
+
+        let mut items = Vec::with_capacity(authorized_headers.len());
+        for header in authorized_headers {
+            items.push(hydrate_binding(&mut connection, header).await?);
+        }
+        Ok(items)
     }
 
     /// Updates scopes, explicit bot/room grants, safe label, expiry or vault
@@ -924,7 +962,15 @@ impl ServiceBindingStore {
         req: UpdateServiceBindingRequest,
     ) -> Result<ServiceBinding, ServiceBindingError> {
         validate_prefixed_identifier(binding_id, "binding_id")?;
-        validate_utc_timestamp(&req.now, "now")?;
+        let now_dt = validate_utc_timestamp(&req.now, "now")?;
+
+        if req.bot_grants.is_some() && req.permitted_bot_ids.is_some() {
+            return Err(ServiceBindingError::Validation(ServiceValidationError {
+                field: "bot_grants",
+                code: "ambiguous_bot_grants",
+                detail: "provide either bot_grants or permitted_bot_ids, not both",
+            }));
+        }
 
         let has_any_change = req.account_label.is_some()
             || req.granted_scopes.is_some()
@@ -960,14 +1006,14 @@ impl ServiceBindingStore {
         )
         .await?;
 
-        let Some(existing) = load_binding_by_id(&mut tx, binding_id, None).await? else {
+        let Some(existing) = load_binding_header(&mut tx, binding_id, None).await? else {
             let _ = tx.rollback().await;
             return Err(ServiceBindingError::NotFound);
         };
 
         let existing_policy_rev = Revision::new(existing.policy_version)
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding policy_version"))?;
-        let object = binding_protected_object(
+        let object = header_protected_object(
             &existing,
             existing.status == ServiceConnectionStatus::Revoked,
         )?;
@@ -990,6 +1036,15 @@ impl ServiceBindingStore {
             });
         }
 
+        let policy_changed = req.granted_scopes.is_some()
+            || req.bot_grants.is_some()
+            || req.permitted_bot_ids.is_some()
+            || req.permitted_room_ids.is_some()
+            || req.processing_policy.is_some()
+            || req.expires_at.is_some()
+            || req.renew_binding
+            || req.vault_status.is_some();
+
         let next_scopes = match req.granted_scopes.as_ref() {
             Some(raw_scopes) => parse_and_validate_provider_scopes(existing.provider, raw_scopes)?,
             None => existing.granted_scopes.clone(),
@@ -1006,11 +1061,11 @@ impl ServiceBindingStore {
             Some(updated) => updated,
             None => existing.expires_at.clone(),
         };
-        if req.renew_binding
-            && next_expires_at
-                .as_deref()
-                .is_some_and(|exp| exp <= req.now.as_str())
-        {
+        let next_expires_dt = match next_expires_at.as_deref() {
+            Some(exp) => Some(parse_persisted_utc_timestamp(exp)?),
+            None => None,
+        };
+        if req.renew_binding && next_expires_dt.is_some_and(|exp_dt| exp_dt <= now_dt) {
             let _ = tx.rollback().await;
             return Err(ServiceBindingError::Validation(ServiceValidationError {
                 field: "expires_at",
@@ -1033,10 +1088,7 @@ impl ServiceBindingStore {
         let next_status = match next_vault_status {
             VaultStatus::Unavailable => ServiceConnectionStatus::Unavailable,
             VaultStatus::Available => {
-                if next_expires_at
-                    .as_deref()
-                    .is_some_and(|exp| exp <= req.now.as_str())
-                {
+                if next_expires_dt.is_some_and(|exp_dt| exp_dt <= now_dt) {
                     ServiceConnectionStatus::Expired
                 } else {
                     ServiceConnectionStatus::Connected
@@ -1045,15 +1097,11 @@ impl ServiceBindingStore {
             VaultStatus::Revoked => ServiceConnectionStatus::Revoked,
         };
 
-        let policy_changed = req.granted_scopes.is_some()
-            || req.bot_grants.is_some()
-            || req.permitted_bot_ids.is_some()
-            || req.permitted_room_ids.is_some()
-            || req.vault_status.is_some();
-
         let owner_id = caller.initiating_user_id();
         let next_policy_version = if policy_changed {
-            bump_policy_version(&mut tx, owner_id, &req.now).await?
+            advance_policy_epoch(&mut tx, owner_id, true, false, &req.now)
+                .await?
+                .0
         } else {
             existing_policy_rev
         };
@@ -1106,16 +1154,8 @@ impl ServiceBindingStore {
 
         if let Some(room_ids) = req.permitted_room_ids.as_ref() {
             for room_id in room_ids {
-                let member_exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ?
-                     )",
-                )
-                .bind(room_id.as_str())
-                .bind(owner_id.as_str())
-                .fetch_one(&mut *tx)
-                .await?;
-                if !member_exists {
+                if !has_active_room_membership(&mut tx, room_id.as_str(), owner_id.as_str()).await?
+                {
                     let _ = tx.rollback().await;
                     return Err(deny_direct(
                         self.policy.mode(),
@@ -1233,7 +1273,7 @@ impl ServiceBindingStore {
             .await?;
         }
 
-        let updated = load_binding_by_id(&mut tx, binding_id, Some(&req.now))
+        let updated = load_binding_by_id(&mut tx, binding_id, Some(now_dt))
             .await?
             .ok_or(ServiceBindingError::CorruptData(
                 "updated binding missing after update",
@@ -1252,7 +1292,7 @@ impl ServiceBindingStore {
         req: RevokeServiceBindingRequest,
     ) -> Result<ServiceBindingRevokeResult, ServiceBindingError> {
         validate_prefixed_identifier(binding_id, "binding_id")?;
-        validate_utc_timestamp(&req.now, "now")?;
+        let now_dt = validate_utc_timestamp(&req.now, "now")?;
         if let Some(reason) = req.reason.as_deref() {
             if reason.chars().count() > MAX_REASON_LEN || reason.contains('\0') {
                 return Err(ServiceBindingError::Validation(ServiceValidationError {
@@ -1271,14 +1311,14 @@ impl ServiceBindingStore {
         )
         .await?;
 
-        let Some(existing) = load_binding_by_id(&mut tx, binding_id, None).await? else {
+        let Some(existing) = load_binding_header(&mut tx, binding_id, None).await? else {
             let _ = tx.rollback().await;
             return Err(ServiceBindingError::NotFound);
         };
 
         let existing_policy_rev = Revision::new(existing.policy_version)
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding policy_version"))?;
-        let object = binding_protected_object(
+        let object = header_protected_object(
             &existing,
             existing.status == ServiceConnectionStatus::Revoked,
         )?;
@@ -1303,7 +1343,7 @@ impl ServiceBindingStore {
 
         let owner_id = caller.initiating_user_id();
         let (next_policy_version, next_revocation_epoch) =
-            bump_revocation_epoch(&mut tx, owner_id, &req.now).await?;
+            advance_policy_epoch(&mut tx, owner_id, true, true, &req.now).await?;
         let next_revision = existing
             .revision
             .checked_add(1)
@@ -1369,7 +1409,7 @@ impl ServiceBindingStore {
         )
         .await?;
 
-        let binding = load_binding_by_id(&mut tx, binding_id, Some(&req.now))
+        let binding = load_binding_by_id(&mut tx, binding_id, Some(now_dt))
             .await?
             .ok_or(ServiceBindingError::CorruptData(
                 "revoked binding missing after update",
@@ -1397,7 +1437,7 @@ impl ServiceBindingStore {
         req: ServiceInvocationRequest,
     ) -> Result<ServiceInvocationGrant, ServiceBindingError> {
         validate_prefixed_identifier(&req.binding_id, "binding_id")?;
-        validate_utc_timestamp(&req.now, "now")?;
+        let now_dt = validate_utc_timestamp(&req.now, "now")?;
 
         let mut connection = self.pool.acquire().await?;
         let mut tx = sqlx::Transaction::<sqlx::Sqlite>::begin(
@@ -1406,7 +1446,7 @@ impl ServiceBindingStore {
         )
         .await?;
 
-        let Some(binding) = load_binding_by_id(&mut tx, &req.binding_id, Some(&req.now)).await?
+        let Some(binding) = load_binding_header(&mut tx, &req.binding_id, Some(now_dt)).await?
         else {
             let _ = tx.rollback().await;
             return Err(ServiceBindingError::NotFound);
@@ -1420,14 +1460,14 @@ impl ServiceBindingStore {
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding resource id"))?;
         let bot_attr = req.caller.bot_attribution();
 
-        // Cross-principal callers fail closed immediately without probing room/bot grants
-        // or returning any preview of the binding.
+        // Cross-principal callers fail closed immediately without exposing
+        // foreign revocation state, room/bot grants, or binding previews.
         if binding_owner != *req.caller.initiating_user_id() {
             let _ = tx.rollback().await;
             let domain_req = build_empty_scope_domain_request(
                 &req,
                 binding_owner,
-                binding.status == ServiceConnectionStatus::Revoked,
+                false,
                 binding_policy_rev,
                 object_id,
             );
@@ -1438,8 +1478,8 @@ impl ServiceBindingStore {
             )));
         }
 
-        // Revoked bindings always fail closed with BindingRevoked (even after
-        // bot/room grants were cleared on revocation).
+        // Revoked bindings always fail closed via PolicyService (preserving
+        // BotCrossRoomAccessDenied precedence and matching the logged summary).
         if binding.status == ServiceConnectionStatus::Revoked
             || binding.vault_status == VaultStatus::Revoked
         {
@@ -1454,6 +1494,7 @@ impl ServiceBindingStore {
                 .policy
                 .evaluate_service_authorization(&domain_req)
                 .expect_err("revoked binding invocation must deny");
+            let summary = format!("Service invocation denied: {}.", denial.reason.as_str());
             append_activity(
                 &mut tx,
                 &binding.binding_id,
@@ -1464,7 +1505,7 @@ impl ServiceBindingStore {
                     .or_else(|| req.room_id.as_ref().map(RoomId::as_str)),
                 bot_attr.map(|a| a.originating_execution().as_str()),
                 ServiceActivityOutcome::Denied,
-                "Service invocation denied: binding has been revoked.",
+                &summary,
                 binding_policy_rev,
                 &req.now,
             )
@@ -1474,6 +1515,10 @@ impl ServiceBindingStore {
         }
 
         // Fail closed when the backing vault is unavailable (R004 / D011).
+        // `PolicyDenialReason` in `terminalq-domain` does not carry a separate
+        // `VaultUnavailable` variant, so transient unavailability surfaces as
+        // `BindingRevoked` on the policy denial while `service_binding_activity`
+        // records `ServiceActivityOutcome::Unavailable` for operator inspection.
         if binding.vault_status == VaultStatus::Unavailable
             || binding.status == ServiceConnectionStatus::Unavailable
         {
@@ -1510,15 +1555,11 @@ impl ServiceBindingStore {
             ));
         }
 
-        // Fail closed on expired bindings.
-        let binding_expired = binding.status == ServiceConnectionStatus::Expired
-            || binding
-                .expires_at
-                .as_deref()
-                .is_some_and(|exp| exp <= req.now.as_str());
+        // Expiry was already evaluated with parsed `DateTime<Utc>` in `load_binding_header`.
+        let binding_expired = binding.status == ServiceConnectionStatus::Expired;
 
-        // Resolve execution room & verify persisted room membership, room grant,
-        // room privacy policy and bot grant.
+        // Resolve execution room & verify persisted active room membership,
+        // room grant, room privacy policy and bot grant.
         let effective_room_id = match (bot_attr, req.room_id.as_ref()) {
             (Some(attr), Some(requested)) if requested != attr.room_id() => {
                 // Delegate directly to PolicyService so it emits BotCrossRoomAccessDenied.
@@ -1526,7 +1567,7 @@ impl ServiceBindingStore {
                 let domain_req = build_empty_scope_domain_request(
                     &req,
                     binding_owner,
-                    binding.status == ServiceConnectionStatus::Revoked,
+                    false,
                     binding_policy_rev,
                     object_id,
                 );
@@ -1543,20 +1584,19 @@ impl ServiceBindingStore {
         let binding_scope_set: BTreeSet<ServiceBindingScope> =
             binding.granted_scopes.iter().copied().collect();
 
-        // Check persisted room membership + explicit room grant + room privacy policy.
-        let persisted_room_scopes: BTreeSet<ServiceBindingScope> =
-            if let Some(room_id) = effective_room_id.as_ref() {
-                let is_member: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ?
-                     )",
-                )
-                .bind(room_id.as_str())
-                .bind(req.caller.initiating_user_id().as_str())
-                .fetch_one(&mut *tx)
-                .await?;
-                if !is_member {
-                    append_activity(
+        // Check persisted active room membership + active room status + explicit room grant
+        // + room privacy policy.
+        let persisted_room_scopes: BTreeSet<ServiceBindingScope> = if let Some(room_id) =
+            effective_room_id.as_ref()
+        {
+            if !has_active_room_membership(
+                &mut tx,
+                room_id.as_str(),
+                req.caller.initiating_user_id().as_str(),
+            )
+            .await?
+            {
+                append_activity(
                         &mut tx,
                         &binding.binding_id,
                         Some(req.caller.initiating_user_id().as_str()),
@@ -1564,72 +1604,110 @@ impl ServiceBindingStore {
                         Some(room_id.as_str()),
                         bot_attr.map(|a| a.originating_execution().as_str()),
                         ServiceActivityOutcome::Denied,
-                        "Service invocation denied: initiating user is not a room member.",
+                        "Service invocation denied: initiating user lacks active membership in an active room.",
                         binding_policy_rev,
                         &req.now,
                     )
                     .await?;
-                    tx.commit().await?;
-                    return Err(deny_direct(
-                        self.policy.mode(),
-                        PolicyDenialReason::RoomMembershipDenied,
-                        ProtectedSurface::ToolResult,
-                        OperationKind::ExecuteService,
-                        Some(req.caller.initiating_user_id().clone()),
-                        bot_attr.map(|a| a.acting_bot_id().clone()),
-                        Some(room_id.clone()),
-                        bot_attr.map(|a| a.originating_execution().clone()),
-                        Some(object_id),
-                        binding_policy_rev,
-                        req.timestamp_epoch_ms,
-                    ));
-                }
+                tx.commit().await?;
+                return Err(deny_direct(
+                    self.policy.mode(),
+                    PolicyDenialReason::RoomMembershipDenied,
+                    ProtectedSurface::ToolResult,
+                    OperationKind::ExecuteService,
+                    Some(req.caller.initiating_user_id().clone()),
+                    bot_attr.map(|a| a.acting_bot_id().clone()),
+                    Some(room_id.clone()),
+                    bot_attr.map(|a| a.originating_execution().clone()),
+                    Some(object_id),
+                    binding_policy_rev,
+                    req.timestamp_epoch_ms,
+                ));
+            }
 
-                let room_granted: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(
+            let room_granted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
                          SELECT 1 FROM service_binding_room_grants
                          WHERE binding_id = ? AND room_id = ?
                      )",
-                )
-                .bind(&binding.binding_id)
-                .bind(room_id.as_str())
-                .fetch_one(&mut *tx)
-                .await?;
+            )
+            .bind(&binding.binding_id)
+            .bind(room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
 
-                let room_policy_allows_provider: bool = if room_granted {
-                    let row: Option<(i64, String)> = sqlx::query_as(
-                        "SELECT allow_service_invocations, allowed_service_providers_json
+            let room_policy_allows_provider: bool = if room_granted {
+                let row: Option<(i64, String)> = sqlx::query_as(
+                    "SELECT allow_service_invocations, allowed_service_providers_json
                          FROM room_privacy_policies
                          WHERE room_id = ?",
-                    )
-                    .bind(room_id.as_str())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    match row {
-                        Some((1, providers_json)) => {
-                            let providers: Vec<String> =
-                                serde_json::from_str(&providers_json).unwrap_or_default();
-                            providers.iter().any(|p| p == binding.provider.as_str())
-                        }
-                        _ => false,
+                )
+                .bind(room_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    Some((1, providers_json)) => {
+                        let providers: Vec<String> =
+                            serde_json::from_str(&providers_json).unwrap_or_default();
+                        providers.iter().any(|p| p == binding.provider.as_str())
                     }
-                } else {
-                    false
-                };
-
-                if room_granted && room_policy_allows_provider {
-                    binding_scope_set.clone()
-                } else {
-                    BTreeSet::new()
+                    _ => false,
                 }
             } else {
-                // Direct owner call outside a room uses the caller-supplied room_policy_scopes
-                // intersected with binding scopes.
-                binding_scope_set.clone()
+                false
             };
 
-        // Check persisted explicit bot grant (never auto-granted on connect).
+            if room_granted && room_policy_allows_provider {
+                binding_scope_set.clone()
+            } else {
+                BTreeSet::new()
+            }
+        } else {
+            // Direct owner call outside a room uses the caller-supplied room_policy_scopes
+            // intersected with binding scopes.
+            binding_scope_set.clone()
+        };
+
+        // Check persisted active bot status (when registered in `bots`) and explicit bot grant.
         let persisted_bot_scopes: BTreeSet<ServiceBindingScope> = if let Some(attr) = bot_attr {
+            let bot_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM bots WHERE bot_id = ?")
+                    .bind(attr.acting_bot_id().as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if bot_status
+                .as_deref()
+                .is_some_and(|status| status != "active")
+            {
+                append_activity(
+                    &mut tx,
+                    &binding.binding_id,
+                    Some(req.caller.initiating_user_id().as_str()),
+                    Some(attr.acting_bot_id().as_str()),
+                    Some(attr.room_id().as_str()),
+                    Some(attr.originating_execution().as_str()),
+                    ServiceActivityOutcome::Denied,
+                    "Service invocation denied: acting bot is disabled.",
+                    binding_policy_rev,
+                    &req.now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(deny_direct(
+                    self.policy.mode(),
+                    PolicyDenialReason::BotGrantRequired,
+                    ProtectedSurface::ToolResult,
+                    OperationKind::ExecuteService,
+                    Some(req.caller.initiating_user_id().clone()),
+                    Some(attr.acting_bot_id().clone()),
+                    Some(attr.room_id().clone()),
+                    Some(attr.originating_execution().clone()),
+                    Some(object_id),
+                    binding_policy_rev,
+                    req.timestamp_epoch_ms,
+                ));
+            }
+
             let row: Option<String> = sqlx::query_scalar(
                 "SELECT granted_scopes_json
                  FROM service_binding_bot_grants
@@ -1719,7 +1797,7 @@ impl ServiceBindingStore {
         let domain_req = ServiceAuthorizationRequest {
             caller: req.caller.clone(),
             binding_owner,
-            binding_revoked: binding.status == ServiceConnectionStatus::Revoked,
+            binding_revoked: false,
             initiating_user_scopes: to_domain_scope_set(&initiating_fine),
             room_policy_scopes: to_domain_scope_set(&effective_room_fine),
             bot_grant_scopes: if fine_grained_allowed {
@@ -1866,13 +1944,13 @@ fn to_domain_scope_set(scopes: &BTreeSet<ServiceBindingScope>) -> BTreeSet<Domai
     scopes.iter().map(|scope| scope.to_domain_scope()).collect()
 }
 
-fn binding_protected_object(
-    binding: &ServiceBinding,
+fn header_protected_object(
+    header: &ServiceBindingHeader,
     revoked_as_deleted: bool,
 ) -> Result<ProtectedObject, ServiceBindingError> {
-    let resource_id = ResourceId::parse(&binding.binding_id)
+    let resource_id = ResourceId::parse(&header.binding_id)
         .map_err(|_| ServiceBindingError::CorruptData("invalid binding_id"))?;
-    let owner = PrincipalId::parse(&binding.owner_principal_id)
+    let owner = PrincipalId::parse(&header.owner_principal_id)
         .map_err(|_| ServiceBindingError::CorruptData("invalid owner_principal_id"))?;
     let mut object = ProtectedObject::private(resource_id, ProtectedSurface::Rest, owner);
     if revoked_as_deleted {
@@ -1927,92 +2005,81 @@ fn deny_direct(
     )))
 }
 
-async fn ensure_policy_epoch(
+async fn has_active_room_membership(
     connection: &mut SqliteConnection,
-    owner_id: &PrincipalId,
-    now: &str,
-) -> Result<(Revision, u64), ServiceBindingError> {
-    sqlx::query(
-        "INSERT OR IGNORE INTO privacy_policy_epochs (
-             owner_principal_id, policy_version, revocation_epoch, updated_at
-         ) VALUES (?, 1, 1, ?)",
+    room_id: &str,
+    principal_id: &str,
+) -> Result<bool, ServiceBindingError> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM room_members AS rm
+             JOIN room_member_details AS rmd
+               ON rmd.room_id = rm.room_id AND rmd.principal_id = rm.principal_id
+             JOIN room_settings AS rs
+               ON rs.room_id = rm.room_id
+             WHERE rm.room_id = ?
+               AND rm.principal_id = ?
+               AND rmd.status = 'active'
+               AND rs.room_status = 'active'
+         )",
     )
-    .bind(owner_id.as_str())
-    .bind(now)
-    .execute(&mut *connection)
-    .await?;
-
-    let (policy_version, revocation_epoch): (i64, i64) = sqlx::query_as(
-        "SELECT policy_version, revocation_epoch
-         FROM privacy_policy_epochs
-         WHERE owner_principal_id = ?",
-    )
-    .bind(owner_id.as_str())
+    .bind(room_id)
+    .bind(principal_id)
     .fetch_one(&mut *connection)
     .await?;
+    Ok(active)
+}
+
+async fn advance_policy_epoch(
+    connection: &mut SqliteConnection,
+    owner_id: &PrincipalId,
+    bump_policy: bool,
+    bump_revocation: bool,
+    now: &str,
+) -> Result<(Revision, u64), ServiceBindingError> {
+    let policy_delta = i64::from(bump_policy);
+    let revocation_delta = i64::from(bump_revocation);
+
+    let updated: Option<(i64, i64)> = sqlx::query_as(
+        "UPDATE privacy_policy_epochs
+         SET policy_version = policy_version + ?,
+             revocation_epoch = revocation_epoch + ?,
+             updated_at = ?
+         WHERE owner_principal_id = ?
+         RETURNING policy_version, revocation_epoch",
+    )
+    .bind(policy_delta)
+    .bind(revocation_delta)
+    .bind(now)
+    .bind(owner_id.as_str())
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    let (policy_version, revocation_epoch) = match updated {
+        Some(pair) => pair,
+        None => {
+            let initial_policy = 1 + policy_delta;
+            let initial_revocation = 1 + revocation_delta;
+            sqlx::query_as(
+                "INSERT INTO privacy_policy_epochs (
+                     owner_principal_id, policy_version, revocation_epoch, updated_at
+                 ) VALUES (?, ?, ?, ?)
+                 RETURNING policy_version, revocation_epoch",
+            )
+            .bind(owner_id.as_str())
+            .bind(initial_policy)
+            .bind(initial_revocation)
+            .bind(now)
+            .fetch_one(&mut *connection)
+            .await?
+        }
+    };
 
     let rev = Revision::from_i64(policy_version)
         .map_err(|_| ServiceBindingError::CorruptData("invalid policy_version epoch"))?;
     let epoch = u64::try_from(revocation_epoch)
         .map_err(|_| ServiceBindingError::CorruptData("invalid revocation_epoch"))?;
-    Ok((rev, epoch))
-}
-
-async fn bump_policy_version(
-    connection: &mut SqliteConnection,
-    owner_id: &PrincipalId,
-    now: &str,
-) -> Result<Revision, ServiceBindingError> {
-    let _ = ensure_policy_epoch(connection, owner_id, now).await?;
-    sqlx::query(
-        "UPDATE privacy_policy_epochs
-         SET policy_version = policy_version + 1,
-             updated_at = ?
-         WHERE owner_principal_id = ?",
-    )
-    .bind(now)
-    .bind(owner_id.as_str())
-    .execute(&mut *connection)
-    .await?;
-    let policy_version: i64 = sqlx::query_scalar(
-        "SELECT policy_version FROM privacy_policy_epochs WHERE owner_principal_id = ?",
-    )
-    .bind(owner_id.as_str())
-    .fetch_one(&mut *connection)
-    .await?;
-    Revision::from_i64(policy_version)
-        .map_err(|_| ServiceBindingError::CorruptData("invalid bumped policy_version"))
-}
-
-async fn bump_revocation_epoch(
-    connection: &mut SqliteConnection,
-    owner_id: &PrincipalId,
-    now: &str,
-) -> Result<(Revision, u64), ServiceBindingError> {
-    let _ = ensure_policy_epoch(connection, owner_id, now).await?;
-    sqlx::query(
-        "UPDATE privacy_policy_epochs
-         SET policy_version = policy_version + 1,
-             revocation_epoch = revocation_epoch + 1,
-             updated_at = ?
-         WHERE owner_principal_id = ?",
-    )
-    .bind(now)
-    .bind(owner_id.as_str())
-    .execute(&mut *connection)
-    .await?;
-    let (policy_version, revocation_epoch): (i64, i64) = sqlx::query_as(
-        "SELECT policy_version, revocation_epoch
-         FROM privacy_policy_epochs
-         WHERE owner_principal_id = ?",
-    )
-    .bind(owner_id.as_str())
-    .fetch_one(&mut *connection)
-    .await?;
-    let rev = Revision::from_i64(policy_version)
-        .map_err(|_| ServiceBindingError::CorruptData("invalid bumped policy_version"))?;
-    let epoch = u64::try_from(revocation_epoch)
-        .map_err(|_| ServiceBindingError::CorruptData("invalid bumped revocation_epoch"))?;
     Ok((rev, epoch))
 }
 
@@ -2098,27 +2165,30 @@ async fn load_bot_grants_map(
     Ok(map)
 }
 
-async fn load_binding_by_id(
-    connection: &mut SqliteConnection,
-    binding_id: &str,
-    now_for_expiry: Option<&str>,
-) -> Result<Option<ServiceBinding>, ServiceBindingError> {
-    let row = sqlx::query(
-        "SELECT binding_id, owner_principal_id, provider, account_ref, account_label,
-                granted_scopes_json, read_only, status, vault_ref, vault_status,
-                processing_policy_json, expires_at, revoked_at, policy_version,
-                revision, created_at, updated_at
-         FROM service_bindings
-         WHERE binding_id = ?",
-    )
-    .bind(binding_id)
-    .fetch_optional(&mut *connection)
-    .await?;
+struct ServiceBindingHeader {
+    binding_id: String,
+    owner_principal_id: String,
+    provider: ServiceProviderKind,
+    account_ref: String,
+    account_label: String,
+    granted_scopes: Vec<ServiceBindingScope>,
+    read_only: bool,
+    status: ServiceConnectionStatus,
+    vault_ref: VaultRef,
+    vault_status: VaultStatus,
+    processing_policy: ServiceProcessingPolicy,
+    expires_at: Option<String>,
+    revoked_at: Option<String>,
+    policy_version: u64,
+    revision: u64,
+    created_at: String,
+    updated_at: String,
+}
 
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
+fn decode_binding_header(
+    row: &sqlx::sqlite::SqliteRow,
+    now_for_expiry: Option<DateTime<Utc>>,
+) -> Result<ServiceBindingHeader, ServiceBindingError> {
     let binding_id: String = row.try_get("binding_id")?;
     let owner_principal_id: String = row.try_get("owner_principal_id")?;
     let provider_raw: String = row.try_get("provider")?;
@@ -2142,8 +2212,9 @@ async fn load_binding_by_id(
     let granted_scopes = parse_persisted_scopes(&granted_scopes_json)?;
     let mut status = ServiceConnectionStatus::parse(&status_raw)?;
     if status == ServiceConnectionStatus::Connected {
-        if let (Some(now), Some(exp)) = (now_for_expiry, expires_at.as_deref()) {
-            if exp <= now {
+        if let (Some(now_dt), Some(exp)) = (now_for_expiry, expires_at.as_deref()) {
+            let exp_dt = parse_persisted_utc_timestamp(exp)?;
+            if exp_dt <= now_dt {
                 status = ServiceConnectionStatus::Expired;
             }
         }
@@ -2160,12 +2231,82 @@ async fn load_binding_by_id(
     let revision = u64::try_from(revision_i64)
         .map_err(|_| ServiceBindingError::CorruptData("invalid revision"))?;
 
+    Ok(ServiceBindingHeader {
+        binding_id,
+        owner_principal_id,
+        provider,
+        account_ref,
+        account_label,
+        granted_scopes,
+        read_only: read_only_int == 1,
+        status,
+        vault_ref,
+        vault_status,
+        processing_policy,
+        expires_at,
+        revoked_at,
+        policy_version,
+        revision,
+        created_at,
+        updated_at,
+    })
+}
+
+async fn load_binding_header(
+    connection: &mut SqliteConnection,
+    binding_id: &str,
+    now_for_expiry: Option<DateTime<Utc>>,
+) -> Result<Option<ServiceBindingHeader>, ServiceBindingError> {
+    let row = sqlx::query(
+        "SELECT binding_id, owner_principal_id, provider, account_ref, account_label,
+                granted_scopes_json, read_only, status, vault_ref, vault_status,
+                processing_policy_json, expires_at, revoked_at, policy_version,
+                revision, created_at, updated_at
+         FROM service_bindings
+         WHERE binding_id = ?",
+    )
+    .bind(binding_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    row.as_ref()
+        .map(|row| decode_binding_header(row, now_for_expiry))
+        .transpose()
+}
+
+async fn load_owner_binding_headers(
+    connection: &mut SqliteConnection,
+    owner_principal_id: &str,
+    now_for_expiry: Option<DateTime<Utc>>,
+) -> Result<Vec<ServiceBindingHeader>, ServiceBindingError> {
+    let rows = sqlx::query(
+        "SELECT binding_id, owner_principal_id, provider, account_ref, account_label,
+                granted_scopes_json, read_only, status, vault_ref, vault_status,
+                processing_policy_json, expires_at, revoked_at, policy_version,
+                revision, created_at, updated_at
+         FROM service_bindings
+         WHERE owner_principal_id = ?
+         ORDER BY created_at ASC, binding_id ASC",
+    )
+    .bind(owner_principal_id)
+    .fetch_all(&mut *connection)
+    .await?;
+
+    rows.iter()
+        .map(|row| decode_binding_header(row, now_for_expiry))
+        .collect()
+}
+
+async fn hydrate_binding(
+    connection: &mut SqliteConnection,
+    header: ServiceBindingHeader,
+) -> Result<ServiceBinding, ServiceBindingError> {
     let permitted_bot_ids: Vec<String> = sqlx::query_scalar(
         "SELECT bot_id FROM service_binding_bot_grants
          WHERE binding_id = ?
          ORDER BY bot_id ASC",
     )
-    .bind(&binding_id)
+    .bind(&header.binding_id)
     .fetch_all(&mut *connection)
     .await?;
 
@@ -2174,7 +2315,7 @@ async fn load_binding_by_id(
          WHERE binding_id = ?
          ORDER BY room_id ASC",
     )
-    .bind(&binding_id)
+    .bind(&header.binding_id)
     .fetch_all(&mut *connection)
     .await?;
 
@@ -2186,7 +2327,7 @@ async fn load_binding_by_id(
          ORDER BY occurred_at DESC, activity_id DESC
          LIMIT ?",
     )
-    .bind(&binding_id)
+    .bind(&header.binding_id)
     .bind(MAX_RECENT_ACTIVITY)
     .fetch_all(&mut *connection)
     .await?;
@@ -2210,28 +2351,39 @@ async fn load_binding_by_id(
         });
     }
 
-    Ok(Some(ServiceBinding {
-        binding_id,
-        owner_principal_id,
-        provider,
-        account_ref,
-        account_label,
-        granted_scopes,
-        read_only: read_only_int == 1,
-        status,
-        vault_ref,
-        vault_status,
+    Ok(ServiceBinding {
+        binding_id: header.binding_id,
+        owner_principal_id: header.owner_principal_id,
+        provider: header.provider,
+        account_ref: header.account_ref,
+        account_label: header.account_label,
+        granted_scopes: header.granted_scopes,
+        read_only: header.read_only,
+        status: header.status,
+        vault_ref: header.vault_ref,
+        vault_status: header.vault_status,
         permitted_bot_ids,
         permitted_room_ids,
-        processing_policy,
-        expires_at,
-        revoked_at,
-        policy_version,
-        revision,
+        processing_policy: header.processing_policy,
+        expires_at: header.expires_at,
+        revoked_at: header.revoked_at,
+        policy_version: header.policy_version,
+        revision: header.revision,
         recent_activity,
-        created_at,
-        updated_at,
-    }))
+        created_at: header.created_at,
+        updated_at: header.updated_at,
+    })
+}
+
+async fn load_binding_by_id(
+    connection: &mut SqliteConnection,
+    binding_id: &str,
+    now_for_expiry: Option<DateTime<Utc>>,
+) -> Result<Option<ServiceBinding>, ServiceBindingError> {
+    let Some(header) = load_binding_header(connection, binding_id, now_for_expiry).await? else {
+        return Ok(None);
+    };
+    Ok(Some(hydrate_binding(connection, header).await?))
 }
 
 fn parse_and_validate_provider_scopes(
@@ -2377,7 +2529,10 @@ fn validate_account_label(value: &str) -> Result<(), ServiceBindingError> {
     Ok(())
 }
 
-fn validate_utc_timestamp(value: &str, field: &'static str) -> Result<(), ServiceBindingError> {
+fn validate_utc_timestamp(
+    value: &str,
+    field: &'static str,
+) -> Result<DateTime<Utc>, ServiceBindingError> {
     if !value.ends_with('Z') || value.len() < 20 {
         return Err(ServiceBindingError::Validation(ServiceValidationError {
             field,
@@ -2399,5 +2554,16 @@ fn validate_utc_timestamp(value: &str, field: &'static str) -> Result<(), Servic
             detail: "timestamp offset must be UTC (Z)",
         }));
     }
-    Ok(())
+    Ok(parsed.with_timezone(&Utc))
+}
+
+fn parse_persisted_utc_timestamp(value: &str) -> Result<DateTime<Utc>, ServiceBindingError> {
+    if !value.ends_with('Z') {
+        return Err(ServiceBindingError::CorruptData(
+            "persisted timestamp is not UTC",
+        ));
+    }
+    let parsed = DateTime::parse_from_rfc3339(value)
+        .map_err(|_| ServiceBindingError::CorruptData("invalid persisted UTC timestamp"))?;
+    Ok(parsed.with_timezone(&Utc))
 }

@@ -23,10 +23,10 @@ use terminalq_domain::policy::{
 };
 use terminalq_domain::room::RoomId;
 use terminalq_store::service_bindings::{
-    ConnectServiceBindingRequest, PrivacyConflictCode, RevokeServiceBindingRequest,
-    ServiceActivityOutcome, ServiceBindingError, ServiceBindingScope, ServiceBindingStore,
-    ServiceConnectionStatus, ServiceInvocationRequest, ServiceProviderKind,
-    UpdateServiceBindingRequest, VaultStatus,
+    ConnectServiceBindingRequest, PrivacyConflictCode, ProcessingDestinationWire,
+    RevokeServiceBindingRequest, ServiceActivityOutcome, ServiceBindingError, ServiceBindingScope,
+    ServiceBindingStore, ServiceConnectionStatus, ServiceInvocationRequest,
+    ServiceProcessingPolicy, ServiceProviderKind, UpdateServiceBindingRequest, VaultStatus,
 };
 use terminalq_store::{STORE_SCHEMA_VERSION, migrations, startup};
 
@@ -1432,6 +1432,579 @@ async fn intersectional_authorization_cross_principal_denial_and_optimistic_conc
         post_revoke,
         ServiceBindingError::Unauthorized(ref d) if d.reason == PolicyDenialReason::BindingRevoked
     ));
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn round1_security_and_contract_regressions_fractional_expiry_cross_principal_revoke_roles_and_lifecycle()
+ {
+    let dir = TestDir::new("r1-regressions");
+    let path = dir.path().join("r1.sqlite3");
+    let pool = startup::open_local(&path, true)
+        .await
+        .expect("open v6 store");
+
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES ('prn_other_human', 'human', 'Other User', '2026-01-10T09:00:00Z'),
+                ('prn_member_human', 'human', 'Member User', '2026-01-10T09:00:00Z'),
+                ('prn_risk_bot', 'bot', 'VIGIL', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed principals");
+    sqlx::query(
+        "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+         VALUES ('room_other', 'prn_other_human', 'Other Room', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed other room");
+    sqlx::query(
+        "INSERT INTO bots (
+             bot_id, principal_id, operator_principal_id, status, current_version,
+             revision, created_at, updated_at, disabled_at
+         ) VALUES (
+             'bot_risk_desk', 'prn_risk_bot', 'prn_owner_human', 'active', 1,
+             1, '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z', NULL
+         )",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed bot catalog entry");
+    sqlx::query(
+        "UPDATE room_privacy_policies
+         SET allow_service_invocations = 1,
+             allowed_service_providers_json = '[\"portfolio\"]',
+             policy_version = 2,
+             updated_by_principal_id = 'prn_owner_human',
+             updated_at = '2026-01-10T09:05:00Z'
+         WHERE room_id = 'room_night_wire'",
+    )
+    .execute(&pool)
+    .await
+    .expect("enable portfolio in room_night_wire");
+
+    let store = ServiceBindingStore::new(pool.clone(), PolicyMode::Synthetic);
+    let owner = resolve_human(
+        PolicyMode::Synthetic,
+        "prn_owner_human",
+        "Demo Owner",
+        PrincipalRole::Owner,
+    );
+    let other_human = resolve_human(
+        PolicyMode::Synthetic,
+        "prn_other_human",
+        "Other User",
+        PrincipalRole::Owner,
+    );
+    let member_human = resolve_human(
+        PolicyMode::Synthetic,
+        "prn_member_human",
+        "Member User",
+        PrincipalRole::Member,
+    );
+    let vigil_bot = resolve_bot(
+        PolicyMode::Synthetic,
+        "prn_risk_bot",
+        "bot_risk_desk",
+        "prn_owner_human",
+        "room_night_wire",
+        "run_r1_01",
+    );
+
+    // F6: Non-owner human (`Member`/`Reader`) cannot connect a ServiceBinding.
+    let member_err = store
+        .connect(
+            &member_human,
+            ConnectServiceBindingRequest {
+                binding_id: "bnd_member_denied".to_owned(),
+                provider: ServiceProviderKind::Portfolio,
+                account_ref: "acct-member-01".to_owned(),
+                account_label: "Member Account".to_owned(),
+                granted_scopes: vec!["portfolio:read".to_owned()],
+                vault_ref: "vlt_member_denied_01".to_owned(),
+                vault_status: VaultStatus::Available,
+                processing_policy: None,
+                expires_at: None,
+                now: "2026-01-10T09:10:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_000_000,
+            },
+        )
+        .await
+        .expect_err("member role must not connect service bindings");
+    assert!(matches!(
+        member_err,
+        ServiceBindingError::Unauthorized(ref d) if d.reason == PolicyDenialReason::InsufficientRole
+    ));
+
+    // F5: ServiceProcessingPolicy::validate() enforces OpenAPI null destination_id/provider_id
+    //     on local destinations and uniqueItems on endpoint/destination arrays.
+    let bad_local_fields = ServiceProcessingPolicy {
+        default_destination: ProcessingDestinationWire {
+            kind: "local".to_owned(),
+            endpoint_id: Some("local_anvil".to_owned()),
+            destination_id: Some("ext_leak".to_owned()),
+            provider_id: None,
+        },
+        ..ServiceProcessingPolicy::default()
+    };
+    assert!(bad_local_fields.validate().is_err());
+
+    let duplicate_endpoints = ServiceProcessingPolicy {
+        allowed_local_endpoints: vec!["local_anvil".to_owned(), "local_anvil".to_owned()],
+        ..ServiceProcessingPolicy::default()
+    };
+    assert!(duplicate_endpoints.validate().is_err());
+
+    // F2: Fractional-second UTC expiry ("2026-01-10T09:10:00.999Z") is strictly AFTER "2026-01-10T09:10:00Z".
+    let binding = store
+        .connect(
+            &owner,
+            ConnectServiceBindingRequest {
+                binding_id: "bnd_frac_01".to_owned(),
+                provider: ServiceProviderKind::Portfolio,
+                account_ref: "acct-frac-01".to_owned(),
+                account_label: "Fractional Expiry Portfolio".to_owned(),
+                granted_scopes: vec!["portfolio:read".to_owned()],
+                vault_ref: "vlt_frac_01".to_owned(),
+                vault_status: VaultStatus::Available,
+                processing_policy: None,
+                expires_at: Some("2026-01-10T09:10:00.999Z".to_owned()),
+                now: "2026-01-10T09:10:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_000_000,
+            },
+        )
+        .await
+        .expect("future fractional-second expires_at must be accepted");
+    assert_eq!(binding.status, ServiceConnectionStatus::Connected);
+
+    // At 09:10:00.500Z it is still connected; at 09:10:01Z it is expired.
+    let still_live = store
+        .get(
+            &owner,
+            "bnd_frac_01",
+            "2026-01-10T09:10:00.500Z",
+            1_768_480_000_500,
+        )
+        .await
+        .expect("get before fractional expiry");
+    assert_eq!(still_live.status, ServiceConnectionStatus::Connected);
+    let now_expired = store
+        .get(
+            &owner,
+            "bnd_frac_01",
+            "2026-01-10T09:10:01Z",
+            1_768_480_001_000,
+        )
+        .await
+        .expect("get after fractional expiry");
+    assert_eq!(now_expired.status, ServiceConnectionStatus::Expired);
+
+    // F8: Supplying both `bot_grants` and `permitted_bot_ids` fails validation explicitly.
+    let mut both_grants = BTreeMap::new();
+    both_grants.insert(
+        BotId::parse("bot_risk_desk").unwrap(),
+        vec!["portfolio:read".to_owned()],
+    );
+    let ambiguous_err = store
+        .update(
+            &owner,
+            "bnd_frac_01",
+            UpdateServiceBindingRequest {
+                expected_revision: Revision::new(1).unwrap(),
+                account_label: None,
+                granted_scopes: None,
+                bot_grants: Some(both_grants),
+                permitted_bot_ids: Some(vec![BotId::parse("bot_risk_desk").unwrap()]),
+                permitted_room_ids: None,
+                processing_policy: None,
+                expires_at: None,
+                vault_status: None,
+                renew_binding: false,
+                now: "2026-01-10T09:10:00.500Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_000_500,
+            },
+        )
+        .await
+        .expect_err("ambiguous bot_grants + permitted_bot_ids must fail validation");
+    assert!(matches!(ambiguous_err, ServiceBindingError::Validation(_)));
+
+    // F7: Updating expires_at / processing_policy bumps policy_version and invalidates pending disclosures.
+    let digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    sqlx::query(
+        "INSERT INTO disclosure_proposals (
+             disclosure_id, owner_principal_id, requester_bot_id, requester_display_name,
+             initiating_principal_id, source_binding_id, source_run_id, destination_room_id,
+             audience_scope, proposed_summary, content_sha256, non_recallable_notice,
+             processing_destination_json, policy_version, status, revision, expires_at,
+             created_at, updated_at
+         ) VALUES (
+             'dsc_policy_inv_01', 'prn_owner_human', 'bot_risk_desk', 'VIGIL',
+             'prn_owner_human', 'bnd_frac_01', 'run_r1_01', 'room_night_wire',
+             'room_members', 'Pending disclosure', ?, 'Cannot recall.',
+             '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}', 1, 'pending', 1,
+             '2026-01-11T09:00:00Z', '2026-01-10T09:10:00Z', '2026-01-10T09:10:00Z'
+         )",
+    )
+    .bind(digest)
+    .execute(&pool)
+    .await
+    .expect("seed pending disclosure");
+
+    let renewed = store
+        .update(
+            &owner,
+            "bnd_frac_01",
+            UpdateServiceBindingRequest {
+                expected_revision: Revision::new(1).unwrap(),
+                account_label: None,
+                granted_scopes: None,
+                bot_grants: None,
+                permitted_bot_ids: None,
+                permitted_room_ids: None,
+                processing_policy: None,
+                expires_at: Some(Some("2026-06-01T00:00:00Z".to_owned())),
+                vault_status: None,
+                renew_binding: true,
+                now: "2026-01-10T09:11:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_060_000,
+            },
+        )
+        .await
+        .expect("renew binding expiry");
+    assert_eq!(renewed.policy_version, 2);
+    let dsc_status: String = sqlx::query_scalar(
+        "SELECT status FROM disclosure_proposals WHERE disclosure_id = 'dsc_policy_inv_01'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read disclosure status");
+    assert_eq!(dsc_status, "invalidated");
+
+    // Grant vigil bot & room_night_wire, then verify F10 (disabled bot & archived room fail closed).
+    let granted = store
+        .update(
+            &owner,
+            "bnd_frac_01",
+            UpdateServiceBindingRequest {
+                expected_revision: Revision::new(2).unwrap(),
+                account_label: None,
+                granted_scopes: None,
+                bot_grants: None,
+                permitted_bot_ids: Some(vec![BotId::parse("bot_risk_desk").unwrap()]),
+                permitted_room_ids: Some(vec![RoomId::parse("room_night_wire").unwrap()]),
+                processing_policy: None,
+                expires_at: None,
+                vault_status: None,
+                renew_binding: false,
+                now: "2026-01-10T09:12:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_120_000,
+            },
+        )
+        .await
+        .expect("grant vigil and room");
+    let granted_policy_rev = Revision::new(granted.policy_version).unwrap();
+
+    // Disable bot in `bots` catalog -> invocation must fail closed even with grant row.
+    sqlx::query(
+        "UPDATE bots
+         SET status = 'disabled', disabled_at = '2026-01-10T09:12:30Z',
+             revision = 2, updated_at = '2026-01-10T09:12:30Z'
+         WHERE bot_id = 'bot_risk_desk'",
+    )
+    .execute(&pool)
+    .await
+    .expect("disable bot");
+    let disabled_bot_err = store
+        .authorize_invocation(ServiceInvocationRequest {
+            caller: vigil_bot.clone(),
+            binding_id: "bnd_frac_01".to_owned(),
+            room_id: Some(RoomId::parse("room_night_wire").unwrap()),
+            initiating_user_scopes: scopes_set(&["portfolio:read"]),
+            room_policy_scopes: scopes_set(&["portfolio:read"]),
+            bot_grant_scopes: scopes_set(&["portfolio:read"]),
+            approval_scopes: scopes_set(&["portfolio:read"]),
+            requested_scopes: scopes_set(&["portfolio:read"]),
+            approval_granted_by_human: true,
+            approval_expired: false,
+            expected_policy_version: granted_policy_rev,
+            policy_revision_matches: true,
+            now: "2026-01-10T09:13:00Z".to_owned(),
+            timestamp_epoch_ms: 1_768_480_180_000,
+        })
+        .await
+        .expect_err("disabled bot must fail closed");
+    assert!(matches!(
+        disabled_bot_err,
+        ServiceBindingError::Unauthorized(ref d) if d.reason == PolicyDenialReason::BotGrantRequired
+    ));
+
+    // Re-enable bot, archive room -> room_settings.room_status = 'archived' must fail closed!
+    sqlx::query(
+        "UPDATE bots
+         SET status = 'active', disabled_at = NULL,
+             revision = 3, updated_at = '2026-01-10T09:13:30Z'
+         WHERE bot_id = 'bot_risk_desk'",
+    )
+    .execute(&pool)
+    .await
+    .expect("re-enable bot");
+    sqlx::query(
+        "UPDATE room_settings
+         SET room_status = 'archived', archived_at = '2026-01-10T09:13:30Z',
+             updated_at = '2026-01-10T09:13:30Z'
+         WHERE room_id = 'room_night_wire'",
+    )
+    .execute(&pool)
+    .await
+    .expect("archive room");
+    let archived_room_err = store
+        .authorize_invocation(ServiceInvocationRequest {
+            caller: vigil_bot.clone(),
+            binding_id: "bnd_frac_01".to_owned(),
+            room_id: Some(RoomId::parse("room_night_wire").unwrap()),
+            initiating_user_scopes: scopes_set(&["portfolio:read"]),
+            room_policy_scopes: scopes_set(&["portfolio:read"]),
+            bot_grant_scopes: scopes_set(&["portfolio:read"]),
+            approval_scopes: scopes_set(&["portfolio:read"]),
+            requested_scopes: scopes_set(&["portfolio:read"]),
+            approval_granted_by_human: true,
+            approval_expired: false,
+            expected_policy_version: granted_policy_rev,
+            policy_revision_matches: true,
+            now: "2026-01-10T09:14:00Z".to_owned(),
+            timestamp_epoch_ms: 1_768_480_240_000,
+        })
+        .await
+        .expect_err("archived room must fail closed");
+    assert!(matches!(
+        archived_room_err,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::RoomMembershipDenied
+    ));
+
+    // Revoke binding -> verify F1 (cross-principal invocation of revoked binding returns
+    // CrossPrincipalAccessDenied, NOT BindingRevoked) and F9 (revoked cross-room bot logs
+    // matching denial reason).
+    let revoked = store
+        .revoke(
+            &owner,
+            "bnd_frac_01",
+            RevokeServiceBindingRequest {
+                expected_revision: Revision::new(3).unwrap(),
+                reason: Some("done".to_owned()),
+                now: "2026-01-10T09:15:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_300_000,
+            },
+        )
+        .await
+        .expect("revoke binding");
+
+    // F1: Cross-principal invocation on revoked binding must NOT leak revocation state!
+    let cross_revoked = store
+        .authorize_invocation(ServiceInvocationRequest {
+            caller: other_human,
+            binding_id: "bnd_frac_01".to_owned(),
+            room_id: None,
+            initiating_user_scopes: scopes_set(&["portfolio:read"]),
+            room_policy_scopes: scopes_set(&["portfolio:read"]),
+            bot_grant_scopes: scopes_set(&["portfolio:read"]),
+            approval_scopes: scopes_set(&["portfolio:read"]),
+            requested_scopes: scopes_set(&["portfolio:read"]),
+            approval_granted_by_human: true,
+            approval_expired: false,
+            expected_policy_version: revoked.policy_version,
+            policy_revision_matches: true,
+            now: "2026-01-10T09:16:00Z".to_owned(),
+            timestamp_epoch_ms: 1_768_480_360_000,
+        })
+        .await
+        .expect_err("cross-principal call on revoked binding must deny");
+    assert!(matches!(
+        cross_revoked,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::CrossPrincipalAccessDenied
+    ));
+
+    // F9: Revoked cross-room bot call logs summary matching BotCrossRoomAccessDenied.
+    let revoked_cross_room = store
+        .authorize_invocation(ServiceInvocationRequest {
+            caller: vigil_bot,
+            binding_id: "bnd_frac_01".to_owned(),
+            room_id: Some(RoomId::parse("room_other").unwrap()),
+            initiating_user_scopes: scopes_set(&["portfolio:read"]),
+            room_policy_scopes: scopes_set(&["portfolio:read"]),
+            bot_grant_scopes: scopes_set(&["portfolio:read"]),
+            approval_scopes: scopes_set(&["portfolio:read"]),
+            requested_scopes: scopes_set(&["portfolio:read"]),
+            approval_granted_by_human: true,
+            approval_expired: false,
+            expected_policy_version: revoked.policy_version,
+            policy_revision_matches: true,
+            now: "2026-01-10T09:17:00Z".to_owned(),
+            timestamp_epoch_ms: 1_768_480_420_000,
+        })
+        .await
+        .expect_err("revoked cross-room bot must deny");
+    assert!(matches!(
+        revoked_cross_room,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::BotCrossRoomAccessDenied
+    ));
+    let latest_summary: String = sqlx::query_scalar(
+        "SELECT summary FROM service_binding_activity
+         WHERE binding_id = 'bnd_frac_01'
+         ORDER BY occurred_at DESC, activity_id DESC
+         LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read latest activity summary");
+    assert!(
+        latest_summary.contains("bot_cross_room_access_denied"),
+        "expected activity summary to match denial reason, got: {latest_summary}"
+    );
+
+    // F3: service_binding_activity is strictly append-only (DELETE fails closed).
+    assert!(
+        sqlx::query("DELETE FROM service_binding_activity WHERE binding_id = 'bnd_frac_01'")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "DELETE on service_binding_activity must fail closed"
+    );
+
+    // F11: Revoked binding rows freeze non-status columns and reject additional sensitive markers.
+    assert!(
+        sqlx::query(
+            "UPDATE service_bindings
+             SET account_label = 'Tampered after revoke', revision = 5
+             WHERE binding_id = 'bnd_frac_01'"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "revoked service binding must freeze account_label and scopes"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO service_bindings (
+                 binding_id, owner_principal_id, provider, account_ref, account_label,
+                 granted_scopes_json, read_only, status, vault_ref, vault_status,
+                 processing_policy_json, policy_version, revision, created_at, updated_at
+             ) VALUES (
+                 'bnd_sess_bad', 'prn_owner_human', 'portfolio', 'acct-safe-01',
+                 'Contains tq_session cookie', '[\"portfolio:read\"]', 1, 'connected',
+                 'vlt_safe_sess_01', 'available', '{}', 1, 1,
+                 '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z'
+             )"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "trigger must reject tq_session in account_label"
+    );
+
+    // F4: INSERT OR REPLACE is blocked on memories (by memory_rowid) and on all 5 monotonic/grant tables.
+    assert!(
+        sqlx::query(
+            "INSERT OR REPLACE INTO privacy_policy_epochs
+             (owner_principal_id, policy_version, revocation_epoch, updated_at)
+             VALUES ('prn_owner_human', 1, 1, '2026-01-10T09:20:00Z')"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "INSERT OR REPLACE must not reset privacy_policy_epochs"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT OR REPLACE INTO room_privacy_policies (
+                 room_id, policy_version, memory_capture_mode, memory_recall_enabled,
+                 allow_service_invocations, allowed_service_providers_json,
+                 default_disclosure_requires_approval, local_only_processing,
+                 paid_ai_disabled_in_v1, updated_by_principal_id, updated_at
+             ) VALUES (
+                 'room_night_wire', 1, 'explicit_only', 1, 0, '[]', 1, 1, 1,
+                 'prn_owner_human', '2026-01-10T09:20:00Z'
+             )"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "INSERT OR REPLACE must not reset room_privacy_policies"
+    );
+    sqlx::query(
+        "INSERT INTO memories (
+             memory_rowid, memory_id, owner_principal_id, subject, content, scope, visibility,
+             author_principal_id, capture_method, confidence, confirmation_status,
+             status, excluded_from_recall, version, revision, policy_version,
+             created_at, updated_at, updated_by_principal_id
+         ) VALUES (
+             77, 'mem_orig_77', 'prn_owner_human', 'Alpha', 'Original searchable token alpha',
+             'user_private', 'owner_private', 'prn_owner_human', 'explicit_user_save',
+             1.0, 'confirmed', 'active', 0, 1, 1, 1,
+             '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z', 'prn_owner_human'
+         )",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed memory rowid 77");
+    assert!(
+        sqlx::query(
+            "INSERT OR REPLACE INTO memories (
+                 memory_rowid, memory_id, owner_principal_id, subject, content, scope, visibility,
+                 author_principal_id, capture_method, confidence, confirmation_status,
+                 status, excluded_from_recall, version, revision, policy_version,
+                 created_at, updated_at, updated_by_principal_id
+             ) VALUES (
+                 77, 'mem_replaced_77', 'prn_owner_human', 'Beta', 'Replaced content',
+                 'user_private', 'owner_private', 'prn_owner_human', 'explicit_user_save',
+                 1.0, 'confirmed', 'active', 0, 1, 1, 1,
+                 '2026-01-10T09:01:00Z', '2026-01-10T09:01:00Z', 'prn_owner_human'
+             )"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "INSERT OR REPLACE colliding on memory_rowid must fail closed to protect FTS5 sync"
+    );
+
+    sqlx::query(
+        "INSERT INTO deletion_jobs (
+             deletion_id, owner_principal_id, target_kind, target_id_digest,
+             status, immediately_unavailable, conversation_history_unaffected,
+             purge_target_seconds, backup_retention_days, backup_retention_notice,
+             revision, requested_at, updated_at, completed_at
+         ) VALUES (
+             'del_001', 'prn_owner_human', 'saved_memory', ?,
+             'in_progress', 1, 1, 3600, 14, 'Backups expire in 14d.',
+             1, '2026-01-10T09:00:00Z', '2026-01-10T09:00:00Z', NULL
+         )",
+    )
+    .bind(digest)
+    .execute(&pool)
+    .await
+    .expect("seed deletion job");
+    sqlx::query(
+        "INSERT INTO deletion_surface_progress (deletion_id, surface, status, updated_at)
+         VALUES ('del_001', 'fts5_index', 'purged', '2026-01-10T09:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed purged surface progress");
+    assert!(
+        sqlx::query(
+            "INSERT OR REPLACE INTO deletion_surface_progress (deletion_id, surface, status, updated_at)
+             VALUES ('del_001', 'fts5_index', 'pending', '2026-01-10T09:01:00Z')"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "INSERT OR REPLACE must not regress purged deletion_surface_progress"
+    );
 
     pool.close().await;
 }

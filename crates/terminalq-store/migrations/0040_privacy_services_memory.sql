@@ -1046,7 +1046,7 @@ LEFT JOIN room_settings AS rs ON rs.room_id = r.id;
 -- non-upgrade/non-promotion, FTS5 sync and append-only audit invariants.
 -- =============================================================================
 
--- Privacy policy epochs: human owner only, strictly monotonic, never deleted.
+-- Privacy policy epochs: human owner only, strictly monotonic, never deleted or replaced.
 CREATE TRIGGER privacy_policy_epochs_owner_is_human_insert
 BEFORE INSERT ON privacy_policy_epochs
 WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'human'
@@ -1067,6 +1067,15 @@ CREATE TRIGGER privacy_policy_epochs_no_delete
 BEFORE DELETE ON privacy_policy_epochs
 BEGIN
     SELECT RAISE(ABORT, 'privacy policy epochs cannot be deleted');
+END;
+
+CREATE TRIGGER privacy_policy_epochs_no_replace_insert
+BEFORE INSERT ON privacy_policy_epochs
+WHEN EXISTS (
+    SELECT 1 FROM privacy_policy_epochs WHERE owner_principal_id = NEW.owner_principal_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'privacy policy epochs cannot be overwritten via INSERT OR REPLACE');
 END;
 
 -- Service bindings: human owner only, strict read-only provider-matched scopes,
@@ -1096,6 +1105,9 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'hum
     OR instr(lower(NEW.vault_ref), 'cookie') > 0
     OR instr(lower(NEW.vault_ref), 'jwt') > 0
     OR instr(lower(NEW.vault_ref), 'credential') > 0
+    OR instr(lower(NEW.vault_ref), 'authorization:') > 0
+    OR instr(lower(NEW.vault_ref), 'authorization=') > 0
+    OR instr(lower(NEW.vault_ref), 'tq_session') > 0
     OR instr(lower(NEW.account_ref), 'secret') > 0
     OR instr(lower(NEW.account_ref), 'token') > 0
     OR instr(lower(NEW.account_ref), 'password') > 0
@@ -1104,6 +1116,10 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'hum
     OR instr(lower(NEW.account_ref), 'bearer') > 0
     OR instr(lower(NEW.account_ref), 'cookie') > 0
     OR instr(lower(NEW.account_ref), 'jwt') > 0
+    OR instr(lower(NEW.account_ref), 'credential') > 0
+    OR instr(lower(NEW.account_ref), 'authorization:') > 0
+    OR instr(lower(NEW.account_ref), 'authorization=') > 0
+    OR instr(lower(NEW.account_ref), 'tq_session') > 0
     OR instr(lower(NEW.account_label), 'secret') > 0
     OR instr(lower(NEW.account_label), 'token') > 0
     OR instr(lower(NEW.account_label), 'password') > 0
@@ -1112,6 +1128,10 @@ WHEN (SELECT kind FROM principals WHERE id = NEW.owner_principal_id) IS NOT 'hum
     OR instr(lower(NEW.account_label), 'bearer') > 0
     OR instr(lower(NEW.account_label), 'cookie') > 0
     OR instr(lower(NEW.account_label), 'jwt') > 0
+    OR instr(lower(NEW.account_label), 'credential') > 0
+    OR instr(lower(NEW.account_label), 'authorization:') > 0
+    OR instr(lower(NEW.account_label), 'authorization=') > 0
+    OR instr(lower(NEW.account_label), 'tq_session') > 0
 BEGIN
     SELECT RAISE(ABORT, 'service bindings require human owner, provider-matched read-only scopes and credential-free handles');
 END;
@@ -1133,6 +1153,11 @@ WHEN NEW.binding_id IS NOT OLD.binding_id
             NEW.status IS NOT 'revoked'
             OR NEW.vault_status IS NOT 'revoked'
             OR NEW.revoked_at IS NOT OLD.revoked_at
+            OR NEW.granted_scopes_json IS NOT OLD.granted_scopes_json
+            OR NEW.account_label IS NOT OLD.account_label
+            OR NEW.processing_policy_json IS NOT OLD.processing_policy_json
+            OR NEW.expires_at IS NOT OLD.expires_at
+            OR NEW.revocation_reason IS NOT OLD.revocation_reason
         )
     )
     OR EXISTS (
@@ -1156,6 +1181,10 @@ WHEN NEW.binding_id IS NOT OLD.binding_id
     OR instr(lower(NEW.account_label), 'bearer') > 0
     OR instr(lower(NEW.account_label), 'cookie') > 0
     OR instr(lower(NEW.account_label), 'jwt') > 0
+    OR instr(lower(NEW.account_label), 'credential') > 0
+    OR instr(lower(NEW.account_label), 'authorization:') > 0
+    OR instr(lower(NEW.account_label), 'authorization=') > 0
+    OR instr(lower(NEW.account_label), 'tq_session') > 0
 BEGIN
     SELECT RAISE(ABORT, 'service binding identity is immutable, scopes must remain read-only, revisions monotonic and revocation irreversible');
 END;
@@ -1222,6 +1251,16 @@ BEGIN
     SELECT RAISE(ABORT, 'service binding bot grant updates require human owner authorization, monotonic policy version and scopes within the parent binding');
 END;
 
+CREATE TRIGGER service_binding_bot_grants_no_replace_insert
+BEFORE INSERT ON service_binding_bot_grants
+WHEN EXISTS (
+    SELECT 1 FROM service_binding_bot_grants
+    WHERE binding_id = NEW.binding_id AND bot_id = NEW.bot_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'service binding bot grants cannot be overwritten via INSERT OR REPLACE');
+END;
+
 -- Explicit room grants: only the human binding owner may grant, never on a revoked binding.
 CREATE TRIGGER service_binding_room_grants_owner_insert
 BEFORE INSERT ON service_binding_room_grants
@@ -1249,11 +1288,27 @@ BEGIN
     SELECT RAISE(ABORT, 'service binding room grant updates require human owner authorization and immutable binding/room identity');
 END;
 
--- Sanitized service activity: append-only (no in-place updates or replace).
+CREATE TRIGGER service_binding_room_grants_no_replace_insert
+BEFORE INSERT ON service_binding_room_grants
+WHEN EXISTS (
+    SELECT 1 FROM service_binding_room_grants
+    WHERE binding_id = NEW.binding_id AND room_id = NEW.room_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'service binding room grants cannot be overwritten via INSERT OR REPLACE');
+END;
+
+-- Sanitized service activity: strictly append-only (no updates, deletes or replace).
 CREATE TRIGGER service_binding_activity_append_only_update
 BEFORE UPDATE ON service_binding_activity
 BEGIN
     SELECT RAISE(ABORT, 'service binding activity records are append-only and cannot be modified');
+END;
+
+CREATE TRIGGER service_binding_activity_append_only_delete
+BEFORE DELETE ON service_binding_activity
+BEGIN
+    SELECT RAISE(ABORT, 'service binding activity records are append-only and cannot be deleted');
 END;
 
 CREATE TRIGGER service_binding_activity_no_replace_insert
@@ -1343,10 +1398,22 @@ BEGIN
     SELECT RAISE(ABORT, 'room privacy policy updates require a human updater, monotonic policy version and valid service providers');
 END;
 
+CREATE TRIGGER room_privacy_policies_no_replace_insert
+BEFORE INSERT ON room_privacy_policies
+WHEN EXISTS (
+    SELECT 1 FROM room_privacy_policies WHERE room_id = NEW.room_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'room privacy policies cannot be overwritten via INSERT OR REPLACE');
+END;
+
 CREATE TRIGGER rooms_default_privacy_policy
 AFTER INSERT ON rooms
+WHEN NOT EXISTS (
+    SELECT 1 FROM room_privacy_policies WHERE room_id = NEW.id
+)
 BEGIN
-    INSERT OR IGNORE INTO room_privacy_policies (
+    INSERT INTO room_privacy_policies (
         room_id,
         policy_version,
         memory_capture_mode,
@@ -1443,7 +1510,8 @@ END;
 CREATE TRIGGER memories_no_replace_insert
 BEFORE INSERT ON memories
 WHEN EXISTS (
-    SELECT 1 FROM memories WHERE memory_id = NEW.memory_id
+    SELECT 1 FROM memories
+    WHERE memory_id = NEW.memory_id OR memory_rowid = NEW.memory_rowid
 )
 BEGIN
     SELECT RAISE(ABORT, 'memories cannot be overwritten via INSERT OR REPLACE');
@@ -1590,4 +1658,14 @@ CREATE TRIGGER deletion_surface_progress_no_delete
 BEFORE DELETE ON deletion_surface_progress
 BEGIN
     SELECT RAISE(ABORT, 'deletion surface progress records cannot be deleted');
+END;
+
+CREATE TRIGGER deletion_surface_progress_no_replace_insert
+BEFORE INSERT ON deletion_surface_progress
+WHEN EXISTS (
+    SELECT 1 FROM deletion_surface_progress
+    WHERE deletion_id = NEW.deletion_id AND surface = NEW.surface
+)
+BEGIN
+    SELECT RAISE(ABORT, 'deletion surface progress records cannot be overwritten via INSERT OR REPLACE');
 END;

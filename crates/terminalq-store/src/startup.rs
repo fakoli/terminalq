@@ -394,6 +394,10 @@ const V6_TRIGGERS: &[(&str, &str)] = &[
         "privacy_policy_epochs",
     ),
     ("privacy_policy_epochs_no_delete", "privacy_policy_epochs"),
+    (
+        "privacy_policy_epochs_no_replace_insert",
+        "privacy_policy_epochs",
+    ),
     ("service_bindings_validate_insert", "service_bindings"),
     (
         "service_bindings_immutable_and_monotonic_update",
@@ -409,6 +413,10 @@ const V6_TRIGGERS: &[(&str, &str)] = &[
         "service_binding_bot_grants",
     ),
     (
+        "service_binding_bot_grants_no_replace_insert",
+        "service_binding_bot_grants",
+    ),
+    (
         "service_binding_room_grants_owner_insert",
         "service_binding_room_grants",
     ),
@@ -417,7 +425,15 @@ const V6_TRIGGERS: &[(&str, &str)] = &[
         "service_binding_room_grants",
     ),
     (
+        "service_binding_room_grants_no_replace_insert",
+        "service_binding_room_grants",
+    ),
+    (
         "service_binding_activity_append_only_update",
+        "service_binding_activity",
+    ),
+    (
+        "service_binding_activity_append_only_delete",
         "service_binding_activity",
     ),
     (
@@ -442,6 +458,10 @@ const V6_TRIGGERS: &[(&str, &str)] = &[
     ),
     (
         "room_privacy_policies_validate_update",
+        "room_privacy_policies",
+    ),
+    (
+        "room_privacy_policies_no_replace_insert",
         "room_privacy_policies",
     ),
     ("rooms_default_privacy_policy", "rooms"),
@@ -492,6 +512,10 @@ const V6_TRIGGERS: &[(&str, &str)] = &[
     ),
     (
         "deletion_surface_progress_no_delete",
+        "deletion_surface_progress",
+    ),
+    (
+        "deletion_surface_progress_no_replace_insert",
         "deletion_surface_progress",
     ),
 ];
