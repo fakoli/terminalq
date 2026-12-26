@@ -556,6 +556,40 @@ fn fred_parser_unit_edge_cases() {
     )
     .expect_err("duplicate dates rejected");
     assert!(matches!(err, FredParseError::SchemaDrift { .. }));
+
+    // Historical observation carrying a current explicit observation_time must be rejected
+    // so stale macro values cannot masquerade as fresh evidence.
+    let err_stale_mask = parse_fred_series_json(
+        r#"{
+            "series_id": "DGS10",
+            "observation_time": "2026-12-20T21:00:00Z",
+            "observations": [
+                {"date": "2020-01-01", "value": "1.88"}
+            ]
+        }"#,
+        "DGS10",
+        now,
+    )
+    .expect_err("mismatched explicit observation_time rejected");
+    assert!(matches!(err_stale_mask, FredParseError::SchemaDrift { .. }));
+
+    // Omitted observation_time with tomorrow's date exceeds future-skew bound.
+    let early_now = ts("2026-12-20T00:05:00Z");
+    let err_future_derived = parse_fred_series_json(
+        r#"{
+            "series_id": "DGS10",
+            "observations": [
+                {"date": "2026-12-21", "value": "4.02"}
+            ]
+        }"#,
+        "DGS10",
+        early_now,
+    )
+    .expect_err("future derived observation_time rejected");
+    assert!(matches!(
+        err_future_derived,
+        FredParseError::SchemaDrift { .. }
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -915,6 +949,64 @@ fn sec_edgar_closed_schema_parser_rejects_drift_and_credentialed_locators() {
     )
     .expect_err("credentialed locator rejected");
     assert!(matches!(err_cred, SecEdgarParseError::SchemaDrift { .. }));
+
+    // Credentialed network-path reference (`//user:pass@...`) in document_locator rejected.
+    let err_netpath_doc = parse_sec_filings_json(
+        r#"{
+            "symbol": "AAPL",
+            "cik": "320193",
+            "observation_time": "2026-12-20T21:30:00Z",
+            "filings": [
+                {
+                    "accession_number": "0000320193-25-000121",
+                    "form_type": "10-K",
+                    "filing_date": "2026-11-01",
+                    "document_locator": "//user:secret@sec.example.test/Archives/aapl.htm",
+                    "sections": []
+                }
+            ]
+        }"#,
+        "AAPL",
+        &SecFormType::ALL,
+        now,
+    )
+    .expect_err("network-path document_locator rejected");
+    assert!(matches!(
+        err_netpath_doc,
+        SecEdgarParseError::SchemaDrift { .. }
+    ));
+
+    // Backslash network-path variant (`/\user:pass@...`) in section.locator rejected.
+    let err_backslash_sec = parse_sec_filings_json(
+        r#"{
+            "symbol": "AAPL",
+            "cik": "320193",
+            "observation_time": "2026-12-20T21:30:00Z",
+            "filings": [
+                {
+                    "accession_number": "0000320193-25-000121",
+                    "form_type": "10-K",
+                    "filing_date": "2026-11-01",
+                    "sections": [
+                        {
+                            "section_id": "revenue",
+                            "title": "Revenue",
+                            "page": 10,
+                            "locator": "/\\user:secret@sec.example.test/Archives/aapl.htm"
+                        }
+                    ]
+                }
+            ]
+        }"#,
+        "AAPL",
+        &SecFormType::ALL,
+        now,
+    )
+    .expect_err("backslash network-path section locator rejected");
+    assert!(matches!(
+        err_backslash_sec,
+        SecEdgarParseError::SchemaDrift { .. }
+    ));
 
     // Unsupported form type rejected.
     let err_form = parse_sec_filings_json(

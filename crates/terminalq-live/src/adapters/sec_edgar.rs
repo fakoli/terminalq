@@ -639,12 +639,12 @@ pub fn parse_sec_consensus_json(
             reason: "consensus eps_estimate must be finite",
         });
     }
-    if let Some(rev) = raw.revenue_estimate
-        && (!rev.is_finite() || rev < 0.0)
-    {
-        return Err(SecEdgarParseError::SchemaDrift {
-            reason: "consensus revenue_estimate must be finite and >= 0",
-        });
+    if let Some(rev) = raw.revenue_estimate {
+        if !rev.is_finite() || rev < 0.0 {
+            return Err(SecEdgarParseError::SchemaDrift {
+                reason: "consensus revenue_estimate must be finite and >= 0",
+            });
+        }
     }
     if raw.analyst_count == Some(0) {
         return Err(SecEdgarParseError::SchemaDrift {
@@ -681,9 +681,14 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
         });
     }
     if trimmed.starts_with('/') {
-        if trimmed.contains('?') {
+        if trimmed.starts_with("//") || trimmed.contains('\\') {
             return Err(SecEdgarParseError::SchemaDrift {
-                reason: "relative filing locator must not contain query parameters",
+                reason: "relative filing locator must be a root-relative path without network-path prefix or backslashes",
+            });
+        }
+        if trimmed.contains('?') || trimmed.contains('@') || looks_like_secret_value(trimmed) {
+            return Err(SecEdgarParseError::SchemaDrift {
+                reason: "relative filing locator must not contain query parameters or credentials",
             });
         }
         return Ok(trimmed.to_string());

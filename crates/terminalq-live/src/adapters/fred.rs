@@ -25,9 +25,9 @@ use thiserror::Error;
 use crate::adapters::market_quotes::{MAX_CACHE_TTL, MAX_FRESHNESS_WINDOW, ProviderAuth};
 use crate::adapters::{
     AdapterRequestContext, CachedFetchError, CachedObservationSpec, EvidenceEnvelope,
-    JsonUniqueError, LiveProviderKind, apply_provider_auth, check_unique_json,
-    fetch_cached_evidence, join_endpoint_url, parse_rfc3339_bounded, sanitize_bounded_label,
-    validate_duration_bound,
+    JsonUniqueError, LiveProviderKind, MAX_FUTURE_CLOCK_SKEW_SECS, apply_provider_auth,
+    check_unique_json, fetch_cached_evidence, join_endpoint_url, parse_rfc3339_bounded,
+    sanitize_bounded_label, validate_duration_bound,
 };
 use crate::cache::{
     AuthPartitionedCache, CacheError, DEFAULT_MAX_CACHE_ENTRIES, RevocationBus, RevocationReason,
@@ -383,12 +383,12 @@ pub fn parse_fred_series_json(
                 reason: "FRED observation date exceeds reference date",
             });
         }
-        if let Some(prev) = prev_date
-            && date <= prev
-        {
-            return Err(FredParseError::SchemaDrift {
-                reason: "FRED observation dates must be strictly increasing without duplicates",
-            });
+        if let Some(prev) = prev_date {
+            if date <= prev {
+                return Err(FredParseError::SchemaDrift {
+                    reason: "FRED observation dates must be strictly increasing without duplicates",
+                });
+            }
         }
 
         let value = parse_finite_fred_value(obs.value)?;
@@ -406,12 +406,12 @@ pub fn parse_fred_series_json(
                 "invalid FRED realtime_end date (expected YYYY-MM-DD)",
             )?),
         };
-        if let (Some(rs), Some(re)) = (realtime_start, realtime_end)
-            && rs > re
-        {
-            return Err(FredParseError::SchemaDrift {
-                reason: "FRED realtime_start exceeds realtime_end",
-            });
+        if let (Some(rs), Some(re)) = (realtime_start, realtime_end) {
+            if rs > re {
+                return Err(FredParseError::SchemaDrift {
+                    reason: "FRED realtime_start exceeds realtime_end",
+                });
+            }
         }
 
         prev_date = Some(date);
@@ -428,18 +428,38 @@ pub fn parse_fred_series_json(
         .expect("observations verified non-empty above");
     let latest_value = last.value;
     let observation_time = match raw.observation_time {
-        Some(ts) => parse_rfc3339_bounded(
-            &ts,
-            reference_now,
-            "FRED observation_time must be a valid RFC 3339 timestamp",
-            "FRED observation_time is too far in the future",
-        )
-        .map_err(|reason| FredParseError::SchemaDrift { reason })?,
-        None => last
-            .date
-            .and_hms_opt(0, 0, 0)
-            .expect("midnight is always valid")
-            .and_utc(),
+        Some(ts) => {
+            let parsed = parse_rfc3339_bounded(
+                &ts,
+                reference_now,
+                "FRED observation_time must be a valid RFC 3339 timestamp",
+                "FRED observation_time is too far in the future",
+            )
+            .map_err(|reason| FredParseError::SchemaDrift { reason })?;
+            let obs_date = parsed.date_naive();
+            let max_aligned_date = last.date.succ_opt().unwrap_or(last.date);
+            if obs_date < last.date || obs_date > max_aligned_date {
+                return Err(FredParseError::SchemaDrift {
+                    reason: "FRED observation_time does not match latest observation date",
+                });
+            }
+            parsed
+        }
+        None => {
+            let derived = last
+                .date
+                .and_hms_opt(0, 0, 0)
+                .expect("midnight is always valid")
+                .and_utc();
+            if derived.signed_duration_since(reference_now).num_seconds()
+                > MAX_FUTURE_CLOCK_SKEW_SECS
+            {
+                return Err(FredParseError::SchemaDrift {
+                    reason: "FRED derived observation_time is too far in the future",
+                });
+            }
+            derived
+        }
     };
 
     Ok(FredSeriesPayload {

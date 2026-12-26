@@ -276,25 +276,24 @@ where
                 .check_key(&cache_key)
                 .map_err(CachedFetchError::Revoked)?;
 
-            if http_err.is_transient_outage()
-                && let Some(cached) = stale_fallback
-            {
-                let obs = observation_time_of(&cached);
-                return Ok(build_observation_envelope(
-                    spec,
-                    canonical_query,
-                    cached,
-                    obs,
-                    ctx.now,
-                    EvidenceCacheStatus::StaleCache,
-                    Some((http_err.diagnostic_code(), http_err.to_string())),
-                ));
+            if http_err.is_transient_outage() {
+                if let Some(cached) = stale_fallback {
+                    let obs = observation_time_of(&cached);
+                    return Ok(build_observation_envelope(
+                        spec,
+                        canonical_query,
+                        cached,
+                        obs,
+                        ctx.now,
+                        EvidenceCacheStatus::StaleCache,
+                        Some((http_err.diagnostic_code(), http_err.to_string())),
+                    ));
+                }
             }
             return Ok(build_unavailable_envelope(
                 spec,
                 canonical_query,
                 ctx.now,
-                EvidenceCacheStatus::LiveFetch,
                 http_err.diagnostic_code(),
                 http_err.to_string(),
             ));
@@ -313,7 +312,6 @@ where
                 spec,
                 canonical_query,
                 ctx.now,
-                EvidenceCacheStatus::LiveFetch,
                 parse_diag_code(&parse_err),
                 parse_err.to_string(),
             ));
@@ -410,7 +408,6 @@ pub(crate) fn build_unavailable_envelope<T>(
     spec: &CachedObservationSpec<'_>,
     query: String,
     retrieved_at: DateTime<Utc>,
-    cache_status: EvidenceCacheStatus,
     diagnostic_code: &str,
     diagnostic_summary: String,
 ) -> EvidenceEnvelope<T> {
@@ -434,7 +431,7 @@ pub(crate) fn build_unavailable_envelope<T>(
         observation_time: None,
         retrieved_at,
         freshness_status,
-        cache_status,
+        cache_status: EvidenceCacheStatus::LiveFetch,
         staleness_seconds: None,
         diagnostic_code: Some(diagnostic_code.to_string()),
         diagnostic_summary: Some(truncate_diagnostic(&diagnostic_summary)),
@@ -463,7 +460,7 @@ pub(crate) fn validate_duration_bound(
     max_allowed: Duration,
     reason: &'static str,
 ) -> Result<(), &'static str> {
-    if value.is_zero() || value > max_allowed || chrono::Duration::from_std(value).is_err() {
+    if value.is_zero() || value > max_allowed {
         return Err(reason);
     }
     Ok(())
