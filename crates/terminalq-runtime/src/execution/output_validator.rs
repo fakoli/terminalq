@@ -19,6 +19,7 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 use terminalq_store::runtime_audit::contains_forbidden_runtime_content;
 
+use crate::context::fence::{sanitize_and_escape_untrusted_text, truncate_escaped_body_safely};
 use crate::tools::authority::{EvidenceRecordStatus, EvidenceStatusResolver};
 use crate::tools::evidence::{
     CalculationId, CalculationLineage, EvidenceEnvelope, EvidenceId, EvidenceVisibility,
@@ -36,6 +37,18 @@ pub const MAX_CALLSIGN_CHARS: usize = 64;
 
 /// Maximum UTF-8 character length of a single observation, interpretation, or summary.
 pub const MAX_CLAIM_TEXT_CHARS: usize = 4_000;
+
+/// Maximum UTF-8 byte length for an untrusted unknown JSON property preview.
+const MAX_UNKNOWN_KEY_PREVIEW_BYTES: usize = 64;
+
+/// Maximum UTF-8 byte length for a single sanitized field label in retry feedback.
+const MAX_FEEDBACK_FIELD_BYTES: usize = 96;
+
+/// Maximum UTF-8 byte length for a single sanitized issue message in retry feedback.
+const MAX_FEEDBACK_MESSAGE_BYTES: usize = 256;
+
+/// Maximum total UTF-8 byte length for [`ValidationFailure::to_safe_correction_feedback`].
+pub const MAX_SAFE_CORRECTION_FEEDBACK_BYTES: usize = 2_048;
 
 /// Exact structured prefix required for inline deterministic dissent attribution.
 pub const DISSENT_PREFIX: &str = "DISSENT:";
@@ -479,19 +492,24 @@ impl ValidationFailure {
         self.issues.iter().any(|issue| issue.code == code)
     }
 
-    /// Produces a bounded, public-safe correction prompt fragment without
-    /// leaking any unauthorized or revoked evidence payloads.
+    /// Produces a bounded, XML-escaped, public-safe correction prompt fragment
+    /// without leaking any unauthorized or revoked evidence payloads or allowing
+    /// model-controlled delimiters to break out of retry fences.
     pub fn to_safe_correction_feedback(&self) -> String {
         let mut lines = vec![
             "Output withheld by OutputValidator. Revise your structured JSON response to fix all grounding issues:".to_owned(),
         ];
         for (idx, issue) in self.issues.iter().take(12).enumerate() {
+            let safe_field =
+                sanitize_and_cap_feedback_fragment(&issue.field, MAX_FEEDBACK_FIELD_BYTES);
+            let safe_message =
+                sanitize_and_cap_feedback_fragment(&issue.message, MAX_FEEDBACK_MESSAGE_BYTES);
             lines.push(format!(
                 "{}. [{}] ({}): {}",
                 idx + 1,
                 issue.code.as_str(),
-                issue.field,
-                issue.message
+                safe_field,
+                safe_message
             ));
         }
         if self.issues.len() > 12 {
@@ -500,8 +518,27 @@ impl ValidationFailure {
                 self.issues.len() - 12
             ));
         }
-        lines.join("\n")
+        let joined = lines.join("\n");
+        if joined.len() <= MAX_SAFE_CORRECTION_FEEDBACK_BYTES {
+            return joined;
+        }
+        const SUFFIX: &str = "\n...(truncated)";
+        let prefix_budget = MAX_SAFE_CORRECTION_FEEDBACK_BYTES.saturating_sub(SUFFIX.len());
+        let prefix = truncate_escaped_body_safely(&joined, prefix_budget);
+        format!("{prefix}{SUFFIX}")
     }
+}
+
+fn sanitize_and_cap_feedback_fragment(raw: &str, max_bytes: usize) -> String {
+    let sanitized = sanitize_and_escape_untrusted_text(raw);
+    let single_line = sanitized.text.replace('\n', " ");
+    if single_line.len() <= max_bytes {
+        return single_line;
+    }
+    const SUFFIX: &str = "...(truncated)";
+    let prefix_budget = max_bytes.saturating_sub(SUFFIX.len());
+    let prefix = truncate_escaped_body_safely(&single_line, prefix_budget);
+    format!("{prefix}{SUFFIX}")
 }
 
 impl fmt::Display for ValidationFailure {
@@ -1351,10 +1388,11 @@ fn reject_unknown_keys(
 ) -> Result<(), ValidationIssue> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
+            let safe_key = sanitize_and_cap_feedback_fragment(key, MAX_UNKNOWN_KEY_PREVIEW_BYTES);
             return Err(ValidationIssue::new(
                 ValidationIssueCode::MalformedOutput,
-                key.clone(),
-                format!("unexpected property '{key}' in structured output"),
+                safe_key.clone(),
+                format!("unexpected property '{safe_key}' in structured output"),
             ));
         }
     }

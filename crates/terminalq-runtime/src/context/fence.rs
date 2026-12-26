@@ -51,6 +51,8 @@ const STRUCTURAL_INJECTION_MARKERS: &[&str] = &[
     "<untrusted_evidence",
     "<trusted_policy",
     "</trusted_policy",
+    "<validation_retry",
+    "</validation_retry",
     "<tool_definitions",
     "</tool_definitions",
     "<system",
@@ -73,6 +75,7 @@ pub enum UntrustedEvidenceKind {
     Document,
     WebContent,
     HandoffNote,
+    ValidationRetry,
 }
 
 impl UntrustedEvidenceKind {
@@ -85,6 +88,7 @@ impl UntrustedEvidenceKind {
             Self::Document => "document",
             Self::WebContent => "web_content",
             Self::HandoffNote => "handoff_note",
+            Self::ValidationRetry => "validation_retry",
         }
     }
 }

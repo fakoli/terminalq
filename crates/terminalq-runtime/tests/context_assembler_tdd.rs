@@ -1762,7 +1762,7 @@ fn deterministic_budget_truncation_preserves_mandatory_markers_avoids_mid_delimi
     mem_req.messages.clear();
     mem_req.allow_partial_truncation = false;
     // Budget fits trusted policy + confirmed memory, but NOT the long inferred memory!
-    mem_req.budget = TurnBudget::new(30_000, 285, 2, 1).unwrap();
+    mem_req.budget = TurnBudget::new(30_000, 340, 2, 1).unwrap();
     let mem_assembled = mem_assembler.assemble(&registry, &mem_req).unwrap();
     assert!(
         mem_assembled
