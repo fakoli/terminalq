@@ -883,13 +883,15 @@ impl ScheduledBotExecutor for SlowClockExecutor {
                     if let Ok(snap) = turns
                         .get_scheduler_turn(&ctx.room_id, &ctx.turn_id, &clock.now_rfc3339())
                         .await
-                        && snap
+                    {
+                        if snap
                             .turn
                             .runs
                             .iter()
                             .any(|r| r.bot_principal_id == fast_bot && r.status == "completed")
-                    {
-                        break;
+                        {
+                            break;
+                        }
                     }
                     if tokio::time::Instant::now() >= deadline {
                         break;

@@ -460,26 +460,26 @@ pub fn parse_quote_json(
     if let Some(low) = raw.day_low {
         validate_positive_finite(low, "day_low must be finite and > 0")?;
     }
-    if let (Some(low), Some(high)) = (raw.day_low, raw.day_high)
-        && low > high
-    {
-        return Err(MarketQuoteParseError::SchemaDrift {
-            reason: "day_low exceeds day_high",
-        });
+    if let (Some(low), Some(high)) = (raw.day_low, raw.day_high) {
+        if low > high {
+            return Err(MarketQuoteParseError::SchemaDrift {
+                reason: "day_low exceeds day_high",
+            });
+        }
     }
-    if let (Some(open), Some(low)) = (raw.day_open, raw.day_low)
-        && open < low
-    {
-        return Err(MarketQuoteParseError::SchemaDrift {
-            reason: "day_open is below day_low",
-        });
+    if let (Some(open), Some(low)) = (raw.day_open, raw.day_low) {
+        if open < low {
+            return Err(MarketQuoteParseError::SchemaDrift {
+                reason: "day_open is below day_low",
+            });
+        }
     }
-    if let (Some(open), Some(high)) = (raw.day_open, raw.day_high)
-        && open > high
-    {
-        return Err(MarketQuoteParseError::SchemaDrift {
-            reason: "day_open exceeds day_high",
-        });
+    if let (Some(open), Some(high)) = (raw.day_open, raw.day_high) {
+        if open > high {
+            return Err(MarketQuoteParseError::SchemaDrift {
+                reason: "day_open exceeds day_high",
+            });
+        }
     }
 
     let exchange = sanitize_optional_label(raw.exchange)?;
@@ -573,12 +573,12 @@ pub fn parse_ohlcv_1y_json(
                 reason: "ohlcv bar date exceeds observation or reference date",
             });
         }
-        if let Some(prev) = prev_date
-            && date <= prev
-        {
-            return Err(MarketQuoteParseError::SchemaDrift {
-                reason: "ohlcv bar dates must be strictly increasing without duplicates",
-            });
+        if let Some(prev) = prev_date {
+            if date <= prev {
+                return Err(MarketQuoteParseError::SchemaDrift {
+                    reason: "ohlcv bar dates must be strictly increasing without duplicates",
+                });
+            }
         }
         validate_positive_finite(bar.open, "ohlcv bar open must be finite and > 0")?;
         validate_positive_finite(bar.high, "ohlcv bar high must be finite and > 0")?;
@@ -853,20 +853,20 @@ impl MarketQuotesAdapter {
                     .check_key(&cache_key)
                     .map_err(|reason| MarketQuoteError::Revoked { reason })?;
 
-                if http_err.is_transient_outage()
-                    && let Some(cached) = stale_fallback
-                {
-                    let obs = observation_time_of(&cached);
-                    return Ok(build_observation_envelope(
-                        endpoint,
-                        spec,
-                        canonical_query,
-                        cached,
-                        obs,
-                        ctx.now,
-                        EvidenceCacheStatus::StaleCache,
-                        Some((http_err.diagnostic_code(), http_err.to_string())),
-                    ));
+                if http_err.is_transient_outage() {
+                    if let Some(cached) = stale_fallback {
+                        let obs = observation_time_of(&cached);
+                        return Ok(build_observation_envelope(
+                            endpoint,
+                            spec,
+                            canonical_query,
+                            cached,
+                            obs,
+                            ctx.now,
+                            EvidenceCacheStatus::StaleCache,
+                            Some((http_err.diagnostic_code(), http_err.to_string())),
+                        ));
+                    }
                 }
                 return Ok(build_unavailable_envelope(
                     spec.id_prefix,

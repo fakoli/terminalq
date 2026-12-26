@@ -330,10 +330,10 @@ impl ConfidenceInfo {
         if let Some(label) = &self.label {
             validate_safe_text("confidence.label", label, MAX_CONFIDENCE_LABEL_LEN)?;
         }
-        if let Some(score) = self.score
-            && (!score.is_finite() || !(0.0..=1.0).contains(&score))
-        {
-            return Err(EvidenceValidationError::InvalidConfidenceScore { score });
+        if let Some(score) = self.score {
+            if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                return Err(EvidenceValidationError::InvalidConfidenceScore { score });
+            }
         }
         Ok(())
     }
