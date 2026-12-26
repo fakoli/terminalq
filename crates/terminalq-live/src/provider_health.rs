@@ -1,0 +1,915 @@
+//! Credential-free live provider health and readiness evaluator (PRD R009 / D009).
+//!
+//! Synthesizes closed-schema [`ProviderHealthSummary`] entries shared by
+//! `Health.live_providers` and `GET /api/v1/live/providers/status`
+//! ([`LiveProvidersStatus`]) while enforcing every OpenAPI conditional invariant:
+//! - Strictly `read_only: true`, `synthetic_fallback_allowed: false`, and
+//!   `paid_api_disabled: true`.
+//! - Zero credentials, raw provider bodies, personal paths, or private holdings
+//!   in any serialized field.
+//! - Exact status-to-freshness coupling (`unconfigured`, `healthy`, `stale`,
+//!   `degraded`, `unavailable`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::adapters::{
+    EvidenceCacheStatus, EvidenceEnvelope, EvidenceFreshnessStatus, LiveProviderEndpointKind,
+    LiveProviderKind, LiveProviderStatus, age_seconds, sanitize_bounded_label,
+};
+use crate::cache::validate_provider_id;
+use crate::conflict_ledger::{format_utc_z, is_valid_contract_identifier};
+use crate::http_client::{is_sensitive_param_name, looks_like_secret_value};
+use crate::portfolio_store::validate_vault_ref;
+
+/// Maximum UTF-8 character length of `ProviderHealthSummary.diagnostic_summary`
+/// and `LiveProvidersStatus.remediation` entries (`contracts/openapi.yaml`).
+pub const MAX_DIAGNOSTIC_SUMMARY_LEN: usize = 240;
+
+/// Maximum length of `ProviderHealthSummary.diagnostic_code` (`contracts/openapi.yaml`).
+pub const MAX_DIAGNOSTIC_CODE_LEN: usize = 64;
+
+/// Active operating mode matching `LiveProvidersStatus.mode` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveOperatingMode {
+    Synthetic,
+    Live,
+}
+
+/// Aggregate readiness across live providers matching `LiveProvidersStatus.overall_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveOverallStatus {
+    Ok,
+    Degraded,
+    Unconfigured,
+}
+
+/// Closed-schema credential-free readiness summary for one live read-only provider
+/// matching `components.schemas.ProviderHealthSummary` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderHealthSummary {
+    pub provider_id: String,
+    pub provider_kind: LiveProviderKind,
+    pub display_name: String,
+    pub status: LiveProviderStatus,
+    pub freshness_status: EvidenceFreshnessStatus,
+    pub cache_status: EvidenceCacheStatus,
+    pub read_only: bool,
+    pub configured: bool,
+    pub provider_binding_id: Option<String>,
+    pub vault_ref: Option<String>,
+    pub endpoint_kind: LiveProviderEndpointKind,
+    pub last_observation_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub checked_at: String,
+    pub staleness_seconds: Option<u64>,
+    pub conflict_count: u32,
+    pub diagnostic_code: Option<String>,
+    pub diagnostic_summary: Option<String>,
+}
+
+impl ProviderHealthSummary {
+    /// Verifies every `contracts/openapi.yaml` `ProviderHealthSummary` field
+    /// format and `allOf` conditional invariant.
+    pub fn invariants_hold(&self) -> bool {
+        if validate_provider_id(self.provider_id.clone()).is_err()
+            || !self.read_only
+            || self.display_name.trim().is_empty()
+            || self.display_name.len() > 120
+            || self.checked_at.trim().is_empty()
+        {
+            return false;
+        }
+        if let Some(binding_id) = &self.provider_binding_id {
+            if !is_valid_contract_identifier(binding_id) {
+                return false;
+            }
+        }
+        if let Some(vref) = &self.vault_ref {
+            if validate_vault_ref(vref).is_err() {
+                return false;
+            }
+        }
+        if let Some(code) = &self.diagnostic_code {
+            if !is_valid_diagnostic_code(code) {
+                return false;
+            }
+        }
+        if let Some(summary) = &self.diagnostic_summary {
+            if summary.trim().is_empty()
+                || summary.chars().count() > MAX_DIAGNOSTIC_SUMMARY_LEN
+                || contains_forbidden_diagnostic_content(summary, &[])
+            {
+                return false;
+            }
+        }
+
+        match self.status {
+            LiveProviderStatus::Unconfigured => {
+                !self.configured
+                    && self.freshness_status == EvidenceFreshnessStatus::Unavailable
+                    && self.last_observation_at.is_none()
+                    && self.last_success_at.is_none()
+                    && self.staleness_seconds.is_none()
+            }
+            LiveProviderStatus::Healthy => {
+                self.configured && self.freshness_status == EvidenceFreshnessStatus::Fresh
+            }
+            LiveProviderStatus::Stale => {
+                self.configured && self.freshness_status == EvidenceFreshnessStatus::Stale
+            }
+            LiveProviderStatus::Unavailable => {
+                self.freshness_status == EvidenceFreshnessStatus::Unavailable
+            }
+            LiveProviderStatus::Degraded => self.configured,
+        }
+    }
+}
+
+/// Closed-schema wire response for `GET /api/v1/live/providers/status`
+/// matching `components.schemas.LiveProvidersStatus` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveProvidersStatus {
+    pub mode: LiveOperatingMode,
+    pub synthetic_fallback_allowed: bool,
+    pub overall_status: LiveOverallStatus,
+    pub portfolio_configured: bool,
+    pub paid_api_disabled: bool,
+    pub conflict_count: u32,
+    pub providers: Vec<ProviderHealthSummary>,
+    pub remediation: Vec<String>,
+    pub generated_at: String,
+}
+
+impl LiveProvidersStatus {
+    /// Verifies every `contracts/openapi.yaml` `LiveProvidersStatus` invariant
+    /// across all nested [`ProviderHealthSummary`] rows.
+    pub fn invariants_hold(&self) -> bool {
+        if self.synthetic_fallback_allowed
+            || !self.paid_api_disabled
+            || self.generated_at.trim().is_empty()
+        {
+            return false;
+        }
+        let mut seen_providers = BTreeSet::new();
+        for provider in &self.providers {
+            if !seen_providers.insert(provider.provider_id.as_str()) || !provider.invariants_hold()
+            {
+                return false;
+            }
+        }
+        for step in &self.remediation {
+            if step.trim().is_empty()
+                || step.chars().count() > MAX_DIAGNOSTIC_SUMMARY_LEN
+                || contains_forbidden_diagnostic_content(step, &[])
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Fail-closed validation errors returned by provider health evaluation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProviderHealthError {
+    #[error("invalid provider_id: {reason}")]
+    InvalidProviderId { reason: &'static str },
+
+    #[error("duplicate provider_id in health evaluation batch: {provider_id}")]
+    DuplicateProviderId { provider_id: String },
+
+    #[error("invalid display_name for provider {provider_id}: {reason}")]
+    InvalidDisplayName {
+        provider_id: String,
+        reason: &'static str,
+    },
+
+    #[error("invalid provider_binding_id for provider {provider_id}")]
+    InvalidBindingId { provider_id: String },
+
+    #[error("invalid vault_ref for provider {provider_id}")]
+    InvalidVaultRef { provider_id: String },
+}
+
+/// Payload-free metadata extracted from any [`EvidenceEnvelope<T>`] so health
+/// evaluation never inspects or retains private payloads or raw response bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderObservationSignal {
+    pub observation_time: Option<DateTime<Utc>>,
+    pub retrieved_at: DateTime<Utc>,
+    pub freshness_status: EvidenceFreshnessStatus,
+    pub cache_status: EvidenceCacheStatus,
+    pub staleness_seconds: Option<u64>,
+    pub diagnostic_code: Option<String>,
+    pub diagnostic_summary: Option<String>,
+}
+
+impl ProviderObservationSignal {
+    /// Projects an [`EvidenceEnvelope<T>`] into a payload-free health signal.
+    pub fn from_envelope<T>(envelope: &EvidenceEnvelope<T>) -> Self {
+        Self {
+            observation_time: envelope.observation_time,
+            retrieved_at: envelope.retrieved_at,
+            freshness_status: envelope.freshness_status,
+            cache_status: envelope.cache_status,
+            staleness_seconds: envelope.staleness_seconds,
+            diagnostic_code: envelope.diagnostic_code.clone(),
+            diagnostic_summary: envelope.diagnostic_summary.clone(),
+        }
+    }
+}
+
+/// Input specification for evaluating a single live read-only provider.
+#[derive(Debug, Clone)]
+pub struct ProviderHealthInput {
+    pub provider_id: String,
+    pub provider_kind: LiveProviderKind,
+    pub display_name: String,
+    pub endpoint_kind: LiveProviderEndpointKind,
+    pub configured: bool,
+    pub provider_binding_id: Option<String>,
+    pub vault_ref: Option<String>,
+    pub default_cache_status: EvidenceCacheStatus,
+    /// Optional freshness window used for direct timestamp probes when
+    /// `observations` is empty (such as local portfolio or local Anvil probes).
+    pub freshness_window: Option<Duration>,
+    pub last_observation_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub unreachable: bool,
+    pub probe_error_code: Option<String>,
+    pub probe_error_summary: Option<String>,
+    pub conflict_count: u32,
+    pub observations: Vec<ProviderObservationSignal>,
+    /// Optional private holding symbols or sensitive tokens to redact if they
+    /// ever appear in upstream diagnostic strings.
+    pub redacted_terms: Vec<String>,
+}
+
+impl ProviderHealthInput {
+    /// Creates an unconfigured provider input with safe defaults.
+    pub fn unconfigured(
+        provider_id: impl Into<String>,
+        provider_kind: LiveProviderKind,
+        display_name: impl Into<String>,
+        endpoint_kind: LiveProviderEndpointKind,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            provider_kind,
+            display_name: display_name.into(),
+            endpoint_kind,
+            configured: false,
+            provider_binding_id: None,
+            vault_ref: None,
+            default_cache_status: EvidenceCacheStatus::NotApplicable,
+            freshness_window: None,
+            last_observation_at: None,
+            last_success_at: None,
+            unreachable: false,
+            probe_error_code: None,
+            probe_error_summary: None,
+            conflict_count: 0,
+            observations: Vec::new(),
+            redacted_terms: Vec::new(),
+        }
+    }
+
+    /// Creates a configured provider input with safe defaults.
+    pub fn configured(
+        provider_id: impl Into<String>,
+        provider_kind: LiveProviderKind,
+        display_name: impl Into<String>,
+        endpoint_kind: LiveProviderEndpointKind,
+    ) -> Self {
+        let mut input = Self::unconfigured(provider_id, provider_kind, display_name, endpoint_kind);
+        input.configured = true;
+        input
+    }
+}
+
+/// Evaluates a single live read-only provider into a closed, credential-free
+/// [`ProviderHealthSummary`].
+pub fn evaluate_provider_health(
+    input: &ProviderHealthInput,
+    checked_at: DateTime<Utc>,
+) -> Result<ProviderHealthSummary, ProviderHealthError> {
+    let provider_id = validate_provider_id(input.provider_id.clone()).map_err(|_| {
+        ProviderHealthError::InvalidProviderId {
+            reason: "provider_id must match ^[a-z][a-z0-9_.-]{0,63}$",
+        }
+    })?;
+    let display_name = sanitize_bounded_label(
+        &input.display_name,
+        120,
+        "display_name must be 1..=120 printable non-blank characters",
+    )
+    .map_err(|reason| ProviderHealthError::InvalidDisplayName {
+        provider_id: provider_id.clone(),
+        reason,
+    })?;
+    if contains_forbidden_diagnostic_content(&display_name, &input.redacted_terms) {
+        return Err(ProviderHealthError::InvalidDisplayName {
+            provider_id,
+            reason: "display_name contains credential-shaped or sensitive content",
+        });
+    }
+
+    let provider_binding_id = match &input.provider_binding_id {
+        Some(raw) => {
+            if !is_valid_contract_identifier(raw) {
+                return Err(ProviderHealthError::InvalidBindingId { provider_id });
+            }
+            Some(raw.clone())
+        }
+        None => None,
+    };
+
+    let vault_ref = match &input.vault_ref {
+        Some(raw) => {
+            if validate_vault_ref(raw).is_err() {
+                return Err(ProviderHealthError::InvalidVaultRef { provider_id });
+            }
+            Some(raw.clone())
+        }
+        None => None,
+    };
+
+    let checked_at_str = format_utc_z(checked_at);
+
+    // Case 1: Unconfigured provider (strictly enforces OpenAPI allOf invariant).
+    if !input.configured {
+        let diagnostic_code = Some(sanitize_diagnostic_code(
+            input.probe_error_code.as_deref(),
+            "provider_unconfigured",
+        ));
+        let diagnostic_summary = Some(sanitize_diagnostic_summary(
+            input.probe_error_summary.as_deref(),
+            "Provider is not configured; live mode will not fall back to synthetic data.",
+            &input.redacted_terms,
+        ));
+        return Ok(ProviderHealthSummary {
+            provider_id,
+            provider_kind: input.provider_kind,
+            display_name,
+            status: LiveProviderStatus::Unconfigured,
+            freshness_status: EvidenceFreshnessStatus::Unavailable,
+            cache_status: EvidenceCacheStatus::NotApplicable,
+            read_only: true,
+            configured: false,
+            provider_binding_id,
+            vault_ref,
+            endpoint_kind: input.endpoint_kind,
+            last_observation_at: None,
+            last_success_at: None,
+            checked_at: checked_at_str,
+            staleness_seconds: None,
+            conflict_count: 0,
+            diagnostic_code,
+            diagnostic_summary,
+        });
+    }
+
+    // Case 2: Configured provider with observation signals from adapters.
+    if !input.observations.is_empty() {
+        return evaluate_from_observations(
+            input,
+            provider_id,
+            display_name,
+            provider_binding_id,
+            vault_ref,
+            checked_at,
+            checked_at_str,
+        );
+    }
+
+    // Case 3: Configured provider without adapter envelopes (direct probe or
+    // unreachable endpoint).
+    if input.unreachable || input.probe_error_code.is_some() {
+        let staleness_seconds = input
+            .last_observation_at
+            .map(|obs| age_seconds(checked_at, obs));
+        let diagnostic_code = Some(sanitize_diagnostic_code(
+            input.probe_error_code.as_deref(),
+            "provider_unreachable",
+        ));
+        let diagnostic_summary = Some(sanitize_diagnostic_summary(
+            input.probe_error_summary.as_deref(),
+            "Provider is unreachable or failed its latest read-only health check.",
+            &input.redacted_terms,
+        ));
+        return Ok(ProviderHealthSummary {
+            provider_id,
+            provider_kind: input.provider_kind,
+            display_name,
+            status: LiveProviderStatus::Unavailable,
+            freshness_status: EvidenceFreshnessStatus::Unavailable,
+            cache_status: input.default_cache_status,
+            read_only: true,
+            configured: true,
+            provider_binding_id,
+            vault_ref,
+            endpoint_kind: input.endpoint_kind,
+            last_observation_at: input.last_observation_at.map(format_utc_z),
+            last_success_at: input.last_success_at.map(format_utc_z),
+            checked_at: checked_at_str,
+            staleness_seconds,
+            conflict_count: input.conflict_count,
+            diagnostic_code,
+            diagnostic_summary,
+        });
+    }
+
+    if let Some(obs_time) = input.last_observation_at {
+        let staleness = age_seconds(checked_at, obs_time);
+        let is_stale = input
+            .freshness_window
+            .is_some_and(|window| staleness > window.as_secs());
+        let (status, freshness_status, diagnostic_code, diagnostic_summary) = if is_stale {
+            (
+                LiveProviderStatus::Stale,
+                EvidenceFreshnessStatus::Stale,
+                Some("observation_stale".to_string()),
+                Some(sanitize_diagnostic_summary(
+                    input.probe_error_summary.as_deref(),
+                    "Latest verified observation exceeds the configured freshness window.",
+                    &input.redacted_terms,
+                )),
+            )
+        } else if input.conflict_count > 0 {
+            (
+                LiveProviderStatus::Degraded,
+                EvidenceFreshnessStatus::Fresh,
+                Some("cross_provider_conflict".to_string()),
+                Some(format!(
+                    "Provider has {} active cross-provider conflict(s) requiring review.",
+                    input.conflict_count
+                )),
+            )
+        } else {
+            (
+                LiveProviderStatus::Healthy,
+                EvidenceFreshnessStatus::Fresh,
+                None,
+                None,
+            )
+        };
+
+        let last_success = input.last_success_at.or(Some(obs_time));
+        return Ok(ProviderHealthSummary {
+            provider_id,
+            provider_kind: input.provider_kind,
+            display_name,
+            status,
+            freshness_status,
+            cache_status: input.default_cache_status,
+            read_only: true,
+            configured: true,
+            provider_binding_id,
+            vault_ref,
+            endpoint_kind: input.endpoint_kind,
+            last_observation_at: Some(format_utc_z(obs_time)),
+            last_success_at: last_success.map(format_utc_z),
+            checked_at: checked_at_str,
+            staleness_seconds: Some(staleness),
+            conflict_count: input.conflict_count,
+            diagnostic_code,
+            diagnostic_summary,
+        });
+    }
+
+    // Configured, no observations and no probe timestamp yet.
+    Ok(ProviderHealthSummary {
+        provider_id,
+        provider_kind: input.provider_kind,
+        display_name,
+        status: LiveProviderStatus::Unavailable,
+        freshness_status: EvidenceFreshnessStatus::Unavailable,
+        cache_status: input.default_cache_status,
+        read_only: true,
+        configured: true,
+        provider_binding_id,
+        vault_ref,
+        endpoint_kind: input.endpoint_kind,
+        last_observation_at: None,
+        last_success_at: input.last_success_at.map(format_utc_z),
+        checked_at: checked_at_str,
+        staleness_seconds: None,
+        conflict_count: input.conflict_count,
+        diagnostic_code: Some("provider_not_yet_observed".to_string()),
+        diagnostic_summary: Some(
+            "Provider is configured but has no verified observations yet.".to_string(),
+        ),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_from_observations(
+    input: &ProviderHealthInput,
+    provider_id: String,
+    display_name: String,
+    provider_binding_id: Option<String>,
+    vault_ref: Option<String>,
+    checked_at: DateTime<Utc>,
+    checked_at_str: String,
+) -> Result<ProviderHealthSummary, ProviderHealthError> {
+    let mut has_fresh = false;
+    let mut has_stale = false;
+    let mut has_unavailable = false;
+
+    let mut latest_observation_at: Option<DateTime<Utc>> = input.last_observation_at;
+    let mut latest_success_at: Option<DateTime<Utc>> = input.last_success_at;
+    let mut first_diag_code: Option<&str> = None;
+    let mut first_diag_summary: Option<&str> = None;
+
+    let mut seen_stale_cache = false;
+    let mut seen_live_fetch = false;
+    let mut seen_cache_hit = false;
+
+    for obs in &input.observations {
+        match obs.freshness_status {
+            EvidenceFreshnessStatus::Fresh => {
+                has_fresh = true;
+                latest_success_at = max_dt(latest_success_at, Some(obs.retrieved_at));
+            }
+            EvidenceFreshnessStatus::Stale => {
+                has_stale = true;
+                latest_success_at = max_dt(latest_success_at, Some(obs.retrieved_at));
+            }
+            EvidenceFreshnessStatus::Unavailable => {
+                has_unavailable = true;
+            }
+        }
+        latest_observation_at = max_dt(latest_observation_at, obs.observation_time);
+
+        match obs.cache_status {
+            EvidenceCacheStatus::StaleCache => seen_stale_cache = true,
+            EvidenceCacheStatus::LiveFetch => seen_live_fetch = true,
+            EvidenceCacheStatus::CacheHit => seen_cache_hit = true,
+            EvidenceCacheStatus::NotApplicable => {}
+        }
+
+        if first_diag_code.is_none() && obs.diagnostic_code.is_some() {
+            first_diag_code = obs.diagnostic_code.as_deref();
+        }
+        if first_diag_summary.is_none() && obs.diagnostic_summary.is_some() {
+            first_diag_summary = obs.diagnostic_summary.as_deref();
+        }
+    }
+
+    let cache_status = if seen_stale_cache {
+        EvidenceCacheStatus::StaleCache
+    } else if seen_cache_hit && !seen_live_fetch {
+        EvidenceCacheStatus::CacheHit
+    } else if seen_live_fetch {
+        EvidenceCacheStatus::LiveFetch
+    } else {
+        input.default_cache_status
+    };
+
+    let (status, freshness_status, default_code, default_summary) =
+        if !has_fresh && !has_stale && has_unavailable {
+            (
+                LiveProviderStatus::Unavailable,
+                EvidenceFreshnessStatus::Unavailable,
+                Some("provider_unavailable"),
+                Some("Provider observations are unavailable; no synthetic fallback was used."),
+            )
+        } else if has_unavailable {
+            let eff_freshness = if has_stale {
+                EvidenceFreshnessStatus::Stale
+            } else {
+                EvidenceFreshnessStatus::Fresh
+            };
+            (
+                LiveProviderStatus::Degraded,
+                eff_freshness,
+                Some("provider_partial_outage"),
+                Some("One or more observations from this provider were unavailable."),
+            )
+        } else if has_stale {
+            (
+                LiveProviderStatus::Stale,
+                EvidenceFreshnessStatus::Stale,
+                Some("observation_stale"),
+                Some("One or more observations exceed the configured freshness window."),
+            )
+        } else if input.conflict_count > 0 {
+            (
+                LiveProviderStatus::Degraded,
+                EvidenceFreshnessStatus::Fresh,
+                Some("cross_provider_conflict"),
+                Some("Provider observations conflict with another configured source."),
+            )
+        } else {
+            (
+                LiveProviderStatus::Healthy,
+                EvidenceFreshnessStatus::Fresh,
+                None,
+                None,
+            )
+        };
+
+    let diagnostic_code = default_code.map(|fallback| {
+        sanitize_diagnostic_code(
+            input.probe_error_code.as_deref().or(first_diag_code),
+            fallback,
+        )
+    });
+    let diagnostic_summary = default_summary.map(|fallback| {
+        sanitize_diagnostic_summary(
+            input.probe_error_summary.as_deref().or(first_diag_summary),
+            fallback,
+            &input.redacted_terms,
+        )
+    });
+
+    let staleness_seconds = latest_observation_at.map(|obs| age_seconds(checked_at, obs));
+
+    Ok(ProviderHealthSummary {
+        provider_id,
+        provider_kind: input.provider_kind,
+        display_name,
+        status,
+        freshness_status,
+        cache_status,
+        read_only: true,
+        configured: true,
+        provider_binding_id,
+        vault_ref,
+        endpoint_kind: input.endpoint_kind,
+        last_observation_at: latest_observation_at.map(format_utc_z),
+        last_success_at: latest_success_at.map(format_utc_z),
+        checked_at: checked_at_str,
+        staleness_seconds,
+        conflict_count: input.conflict_count,
+        diagnostic_code,
+        diagnostic_summary,
+    })
+}
+
+/// Evaluates a list of live providers into the closed `Vec<ProviderHealthSummary>`
+/// suitable for `Health.live_providers`.
+pub fn evaluate_live_providers(
+    inputs: &[ProviderHealthInput],
+    provider_conflict_counts: &BTreeMap<String, u32>,
+    checked_at: DateTime<Utc>,
+) -> Result<Vec<ProviderHealthSummary>, ProviderHealthError> {
+    let mut seen = BTreeSet::new();
+    let mut summaries = Vec::with_capacity(inputs.len());
+
+    for input in inputs {
+        let mut adjusted = input.clone();
+        if let Some(&conflicts) = provider_conflict_counts.get(&adjusted.provider_id) {
+            adjusted.conflict_count = adjusted.conflict_count.max(conflicts);
+        }
+        let summary = evaluate_provider_health(&adjusted, checked_at)?;
+        if !seen.insert(summary.provider_id.clone()) {
+            return Err(ProviderHealthError::DuplicateProviderId {
+                provider_id: summary.provider_id,
+            });
+        }
+        summaries.push(summary);
+    }
+
+    Ok(summaries)
+}
+
+/// Synthesizes the complete closed-schema [`LiveProvidersStatus`] payload for
+/// `GET /api/v1/live/providers/status` (and shares `providers` with
+/// `Health.live_providers`).
+pub fn build_live_providers_status(
+    mode: LiveOperatingMode,
+    portfolio_configured: bool,
+    total_conflict_count: u32,
+    inputs: &[ProviderHealthInput],
+    provider_conflict_counts: &BTreeMap<String, u32>,
+    generated_at: DateTime<Utc>,
+) -> Result<LiveProvidersStatus, ProviderHealthError> {
+    let providers = evaluate_live_providers(inputs, provider_conflict_counts, generated_at)?;
+
+    let any_configured = providers.iter().any(|p| p.configured);
+    let all_healthy = !providers.is_empty()
+        && providers
+            .iter()
+            .all(|p| p.status == LiveProviderStatus::Healthy);
+
+    let overall_status = if !any_configured && !portfolio_configured {
+        LiveOverallStatus::Unconfigured
+    } else if all_healthy && portfolio_configured && total_conflict_count == 0 {
+        LiveOverallStatus::Ok
+    } else {
+        LiveOverallStatus::Degraded
+    };
+
+    let remediation =
+        build_remediation_steps(portfolio_configured, total_conflict_count, &providers);
+
+    let status = LiveProvidersStatus {
+        mode,
+        synthetic_fallback_allowed: false,
+        overall_status,
+        portfolio_configured,
+        paid_api_disabled: true,
+        conflict_count: total_conflict_count,
+        providers,
+        remediation,
+        generated_at: format_utc_z(generated_at),
+    };
+    debug_assert!(status.invariants_hold());
+    Ok(status)
+}
+
+fn build_remediation_steps(
+    portfolio_configured: bool,
+    total_conflict_count: u32,
+    providers: &[ProviderHealthSummary],
+) -> Vec<String> {
+    let mut steps = Vec::new();
+    if !portfolio_configured {
+        steps.push(
+            "Import a local portfolio book with `tq portfolio import` before running live Night Wire."
+                .to_string(),
+        );
+    }
+    for provider in providers {
+        match provider.status {
+            LiveProviderStatus::Healthy => {}
+            LiveProviderStatus::Unconfigured => {
+                if provider.provider_kind != LiveProviderKind::LocalPortfolio
+                    || portfolio_configured
+                {
+                    steps.push(format!(
+                        "Configure read-only provider `{}` before relying on its live observations.",
+                        provider.provider_id
+                    ));
+                }
+            }
+            LiveProviderStatus::Stale => {
+                steps.push(format!(
+                    "Refresh stale `{}` observations before treating flagged rows as corroborated.",
+                    provider.display_name
+                ));
+            }
+            LiveProviderStatus::Unavailable => {
+                steps.push(format!(
+                    "Verify connectivity and read-only readiness for `{}` (`{}`).",
+                    provider.display_name,
+                    provider
+                        .diagnostic_code
+                        .as_deref()
+                        .unwrap_or("provider_unavailable")
+                ));
+            }
+            LiveProviderStatus::Degraded => {
+                steps.push(format!(
+                    "Inspect degraded provider `{}` and resolve partial outages or conflicts.",
+                    provider.display_name
+                ));
+            }
+        }
+    }
+    if total_conflict_count > 0
+        && !steps
+            .iter()
+            .any(|s| s.contains("conflict") || s.contains("corroborated"))
+    {
+        steps.push(format!(
+            "Review {total_conflict_count} active cross-provider conflict(s) in the Night Wire ledger."
+        ));
+    }
+    steps
+}
+
+fn max_dt(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn is_valid_diagnostic_code(code: &str) -> bool {
+    if code.is_empty() || code.len() > MAX_DIAGNOSTIC_CODE_LEN {
+        return false;
+    }
+    let mut chars = code.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.'))
+}
+
+fn sanitize_diagnostic_code(raw: Option<&str>, fallback: &str) -> String {
+    if let Some(candidate) = raw {
+        let trimmed = candidate.trim();
+        if is_valid_diagnostic_code(trimmed)
+            && !is_sensitive_param_name(trimmed)
+            && !looks_like_secret_value(trimmed)
+        {
+            return trimmed.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+fn sanitize_diagnostic_summary(
+    raw: Option<&str>,
+    fallback: &str,
+    redacted_terms: &[String],
+) -> String {
+    if let Some(candidate) = raw {
+        let cleaned: String = candidate
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() && !contains_forbidden_diagnostic_content(&cleaned, redacted_terms) {
+            return cleaned.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect();
+        }
+    }
+    fallback.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect()
+}
+
+/// Returns `true` when `text` contains credential-shaped values, raw upstream
+/// JSON/HTML bodies, personal home paths, tailnet addresses, or caller-specified
+/// private holding terms.
+pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: &[String]) -> bool {
+    let lower = text.to_ascii_lowercase();
+
+    // Raw JSON/HTML response body fragments or URL userinfo.
+    const FORBIDDEN_SUBSTRINGS: &[&str] = &[
+        "{\"",
+        "[{\"",
+        "<html",
+        "<!doctype",
+        "authorization:",
+        "bearer ",
+        "x-api-key",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "eyj",
+        "/home/",
+        "/users/",
+        "c:\\users\\",
+        ".ts.net",
+        "100.64.",
+    ];
+    if FORBIDDEN_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+
+    // URL userinfo (`://user:pass@host`).
+    if let Some(scheme_idx) = lower.find("://") {
+        let after_scheme = &lower[scheme_idx + 3..];
+        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        if authority.contains('@') {
+            return true;
+        }
+    }
+
+    // High-entropy or secret-shaped tokens.
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'')) {
+        let clean =
+            token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ':'));
+        if clean.is_empty() {
+            continue;
+        }
+        if looks_like_secret_value(clean) {
+            return true;
+        }
+        if let Some((k, v)) = clean.split_once('=') {
+            if is_sensitive_param_name(k) && !v.is_empty() {
+                return true;
+            }
+        }
+    }
+
+    // Caller-supplied private holding symbols or sensitive strings.
+    for term in redacted_terms {
+        let needle = term.trim();
+        if needle.len() >= 2 && lower.contains(&needle.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+
+    false
+}
