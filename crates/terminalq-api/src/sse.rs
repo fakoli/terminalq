@@ -1203,28 +1203,28 @@ impl RoomEventStream {
                 }
                 return Some(frame);
             }
-            if let Some(expires_at) = self.expires_at
-                && self.clock.now() >= expires_at
-            {
-                match self
-                    .store
-                    .authorize_room_with_boundary_at(
-                        &self.principal_id,
-                        &self.room_id,
-                        self.clock.now(),
-                    )
-                    .await
-                {
-                    Ok(boundary) => {
-                        self.expires_at = boundary.expires_at;
-                        self.history_visible_from_seq = boundary.history_visible_from_seq;
-                    }
-                    Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) => {
-                        return Some(self.close_with_reset(ResetReason::AuthorizationChanged));
-                    }
-                    Err(_) => {
-                        self.close();
-                        return None;
+            if let Some(expires_at) = self.expires_at {
+                if self.clock.now() >= expires_at {
+                    match self
+                        .store
+                        .authorize_room_with_boundary_at(
+                            &self.principal_id,
+                            &self.room_id,
+                            self.clock.now(),
+                        )
+                        .await
+                    {
+                        Ok(boundary) => {
+                            self.expires_at = boundary.expires_at;
+                            self.history_visible_from_seq = boundary.history_visible_from_seq;
+                        }
+                        Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) => {
+                            return Some(self.close_with_reset(ResetReason::AuthorizationChanged));
+                        }
+                        Err(_) => {
+                            self.close();
+                            return None;
+                        }
                     }
                 }
             }
