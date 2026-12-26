@@ -8,13 +8,14 @@ use terminalq_api::health::APPLICATION_VERSION;
 use terminalq_qualification::evidence::{
     ArtifactKind, ArtifactOrigin, ArtifactRecord, BuildIdentity, CheckEvidence,
     ConfigurationIdentity, EvidenceManifest, EvidenceManifestBuilder, ExecutionEnvironment,
-    ExecutionMode, RequiredCheckSpec, RevisionPin,
+    ExecutionMode, RequiredCheckSpec,
 };
 use terminalq_qualification::fixtures::{QualificationFixture, canonical_json_bytes};
 use terminalq_qualification::harness::HarnessConfig;
 use terminalq_qualification::isolation::{
-    IsolatedEnvSnapshot, ManifestProvenanceExpectation, QualificationManifestGuard,
+    IsolatedEnvSnapshot, QualificationManifestGuard, RepositoryProvenancePins,
     execute_isolated_qualification_run, validate_isolation_summary,
+    verified_manifest_isolation_scope,
 };
 use terminalq_qualification::promotion::{PromotionGate, PromotionPolicy};
 use terminalq_qualification::scenario::{QualificationScenario, execute_scenario};
@@ -30,6 +31,7 @@ const USAGE: &str = "Usage: terminalq-promotion-gate \
 
 #[derive(Default)]
 struct Arguments {
+    help: bool,
     repo_root: Option<PathBuf>,
     expected_git_commit: Option<String>,
     manifest: Option<PathBuf>,
@@ -41,14 +43,6 @@ struct Arguments {
 #[tokio::main]
 async fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    if raw
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-
     match run(&raw).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -60,6 +54,10 @@ async fn main() -> ExitCode {
 
 async fn run(raw: &[String]) -> Result<(), String> {
     let args = parse_arguments(raw)?;
+    if args.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let repo_root = args.repo_root.unwrap_or_else(|| PathBuf::from("."));
     let head_commit = read_git_head(&repo_root)?;
     let expected_commit = match args.expected_git_commit {
@@ -74,44 +72,39 @@ async fn run(raw: &[String]) -> Result<(), String> {
         None => head_commit,
     };
 
-    let expectation = ManifestProvenanceExpectation::from_repo_root(
-        &repo_root,
-        Some(expected_commit.clone()),
-        args.require_clean_worktree,
-    )
-    .map_err(|error| error.to_string())?;
+    let clean_worktree = is_git_worktree_clean(&repo_root)?;
+    if args.require_clean_worktree && !clean_worktree {
+        return Err(
+            "repository worktree is dirty while --require-clean-worktree is enabled".to_owned(),
+        );
+    }
+
+    let repo_pins =
+        RepositoryProvenancePins::from_repo_root(&repo_root).map_err(|error| error.to_string())?;
+    let expectation =
+        repo_pins.to_expectation(Some(expected_commit.clone()), args.require_clean_worktree);
     let guard = QualificationManifestGuard::new(expectation);
 
-    let (manifest, policy) = match args.manifest {
-        Some(manifest_path) => {
-            let loaded = EvidenceManifest::load_file(&manifest_path)
-                .map_err(|error| format!("failed to load manifest: {error}"))?;
-            let policy = build_ci_promotion_policy(
-                &expected_commit,
-                loaded.contracts_digest_sha256(),
-                loaded.fixtures_digest_sha256(),
-                args.require_clean_worktree,
-            )?;
-            (loaded, policy)
-        }
+    let manifest = match args.manifest {
+        Some(manifest_path) => EvidenceManifest::load_file(&manifest_path)
+            .map_err(|error| format!("failed to load manifest: {error}"))?,
         None => {
-            let generated =
-                generate_real_manifest(&repo_root, &expected_commit, args.require_clean_worktree)
-                    .await?;
-            let policy = build_ci_promotion_policy(
-                &expected_commit,
-                generated.contracts_digest_sha256(),
-                generated.fixtures_digest_sha256(),
-                args.require_clean_worktree,
-            )?;
-            (generated, policy)
+            generate_real_manifest(&repo_root, &expected_commit, clean_worktree, &repo_pins).await?
         }
     };
 
+    let policy = build_ci_promotion_policy(
+        &expected_commit,
+        &repo_pins.contracts_digest_sha256,
+        &repo_pins.fixtures_digest_sha256,
+        args.require_clean_worktree,
+    )?;
     let gate = PromotionGate::new(policy).map_err(|error| error.to_string())?;
     let decision = guard
         .enforce_promotion(&gate, &manifest)
         .map_err(|error| error.to_string())?;
+    let isolation_scope =
+        verified_manifest_isolation_scope(&manifest).map_err(|error| error.to_string())?;
 
     if let Some(output_manifest) = &args.output_manifest {
         manifest
@@ -130,53 +123,17 @@ async fn run(raw: &[String]) -> Result<(), String> {
     println!("manifest_sha256={}", manifest.manifest_sha256());
     println!("decision_id={}", decision.decision_id());
     println!("decision_sha256={}", decision.decision_sha256());
-    println!("isolation_scope=cooperative_harness_guard");
+    println!("isolation_scope={isolation_scope}");
     Ok(())
 }
 
 async fn generate_real_manifest(
     repo_root: &Path,
     git_commit: &str,
-    require_clean_worktree: bool,
+    clean_worktree: bool,
+    repo_pins: &RepositoryProvenancePins,
 ) -> Result<EvidenceManifest, String> {
-    let clean_worktree = is_git_worktree_clean(repo_root)?;
-    if require_clean_worktree && !clean_worktree {
-        return Err(
-            "repository worktree is dirty while --require-clean-worktree is enabled".to_owned(),
-        );
-    }
-
     let rust_toolchain = read_rustc_version()?;
-    let cargo_lock_pin = RevisionPin::from_file("cargo-lock", "Cargo.lock", "workspace", repo_root)
-        .map_err(|error| error.to_string())?;
-    let web_lock_pin = RevisionPin::from_file(
-        "web-lock",
-        "apps/web/package-lock.json",
-        "workspace",
-        repo_root,
-    )
-    .map_err(|error| error.to_string())?;
-
-    let contract_pins = vec![
-        RevisionPin::from_file("openapi", "contracts/openapi.yaml", "1.0.0", repo_root)
-            .map_err(|error| error.to_string())?,
-        RevisionPin::from_file("events", "contracts/events.yaml", "1.0.0", repo_root)
-            .map_err(|error| error.to_string())?,
-        RevisionPin::from_file(
-            "v1-baseline",
-            "contracts/v1-baseline.json",
-            "1.0.0",
-            repo_root,
-        )
-        .map_err(|error| error.to_string())?,
-    ];
-    let fixture_pin = RevisionPin::from_file(
-        "night-wire-standard",
-        "scenarios/qualification/night-wire.json",
-        "schema-v1",
-        repo_root,
-    )
-    .map_err(|error| error.to_string())?;
 
     let scenario_path = repo_root.join("scenarios/qualification/night-wire.json");
     let scenario = QualificationScenario::load_file(&scenario_path)
@@ -222,8 +179,8 @@ async fn generate_real_manifest(
         application_version: APPLICATION_VERSION.to_owned(),
         store_schema_version: STORE_SCHEMA_VERSION,
         rust_toolchain,
-        dependency_lock_sha256: cargo_lock_pin.sha256,
-        web_lock_sha256: Some(web_lock_pin.sha256),
+        dependency_lock_sha256: repo_pins.cargo_lock_pin.sha256.clone(),
+        web_lock_sha256: Some(repo_pins.web_lock_pin.sha256.clone()),
         build_profile: "ci-locked".to_owned(),
         clean_worktree,
     };
@@ -275,8 +232,8 @@ async fn generate_real_manifest(
     .with_artifact_id("isolation-audit");
 
     EvidenceManifestBuilder::new(build, configuration)
-        .contract_revisions(contract_pins)
-        .add_fixture_revision(fixture_pin)
+        .contract_revisions(repo_pins.contract_pins.clone())
+        .fixture_revisions(repo_pins.fixture_pins.clone())
         .add_environment(environment)
         .add_artifact(outcome_artifact)
         .add_artifact(isolation_artifact)
@@ -377,6 +334,9 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
         let flag = raw[index].as_str();
         index += 1;
         match flag {
+            "--help" | "-h" => {
+                parsed.help = true;
+            }
             "--require-clean-worktree" => {
                 parsed.require_clean_worktree = true;
             }

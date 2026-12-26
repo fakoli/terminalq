@@ -70,6 +70,8 @@ jobs:
         run: npm --prefix apps/web run build
       - name: Verify embedded web bundle is up to date
         run: git diff --exit-code crates/terminalq-api/assets/web/
+      - name: Verify no untracked embedded web bundle files were emitted
+        run: test -z "$(git status --porcelain --untracked-files=all -- crates/terminalq-api/assets/web/)"
       - name: Audit browser package
         run: npm --prefix apps/web audit --audit-level=low
 

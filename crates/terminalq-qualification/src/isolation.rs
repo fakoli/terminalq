@@ -9,7 +9,9 @@
 //! secret values cannot leak across boundary failures.
 
 use crate::evidence::{ArtifactKind, CheckStatus, EvidenceManifest, RevisionPin};
-use crate::fixtures::{FixtureError, QualificationFixture, validate_offline_value};
+use crate::fixtures::{
+    FixtureError, QualificationFixture, canonical_sha256, validate_offline_value,
+};
 use crate::harness::{
     CanonicalQualificationOutcome, HarnessConfig, HarnessError, LoopbackServerHandle,
     SyntheticQualificationHarness, execute_qualification_on_harness,
@@ -1935,6 +1937,108 @@ impl Default for ManifestProvenanceExpectation {
     }
 }
 
+/// Canonical repository provenance pins computed once from disk and shared
+/// between manifest generation, [`ManifestProvenanceExpectation`], and
+/// [`crate::promotion::PromotionPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryProvenancePins {
+    pub cargo_lock_pin: RevisionPin,
+    pub web_lock_pin: RevisionPin,
+    pub contract_pins: Vec<RevisionPin>,
+    pub contracts_digest_sha256: String,
+    pub fixture_pins: Vec<RevisionPin>,
+    pub fixtures_digest_sha256: String,
+}
+
+impl RepositoryProvenancePins {
+    /// Reads and hashes the canonical repository lockfiles, contract files, and
+    /// qualification fixture files once under `repo_root`, returning sorted pins
+    /// and their canonical aggregate digests.
+    pub fn from_repo_root(repo_root: &Path) -> Result<Self, ManifestGuardError> {
+        let cargo_lock_pin =
+            read_repo_revision_pin("cargo-lock", "Cargo.lock", "workspace", repo_root)?;
+        let web_lock_pin = read_repo_revision_pin(
+            "web-lock",
+            "apps/web/package-lock.json",
+            "workspace",
+            repo_root,
+        )?;
+
+        let mut contract_pins = vec![
+            read_repo_revision_pin("events", "contracts/events.yaml", "1.0.0", repo_root)?,
+            read_repo_revision_pin("openapi", "contracts/openapi.yaml", "1.0.0", repo_root)?,
+            read_repo_revision_pin(
+                "v1-baseline",
+                "contracts/v1-baseline.json",
+                "1.0.0",
+                repo_root,
+            )?,
+        ];
+        contract_pins.sort_by(|left, right| left.id.cmp(&right.id));
+        let contracts_digest_sha256 = canonical_sha256(&contract_pins).map_err(|error| {
+            ManifestGuardError::single(
+                ManifestGuardReason::InvalidManifestStructure,
+                "contract_revisions",
+                error.to_string(),
+            )
+        })?;
+
+        let mut fixture_pins = vec![read_repo_revision_pin(
+            "night-wire-standard",
+            "scenarios/qualification/night-wire.json",
+            "schema-v1",
+            repo_root,
+        )?];
+        fixture_pins.sort_by(|left, right| left.id.cmp(&right.id));
+        let fixtures_digest_sha256 = canonical_sha256(&fixture_pins).map_err(|error| {
+            ManifestGuardError::single(
+                ManifestGuardReason::InvalidManifestStructure,
+                "fixture_revisions",
+                error.to_string(),
+            )
+        })?;
+
+        Ok(Self {
+            cargo_lock_pin,
+            web_lock_pin,
+            contract_pins,
+            contracts_digest_sha256,
+            fixture_pins,
+            fixtures_digest_sha256,
+        })
+    }
+
+    /// Converts these repository provenance pins into a
+    /// [`ManifestProvenanceExpectation`] without re-hashing files on disk.
+    pub fn to_expectation(
+        &self,
+        expected_git_commit: Option<String>,
+        require_clean_worktree: bool,
+    ) -> ManifestProvenanceExpectation {
+        let required_contract_pins = self
+            .contract_pins
+            .iter()
+            .map(|pin| (pin.path.clone(), pin.sha256.clone()))
+            .collect();
+        let required_fixture_pins = self
+            .fixture_pins
+            .iter()
+            .map(|pin| (pin.path.clone(), pin.sha256.clone()))
+            .collect();
+
+        ManifestProvenanceExpectation {
+            expected_git_commit,
+            expected_dependency_lock_sha256: Some(self.cargo_lock_pin.sha256.clone()),
+            expected_web_lock_sha256: Some(self.web_lock_pin.sha256.clone()),
+            required_contract_pins,
+            required_fixture_pins,
+            require_clean_worktree,
+            require_web_lock_sha256: true,
+            require_check_outcome_and_artifacts: true,
+        }
+    }
+}
+
 impl ManifestProvenanceExpectation {
     /// Builds repository-bound provenance expectations by hashing the real
     /// lockfiles, contract files and qualification fixture files under `repo_root`.
@@ -1943,31 +2047,8 @@ impl ManifestProvenanceExpectation {
         expected_git_commit: Option<String>,
         require_clean_worktree: bool,
     ) -> Result<Self, ManifestGuardError> {
-        let dependency_lock_sha256 = hash_repo_file_sha256(repo_root, "Cargo.lock")?;
-        let web_lock_sha256 = hash_repo_file_sha256(repo_root, "apps/web/package-lock.json")?;
-
-        let mut required_contract_pins = BTreeMap::new();
-        for path in REQUIRED_CONTRACT_PROVENANCE_PATHS {
-            let digest = hash_repo_file_sha256(repo_root, path)?;
-            required_contract_pins.insert((*path).to_owned(), digest);
-        }
-
-        let mut required_fixture_pins = BTreeMap::new();
-        for path in REQUIRED_FIXTURE_PROVENANCE_PATHS {
-            let digest = hash_repo_file_sha256(repo_root, path)?;
-            required_fixture_pins.insert((*path).to_owned(), digest);
-        }
-
-        Ok(Self {
-            expected_git_commit,
-            expected_dependency_lock_sha256: Some(dependency_lock_sha256),
-            expected_web_lock_sha256: Some(web_lock_sha256),
-            required_contract_pins,
-            required_fixture_pins,
-            require_clean_worktree,
-            require_web_lock_sha256: true,
-            require_check_outcome_and_artifacts: true,
-        })
+        let pins = RepositoryProvenancePins::from_repo_root(repo_root)?;
+        Ok(pins.to_expectation(expected_git_commit, require_clean_worktree))
     }
 }
 
@@ -1995,24 +2076,28 @@ impl QualificationManifestGuard {
                 error.to_string(),
             )
         })?;
-        self.validate_manifest(&manifest)?;
+        self.validate_manifest_verified(&manifest)?;
         Ok(manifest)
     }
 
     /// Validates an [`EvidenceManifest`] fail-closed against all provenance and
     /// anti-stub invariants.
     pub fn validate_manifest(&self, manifest: &EvidenceManifest) -> Result<(), ManifestGuardError> {
-        let mut violations = Vec::new();
-
         if let Err(error) = manifest.verify_integrity() {
-            violations.push(ManifestGuardViolation {
-                reason: ManifestGuardReason::InvalidManifestStructure,
-                field: "manifest".to_owned(),
-                detail: error.to_string(),
-            });
-            return Err(ManifestGuardError { violations });
+            return Err(ManifestGuardError::single(
+                ManifestGuardReason::InvalidManifestStructure,
+                "manifest",
+                error.to_string(),
+            ));
         }
+        self.validate_manifest_verified(manifest)
+    }
 
+    fn validate_manifest_verified(
+        &self,
+        manifest: &EvidenceManifest,
+    ) -> Result<(), ManifestGuardError> {
+        let mut violations = Vec::new();
         let build = manifest.build();
 
         // 1. Reject fabricated/placeholder build digests and identifiers.
@@ -2111,16 +2196,19 @@ impl QualificationManifestGuard {
             }
         }
         if let Some(expected_web_lock) = &self.expectation.expected_web_lock_sha256 {
-            if let Some(actual_web_lock) = &build.web_lock_sha256 {
-                if actual_web_lock != expected_web_lock {
-                    violations.push(ManifestGuardViolation {
-                        reason: ManifestGuardReason::ProvenanceMismatch,
-                        field: "build.web_lock_sha256".to_owned(),
-                        detail: "manifest web_lock_sha256 does not match repository apps/web/package-lock.json".to_owned(),
-                    });
-                }
+            if build.web_lock_sha256.as_deref() != Some(expected_web_lock.as_str()) {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::ProvenanceMismatch,
+                    field: "build.web_lock_sha256".to_owned(),
+                    detail:
+                        "manifest web_lock_sha256 does not match repository apps/web/package-lock.json"
+                            .to_owned(),
+                });
             }
         }
+
+        // 2b. Validate isolation claims embedded in configuration.settings (TQ-136).
+        validate_manifest_isolation_settings(manifest, &mut violations);
 
         validate_pin_set_provenance(
             "contract_revisions",
@@ -2206,11 +2294,17 @@ impl QualificationManifestGuard {
                             .to_owned(),
                     });
                 }
+                let mut matched_linked_artifact = false;
+                let mut canonical_mismatch = false;
                 for artifact_id in &check.artifact_ids {
                     if let Some(artifact) = manifest.artifact(artifact_id) {
+                        if artifact.sha256 == *outcome_sha256 {
+                            matched_linked_artifact = true;
+                        }
                         if artifact.kind == ArtifactKind::CanonicalOutcome
                             && artifact.sha256 != *outcome_sha256
                         {
+                            canonical_mismatch = true;
                             violations.push(ManifestGuardViolation {
                                 reason: ManifestGuardReason::ProvenanceMismatch,
                                 field: format!("checks.{}.outcome_sha256", check.check_id),
@@ -2221,6 +2315,15 @@ impl QualificationManifestGuard {
                             });
                         }
                     }
+                }
+                if !check.artifact_ids.is_empty() && !matched_linked_artifact && !canonical_mismatch
+                {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::ProvenanceMismatch,
+                        field: format!("checks.{}.outcome_sha256", check.check_id),
+                        detail: "passed check outcome_sha256 does not match any linked evidence artifact sha256"
+                            .to_owned(),
+                    });
                 }
             }
         }
@@ -2385,20 +2488,101 @@ fn validate_pin_set_provenance(
     }
 }
 
-fn hash_repo_file_sha256(
-    repo_root: &Path,
+/// Extracts and validates the isolation scope recorded in
+/// `manifest.configuration().settings`, failing closed if `isolation_scope` is
+/// missing/invalid or paired with a dishonest `os_socket_sandbox_enforced` claim.
+pub fn verified_manifest_isolation_scope(
+    manifest: &EvidenceManifest,
+) -> Result<&str, ManifestGuardError> {
+    let mut violations = Vec::new();
+    validate_manifest_isolation_settings(manifest, &mut violations);
+    let settings = &manifest.configuration().settings;
+    let scope = match settings.get("isolation_scope") {
+        Some(Value::String(scope)) if scope == "cooperative_harness_guard" => Some(scope.as_str()),
+        Some(_) => None,
+        None => {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::IsolationAuditFailed,
+                field: "configuration.settings.isolation_scope".to_owned(),
+                detail: "manifest configuration.settings must declare isolation_scope".to_owned(),
+            });
+            None
+        }
+    };
+    if !matches!(
+        settings.get("os_socket_sandbox_enforced"),
+        Some(Value::Bool(false))
+    ) && !violations
+        .iter()
+        .any(|v| v.field == "configuration.settings.os_socket_sandbox_enforced")
+    {
+        violations.push(ManifestGuardViolation {
+            reason: ManifestGuardReason::IsolationAuditFailed,
+            field: "configuration.settings.os_socket_sandbox_enforced".to_owned(),
+            detail: "manifest configuration.settings must declare os_socket_sandbox_enforced=false for cooperative_harness_guard"
+                .to_owned(),
+        });
+    }
+    if !violations.is_empty() {
+        return Err(ManifestGuardError { violations });
+    }
+    Ok(scope.expect("validated cooperative_harness_guard isolation_scope"))
+}
+
+fn validate_manifest_isolation_settings(
+    manifest: &EvidenceManifest,
+    violations: &mut Vec<ManifestGuardViolation>,
+) {
+    let settings = &manifest.configuration().settings;
+    if let Some(scope_value) = settings.get("isolation_scope") {
+        match scope_value.as_str() {
+            Some("cooperative_harness_guard") => {}
+            _ => {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::IsolationAuditFailed,
+                    field: "configuration.settings.isolation_scope".to_owned(),
+                    detail: "configuration.settings.isolation_scope must be \"cooperative_harness_guard\""
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    if let Some(os_sandbox_value) = settings.get("os_socket_sandbox_enforced") {
+        match os_sandbox_value.as_bool() {
+            Some(false) => {}
+            Some(true) => {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::IsolationAuditFailed,
+                    field: "configuration.settings.os_socket_sandbox_enforced".to_owned(),
+                    detail: "configuration.settings cannot claim os_socket_sandbox_enforced=true without an OS-enforced socket sandbox"
+                        .to_owned(),
+                });
+            }
+            None => {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::IsolationAuditFailed,
+                    field: "configuration.settings.os_socket_sandbox_enforced".to_owned(),
+                    detail: "configuration.settings.os_socket_sandbox_enforced must be a boolean"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn read_repo_revision_pin(
+    id: &str,
     relative_path: &str,
-) -> Result<String, ManifestGuardError> {
-    let pin = RevisionPin::from_file("repo-provenance", relative_path, "head", repo_root).map_err(
-        |error| {
-            ManifestGuardError::single(
-                ManifestGuardReason::MissingRequiredProvenance,
-                relative_path,
-                format!("unable to read repository provenance file {relative_path:?}: {error}"),
-            )
-        },
-    )?;
-    Ok(pin.sha256)
+    revision: &str,
+    repo_root: &Path,
+) -> Result<RevisionPin, ManifestGuardError> {
+    RevisionPin::from_file(id, relative_path, revision, repo_root).map_err(|error| {
+        ManifestGuardError::single(
+            ManifestGuardReason::MissingRequiredProvenance,
+            relative_path,
+            format!("unable to read repository provenance file {relative_path:?}: {error}"),
+        )
+    })
 }
 
 fn is_valid_rust_toolchain_provenance(toolchain: &str) -> bool {
@@ -2460,10 +2644,6 @@ fn detect_stub_check_command(command: &str) -> Option<String> {
     }
 
     for forbidden in [
-        "|| true",
-        "|| :",
-        "; true",
-        "; :",
         "set +e",
         "continue-on-error",
         "promotion_gate_tdd",
@@ -2482,7 +2662,66 @@ fn detect_stub_check_command(command: &str) -> Option<String> {
         }
     }
 
+    let compact = compact_shell_operators(&normalized);
+    for fail_open in [
+        "||true", "||:", ";true", ";:", "&&exit 0", ";exit 0", "||exit 0",
+    ] {
+        if contains_shell_directive_with_boundary(&compact, fail_open) {
+            return Some(format!(
+                "check command {trimmed:?} contains forbidden fail-open shell directive {fail_open:?}"
+            ));
+        }
+    }
+
     None
+}
+
+fn compact_shell_operators(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_op = bytes[i] == b';'
+            || (i + 1 < bytes.len()
+                && ((bytes[i] == b'|' && bytes[i + 1] == b'|')
+                    || (bytes[i] == b'&' && bytes[i + 1] == b'&')));
+        if is_op {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if bytes[i] == b';' {
+                out.push(';');
+                i += 1;
+            } else {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn contains_shell_directive_with_boundary(compact: &str, needle: &str) -> bool {
+    let mut search_start = 0;
+    while let Some(rel_idx) = compact[search_start..].find(needle) {
+        let after = search_start + rel_idx + needle.len();
+        let at_boundary = match compact.as_bytes().get(after) {
+            None => true,
+            Some(&next) => matches!(next, b' ' | b';' | b'&' | b'|' | b')' | b'\n'),
+        };
+        if at_boundary {
+            return true;
+        }
+        search_start = search_start + rel_idx + 1;
+    }
+    false
 }
 
 fn record_event(

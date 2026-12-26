@@ -2,8 +2,10 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use terminalq_api::health::APPLICATION_VERSION;
 use terminalq_qualification::evidence::{
     ArtifactKind, ArtifactOrigin, ArtifactRecord, BuildIdentity, CheckEvidence,
@@ -317,7 +319,7 @@ fn ci_workflow_enforces_msrv_fmt_clippy_embedded_web_diff_and_real_manifest_gate
     );
 
     // 4. Web job enforces `git diff --exit-code crates/terminalq-api/assets/web/`
-    //    immediately after `npm --prefix apps/web run build` (D004, TQ-103).
+    //    and untracked-file verification immediately after `npm --prefix apps/web run build` (D004, TQ-103).
     let web_lines = jobs.get("web").expect("ci.yml must define a `web` job");
     let web_runs = extract_run_commands(web_lines);
     let build_index = web_runs
@@ -332,6 +334,17 @@ fn ci_workflow_enforces_msrv_fmt_clippy_embedded_web_diff_and_real_manifest_gate
         diff_index,
         build_index + 1,
         "embedded web freshness check must execute immediately after `npm --prefix apps/web run build`"
+    );
+    let untracked_index = web_runs
+        .iter()
+        .position(|cmd| {
+            cmd == r#"test -z "$(git status --porcelain --untracked-files=all -- crates/terminalq-api/assets/web/)""#
+        })
+        .expect("web job must reject newly emitted untracked files under crates/terminalq-api/assets/web/");
+    assert_eq!(
+        untracked_index,
+        diff_index + 1,
+        "untracked embedded web asset check must execute immediately after `git diff --exit-code`"
     );
 
     // 5. Promotion gate depends on all upstream jobs and runs real qualification
@@ -626,12 +639,18 @@ fn manifest_guard_rejects_fabricated_stub_results_and_dishonest_isolation_claims
         .expect_err("placeholder lock digests must fail closed");
     assert!(err.has_reason(ManifestGuardReason::FabricatedStubResult));
 
-    // 2. Fabricated stub or fail-open commands on passing checks fail closed.
+    // 2. Fabricated stub or fail-open commands (including whitespace-free shell forms) fail closed.
     for stub_command in [
         "true",
         "echo pass",
         "cargo test --locked -p terminalq-qualification --test promotion_gate_tdd",
         "./scripts/validate-contracts || true",
+        "./scripts/validate-contracts||true",
+        "./scripts/validate-contracts||:",
+        "./scripts/validate-contracts;true",
+        "./scripts/validate-contracts;:",
+        "./scripts/validate-contracts && exit 0",
+        "./scripts/validate-contracts&&exit 0",
         "terminalq-check --stub-pass",
     ] {
         let manifest =
@@ -731,4 +750,406 @@ fn manifest_guard_rejects_fabricated_stub_results_and_dishonest_isolation_claims
     let err = validate_isolation_summary(&live_store_leaked_summary)
         .expect_err("live_store_absent=false must fail closed");
     assert!(err.has_reason(ManifestGuardReason::IsolationAuditFailed));
+
+    // 5. Passed required check linking a TestReport artifact with mismatched outcome_sha256
+    //    must fail closed (F004).
+    let other_artifact = ArtifactRecord::from_bytes(
+        "other-proof",
+        ArtifactKind::TestReport,
+        "artifacts/other-proof.json",
+        "application/json",
+        ArtifactOrigin::Synthetic,
+        br#"{"different":"payload"}"#,
+    )
+    .expect("create other artifact");
+    let mismatched_test_report_manifest =
+        EvidenceManifestBuilder::new(real_build_identity(commit, true), real_configuration())
+            .contract_revisions(real_contract_pins())
+            .add_fixture_revision(real_fixture_pin())
+            .add_environment(real_environment())
+            .add_artifact(valid_artifact.clone())
+            .add_check(
+                CheckEvidence::passed(
+                    "isolated-qualification-run",
+                    ["R007", "R010"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(other_artifact.sha256)
+                .with_artifact_id("proof"),
+            )
+            .build()
+            .expect("build manifest with unbound TestReport outcome_sha256");
+    let err = guard
+        .validate_manifest(&mismatched_test_report_manifest)
+        .expect_err("TestReport artifact with mismatched outcome_sha256 must fail closed");
+    assert!(err.has_reason(ManifestGuardReason::ProvenanceMismatch));
+
+    // 6. Manifest configuration.settings claiming os_socket_sandbox_enforced=true or invalid
+    //    isolation_scope must fail closed with IsolationAuditFailed (F005).
+    for bad_settings in [
+        vec![
+            ("isolation_scope", json!("cooperative_harness_guard")),
+            ("os_socket_sandbox_enforced", json!(true)),
+        ],
+        vec![("os_socket_sandbox_enforced", json!(true))],
+        vec![
+            ("isolation_scope", json!("os_seccomp_unimplemented")),
+            ("os_socket_sandbox_enforced", json!(false)),
+        ],
+    ] {
+        let bad_config = ConfigurationIdentity::new(
+            "synthetic_isolated",
+            "night-wire-standard-v1",
+            [("live_smoke", false)],
+            bad_settings,
+        )
+        .expect("build config with dishonest isolation settings");
+        let dishonest_manifest = EvidenceManifestBuilder::new(
+            real_build_identity(commit, true),
+            bad_config,
+        )
+        .contract_revisions(real_contract_pins())
+        .add_fixture_revision(real_fixture_pin())
+        .add_environment(real_environment())
+        .add_artifact(valid_artifact.clone())
+        .add_check(
+            CheckEvidence::passed(
+                "scenario-night-wire",
+                ["R005"],
+                true,
+                "linux-x86_64-ci",
+                "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+            )
+            .with_outcome_sha256(valid_artifact.sha256.clone())
+            .with_artifact_id("proof"),
+        )
+        .build()
+        .expect("build dishonest isolation manifest");
+        let err = guard
+            .validate_manifest(&dishonest_manifest)
+            .expect_err("dishonest configuration.settings isolation claim must fail closed");
+        assert!(err.has_reason(ManifestGuardReason::IsolationAuditFailed));
+    }
+
+    // 7. Explicit expected_web_lock_sha256 rejects None even when require_web_lock_sha256=false (F008).
+    let explicit_web_lock_guard = QualificationManifestGuard::new(ManifestProvenanceExpectation {
+        expected_git_commit: Some(commit.to_owned()),
+        expected_web_lock_sha256: real_build_identity(commit, true).web_lock_sha256,
+        require_web_lock_sha256: false,
+        require_clean_worktree: true,
+        require_check_outcome_and_artifacts: true,
+        ..ManifestProvenanceExpectation::default()
+    });
+    let mut no_web_lock_build = real_build_identity(commit, true);
+    no_web_lock_build.web_lock_sha256 = None;
+    let no_web_lock_manifest =
+        EvidenceManifestBuilder::new(no_web_lock_build, real_configuration())
+            .contract_revisions(real_contract_pins())
+            .add_fixture_revision(real_fixture_pin())
+            .add_environment(real_environment())
+            .add_artifact(valid_artifact.clone())
+            .add_check(
+                CheckEvidence::passed(
+                    "scenario-night-wire",
+                    ["R005"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(valid_artifact.sha256)
+                .with_artifact_id("proof"),
+            )
+            .build()
+            .expect("build manifest with missing web_lock_sha256");
+    let err = explicit_web_lock_guard
+        .validate_manifest(&no_web_lock_manifest)
+        .expect_err("explicit expected_web_lock_sha256 must reject missing web_lock_sha256");
+    assert!(err.has_reason(ManifestGuardReason::ProvenanceMismatch));
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let mut random = [0u8; 8];
+        getrandom::getrandom(&mut random).expect("generate random suffix");
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("terminalq-ci-guard-{label}-{suffix}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn init_temp_provenance_repo(temp_repo: &Path) -> String {
+    let source_root = repo_root();
+    for rel in [
+        "Cargo.lock",
+        "apps/web/package-lock.json",
+        "contracts/openapi.yaml",
+        "contracts/events.yaml",
+        "contracts/v1-baseline.json",
+        "scenarios/qualification/night-wire.json",
+    ] {
+        let dest = temp_repo.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::copy(source_root.join(rel), dest).expect("copy provenance file");
+    }
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "TerminalQ Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init provenance fixture"][..],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(temp_repo)
+            .args(args)
+            .status()
+            .expect("run git in temp repo");
+        assert!(status.success(), "git {args:?} must succeed in temp repo");
+    }
+
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(temp_repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("read temp repo HEAD");
+    assert!(head.status.success());
+    String::from_utf8(head.stdout)
+        .expect("utf8 HEAD")
+        .trim()
+        .to_owned()
+}
+
+fn promotion_gate_binary() -> OsString {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_terminalq-promotion-gate") {
+        return OsString::from(path);
+    }
+    std::env::var_os("CARGO_BIN_EXE_terminalq-promotion-gate")
+        .expect("Cargo must expose CARGO_BIN_EXE_terminalq-promotion-gate")
+}
+
+#[tokio::test]
+async fn promotion_gate_cli_rejects_dirty_worktree_extra_pins_missing_scope_and_flag_value_help() {
+    let temp_dir = TempDirGuard::new("promo-cli");
+    let temp_repo = temp_dir.path().join("repo");
+    fs::create_dir_all(&temp_repo).expect("create temp repo");
+    let commit = init_temp_provenance_repo(&temp_repo);
+
+    let bin = promotion_gate_binary();
+
+    // 1. Valid manifest accepted against clean temp repo and echoes verified isolation_scope.
+    let (valid_manifest, _) = build_real_qualification_manifest(&commit, true).await;
+    let valid_path = temp_dir.path().join("valid-manifest.json");
+    valid_manifest
+        .write_immutable(&valid_path)
+        .expect("write valid manifest");
+
+    let ok_output = Command::new(&bin)
+        .args([
+            "--repo-root",
+            temp_repo.to_str().expect("utf8 path"),
+            "--expected-git-commit",
+            &commit,
+            "--manifest",
+            valid_path.to_str().expect("utf8 path"),
+            "--require-clean-worktree",
+        ])
+        .output()
+        .expect("run terminalq-promotion-gate");
+    assert!(
+        ok_output.status.success(),
+        "valid manifest on clean repo must pass: stderr={}",
+        String::from_utf8_lossy(&ok_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok_output.stdout);
+    assert!(stdout.contains("status=eligible"));
+    assert!(stdout.contains("isolation_scope=cooperative_harness_guard"));
+
+    // 2. Manifest carrying an extra unverified contract pin alters aggregate contracts_digest_sha256
+    //    and MUST be rejected instead of circularly echoing loaded.contracts_digest_sha256() (F002).
+    let mut extra_pins = real_contract_pins();
+    extra_pins.push(
+        RevisionPin::from_bytes(
+            "extra-unverified",
+            "contracts/extra.yaml",
+            "1.0.0",
+            b"extra: true\n",
+        )
+        .expect("extra pin"),
+    );
+    let proof_artifact = ArtifactRecord::from_bytes(
+        "proof",
+        ArtifactKind::TestReport,
+        "artifacts/proof.json",
+        "application/json",
+        ArtifactOrigin::Synthetic,
+        br#"{"verified":true}"#,
+    )
+    .expect("proof artifact");
+    let extra_pin_manifest =
+        EvidenceManifestBuilder::new(real_build_identity(&commit, true), real_configuration())
+            .contract_revisions(extra_pins)
+            .add_fixture_revision(real_fixture_pin())
+            .add_environment(real_environment())
+            .add_artifact(proof_artifact.clone())
+            .add_check(
+                CheckEvidence::passed(
+                    "isolated-qualification-run",
+                    ["R007", "R010"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(proof_artifact.sha256.clone())
+                .with_artifact_id("proof"),
+            )
+            .add_check(
+                CheckEvidence::passed(
+                    "scenario-night-wire",
+                    ["R005", "R006", "R007"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(proof_artifact.sha256.clone())
+                .with_artifact_id("proof"),
+            )
+            .build()
+            .expect("build extra-pin manifest");
+    let extra_pin_path = temp_dir.path().join("extra-pin-manifest.json");
+    extra_pin_manifest
+        .write_immutable(&extra_pin_path)
+        .expect("write extra-pin manifest");
+    let extra_pin_output = Command::new(&bin)
+        .args([
+            "--repo-root",
+            temp_repo.to_str().expect("utf8 path"),
+            "--expected-git-commit",
+            &commit,
+            "--manifest",
+            extra_pin_path.to_str().expect("utf8 path"),
+            "--require-clean-worktree",
+        ])
+        .output()
+        .expect("run terminalq-promotion-gate on extra-pin manifest");
+    assert!(
+        !extra_pin_output.status.success(),
+        "manifest with extra unverified contract pin must be rejected fail-closed"
+    );
+
+    // 3. Manifest omitting isolation_scope from configuration.settings must be rejected (F003).
+    let no_scope_config = ConfigurationIdentity::new(
+        "synthetic_isolated",
+        "night-wire-standard-v1",
+        [("live_smoke", false)],
+        [("heartbeat_interval_ms", json!(50))],
+    )
+    .expect("config without isolation_scope");
+    let no_scope_manifest =
+        EvidenceManifestBuilder::new(real_build_identity(&commit, true), no_scope_config)
+            .contract_revisions(real_contract_pins())
+            .add_fixture_revision(real_fixture_pin())
+            .add_environment(real_environment())
+            .add_artifact(proof_artifact.clone())
+            .add_check(
+                CheckEvidence::passed(
+                    "isolated-qualification-run",
+                    ["R007", "R010"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(proof_artifact.sha256.clone())
+                .with_artifact_id("proof"),
+            )
+            .add_check(
+                CheckEvidence::passed(
+                    "scenario-night-wire",
+                    ["R005", "R006", "R007"],
+                    true,
+                    "linux-x86_64-ci",
+                    "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate",
+                )
+                .with_outcome_sha256(proof_artifact.sha256)
+                .with_artifact_id("proof"),
+            )
+            .build()
+            .expect("build manifest without isolation_scope");
+    let no_scope_path = temp_dir.path().join("no-scope-manifest.json");
+    no_scope_manifest
+        .write_immutable(&no_scope_path)
+        .expect("write no-scope manifest");
+    let no_scope_output = Command::new(&bin)
+        .args([
+            "--repo-root",
+            temp_repo.to_str().expect("utf8 path"),
+            "--expected-git-commit",
+            &commit,
+            "--manifest",
+            no_scope_path.to_str().expect("utf8 path"),
+            "--require-clean-worktree",
+        ])
+        .output()
+        .expect("run terminalq-promotion-gate on no-scope manifest");
+    assert!(
+        !no_scope_output.status.success(),
+        "manifest missing configuration.settings.isolation_scope must fail closed"
+    );
+
+    // 4. --manifest with --require-clean-worktree rejects a dirty repository worktree (F002).
+    fs::write(temp_repo.join("untracked-dirty.txt"), "dirty\n").expect("create dirty file");
+    let dirty_output = Command::new(&bin)
+        .args([
+            "--repo-root",
+            temp_repo.to_str().expect("utf8 path"),
+            "--expected-git-commit",
+            &commit,
+            "--manifest",
+            valid_path.to_str().expect("utf8 path"),
+            "--require-clean-worktree",
+        ])
+        .output()
+        .expect("run terminalq-promotion-gate on dirty repo");
+    assert!(
+        !dirty_output.status.success(),
+        "--manifest with --require-clean-worktree must fail closed on dirty repo"
+    );
+    assert!(
+        String::from_utf8_lossy(&dirty_output.stderr).contains("dirty"),
+        "expected dirty worktree error, got: {}",
+        String::from_utf8_lossy(&dirty_output.stderr)
+    );
+
+    // 5. `-h` in option-value position is treated as a value, not as `--help` (F010).
+    let help_as_value = Command::new(&bin)
+        .args([
+            "--repo-root",
+            temp_repo.to_str().expect("utf8 path"),
+            "--manifest",
+            "-h",
+        ])
+        .output()
+        .expect("run terminalq-promotion-gate with --manifest -h");
+    assert!(
+        !help_as_value.status.success(),
+        "--manifest -h must treat -h as a manifest path and fail rather than printing help"
+    );
 }
