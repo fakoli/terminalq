@@ -59,6 +59,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct LifecycleApiHarness {
     owner_app: Router,
+    owner_lifecycle_state: PrivacyLifecycleRoutesState,
     member_app: Router,
     bot_app: Router,
     memory_store: MemoryStore,
@@ -217,18 +218,24 @@ async fn boot_harness(label: &str) -> LifecycleApiHarness {
     let member_cookie = bootstrap_cookie(&member_auth, SECRET_MEMBER).await;
     let bot_cookie = bootstrap_cookie(&bot_auth, SECRET_BOT).await;
 
-    let build_app = |auth: AuthState| {
+    let build_app = |auth: AuthState| -> (Router, PrivacyLifecycleRoutesState) {
         let mem_state = MemoryRoutesState::new(auth.clone(), memory_store.clone())
             .with_clock(make_clock(Arc::clone(&clock_secs)));
         let life_state = PrivacyLifecycleRoutesState::new(auth, lifecycle_store.clone())
             .with_clock(make_clock(Arc::clone(&clock_secs)));
-        compose_memory_lifecycle_router(mem_state, life_state)
+        let app = compose_memory_lifecycle_router(mem_state, life_state.clone());
+        (app, life_state)
     };
 
+    let (owner_app, owner_lifecycle_state) = build_app(owner_auth);
+    let (member_app, _) = build_app(member_auth);
+    let (bot_app, _) = build_app(bot_auth);
+
     LifecycleApiHarness {
-        owner_app: build_app(owner_auth),
-        member_app: build_app(member_auth),
-        bot_app: build_app(bot_auth),
+        owner_app,
+        owner_lifecycle_state,
+        member_app,
+        bot_app,
         memory_store,
         lifecycle_store,
         pool,
@@ -759,21 +766,35 @@ async fn enforces_cookie_auth_loopback_host_origin_no_store_bot_403_and_duplicat
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_no_store_headers(&hdr);
 
-    // 6. Bot caller -> 403.
-    let (st, hdr, _) = send_raw(
-        &h.bot_app,
-        Method::POST,
-        "/api/v1/me/exports",
-        Some(&h.bot_cookie),
-        Some(LOOPBACK_HOST),
-        Some(LOOPBACK_ORIGIN),
-        Some("application/json"),
-        &[],
-        Some(valid_body),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_no_store_headers(&hdr);
+    // 6. Bot caller -> 403 even on malformed JSON, wrong Content-Type or extra query params.
+    for (uri, ct, payload) in [
+        ("/api/v1/me/exports", Some("application/json"), valid_body),
+        (
+            "/api/v1/me/exports",
+            Some("application/json"),
+            r#"{"format":"json","format":"xml"}"#,
+        ),
+        ("/api/v1/me/exports?extra=1", Some("text/plain"), "not-json"),
+    ] {
+        let (st, hdr, _) = send_raw(
+            &h.bot_app,
+            Method::POST,
+            uri,
+            Some(&h.bot_cookie),
+            Some(LOOPBACK_HOST),
+            Some(LOOPBACK_ORIGIN),
+            ct,
+            &[],
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "bot request to {uri} must fail closed with 403 before payload validation"
+        );
+        assert_no_store_headers(&hdr);
+    }
 
     // 7. Duplicate JSON keys -> 400 ValidationProblem (never 422).
     let (st, hdr, body) = send_raw(
@@ -1446,8 +1467,14 @@ async fn http_post_me_exports_validates_openapi_json_markdown_isolation_and_idem
         assert!(!md.contains(forbidden));
     }
 
-    // 8. Forgetting `m1_v2_id` invalidates cached idempotency replay (409 policy_changed)
+    // 8. Forgetting `m1_v2_id` immediately scrubs cached export payloads from RAM
+    // (before any replay occurs), invalidates cached idempotency replay (409 policy_changed)
     // and fresh export excludes it cleanly.
+    assert!(
+        h.owner_lifecycle_state
+            .has_cached_exports_for_owner("prn_owner_human"),
+        "idempotent export should be cached prior to forget"
+    );
     let (st, _, _) = send_raw(
         &h.owner_app,
         Method::DELETE,
@@ -1461,6 +1488,11 @@ async fn http_post_me_exports_validates_openapi_json_markdown_isolation_and_idem
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert!(
+        !h.owner_lifecycle_state
+            .has_cached_exports_for_owner("prn_owner_human"),
+        "DELETE /api/v1/memories/{{id}} must immediately scrub cached owner export payloads from RAM"
+    );
 
     let (st, hdr, stale_replay) = send_raw(
         &h.owner_app,

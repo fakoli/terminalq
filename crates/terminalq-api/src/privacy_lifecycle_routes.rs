@@ -66,10 +66,7 @@ const MAX_IDEMPOTENCY_ENTRIES: usize = 1_024;
 
 #[derive(Clone)]
 enum CachedExportOutcome {
-    Response {
-        status: StatusCode,
-        body_json: serde_json::Value,
-    },
+    Response(serde_json::Value),
     Revoked,
 }
 
@@ -118,9 +115,17 @@ impl BoundedExportIdempotencyMap {
         self.entries.insert(key, entry);
     }
 
-    fn mark_revoked(&mut self, key: &(String, String)) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.outcome = CachedExportOutcome::Revoked;
+    fn has_live_entries_for_owner(&self, owner_principal_id: &str) -> bool {
+        self.entries.iter().any(|((owner, _), entry)| {
+            owner == owner_principal_id && matches!(entry.outcome, CachedExportOutcome::Response(_))
+        })
+    }
+
+    fn sweep_stale_owner_epochs(&mut self, owner_principal_id: &str, current_epoch: u64) {
+        for ((owner, _), entry) in &mut self.entries {
+            if owner == owner_principal_id && entry.revocation_epoch != current_epoch {
+                entry.outcome = CachedExportOutcome::Revoked;
+            }
         }
     }
 
@@ -189,6 +194,15 @@ impl PrivacyLifecycleRoutesState {
         }
     }
 
+    /// Returns true if any non-revoked export response payload is currently
+    /// cached in RAM for `owner_principal_id`.
+    pub fn has_cached_exports_for_owner(&self, owner_principal_id: &str) -> bool {
+        self.idempotency
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.has_live_entries_for_owner(owner_principal_id))
+    }
+
     fn now_utc(&self) -> DateTime<Utc> {
         (self.clock)()
     }
@@ -217,12 +231,48 @@ pub fn router(state: PrivacyLifecycleRoutesState) -> Router {
 /// Composes `crate::memory_routes::router` (`/api/v1/memories*` including
 /// `PATCH /api/v1/memories/{memory_id}`, `POST /api/v1/memories/{memory_id}/correct`,
 /// suggestions and forgetting) with [`router`] (`POST /api/v1/me/exports`)
-/// without route collisions.
+/// without route collisions, automatically scrubbing cached owner export
+/// payloads from RAM whenever `DELETE /api/v1/memories/{memory_id}` succeeds.
 pub fn compose_memory_lifecycle_router(
     memory_state: MemoryRoutesState,
     lifecycle_state: PrivacyLifecycleRoutesState,
 ) -> Router {
-    memory_routes::router(memory_state).merge(router(lifecycle_state))
+    let scrub_state = lifecycle_state.clone();
+    memory_routes::router(memory_state)
+        .merge(router(lifecycle_state))
+        .layer(middleware::from_fn_with_state(
+            scrub_state,
+            scrub_cached_exports_on_memory_forget,
+        ))
+}
+
+async fn scrub_cached_exports_on_memory_forget(
+    State(state): State<PrivacyLifecycleRoutesState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let forget_owner = if *request.method() == axum::http::Method::DELETE
+        && is_memory_item_delete_path(request.uri().path())
+    {
+        routes::authenticated_session(&state.auth, request.headers())
+            .filter(|session| session.principal.kind == "human")
+            .map(|session| session.principal.principal_id.to_owned())
+    } else {
+        None
+    };
+
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        if let Some(owner_id) = forget_owner {
+            state.invalidate_for_owner(&owner_id);
+        }
+    }
+    response
+}
+
+fn is_memory_item_delete_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/memories/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 async fn enforce_lifecycle_request_safety(request: Request, next: Next) -> Response {
@@ -276,6 +326,15 @@ async fn create_privacy_export(
         Ok(caller) => caller,
         Err(response) => return response,
     };
+
+    // Fail closed with HTTP 403 for bot sessions before parsing or validating
+    // request parameters, headers or JSON payloads.
+    if caller.bot_attribution().is_some()
+        || !matches!(caller.identity(), CallerIdentity::Human { .. })
+    {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, ME_EXPORTS_PATH)
+            .into_response();
+    }
 
     if uri.query().is_some() {
         return routes::validation(
@@ -354,45 +413,50 @@ async fn create_privacy_export(
         None => None,
     };
 
-    // Fail closed for bot sessions before checking/storing idempotency keys.
-    if caller.bot_attribution().is_some()
-        || !matches!(caller.identity(), CallerIdentity::Human { .. })
-    {
-        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, ME_EXPORTS_PATH)
-            .into_response();
-    }
-
     let owner_id = caller.initiating_user_id();
     let include_superseded = req.include_superseded.unwrap_or(false);
     let include_excluded = req.include_excluded.unwrap_or(false);
-    let fingerprint = fingerprint_export_request(
-        format,
-        parsed_scopes.as_deref(),
-        include_superseded,
-        include_excluded,
-    );
 
     let _idem_guard = match req.idempotency_key.as_deref() {
         Some(key) => acquire_idempotency_lock(&state.idempotency, owner_id.as_str(), key).await,
         None => None,
     };
 
-    let current_revocation_epoch = match state
-        .lifecycle_store
-        .current_owner_revocation_epoch(owner_id)
-        .await
-    {
-        Ok(epoch) => epoch,
-        Err(err) => return lifecycle_error_response(ME_EXPORTS_PATH, err),
+    let needs_epoch_check =
+        req.idempotency_key.is_some() || state.has_cached_exports_for_owner(owner_id.as_str());
+    let current_revocation_epoch = if needs_epoch_check {
+        match state
+            .lifecycle_store
+            .current_owner_revocation_epoch(owner_id)
+            .await
+        {
+            Ok(epoch) => {
+                sweep_stale_owner_exports(&state.idempotency, owner_id.as_str(), epoch);
+                Some(epoch)
+            }
+            Err(err) => return lifecycle_error_response(ME_EXPORTS_PATH, err),
+        }
+    } else {
+        None
     };
 
-    if let Some(key) = req.idempotency_key.as_deref() {
+    let idempotency_ctx = req.idempotency_key.as_deref().map(|key| {
+        let fingerprint = fingerprint_export_request(
+            format,
+            parsed_scopes.as_deref(),
+            include_superseded,
+            include_excluded,
+        );
+        (key, fingerprint)
+    });
+
+    if let (Some((key, fingerprint)), Some(epoch)) = (idempotency_ctx, current_revocation_epoch) {
         if let Some(cached) = check_export_idempotency(
             &state.idempotency,
             owner_id.as_str(),
             key,
             &fingerprint,
-            current_revocation_epoch,
+            epoch,
             ME_EXPORTS_PATH,
         ) {
             return cached;
@@ -420,24 +484,26 @@ async fn create_privacy_export(
 
     // Re-check owner revocation epoch after the snapshot to ensure a concurrent
     // forget cannot slip into the in-memory idempotency cache.
-    if let Some(key) = req.idempotency_key.as_deref() {
+    if let (Some((key, fingerprint)), Some(pre_epoch)) = (idempotency_ctx, current_revocation_epoch)
+    {
         let post_epoch = state
             .lifecycle_store
             .current_owner_revocation_epoch(owner_id)
             .await
             .unwrap_or(u64::MAX);
-        if post_epoch == current_revocation_epoch {
+        if post_epoch == pre_epoch {
             if let Ok(value) = serde_json::to_value(&export) {
                 store_export_idempotency(
                     &state.idempotency,
                     owner_id.as_str(),
                     key,
                     fingerprint,
-                    current_revocation_epoch,
-                    StatusCode::OK,
+                    pre_epoch,
                     value,
                 );
             }
+        } else {
+            sweep_stale_owner_exports(&state.idempotency, owner_id.as_str(), post_epoch);
         }
     }
 
@@ -584,6 +650,16 @@ async fn acquire_idempotency_lock(
     Some(lock.lock_owned().await)
 }
 
+fn sweep_stale_owner_exports(
+    cache: &ExportIdempotencyCache,
+    principal_id: &str,
+    current_revocation_epoch: u64,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        guard.sweep_stale_owner_epochs(principal_id, current_revocation_epoch);
+    }
+}
+
 fn check_export_idempotency(
     cache: &ExportIdempotencyCache,
     principal_id: &str,
@@ -602,15 +678,15 @@ fn check_export_idempotency(
         ));
     }
     if entry.revocation_epoch != current_revocation_epoch {
-        guard.mark_revoked(&map_key);
+        guard.sweep_stale_owner_epochs(principal_id, current_revocation_epoch);
         return Some(privacy_conflict_response(
             PrivacyConflictCode::PolicyChanged,
             instance,
         ));
     }
     match entry.outcome {
-        CachedExportOutcome::Response { status, body_json } => {
-            Some(routes::json_response(status, body_json))
+        CachedExportOutcome::Response(body_json) => {
+            Some(routes::json_response(StatusCode::OK, body_json))
         }
         CachedExportOutcome::Revoked => Some(privacy_conflict_response(
             PrivacyConflictCode::PolicyChanged,
@@ -625,7 +701,6 @@ fn store_export_idempotency(
     key: &str,
     fingerprint: [u8; 32],
     revocation_epoch: u64,
-    status: StatusCode,
     body_json: serde_json::Value,
 ) {
     if let Ok(mut guard) = cache.lock() {
@@ -634,7 +709,7 @@ fn store_export_idempotency(
             CachedExportEntry {
                 fingerprint,
                 revocation_epoch,
-                outcome: CachedExportOutcome::Response { status, body_json },
+                outcome: CachedExportOutcome::Response(body_json),
             },
         );
     }
@@ -817,7 +892,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn revocation_epoch_change_scrubs_cached_export_and_returns_409_policy_changed() {
+    fn revocation_epoch_change_sweeps_all_cached_exports_for_owner_and_returns_409_policy_changed()
+    {
         let cache: ExportIdempotencyCache =
             Arc::new(Mutex::new(BoundedExportIdempotencyMap::default()));
         let fingerprint = fingerprint_export_request(PrivacyExportFormat::Json, None, false, false);
@@ -828,8 +904,15 @@ mod tests {
             "idem_exp_001",
             fingerprint,
             1,
-            StatusCode::OK,
             serde_json::json!({ "export_id": "exp_test01", "items": [{ "content": "Sensitive" }] }),
+        );
+        store_export_idempotency(
+            &cache,
+            "prn_owner_human",
+            "idem_exp_002",
+            fingerprint,
+            1,
+            serde_json::json!({ "export_id": "exp_test02", "items": [{ "content": "Sensitive 2" }] }),
         );
 
         // Same epoch replays cached 200.
@@ -844,7 +927,7 @@ mod tests {
         .expect("cache hit at same epoch");
         assert_eq!(hit.status(), StatusCode::OK);
 
-        // Epoch bumped (memory forgotten) scrubs entry and fails closed with 409 policy_changed.
+        // Epoch bumped (memory forgotten) sweeps ALL entries for the owner and fails closed with 409.
         let revoked = check_export_idempotency(
             &cache,
             "prn_owner_human",
@@ -857,9 +940,12 @@ mod tests {
         assert_eq!(revoked.status(), StatusCode::CONFLICT);
 
         let guard = cache.lock().expect("lock cache");
-        let entry = guard
-            .get(&("prn_owner_human".to_owned(), "idem_exp_001".to_owned()))
-            .expect("entry present");
-        assert!(matches!(entry.outcome, CachedExportOutcome::Revoked));
+        assert!(!guard.has_live_entries_for_owner("prn_owner_human"));
+        for key in ["idem_exp_001", "idem_exp_002"] {
+            let entry = guard
+                .get(&("prn_owner_human".to_owned(), key.to_owned()))
+                .expect("entry present");
+            assert!(matches!(entry.outcome, CachedExportOutcome::Revoked));
+        }
     }
 }
