@@ -154,7 +154,15 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
         "SECRET-PRIVATE-MARKER"
     );
 
-    let after = run_tq(&["diagnose", "--home", &home_arg, "--mode", "synthetic"]);
+    let after = run_tq(&[
+        "diagnose",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        "0",
+    ]);
     assert!(after.status.success());
     let after_text = String::from_utf8_lossy(&after.stdout);
     assert!(after_text.contains("startup_stage: prepared"));
@@ -429,7 +437,8 @@ fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     let mut health = String::new();
     stream.read_to_string(&mut health).expect("read health");
     assert!(health.starts_with("HTTP/1.1 200"));
-    assert!(health.contains("\"status\":\"ready\""));
+    assert!(health.contains("\"status\":\"ok\""));
+    assert!(health.contains("\"startup_stage\":\"ready\""));
     assert!(health.contains("\"mode\":\"synthetic\""));
     assert!(health.contains(&format!(
         "\"schema_version\":{}",
@@ -842,7 +851,8 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
         .expect("write health request");
     let mut health = String::new();
     stream.read_to_string(&mut health).expect("read health");
-    assert!(health.contains("\"status\":\"ready\""));
+    assert!(health.contains("\"status\":\"ok\""));
+    assert!(health.contains("\"startup_stage\":\"ready\""));
     assert!(health.contains("\"mode\":\"live\""));
     assert!(health.contains("\"store_configured\":true"));
     drop(child);
@@ -1715,7 +1725,7 @@ fn setup_fails_without_touching_active_store_while_server_owns_it() {
         &format!("GET /api/v1/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
     );
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-    assert!(health.contains("\"status\":\"ready\""), "{health}");
+    assert!(health.contains("\"status\":\"ok\""), "{health}");
 
     child_guard.0.kill().expect("stop tq start");
     child_guard.0.wait().expect("wait for tq start");
@@ -1799,7 +1809,7 @@ fn concurrent_setup_and_start_serialize_without_store_corruption() {
             &format!("GET /api/v1/health HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
         );
         assert!(health.starts_with("HTTP/1.1 200"), "{health}");
-        assert!(health.contains("\"status\":\"ready\""), "{health}");
+        assert!(health.contains("\"status\":\"ok\""), "{health}");
         start_child.kill().expect("stop concurrent tq start");
         start_child.wait().expect("wait for concurrent tq start");
     } else {
@@ -1826,7 +1836,15 @@ fn concurrent_setup_and_start_serialize_without_store_corruption() {
         final_setup.status.success(),
         "repeat setup succeeds after concurrent processes finish"
     );
-    let diagnose = run_tq(&["diagnose", "--home", &home_arg, "--mode", "synthetic"]);
+    let diagnose = run_tq(&[
+        "diagnose",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        "0",
+    ]);
     assert!(diagnose.status.success(), "diagnose succeeds");
     assert!(
         String::from_utf8_lossy(&diagnose.stdout).contains("startup_stage: prepared"),
@@ -1978,6 +1996,173 @@ fn start_with_allowed_origin_creates_private_remote_handoff_and_accepts_https_or
     assert!(
         !handoff_path.exists(),
         "remote handoff file must be deleted after bootstrap exchange"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn diagnose_rejects_503_or_legacy_ready_and_accepts_status_ok_health_probe() {
+    let home = scratch_home("diagnose-health-parse");
+    let home_arg = home.to_string_lossy().to_string();
+    let setup = run_tq(&["setup", "--home", &home_arg, "--mode", "synthetic"]);
+    assert!(setup.status.success(), "setup failed");
+
+    let config =
+        terminalq_api::config::AppConfig::new(&home, terminalq_api::config::Mode::Synthetic);
+    let instance_id = terminalq_api::health::instance_identity(&config);
+
+    // 1. Mock HTTP/1.1 503 carrying `"status":"ok"` must be rejected by `tq diagnose`.
+    let listener_503 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 503 mock");
+    let port_503 = listener_503.local_addr().expect("503 addr").port();
+    let id_503 = instance_id.clone();
+    let mock_503 = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_503.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body = format!(r#"{{"status":"ok","mode":"synthetic","instance_id":"{id_503}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let diag_503 = run_tq(&[
+        "diagnose",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        &port_503.to_string(),
+    ]);
+    let _ = mock_503.join();
+    let out_503 = String::from_utf8_lossy(&diag_503.stdout);
+    assert!(
+        out_503.contains("startup_stage: unconfigured"),
+        "503 response must not be accepted as running TerminalQ: {out_503}"
+    );
+
+    // 2. Mock HTTP/1.1 200 carrying legacy `"status":"ready"` must be rejected by `tq diagnose`.
+    let listener_legacy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind legacy mock");
+    let port_legacy = listener_legacy.local_addr().expect("legacy addr").port();
+    let id_legacy = instance_id.clone();
+    let mock_legacy = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_legacy.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body =
+                format!(r#"{{"status":"ready","mode":"synthetic","instance_id":"{id_legacy}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let diag_legacy = run_tq(&[
+        "diagnose",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        &port_legacy.to_string(),
+    ]);
+    let _ = mock_legacy.join();
+    let out_legacy = String::from_utf8_lossy(&diag_legacy.stdout);
+    assert!(
+        out_legacy.contains("startup_stage: unconfigured"),
+        "legacy status=ready must not be accepted as running TerminalQ: {out_legacy}"
+    );
+
+    // 3. Mock HTTP/1.1 200 carrying `"status":"ok"` + matching mode & instance_id is accepted!
+    let listener_ok = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ok mock");
+    let port_ok = listener_ok.local_addr().expect("ok addr").port();
+    let mock_ok = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_ok.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body =
+                format!(r#"{{"status":"ok","mode":"synthetic","instance_id":"{instance_id}"}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    let diag_ok = run_tq(&[
+        "diagnose",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        &port_ok.to_string(),
+    ]);
+    let _ = mock_ok.join();
+    let out_ok = String::from_utf8_lossy(&diag_ok.stdout);
+    assert!(
+        diag_ok.status.success() && out_ok.contains("startup_stage: prepared"),
+        "valid status=ok health probe must be accepted: {out_ok}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_port_and_allowed_origin_env_vars_return_explicit_cli_errors() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let home = scratch_home("non-utf8-env");
+    let home_arg = home.to_string_lossy().to_string();
+    let bad_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+
+    let bad_port = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args(["diagnose", "--home", &home_arg, "--mode", "synthetic"])
+        .env("TERMINALQ_PORT", &bad_utf8)
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("run tq diagnose with non-utf8 port");
+    assert!(
+        !bad_port.status.success(),
+        "non-UTF-8 TERMINALQ_PORT must fail"
+    );
+    let port_stderr = String::from_utf8_lossy(&bad_port.stderr);
+    assert!(
+        port_stderr.contains("invalid port"),
+        "expected explicit invalid port error, got: {port_stderr}"
+    );
+
+    let bad_origin = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+        ])
+        .env("TERMINALQ_ALLOWED_ORIGIN", &bad_utf8)
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_PORT")
+        .output()
+        .expect("run tq start with non-utf8 allowed origin");
+    assert!(
+        !bad_origin.status.success(),
+        "non-UTF-8 TERMINALQ_ALLOWED_ORIGIN must fail"
+    );
+    let origin_stderr = String::from_utf8_lossy(&bad_origin.stderr);
+    assert!(
+        origin_stderr.contains("invalid allowed origin"),
+        "expected explicit invalid allowed origin error, got: {origin_stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&home);

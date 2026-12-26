@@ -852,7 +852,7 @@ impl IsolatedSseApp {
             .start_dispatcher()
             .with_progress_schedule(ProgressSchedule::ObservationWindow(Duration::ZERO));
         let report = HealthReport::for_config(&config, &LiveDependencies::default());
-        assert_eq!(report.status, HealthStatus::Ready);
+        assert_eq!(report.status, HealthStatus::Ok);
         assert!(report.synthetic_isolated);
         assert!(!config.live_root.join("store.sqlite3").exists());
 

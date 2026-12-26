@@ -37,8 +37,8 @@ use crate::submission::{
 };
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -1800,7 +1800,11 @@ struct LivePortfolioRouteState {
 /// Builds the authenticated live portfolio & provider-status router.
 pub fn router(auth: AuthState, service: LivePortfolioService) -> Router {
     Router::new()
-        .route(PORTFOLIO_IMPORTS_PATH, post(create_portfolio_import))
+        .route(
+            PORTFOLIO_IMPORTS_PATH,
+            post(create_portfolio_import)
+                .layer(DefaultBodyLimit::max(MAX_PORTFOLIO_IMPORT_BODY_BYTES)),
+        )
         .route(
             PORTFOLIO_IMPORTS_LATEST_PATH,
             get(get_latest_portfolio_import),
@@ -3739,7 +3743,15 @@ pub(crate) fn parse_strict_json_body<T: DeserializeOwned>(
 ) -> Result<T, Response> {
     let bytes = match body {
         Ok(b) => b,
-        Err(_) => {
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return Err(validation_no_store(
+                    instance,
+                    "$body",
+                    "payload_too_large",
+                    "Request body exceeds the maximum permitted byte limit.",
+                ));
+            }
             return Err(validation_no_store(
                 instance,
                 "$body",

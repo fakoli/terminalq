@@ -1,14 +1,15 @@
 //! Authenticated transport for the scripted Night Wire submission operation.
 
 use crate::auth::AuthState;
-use crate::night_wire_mandate::{MandateUpdateRequest, handle_update_mandate};
+use crate::night_wire_mandate::handle_update_mandate;
 use crate::routes;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
-use axum::{Json, Router};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
@@ -375,7 +376,7 @@ async fn update_mandate(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<MandateUpdateRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     handle_update_mandate(
         &state.auth,
@@ -383,7 +384,7 @@ async fn update_mandate(
         path,
         uri,
         headers,
-        payload,
+        body,
     )
     .await
 }
@@ -451,7 +452,7 @@ async fn submit(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<SubmissionRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     const FALLBACK_INSTANCE: &str = "/api/v1/rooms/_/submissions";
     let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
@@ -482,9 +483,17 @@ async fn submit(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return submission_json_rejection_problem(instance, &rejection),
+    let bytes = match routes::extract_strict_json_bytes(
+        instance,
+        body,
+        routes::DEFAULT_JSON_BODY_LIMIT_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let request = match serde_json::from_slice::<SubmissionRequest>(&bytes) {
+        Ok(request) => request,
+        Err(error) => return submission_serde_error_problem(instance, &error),
     };
     if let Err(error) = request.validate() {
         return request_validation_problem(instance, error);
@@ -511,8 +520,8 @@ async fn submit(
     }
 }
 
-fn submission_json_rejection_problem(instance: &str, rejection: &JsonRejection) -> Response {
-    let text = rejection.body_text();
+fn submission_serde_error_problem(instance: &str, error: &serde_json::Error) -> Response {
+    let text = error.to_string();
     if text.contains("unknown field") {
         return routes::validation(
             instance,

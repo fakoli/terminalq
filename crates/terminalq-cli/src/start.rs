@@ -202,7 +202,7 @@ fn write_readiness(
         None => String::new(),
     };
     match report.status {
-        HealthStatus::Ready => {
+        HealthStatus::Ok => {
             writeln!(
                 stdout,
                 "TerminalQ ready: http://{local} mode={} status=ready{remote_suffix}",
@@ -210,12 +210,13 @@ fn write_readiness(
             )
             .map_err(|error| format!("cannot write readiness: {error}"))?;
         }
-        HealthStatus::Unconfigured => {
+        HealthStatus::Degraded | HealthStatus::Unconfigured => {
             writeln!(
                 stdout,
-                "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}{remote_suffix}",
+                "TerminalQ unconfigured: http://{local} mode={} status={} remediation={}{remote_suffix}",
                 config.mode.as_str(),
-                report.remediation.as_deref().unwrap_or("none")
+                report.status.as_str(),
+                report.primary_remediation().unwrap_or("none")
             )
             .map_err(|error| format!("cannot write readiness: {error}"))?;
         }
@@ -313,9 +314,7 @@ pub fn run_blocking_with_allowed_origin(
             let cleanup_auth = auth.clone();
             let cleanup = tokio::spawn(async move {
                 let deadline = tokio::time::Instant::now() + handoff_lifetime;
-                while cleanup_auth.bootstrap_pending()
-                    && tokio::time::Instant::now() < deadline
-                {
+                while cleanup_auth.bootstrap_pending() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 cleanup_auth.expire_bootstrap();

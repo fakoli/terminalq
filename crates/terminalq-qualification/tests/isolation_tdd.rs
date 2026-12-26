@@ -2171,16 +2171,64 @@ async fn caching_diagnostics_snapshot_scope_and_scenarios_prevent_private_conten
         .and_then(|c| c.strip_prefix("tq_session="))
         .expect("second_owner cookie secret");
 
-    for path in ["/api/v1/health", "/api/v1/diagnostics", "/api/v1/mode"] {
+    let health_resp = outsider
+        .request_json(Method::GET, "/api/v1/health", None, false)
+        .await
+        .unwrap_or_else(|err| panic!("GET /api/v1/health failed: {err}"));
+    assert_eq!(
+        health_resp.status,
+        StatusCode::OK,
+        "GET /api/v1/health must succeed unauthenticated"
+    );
+    assert_cache_control_no_store("/api/v1/health", &health_resp.headers);
+    assert_no_private_content(
+        "/api/v1/health",
+        &health_resp.body.to_string(),
+        &[
+            owner_cookie_secret,
+            second_cookie_secret,
+            OWNER_PRINCIPAL.display_name,
+            SECOND_OWNER_PRINCIPAL.display_name,
+            PRIVATE_ALPHA_ROOM_ID,
+        ],
+    );
+
+    for path in ["/api/v1/diagnostics", "/api/v1/mode"] {
         let resp = outsider
             .request_json(Method::GET, path, None, false)
             .await
             .unwrap_or_else(|err| panic!("GET {path} failed: {err}"));
-        assert_eq!(resp.status, StatusCode::OK, "GET {path} must succeed");
+        assert_eq!(
+            resp.status,
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated GET {path} must fail closed with 401"
+        );
         assert_cache_control_no_store(path, &resp.headers);
         assert_no_private_content(
             path,
             &resp.body.to_string(),
+            &[
+                owner_cookie_secret,
+                second_cookie_secret,
+                OWNER_PRINCIPAL.display_name,
+                SECOND_OWNER_PRINCIPAL.display_name,
+                PRIVATE_ALPHA_ROOM_ID,
+            ],
+        );
+
+        let authed_resp = owner
+            .request_json(Method::GET, path, None, true)
+            .await
+            .unwrap_or_else(|err| panic!("authenticated GET {path} failed: {err}"));
+        assert_eq!(
+            authed_resp.status,
+            StatusCode::OK,
+            "authenticated GET {path} must succeed"
+        );
+        assert_cache_control_no_store(path, &authed_resp.headers);
+        assert_no_private_content(
+            path,
+            &authed_resp.body.to_string(),
             &[
                 owner_cookie_secret,
                 second_cookie_secret,

@@ -15,9 +15,9 @@ use crate::submission::{
     ExpectedRevision, INVALID_REVISION_MARKER, deserialize_non_null_revision, safe_room_instance,
     valid_idempotency_key,
 };
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::Path;
-use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -170,7 +170,7 @@ pub(crate) async fn handle_update_mandate(
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     headers: HeaderMap,
-    payload: Result<Json<MandateUpdateRequest>, JsonRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let Some(session) = routes::authenticated_session(auth, &headers) else {
         return routes::unauthorized(FALLBACK_MANDATE_INSTANCE);
@@ -213,9 +213,17 @@ pub(crate) async fn handle_update_mandate(
             "A valid JSON request body is required.",
         );
     }
-    let request = match payload {
-        Ok(Json(request)) => request,
-        Err(rejection) => return json_rejection_problem(instance, &rejection),
+    let bytes = match routes::extract_strict_json_bytes(
+        instance,
+        body,
+        routes::DEFAULT_JSON_BODY_LIMIT_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let request = match serde_json::from_slice::<MandateUpdateRequest>(&bytes) {
+        Ok(request) => request,
+        Err(error) => return serde_error_problem(instance, &error),
     };
     if let Err(errors) = request.validate() {
         return ProblemDetails::validation(instance, errors).into_response();
@@ -260,8 +268,8 @@ pub(crate) async fn handle_update_mandate(
     }
 }
 
-fn json_rejection_problem(instance: &str, rejection: &JsonRejection) -> Response {
-    let text = rejection.body_text();
+fn serde_error_problem(instance: &str, error: &serde_json::Error) -> Response {
+    let text = error.to_string();
     if text.contains("unknown field") {
         return routes::validation(
             instance,

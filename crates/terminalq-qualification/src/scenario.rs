@@ -1258,8 +1258,11 @@ fn canonical_health_snapshot(value: &Value) -> Result<Value, ScenarioError> {
     Ok(canonicalize_json(&json!({
         "status": value["status"],
         "mode": value["mode"],
-        "application_version": value["application_version"],
+        "app_version": value["app_version"],
         "schema_version": value["schema_version"],
+        "startup_stage": value["startup_stage"],
+        "synthetic": value["synthetic"],
+        "live_configured": value["live_configured"],
         "domain_model_version": value["domain_model_version"],
         "store_configured": value["store_configured"],
         "synthetic_isolated": value["synthetic_isolated"],

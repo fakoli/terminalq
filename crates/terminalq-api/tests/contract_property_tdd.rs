@@ -229,7 +229,7 @@ impl IsolatedContractApp {
             .with_progress_schedule(ProgressSchedule::ObservationWindow(Duration::ZERO));
 
         let report = HealthReport::for_config(&config, &LiveDependencies::default());
-        assert_eq!(report.status, HealthStatus::Ready);
+        assert_eq!(report.status, HealthStatus::Ok);
         assert!(report.synthetic_isolated);
         assert!(!config.live_root.join("store.sqlite3").exists());
 
@@ -1412,11 +1412,25 @@ fn validate_openapi_health_schema(body: &Value) -> Result<(), String> {
         "remediation",
         "generated_at",
     ];
+    let optional = [
+        "live_providers",
+        "instance_id",
+        "domain_model_version",
+        "store_configured",
+        "synthetic_isolated",
+    ];
     let actual: BTreeSet<&str> = object.keys().map(String::as_str).collect();
-    let expected: BTreeSet<&str> = required.into_iter().collect();
-    if actual != expected {
+    let req_set: BTreeSet<&str> = required.into_iter().collect();
+    let allowed: BTreeSet<&str> = req_set
+        .iter()
+        .copied()
+        .chain(optional.into_iter())
+        .collect();
+    let missing: Vec<&str> = req_set.difference(&actual).copied().collect();
+    let extras: Vec<&str> = actual.difference(&allowed).copied().collect();
+    if !missing.is_empty() || !extras.is_empty() {
         return Err(format!(
-            "Health keys mismatch: expected {expected:?}, got {actual:?}"
+            "Health keys mismatch: missing={missing:?}, extras={extras:?}"
         ));
     }
     if !matches!(
@@ -1464,32 +1478,49 @@ fn validate_openapi_health_schema(body: &Value) -> Result<(), String> {
             body["generated_at"]
         ));
     }
+    if let Some(instance_id) = object.get("instance_id") {
+        if !instance_id
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 120)
+        {
+            return Err(format!("invalid Health.instance_id: {instance_id}"));
+        }
+    }
+    if let Some(domain_ver) = object.get("domain_model_version") {
+        if !domain_ver
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 32)
+        {
+            return Err(format!("invalid Health.domain_model_version: {domain_ver}"));
+        }
+    }
+    if let Some(store_configured) = object.get("store_configured") {
+        if !store_configured.is_boolean() {
+            return Err("Health.store_configured must be a boolean".to_owned());
+        }
+    }
+    if let Some(synthetic_isolated) = object.get("synthetic_isolated") {
+        if !synthetic_isolated.is_boolean() {
+            return Err("Health.synthetic_isolated must be a boolean".to_owned());
+        }
+    }
+    if let Some(live_providers) = object.get("live_providers") {
+        if !live_providers.is_array() {
+            return Err("Health.live_providers must be an array".to_owned());
+        }
+    }
     Ok(())
 }
 
 /// Validates the live `HealthReport` emitted by `crates/terminalq-api/src/health.rs`.
 fn validate_runtime_health_report_schema(body: &Value) {
-    assert_exact_object_keys(
-        body,
-        &[
-            "status",
-            "mode",
-            "instance_id",
-            "application_version",
-            "schema_version",
-            "domain_model_version",
-            "store_configured",
-            "synthetic_isolated",
-            "remediation",
-        ],
-        &[],
-        "RuntimeHealthReport",
-    );
-    assert!(matches!(
-        body["status"].as_str(),
-        Some("ready" | "unconfigured")
-    ));
+    validate_openapi_health_schema(body)
+        .expect("live HealthReport must satisfy OpenAPI Health schema");
+    assert_eq!(body["status"].as_str(), Some("ok"));
     assert_eq!(body["mode"].as_str(), Some("synthetic"));
+    assert_eq!(body["startup_stage"].as_str(), Some("ready"));
+    assert_eq!(body["synthetic"].as_bool(), Some(true));
+    assert_eq!(body["live_configured"].as_bool(), Some(false));
     let instance_id = body["instance_id"].as_str().expect("instance_id");
     assert_eq!(instance_id.len(), 16);
     assert!(
@@ -1498,21 +1529,18 @@ fn validate_runtime_health_report_schema(body: &Value) {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "instance_id must be 16 lowercase hex chars: {instance_id:?}"
     );
-    assert_eq!(
-        body["application_version"].as_str(),
-        Some(APPLICATION_VERSION)
-    );
+    assert_eq!(body["app_version"].as_str(), Some(APPLICATION_VERSION));
     assert_eq!(
         body["schema_version"].as_u64(),
         Some(u64::from(STORE_SCHEMA_VERSION))
     );
     assert_eq!(
-        body["domain_model_version"].as_u64(),
-        Some(u64::from(DOMAIN_MODEL_VERSION))
+        body["domain_model_version"].as_str(),
+        Some(format!("{DOMAIN_MODEL_VERSION}.0.0").as_str())
     );
     assert_eq!(body["store_configured"].as_bool(), Some(true));
     assert_eq!(body["synthetic_isolated"].as_bool(), Some(true));
-    assert!(body["remediation"].is_null());
+    assert_eq!(body["remediation"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]
@@ -1584,40 +1612,13 @@ async fn health_session_and_headers_enforce_cache_control_cookie_and_trust_guard
         Some("application/json")
     );
     validate_runtime_health_report_schema(&health_body);
-    // Explicitly pin (rather than mask) the known pre-existing divergence between
-    // `HealthReport` in `crates/terminalq-api/src/health.rs` and OpenAPI `Health`
-    // (`contracts/openapi.yaml#/components/schemas/Health`), whose reconciliation is outside
-    // T506's test-only scope. Once `health.rs` migrates to OpenAPI `Health`, this assertion
-    // fails loudly so the suite immediately switches to `validate_openapi_health_schema(&health_body).unwrap()`.
-    assert!(
-        validate_openapi_health_schema(&health_body).is_err(),
-        "live /api/v1/health now satisfies OpenAPI Health; replace this drift pin with validate_openapi_health_schema(&health_body).unwrap()"
-    );
-
-    let (diag_status, diag_headers, diag_body) =
-        send_json(&router, Method::GET, "/api/v1/diagnostics", None, None).await;
-    assert_eq!(diag_status, StatusCode::OK);
-    assert_cache_control_no_store(&diag_headers);
-    assert_eq!(
-        diag_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-        Some("application/json")
-    );
-    validate_runtime_health_report_schema(&diag_body);
-    assert_eq!(diag_body, health_body);
-
-    let (mode_status, mode_headers, mode_body) =
-        send_json(&router, Method::GET, "/api/v1/mode", None, None).await;
-    assert_eq!(mode_status, StatusCode::OK);
-    assert_cache_control_no_store(&mode_headers);
-    assert_eq!(
-        mode_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
-        Some("application/json")
-    );
-    assert_exact_object_keys(&mode_body, &["mode"], &[], "ModeResponse");
-    assert_eq!(mode_body["mode"].as_str(), Some("synthetic"));
+    validate_openapi_health_schema(&health_body)
+        .expect("live /api/v1/health must satisfy OpenAPI Health schema strictly");
 
     // Protected routes reject unauthenticated requests with RFC 9457 UnauthorizedProblem.
     for (method, path) in [
+        (Method::GET, "/api/v1/diagnostics"),
+        (Method::GET, "/api/v1/mode"),
         (Method::GET, "/api/v1/session"),
         (Method::GET, "/api/v1/preferences"),
         (Method::GET, "/api/v1/rooms/room_night_wire/snapshot"),
@@ -1625,6 +1626,60 @@ async fn health_session_and_headers_enforce_cache_control_cookie_and_trust_guard
         let (status, headers, body) = send_json(&router, method, path, None, None).await;
         validate_rfc9457_problem(status, &headers, &body, ProblemClass::Unauthorized, &[]);
     }
+
+    // Authenticated /api/v1/diagnostics and /api/v1/mode conform strictly to OpenAPI.
+    let auth_router = app.router_for(OWNER_SESSION, BOOTSTRAP_SECRET);
+    let (boot_status, boot_headers, _) = send_json(
+        &auth_router,
+        Method::POST,
+        "/api/v1/session/bootstrap",
+        Some(json!({ "secret": BOOTSTRAP_SECRET })),
+        None,
+    )
+    .await;
+    assert_eq!(boot_status, StatusCode::OK);
+    let auth_cookie = boot_headers
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .expect("bootstrap Set-Cookie")
+        .to_owned();
+    let (diag_status, diag_headers, diag_body) = send_json(
+        &auth_router,
+        Method::GET,
+        "/api/v1/diagnostics",
+        None,
+        Some(&auth_cookie),
+    )
+    .await;
+    assert_eq!(diag_status, StatusCode::OK);
+    assert_cache_control_no_store(&diag_headers);
+    assert_eq!(
+        diag_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    validate_runtime_health_report_schema(&diag_body);
+    assert_eq!(diag_body["status"], health_body["status"]);
+    assert_eq!(diag_body["mode"], health_body["mode"]);
+    assert_eq!(diag_body["instance_id"], health_body["instance_id"]);
+
+    let (mode_status, mode_headers, mode_body) = send_json(
+        &auth_router,
+        Method::GET,
+        "/api/v1/mode",
+        None,
+        Some(&auth_cookie),
+    )
+    .await;
+    assert_eq!(mode_status, StatusCode::OK);
+    assert_cache_control_no_store(&mode_headers);
+    assert_eq!(
+        mode_headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_exact_object_keys(&mode_body, &["mode", "synthetic"], &[], "ModeStatus");
+    assert_eq!(mode_body["mode"].as_str(), Some("synthetic"));
+    assert_eq!(mode_body["synthetic"].as_bool(), Some(true));
 
     // Host trust guard rejects DNS-rebinding hosts with ForbiddenProblem (`forbidden_host`).
     for bad_host in [

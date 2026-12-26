@@ -1,6 +1,7 @@
+use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies, diagnostic_lines};
-use terminalq_api::server::{bind, router};
+use terminalq_api::server::{bind, router, router_with_auth};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -77,7 +78,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     std::fs::create_dir_all(&synthetic.live_root).expect("live root");
     std::fs::write(&synthetic.config_path, "mode = \"synthetic\"\n").expect("synthetic config");
     let synthetic_report = HealthReport::for_config(&synthetic, &LiveDependencies::default());
-    assert_eq!(synthetic_report.status, HealthStatus::Ready);
+    assert_eq!(synthetic_report.status, HealthStatus::Ok);
     assert_eq!(synthetic_report.mode, Mode::Synthetic);
     assert_eq!(synthetic_report.chrome_mode_label(), "synthetic");
     assert_eq!(
@@ -85,7 +86,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
         terminalq_store::STORE_SCHEMA_VERSION
     );
     assert!(synthetic_report.synthetic_isolated);
-    assert!(synthetic_report.remediation.is_none());
+    assert!(synthetic_report.remediation.is_empty());
 
     let live = AppConfig::new(&home, Mode::Live);
     seed_managed_layout(&live);
@@ -102,7 +103,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
             .map(String::as_str),
         Some("mode: live")
     );
-    let remediation = live_report.remediation.expect("live remediation");
+    let remediation = live_report.primary_remediation().expect("live remediation");
     assert!(remediation.contains("Live mode is unconfigured"));
     assert!(!remediation.contains("synthetic store"));
     std::fs::write(&live.config_path, "mode = \"live\"\n").expect("live config");
@@ -116,7 +117,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
             endpoint: Some(format!("http://127.0.0.1:{live_port}/smoke")),
         },
     );
-    assert_eq!(ready_live.status, HealthStatus::Ready);
+    assert_eq!(ready_live.status, HealthStatus::Ok);
     assert_eq!(ready_live.chrome_mode_label(), "live");
     let unavailable_live = HealthReport::for_config(
         &live,
@@ -128,7 +129,7 @@ fn health_diagnostics_and_chrome_agree_for_synthetic_and_unconfigured_live() {
     assert_eq!(unavailable_live.status, HealthStatus::Unconfigured);
     assert!(
         unavailable_live
-            .remediation
+            .primary_remediation()
             .expect("unavailable remediation")
             .contains("Live endpoint is unavailable")
     );
@@ -144,10 +145,12 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     std::fs::create_dir_all(&config.live_root).expect("live root");
     std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("config");
     let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
-    let app = router(config, LiveDependencies::default());
+    let auth = AuthState::from_bootstrap_secret("health-tdd-bootstrap-secret", Mode::Synthetic);
+    let app = router_with_auth(config, LiveDependencies::default(), auth);
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve router");
     });
+    let session_cookie = bootstrap_cookie(addr, "health-tdd-bootstrap-secret").await;
 
     let mut stream = TcpStream::connect(addr).await.expect("connect server");
     let request = "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -162,7 +165,8 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
         .expect("read response");
     let text = String::from_utf8_lossy(&response);
     assert!(text.starts_with("HTTP/1.1 200"), "status line: {text}");
-    assert!(text.contains("\"status\":\"ready\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"startup_stage\":\"ready\""));
     assert!(text.contains("\"mode\":\"synthetic\""));
     assert!(text.contains(&format!(
         "\"schema_version\":{}",
@@ -171,6 +175,10 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
     assert!(
         text.to_ascii_lowercase()
             .contains("cache-control: no-store")
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("x-content-type-options: nosniff")
     );
 
     let mut stream = TcpStream::connect(addr).await.expect("connect server");
@@ -199,21 +207,16 @@ async fn local_server_serves_chrome_health_and_diagnostics_with_matching_mode() 
             .contains("cache-control: no-store")
     );
 
-    let mut stream = TcpStream::connect(addr).await.expect("connect server");
-    stream
-        .write_all(
-            b"GET /api/v1/diagnostics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .expect("write diagnostics request");
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .expect("read diagnostics response");
-    let text = String::from_utf8_lossy(&response);
+    // Unauthenticated diagnostics returns 401; authenticated returns 200 matching health.
+    let unauthed_diag = get(addr, "/api/v1/diagnostics").await;
+    assert!(
+        unauthed_diag.starts_with("HTTP/1.1 401"),
+        "expected 401: {unauthed_diag}"
+    );
+    let text = get_with_cookie(addr, "/api/v1/diagnostics", &session_cookie).await;
+    assert!(text.starts_with("HTTP/1.1 200"), "expected 200: {text}");
     assert!(text.contains("\"mode\":\"synthetic\""));
-    assert!(text.contains("\"status\":\"ready\""));
+    assert!(text.contains("\"status\":\"ok\""));
 
     #[cfg(unix)]
     {
@@ -262,7 +265,7 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
         endpoint: Some(format!("http://127.0.0.1:{live_port}/smoke")),
     };
     let report = HealthReport::for_config(&config, &live);
-    assert_eq!(report.status, HealthStatus::Ready);
+    assert_eq!(report.status, HealthStatus::Ok);
     assert_eq!(report.chrome_mode_label(), "live");
     let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
     let app = router(config, live);
@@ -280,7 +283,8 @@ async fn configured_live_server_reports_ready_health_matching_chrome() {
         .await
         .expect("read response");
     let text = String::from_utf8_lossy(&response);
-    assert!(text.contains("\"status\":\"ready\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"startup_stage\":\"ready\""));
     assert!(text.contains("\"mode\":\"live\""));
     assert!(text.contains("\"store_configured\":true"));
     assert!(
@@ -312,6 +316,53 @@ async fn get(addr: std::net::SocketAddr, path: &str) -> String {
     String::from_utf8(response).expect("UTF-8 response")
 }
 
+async fn get_with_cookie(addr: std::net::SocketAddr, path: &str, cookie: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+    String::from_utf8(response).expect("UTF-8 response")
+}
+
+async fn bootstrap_cookie(addr: std::net::SocketAddr, secret: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.expect("connect server");
+    let body = format!("{{\"secret\":\"{secret}\"}}");
+    let request = format!(
+        "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write bootstrap request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read bootstrap response");
+    let text = String::from_utf8(response).expect("UTF-8 bootstrap response");
+    assert!(text.starts_with("HTTP/1.1 200"), "bootstrap failed: {text}");
+    text.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("set-cookie") {
+                value.trim().split(';').next().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .expect("Set-Cookie header in bootstrap response")
+}
+
 #[tokio::test]
 async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() {
     let home = scratch_home("mode-drift");
@@ -332,8 +383,7 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     assert!(!direct.store_configured);
     assert!(
         direct
-            .remediation
-            .as_deref()
+            .primary_remediation()
             .is_some_and(|text| text.contains("Configuration drift"))
     );
     let lines = diagnostic_lines(&config, &LiveDependencies::default());
@@ -346,10 +396,12 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     );
 
     let (listener, addr) = bind(0).await.expect("bind ephemeral loopback port");
-    let app = router(config.clone(), LiveDependencies::default());
+    let auth = AuthState::from_bootstrap_secret("health-drift-bootstrap-secret", Mode::Synthetic);
+    let app = router_with_auth(config.clone(), LiveDependencies::default(), auth);
     let server_task = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve router");
     });
+    let session_cookie = bootstrap_cookie(addr, "health-drift-bootstrap-secret").await;
 
     let health = get(addr, "/api/v1/health").await;
     assert!(health.contains("\"mode\":\"synthetic\""));
@@ -362,7 +414,8 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
             .contains("cache-control: no-store")
     );
 
-    let diagnostics = get(addr, "/api/v1/diagnostics").await;
+    let diagnostics = get_with_cookie(addr, "/api/v1/diagnostics", &session_cookie).await;
+    assert!(diagnostics.starts_with("HTTP/1.1 200"));
     assert!(diagnostics.contains("\"mode\":\"synthetic\""));
     assert!(diagnostics.contains("\"status\":\"unconfigured\""));
     assert!(diagnostics.contains("Configuration drift"));
@@ -380,7 +433,8 @@ async fn mode_config_drift_is_consistent_across_health_diagnostics_and_chrome() 
     std::fs::write(&config.config_path, "mode = \"synthetic\"\n").expect("restore config");
     let restored = get(addr, "/api/v1/health").await;
     assert!(restored.contains("\"mode\":\"synthetic\""));
-    assert!(restored.contains("\"status\":\"ready\""));
+    assert!(restored.contains("\"status\":\"ok\""));
+    assert!(restored.contains("\"startup_stage\":\"ready\""));
     assert!(restored.contains("\"store_configured\":true"));
     let restored_chrome = get(addr, "/").await;
     assert!(restored_chrome.contains("data-mode=\"synthetic\""));

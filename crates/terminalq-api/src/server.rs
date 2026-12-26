@@ -1,11 +1,15 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
 use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
-use crate::config::AppConfig;
-use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use crate::config::{AppConfig, Mode};
+use crate::health::{
+    APPLICATION_VERSION, HealthReport, HealthStartupStage, HealthStatus, LiveDependencies,
+    current_utc_timestamp, domain_model_version_label,
+};
 use crate::live_night_wire::LiveNightWireService;
 use crate::live_portfolio::LivePortfolioService;
 use crate::memory_routes::MemoryRoutesState;
+use crate::policy_guard::PolicyGuardState;
 use crate::privacy_lifecycle_routes::{
     PrivacyLifecycleRoutesState, compose_memory_lifecycle_router,
     record_service_revocation_on_revoke,
@@ -16,6 +20,7 @@ use crate::rooms_messages::RoomsMessagesState;
 use crate::rooms_search_pins::RoomsSearchPinsState;
 use crate::rooms_state::RoomsStateRouterState;
 use crate::rooms_turns::RoomsTurnsState;
+use crate::routes::DEFAULT_JSON_BODY_LIMIT_BYTES;
 use crate::runtime_approval_routes::RuntimeApprovalRoutesState;
 use crate::runtime_routes::{
     RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
@@ -23,7 +28,7 @@ use crate::runtime_routes::{
 use crate::services_disclosure_routes::ServicesDisclosureState;
 use axum::Extension;
 use axum::Router;
-use axum::extract::Path;
+use axum::extract::{DefaultBodyLimit, Path};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::middleware;
@@ -31,7 +36,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::PolicyMode;
 use terminalq_runtime::revocation_bus::RevocationBus;
@@ -493,17 +497,21 @@ async fn compute_report(config: AppConfig, live: LiveDependencies) -> HealthRepo
     match tokio::task::spawn_blocking(move || HealthReport::for_config(&config, &live)).await {
         Ok(report) => report,
         Err(_) => HealthReport {
-            status: HealthStatus::Unconfigured,
+            status: HealthStatus::Degraded,
             mode,
-            instance_id,
-            application_version: APPLICATION_VERSION,
+            app_version: APPLICATION_VERSION,
             schema_version: STORE_SCHEMA_VERSION,
-            domain_model_version: DOMAIN_MODEL_VERSION,
+            startup_stage: HealthStartupStage::Failed,
+            synthetic: matches!(mode, Mode::Synthetic),
+            live_configured: false,
+            remediation: vec![
+                "Readiness report is temporarily unavailable; retry the request.".to_owned(),
+            ],
+            generated_at: current_utc_timestamp(),
+            instance_id,
+            domain_model_version: domain_model_version_label(),
             store_configured: false,
             synthetic_isolated: false,
-            remediation: Some(
-                "Readiness report is temporarily unavailable; retry the request.".to_owned(),
-            ),
         },
     }
 }
@@ -524,10 +532,9 @@ async fn web_index(
 ) -> impl IntoResponse {
     let report = compute_report(config, live).await;
     let mode = report.mode.as_str();
-    let status = report.status.as_str();
+    let status = report.html_status_label();
     let remediation = report
-        .remediation
-        .as_deref()
+        .primary_remediation()
         .map(|message| format!("<p>Unconfigured: {}</p>", escape_html(message)))
         .unwrap_or_default();
     let runtime_status = format!(
@@ -845,6 +852,12 @@ struct HealthEnvelope {
     live_providers: Option<Vec<terminalq_live::provider_health::ProviderHealthSummary>>,
 }
 
+#[derive(serde::Serialize)]
+struct ModeStatusEnvelope {
+    mode: Mode,
+    synthetic: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn router_with_components(
     config: AppConfig,
@@ -890,15 +903,18 @@ fn router_with_components(
                 report,
                 live_providers,
             };
-            let body = serde_json::to_string(&envelope)
-                .unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
-            (
-                [
-                    (CONTENT_TYPE, "application/json"),
-                    (CACHE_CONTROL, "no-store"),
-                ],
-                body,
-            )
+            match serde_json::to_string(&envelope) {
+                Ok(body) => (
+                    [
+                        (CONTENT_TYPE, "application/json"),
+                        (CACHE_CONTROL, "no-store"),
+                        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+                    .into_response(),
+                Err(_) => crate::routes::internal_problem("/api/v1/health"),
+            }
         }
     };
 
@@ -916,31 +932,48 @@ fn router_with_components(
                 report,
                 live_providers,
             };
-            let body = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned());
-            (
-                [
-                    (CONTENT_TYPE, "application/json"),
-                    (CACHE_CONTROL, "no-store"),
-                ],
-                body,
-            )
+            match serde_json::to_string(&envelope) {
+                Ok(body) => (
+                    [
+                        (CONTENT_TYPE, "application/json"),
+                        (CACHE_CONTROL, "no-store"),
+                        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+                    .into_response(),
+                Err(_) => crate::routes::internal_problem("/api/v1/diagnostics"),
+            }
         }
     };
 
-    let mode_config = config;
-    let mode = move || {
-        let config = mode_config.clone();
-        async move {
-            let mode_label = config.mode.as_str();
-            (
+    let mode_value = config.mode;
+    let mode = move || async move {
+        let envelope = ModeStatusEnvelope {
+            mode: mode_value,
+            synthetic: matches!(mode_value, Mode::Synthetic),
+        };
+        match serde_json::to_string(&envelope) {
+            Ok(body) => (
                 [
                     (CONTENT_TYPE, "application/json"),
                     (CACHE_CONTROL, "no-store"),
+                    (X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 ],
-                format!("{{\"mode\":\"{mode_label}\"}}"),
+                body,
             )
+                .into_response(),
+            Err(_) => crate::routes::internal_problem("/api/v1/mode"),
         }
     };
+
+    let protected_health_routes = Router::new()
+        .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/mode", get(mode))
+        .layer(middleware::from_fn_with_state(
+            PolicyGuardState::new(auth.clone(), mode_value),
+            crate::policy_guard::enforce_authenticated_policy_guard,
+        ));
 
     let live_room_routes_active = live_night_wire.is_some();
     let submission_snapshot = submission.is_some() || live_room_routes_active;
@@ -969,8 +1002,7 @@ fn router_with_components(
         .route("/assets/index.css", get(web_app_stylesheet))
         .route("/fonts/{name}", get(web_font_asset))
         .route("/api/v1/health", get(health))
-        .route("/api/v1/diagnostics", get(diagnostics))
-        .route("/api/v1/mode", get(mode))
+        .merge(protected_health_routes)
         .merge(protected_routes)
         .merge(crate::live_portfolio::router(auth.clone(), live_portfolio))
         .merge(crate::runtime_routes::router(runtime_state))
@@ -1079,6 +1111,7 @@ fn router_with_components(
         app = app.fallback_service(cancel_router);
     }
     let app = app
+        .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT_BYTES))
         .layer(Extension(runtime_cancel_hook))
         .layer(middleware::from_fn(
             crate::policy_guard::enforce_request_safety,

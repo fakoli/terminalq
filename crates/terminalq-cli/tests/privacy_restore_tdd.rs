@@ -1366,3 +1366,133 @@ async fn cli_migrate_upgrades_v1_store_and_restore_migrates_older_encrypted_back
     assert_eq!(room_title, "Legacy Room");
     reopened.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admin_backup_and_migrate_preserve_external_parent_dir_mode_and_serialize_concurrent_migrate()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWorkspace::new("tq133-lock-chmod");
+    let home = ws.join("home");
+    let setup_out = run_tq(&home, &["setup", "--mode", "synthetic"], None);
+    assert!(
+        setup_out.status.success(),
+        "setup failed: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+
+    // 1. Pre-existing external 0755 directory must NOT be chmod'd to 0700 by `tq admin backup create --output`.
+    let external_backup_dir = ws.join("external-shared-0755");
+    fs::create_dir_all(&external_backup_dir).expect("create external backup dir");
+    fs::set_permissions(&external_backup_dir, fs::Permissions::from_mode(0o755))
+        .expect("set 0755 on external dir");
+    let backup_file = external_backup_dir.join("export.tqbak");
+    let backup_out = run_tq(
+        &home,
+        &[
+            "admin",
+            "backup",
+            "create",
+            "--mode",
+            "synthetic",
+            "--output",
+            backup_file.to_str().unwrap(),
+            "--key-stdin",
+            "--json",
+        ],
+        Some(TEST_MASTER_KEY_STR.as_bytes()),
+    );
+    assert!(
+        backup_out.status.success(),
+        "backup create into external 0755 dir failed: {}",
+        String::from_utf8_lossy(&backup_out.stderr)
+    );
+    let external_mode = fs::symlink_metadata(&external_backup_dir)
+        .expect("stat external dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        external_mode, 0o755,
+        "privacy_admin must never chmod external parent directory (expected 0755, got {:04o})",
+        external_mode
+    );
+    let backup_file_mode = fs::symlink_metadata(&backup_file)
+        .expect("stat backup file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        backup_file_mode, 0o600,
+        "backup archive file must remain 0600"
+    );
+
+    // 2. Pre-existing external 0755 directory passed via `tq admin migrate --store` also keeps 0755,
+    //    and concurrent `tq admin migrate` invocations serialize cleanly under StoreMaintenanceLock.
+    let external_store_dir = ws.join("external-store-0755");
+    fs::create_dir_all(&external_store_dir).expect("create external store dir");
+    fs::set_permissions(&external_store_dir, fs::Permissions::from_mode(0o755))
+        .expect("set 0755 on external store dir");
+    let external_store = external_store_dir.join("store.sqlite3");
+
+    let home_a = home.clone();
+    let store_a = external_store.to_str().unwrap().to_owned();
+    let home_b = home.clone();
+    let store_b = external_store.to_str().unwrap().to_owned();
+
+    let handle_a = tokio::task::spawn_blocking(move || {
+        run_tq(
+            &home_a,
+            &[
+                "admin",
+                "migrate",
+                "--mode",
+                "synthetic",
+                "--store",
+                &store_a,
+                "--json",
+            ],
+            None,
+        )
+    });
+    let handle_b = tokio::task::spawn_blocking(move || {
+        run_tq(
+            &home_b,
+            &[
+                "admin",
+                "migrate",
+                "--mode",
+                "synthetic",
+                "--store",
+                &store_b,
+                "--json",
+            ],
+            None,
+        )
+    });
+
+    let (out_a, out_b) = tokio::join!(handle_a, handle_b);
+    let out_a = out_a.expect("join migrate A");
+    let out_b = out_b.expect("join migrate B");
+    assert!(
+        out_a.status.success(),
+        "concurrent migrate A failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    assert!(
+        out_b.status.success(),
+        "concurrent migrate B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let store_dir_mode = fs::symlink_metadata(&external_store_dir)
+        .expect("stat external store dir")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        store_dir_mode, 0o755,
+        "privacy_admin migrate must never chmod external parent directory (expected 0755, got {:04o})",
+        store_dir_mode
+    );
+}

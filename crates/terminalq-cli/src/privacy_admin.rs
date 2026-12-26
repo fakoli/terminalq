@@ -15,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::backup::{StoreInitializationError, initialize_application_store};
+use crate::backup::{StoreInitializationError, initialize_application_store_and_sync_ledger};
 use crate::config::CliConfig;
 use crate::setup;
 use chrono::{DateTime, Utc};
@@ -24,6 +24,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use terminalq_api::config::Mode;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::{PolicyMode, redact_diagnostic_text};
@@ -37,7 +38,7 @@ use terminalq_store::encrypted_backup::{
     EncryptedBackupReceipt, EncryptedBackupVerificationReceipt, EncryptedRestoreReceipt,
     MAX_MASTER_KEY_BYTES, RestoreEncryptedBackupRequest, create_encrypted_backup,
     default_backup_filename, prune_encrypted_backups, restore_encrypted_backup,
-    sync_sqlx_migration_ledger, verify_encrypted_backup,
+    verify_encrypted_backup,
 };
 use terminalq_store::migrations::inspect;
 use terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID;
@@ -751,7 +752,8 @@ async fn execute_migrate(args: &AdminMigrateArgs) -> Result<AdminMigrateSummary,
                 SqliteConnectOptions::new()
                     .filename(&store_path)
                     .read_only(true)
-                    .foreign_keys(true),
+                    .foreign_keys(true)
+                    .busy_timeout(Duration::from_secs(5)),
             )
             .await
             .map_err(|err| AdminError::runtime("store_open_failed", err.to_string()))?;
@@ -781,29 +783,13 @@ async fn execute_migrate(args: &AdminMigrateArgs) -> Result<AdminMigrateSummary,
 
     if let Some(parent) = store_path.parent() {
         if !parent.as_os_str().is_empty() {
-            prepare_private_dir(parent)?;
+            prepare_target_dir(parent, cli_cfg.app.active_root())?;
         }
     }
 
-    let receipt = initialize_application_store(&store_path)
+    let (receipt, owners) = initialize_application_store_and_sync_ledger(&store_path)
         .await
         .map_err(map_init_error)?;
-
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(&store_path)
-                .create_if_missing(false)
-                .foreign_keys(true),
-        )
-        .await
-        .map_err(|err| AdminError::runtime("store_open_failed", err.to_string()))?;
-    sync_sqlx_migration_ledger(&pool)
-        .await
-        .map_err(map_backup_error)?;
-    let owners = load_owners(&pool).await.unwrap_or_default();
-    pool.close().await;
 
     Ok(AdminMigrateSummary {
         mode: cli_cfg.app.mode.as_str().to_owned(),
@@ -838,7 +824,7 @@ async fn execute_backup_create(
         Some(path) => {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
-                    prepare_private_dir(parent)?;
+                    prepare_target_dir(parent, cli_cfg.app.active_root())?;
                 }
             }
             path.clone()
@@ -848,7 +834,7 @@ async fn execute_backup_create(
                 .dir
                 .clone()
                 .unwrap_or_else(|| cli_cfg.app.active_root().join("backups"));
-            prepare_private_dir(&backup_dir)?;
+            prepare_target_dir(&backup_dir, cli_cfg.app.active_root())?;
             backup_dir.join(default_backup_filename(policy_mode, now))
         }
     };
@@ -926,7 +912,7 @@ async fn execute_restore(
 
     if let Some(parent) = target_store_path.parent() {
         if !parent.as_os_str().is_empty() {
-            prepare_private_dir(parent)?;
+            prepare_target_dir(parent, cli_cfg.app.active_root())?;
         }
     }
 
@@ -1252,19 +1238,61 @@ fn utc_now() -> DateTime<Utc> {
     DateTime::<Utc>::from(std::time::SystemTime::now())
 }
 
-fn prepare_private_dir(path: &Path) -> Result<(), AdminError> {
-    setup::create_private_dir(path).map_err(|err| {
-        AdminError::runtime(
+fn is_within_managed_root(path: &Path, managed_root: &Path) -> bool {
+    let Ok(canon_path) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(canon_root) = fs::canonicalize(managed_root) else {
+        return false;
+    };
+    canon_path == canon_root || canon_path.starts_with(&canon_root)
+}
+
+/// Prepares a target directory for `tq admin` operations without mutating permissions on
+/// pre-existing external parent directories (`TQ-133`).
+///
+/// - If `path` already exists: verifies it is a real non-symlink directory, and only
+///   tightens permissions to `0700` when `path` resides inside `managed_root`.
+/// - If `path` does not exist yet: creates the missing directory with `0700` and tightens
+///   only the newly created leaf directory, never its pre-existing ancestors.
+fn prepare_target_dir(path: &Path, managed_root: &Path) -> Result<(), AdminError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(AdminError::runtime(
+                    "unsafe_path",
+                    "target directory must be a real directory, not a symlink or file".to_owned(),
+                ));
+            }
+            if is_within_managed_root(path, managed_root) {
+                setup::tighten_dir_permissions(path).map_err(|err| {
+                    AdminError::runtime(
+                        "directory_permissions_failed",
+                        format!("cannot tighten private directory permissions: {err}"),
+                    )
+                })?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            setup::create_private_dir(path).map_err(|err| {
+                AdminError::runtime(
+                    "directory_prepare_failed",
+                    format!("cannot prepare private directory: {err}"),
+                )
+            })?;
+            setup::tighten_dir_permissions(path).map_err(|err| {
+                AdminError::runtime(
+                    "directory_permissions_failed",
+                    format!("cannot tighten private directory permissions: {err}"),
+                )
+            })
+        }
+        Err(err) => Err(AdminError::runtime(
             "directory_prepare_failed",
-            format!("cannot prepare private directory: {err}"),
-        )
-    })?;
-    setup::tighten_dir_permissions(path).map_err(|err| {
-        AdminError::runtime(
-            "directory_permissions_failed",
-            format!("cannot tighten private directory permissions: {err}"),
-        )
-    })
+            format!("cannot inspect target directory: {err}"),
+        )),
+    }
 }
 
 fn validate_existing_regular_file(path: &Path, label: &str) -> Result<(), AdminError> {
