@@ -1,15 +1,19 @@
 //! Versioned operator-approved `ToolManifest` registry, uniform
 //! `EvidenceEnvelope` provenance types, initial read-only tool suite
-//! (`document_retrieve`, `portfolio_inspect`, `deterministic_calculate`), and
+//! (`document_retrieve`, `portfolio_inspect`, `deterministic_calculate`),
 //! centralized `ToolBroker` with canonical argument validation, 6-layer
-//! intersection authority, pre-execution rechecks and pre-disclosure checks.
+//! intersection authority, pre-execution rechecks and pre-disclosure checks,
+//! and fail-closed container-based worker isolation with opaque auth brokering.
 
 pub mod authority;
 pub mod broker;
 pub mod canonical_args;
+pub mod container_backend;
 pub mod evidence;
 pub mod manifest;
 pub mod readonly;
+pub mod worker_auth_broker;
+pub mod worker_isolation;
 
 pub use authority::{
     ApprovalVerificationError, ApprovalVerifier, AuthorityDenial, AuthorityDenialReason,
@@ -34,7 +38,14 @@ pub use canonical_args::{
     canonicalize_and_validate_args, canonicalize_value, compute_canonical_args_digest,
     rejected_args_digest,
 };
-
+pub use container_backend::{
+    ALLOWED_CONTAINER_CLI_ENV_VARS, ContainerCommandRunner, ContainerCommandSpec,
+    ContainerProcessOutcome, ContainerSpawnError, ContainerToolWorker, ContainerWorkerBackend,
+    ContainerWorkerBackendConfig, DEFAULT_CLEANUP_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS,
+    ProcessContainerCommandRunner, WorkerCalculationLineagePayload, WorkerEnvelopePayload,
+    build_container_cleanup_args, build_container_run_args, build_container_worker_env,
+    filter_container_cli_env, sanitized_container_cli_env,
+};
 pub use evidence::{
     CacheStatus, CalculationId, CalculationLineage, ConfidenceInfo, EvidenceEnvelope,
     EvidenceEnvelopeMetadata, EvidenceId, EvidenceSourceKind, EvidenceValidationError,
@@ -61,4 +72,23 @@ pub use readonly::{
     TOOL_ID_PORTFOLIO_INSPECT, ToolExecutionError, ToolHandler, ToolInvocationRequest,
     ToolProviderError, deterministic_calculate_manifest_spec, document_retrieve_manifest_spec,
     portfolio_inspect_manifest_spec, register_initial_readonly_manifests,
+};
+pub use worker_auth_broker::{
+    AuthorizedServiceCall, AuthorizedServiceTransport, CredentialBackedWorkerAuthBroker,
+    DEFAULT_WORKER_AUTH_TTL_MS, DenyAllServiceTransport, MAX_WORKER_AUTH_HANDLE_LEN,
+    MAX_WORKER_AUTH_TTL_MS, MAX_WORKER_AUTH_USES, MediatedServiceResponse, ServiceTransportFailure,
+    ServiceTransportOutput, WORKER_AUTH_HANDLE_PREFIX, WorkerAuthBroker, WorkerAuthError,
+    WorkerAuthHandle, WorkerAuthHandleGuard, WorkerAuthLease, WorkerAuthLeaseRequest,
+    WorkerAuthOperation, WorkerAuthReceipt, json_contains_secret,
+};
+pub use worker_isolation::{
+    CONTAINER_WORKDIR_PATH, ContainerMountSpec, ContainerRuntimeKind, HostPlatform,
+    IsolationCapabilityReport, IsolationError, IsolationUnavailableReason,
+    MAX_CONTAINER_IMAGE_REF_LEN, MAX_EXTRA_READ_ONLY_MOUNTS, MAX_WORKER_ARG_BYTES,
+    MAX_WORKER_AUTH_HANDLES, MAX_WORKER_ENTRYPOINT_ARGS, MAX_WORKER_ENV_VARS,
+    MAX_WORKER_INPUT_BYTES, MountAccess, ResourceLimitKind, ToolAvailabilityTracker,
+    ToolIsolationAvailability, WORKER_AUTH_HANDLES_ENV_VAR, WorkerBoxFuture,
+    WorkerCancellationToken, WorkerExecutionOutput, WorkerExecutionReceipt, WorkerExecutionSpec,
+    WorkerExecutor, WorkerTerminationReason, validate_container_image_ref,
+    validate_worker_env_entry,
 };
