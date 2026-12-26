@@ -347,6 +347,8 @@ pub fn evaluate_provider_health(
         let code =
             sanitize_diagnostic_code(input.probe_error_code.as_deref(), "provider_unconfigured");
         let summary = controlled_diagnostic_summary(
+            LiveProviderStatus::Unconfigured,
+            EvidenceCacheStatus::NotApplicable,
             &code,
             "Provider is not configured; live mode will not fall back to synthetic data.",
         );
@@ -394,6 +396,8 @@ pub fn evaluate_provider_health(
         let code =
             sanitize_diagnostic_code(input.probe_error_code.as_deref(), "provider_unreachable");
         let summary = controlled_diagnostic_summary(
+            LiveProviderStatus::Unavailable,
+            input.default_cache_status,
             &code,
             "Provider is unreachable or failed its latest read-only health check.",
         );
@@ -430,6 +434,8 @@ pub fn evaluate_provider_health(
                 EvidenceFreshnessStatus::Stale,
                 Some("observation_stale".to_string()),
                 Some(controlled_diagnostic_summary(
+                    LiveProviderStatus::Stale,
+                    input.default_cache_status,
                     "observation_stale",
                     "Latest verified observation exceeds the configured freshness window.",
                 )),
@@ -624,7 +630,12 @@ fn evaluate_from_observations(
         )
     });
     let diagnostic_summary = match (&diagnostic_code, default_summary) {
-        (Some(code), Some(fallback)) => Some(controlled_diagnostic_summary(code, fallback)),
+        (Some(code), Some(fallback)) => Some(controlled_diagnostic_summary(
+            status,
+            cache_status,
+            code,
+            fallback,
+        )),
         _ => None,
     };
 
@@ -825,39 +836,48 @@ fn sanitize_diagnostic_code(raw: Option<&str>, fallback: &str) -> String {
     fallback.to_string()
 }
 
-/// Maps a validated machine-readable diagnostic code to a controlled,
-/// credential-free status explanation so raw upstream error strings, credentials,
-/// response bodies, or private holdings can never reach the wire.
-fn controlled_diagnostic_summary(code: &str, fallback: &str) -> String {
-    let message = match code {
-        "provider_unconfigured" => {
+/// Maps the evaluated aggregate provider status, cache state, and validated
+/// diagnostic code to a controlled, credential-free status explanation so raw
+/// upstream error strings can never reach the wire and partial outages are
+/// never misreported as complete unavailability.
+fn controlled_diagnostic_summary(
+    status: LiveProviderStatus,
+    cache_status: EvidenceCacheStatus,
+    code: &str,
+    fallback: &str,
+) -> String {
+    let message = match status {
+        LiveProviderStatus::Unconfigured => {
             "Provider is not configured; live mode will not fall back to synthetic data."
         }
-        "provider_unreachable" | "transport_connect_refused" | "transport_timeout" => {
-            "Provider endpoint is unreachable or timed out during read-only health check."
-        }
-        "provider_unavailable" | "upstream_503" | "upstream_5xx" => {
-            "Provider observations are unavailable; no synthetic fallback was used."
-        }
-        "provider_partial_outage" => {
-            "One or more observations from this provider were unavailable."
-        }
-        "consensus_stale" => "Consensus estimate exceeds the configured freshness window.",
-        "quote_stale" | "ohlcv_stale" | "observation_stale" => {
-            "Latest verified observation exceeds the configured freshness window."
-        }
-        "cross_provider_conflict" => {
-            "Provider observations conflict with another configured source."
-        }
-        "schema_drift_malformed_json"
-        | "schema_drift_duplicate_key"
-        | "schema_drift_validation_failed" => {
-            "Upstream response failed closed-schema validation; no synthetic data was substituted."
-        }
-        _ if code.starts_with("stale_cache_fallback.") => {
-            "Serving stale cached observations after a transient upstream failure."
-        }
-        _ => fallback,
+        LiveProviderStatus::Degraded => fallback,
+        LiveProviderStatus::Stale => match code {
+            "consensus_stale" => "Consensus estimate exceeds the configured freshness window.",
+            _ if cache_status == EvidenceCacheStatus::StaleCache
+                && code.starts_with("stale_cache_fallback.") =>
+            {
+                "Serving stale cached observations after a transient upstream failure."
+            }
+            "quote_stale" | "ohlcv_stale" | "observation_stale" => {
+                "Latest verified observation exceeds the configured freshness window."
+            }
+            _ => fallback,
+        },
+        LiveProviderStatus::Unavailable => match code {
+            "provider_unreachable" | "transport_connect_refused" | "transport_timeout" => {
+                "Provider endpoint is unreachable or timed out during read-only health check."
+            }
+            "provider_unavailable" | "upstream_503" | "upstream_5xx" => {
+                "Provider observations are unavailable; no synthetic fallback was used."
+            }
+            "schema_drift_malformed_json"
+            | "schema_drift_duplicate_key"
+            | "schema_drift_validation_failed" => {
+                "Upstream response failed closed-schema validation; no synthetic data was substituted."
+            }
+            _ => fallback,
+        },
+        LiveProviderStatus::Healthy => fallback,
     };
     message.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect()
 }

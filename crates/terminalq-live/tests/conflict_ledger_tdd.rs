@@ -1032,6 +1032,61 @@ fn review_regressions_redaction_probe_outage_whitespace_id_multibyte_and_benign_
         evaluate_provider_health(&benign, checked_at).expect("accepts Risk-Free Treasury Feed");
     assert!(benign_summary.invariants_hold());
     assert_eq!(benign_summary.display_name, "Risk-Free Treasury Feed");
+
+    // F015: mixed fresh + unavailable (`upstream_503`) observations must report a
+    // partial-outage Degraded summary (never blanket unavailability), and an
+    // unconfigured provider must never claim stale-cache service.
+    let mut partial_provider = ProviderHealthInput::configured(
+        "market_quotes",
+        LiveProviderKind::MarketQuotes,
+        "Market Quotes",
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    partial_provider
+        .observations
+        .push(ProviderObservationSignal::from_envelope(&quote_envelope(
+            "ev_q_ok",
+            "market_quotes",
+            "AAPL",
+            "USD",
+            230.0,
+            fresh_obs,
+            checked_at,
+            EvidenceFreshnessStatus::Fresh,
+        )));
+    partial_provider
+        .observations
+        .push(ProviderObservationSignal::from_envelope(
+            &unavailable_quote_envelope("ev_q_503", "market_quotes", "MSFT", checked_at),
+        ));
+    let partial_summary =
+        evaluate_provider_health(&partial_provider, checked_at).expect("evaluates partial outage");
+    assert!(partial_summary.invariants_hold());
+    assert_eq!(partial_summary.status, LiveProviderStatus::Degraded);
+    assert_eq!(
+        partial_summary.freshness_status,
+        EvidenceFreshnessStatus::Fresh
+    );
+    assert_eq!(
+        partial_summary.diagnostic_summary.as_deref(),
+        Some("One or more observations from this provider were unavailable.")
+    );
+
+    let mut unconf_with_stale_code = ProviderHealthInput::unconfigured(
+        "sec_edgar",
+        LiveProviderKind::SecEdgar,
+        "SEC EDGAR",
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    unconf_with_stale_code.probe_error_code = Some("stale_cache_fallback.upstream_503".to_string());
+    let unconf_summary = evaluate_provider_health(&unconf_with_stale_code, checked_at)
+        .expect("evaluates unconfigured");
+    assert!(unconf_summary.invariants_hold());
+    assert_eq!(unconf_summary.status, LiveProviderStatus::Unconfigured);
+    assert_eq!(
+        unconf_summary.diagnostic_summary.as_deref(),
+        Some("Provider is not configured; live mode will not fall back to synthetic data.")
+    );
 }
 
 #[test]
