@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod approvals;
 pub mod bot_runs;
 pub mod disclosures;
 pub mod dispatch;
@@ -17,9 +18,11 @@ pub mod preferences;
 pub mod provision;
 pub mod room_lifecycle;
 pub mod run_recovery;
+pub mod runtime_audit;
 pub mod runtime_bots;
 pub mod service_bindings;
 pub mod startup;
+pub mod tool_calls;
 pub mod tx;
 
 /// Short identifier of the store crate used in diagnostics.
