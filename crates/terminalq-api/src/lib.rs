@@ -18,6 +18,8 @@ pub mod policy_guard;
 pub mod rooms_lifecycle;
 pub mod rooms_membership;
 pub mod routes;
+pub mod runtime_approval_routes;
+pub mod runtime_routes;
 pub mod server;
 pub mod services_disclosure_routes;
 pub mod sse;
