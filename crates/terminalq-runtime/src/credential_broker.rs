@@ -118,7 +118,7 @@ impl VaultRef {
                 reason: "vault_ref must not contain '..'",
             });
         }
-        if contains_sensitive_marker(value) {
+        if has_forbidden_handle_marker(value) {
             return Err(BrokerError::InvalidVaultRef {
                 reason: "vault_ref must be an opaque handle without credential-shaped keywords",
             });
@@ -866,6 +866,12 @@ impl CredentialBroker {
     }
 }
 
+fn has_forbidden_handle_marker(value: &str) -> bool {
+    contains_sensitive_marker(value)
+        || value.contains("credential")
+        || value.contains("authorization")
+}
+
 fn is_valid_binding_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     let Some((&first, rest)) = bytes.split_first() else {
@@ -880,5 +886,5 @@ fn is_valid_binding_id(value: &str) -> bool {
     {
         return false;
     }
-    !value.contains("..") && !contains_sensitive_marker(value)
+    !value.contains("..") && !has_forbidden_handle_marker(value)
 }

@@ -12,8 +12,8 @@ use terminalq_runtime::credential_broker::{
 use terminalq_runtime::os_keyring::{
     ALLOWED_KEYCHAIN_ENV_VARS, CommandSpawnError, KEYCHAIN_SERVICE_NAME, KeychainBackendKind,
     KeychainCommandOutput, KeychainCommandRunner, KeychainCommandSpec, LINUX_SECRET_TOOL_CLI,
-    MACOS_SECURITY_CLI_PATH, OsKeyringClient, StoreUnavailableReason, filter_keychain_env,
-    sanitized_keychain_env,
+    MACOS_SECURITY_CLI_PATH, OsKeyringClient, ProcessKeychainRunner, StoreUnavailableReason,
+    filter_keychain_env, sanitized_keychain_env,
 };
 use terminalq_runtime::synthetic_vault::{DEFAULT_SYNTHETIC_OWNER_PRINCIPAL, SyntheticVault};
 
@@ -148,6 +148,8 @@ fn vault_ref_validation_enforces_opaque_contract_and_rejects_unsafe_inputs() {
         "vlt_token_001",
         "vlt_password_001",
         "vlt_apikey_001",
+        "vlt_credential_001",
+        "vlt_authorization_001",
     ] {
         assert!(
             matches!(
@@ -340,6 +342,10 @@ fn live_macos_keychain_passes_secrets_exclusively_over_stdin_in_batch_mode() {
         let json = serde_json::to_string(receipt).expect("serialize receipt");
         assert!(!json.contains(CANARY_SECRET));
         assert!(!format!("{receipt:?}").contains(CANARY_SECRET));
+        assert!(json.contains("\"backend\":\"macos_keychain\""));
+        let round_trip: terminalq_runtime::credential_broker::BrokerReceipt =
+            serde_json::from_str(&json).expect("deserialize macos BrokerReceipt");
+        assert_eq!(round_trip.backend, KeychainBackendKind::MacOsKeychain);
     }
     assert!(!format!("{broker:?}").contains(CANARY_SECRET));
 }
@@ -409,6 +415,22 @@ fn live_linux_secret_tool_passes_secrets_exclusively_over_stdin() {
 
     assert_eq!(calls[2].args[0], "clear");
     assert!(calls[2].stdin_payload.is_none());
+
+    assert_eq!(
+        calls[3].args,
+        vec![
+            "lookup".to_string(),
+            "application".to_string(),
+            "terminalq".to_string(),
+            "service".to_string(),
+            KEYCHAIN_SERVICE_NAME.to_string(),
+            "principal".to_string(),
+            "__health_probe__".to_string(),
+            "vault_ref".to_string(),
+            "__health_probe__".to_string(),
+        ]
+    );
+    assert!(calls[3].stdin_payload.is_none());
 
     for receipt in [&store_receipt, &resolve_receipt, &delete_receipt] {
         let json = serde_json::to_string(receipt).expect("serialize receipt");
@@ -796,6 +818,14 @@ fn register_binding_prevents_cross_principal_overwrite_and_vault_remapping() {
         broker.register_binding("bnd_a..b", &owner_a, &vref_2),
         Err(BrokerError::InvalidBindingId)
     );
+    assert_eq!(
+        broker.register_binding("bnd_credential_001", &owner_a, &vref_2),
+        Err(BrokerError::InvalidBindingId)
+    );
+    assert_eq!(
+        broker.register_binding("bnd_authorization_001", &owner_a, &vref_2),
+        Err(BrokerError::InvalidBindingId)
+    );
 }
 
 #[test]
@@ -953,4 +983,70 @@ fn sanitized_keychain_env_forwards_only_allowlisted_vars_and_strips_secrets() {
             "unexpected env var forwarded to keychain CLI: {key}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn process_keychain_runner_handles_stdin_null_broken_pipe_missing_binary_and_env_clear() {
+    let runner = ProcessKeychainRunner;
+
+    // 1. Stdin piping works without leaking payload on argv.
+    let echo_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "cat".to_string()],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: Some(CANARY_SECRET.as_bytes().to_vec()),
+    };
+    let echo_out = runner.run(&echo_spec).expect("stdin pipe succeeds");
+    assert_eq!(echo_out.exit_code, Some(0));
+    assert_eq!(echo_out.stdout, CANARY_SECRET.as_bytes());
+
+    // 2. stdin_payload: None uses Stdio::null() and succeeds without spawning writer thread.
+    let null_stdin_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "printf ok".to_string()],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: None,
+    };
+    let null_out = runner.run(&null_stdin_spec).expect("null stdin succeeds");
+    assert_eq!(null_out.exit_code, Some(0));
+    assert_eq!(null_out.stdout, b"ok");
+
+    // 3. Early-exiting child causing BrokenPipe is reaped and exit_code + stderr are preserved.
+    let broken_pipe_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "echo locked >&2; exit 36".to_string()],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: Some(vec![b'x'; 256 * 1024]),
+    };
+    let bp_out = runner
+        .run(&broken_pipe_spec)
+        .expect("broken pipe must preserve child exit code and stderr");
+    assert_eq!(bp_out.exit_code, Some(36));
+    assert!(String::from_utf8_lossy(&bp_out.stderr).contains("locked"));
+
+    // 4. Missing executable maps cleanly to CommandSpawnError::NotFound.
+    let missing_spec = KeychainCommandSpec {
+        program: "/nonexistent/terminalq-keychain-cli-does-not-exist".to_string(),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        stdin_payload: None,
+    };
+    assert_eq!(runner.run(&missing_spec), Err(CommandSpawnError::NotFound));
+
+    // 5. env_clear() strips ambient host environment variables.
+    let env_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "env".to_string()],
+        env: BTreeMap::from([("TQ_TEST_ONLY".to_string(), "isolated".to_string())]),
+        stdin_payload: None,
+    };
+    let env_out = runner.run(&env_spec).expect("env isolation check succeeds");
+    assert_eq!(env_out.exit_code, Some(0));
+    let env_text = String::from_utf8_lossy(&env_out.stdout);
+    assert!(env_text.contains("TQ_TEST_ONLY=isolated"));
+    assert!(
+        !env_text.contains("CARGO_TARGET_DIR="),
+        "ambient parent env vars must be cleared"
+    );
 }

@@ -58,6 +58,7 @@ pub const ALLOWED_KEYCHAIN_ENV_VARS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeychainBackendKind {
+    #[serde(rename = "macos_keychain")]
     MacOsKeychain,
     LinuxSecretTool,
     SyntheticVault,
@@ -240,14 +241,18 @@ impl KeychainCommandRunner for ProcessKeychainRunner {
             .args(&spec.args)
             .env_clear()
             .envs(&spec.env)
-            .stdin(Stdio::piped())
+            .stdin(if spec.stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = command.spawn().map_err(map_spawn_io_error)?;
-        let stdin_handle = child.stdin.take();
 
         let (write_res, output_res) = if let Some(payload) = spec.stdin_payload.as_deref() {
+            let stdin_handle = child.stdin.take();
             std::thread::scope(|scope| {
                 let writer = scope.spawn(move || -> io::Result<()> {
                     if let Some(mut stdin) = stdin_handle {
@@ -266,7 +271,6 @@ impl KeychainCommandRunner for ProcessKeychainRunner {
                 (write_res, output_res)
             })
         } else {
-            drop(stdin_handle);
             (Ok(()), child.wait_with_output())
         };
 
@@ -419,19 +423,19 @@ impl OsKeyringClient {
         Err(self.classify_failure(&output))
     }
 
-    /// Probes whether the native OS credential store CLI is reachable and unlocked.
+    /// Probes whether the native OS credential store CLI is reachable (on Linux
+    /// `secret-tool`, this also verifies the Secret Service session daemon is
+    /// unlocked; on macOS, `security default-keychain` checks CLI and default
+    /// keychain reachability while unlock enforcement occurs on item access).
     pub fn health_check(&self) -> Result<(), BrokerError> {
         let spec = self.build_health_spec()?;
         let output = self.exec(&spec)?;
         if output.exit_code == Some(0) {
             return Ok(());
         }
-        // `secret-tool lookup` for a sentinel probe returns exit 1 with empty stderr
-        // when the keyring daemon is reachable and unlocked, just missing the probe item.
-        if self.backend == KeychainBackendKind::LinuxSecretTool
-            && output.exit_code == Some(1)
-            && output.stderr.is_empty()
-        {
+        // `secret-tool lookup` for the sentinel probe returns not-found when the
+        // keyring daemon is reachable and unlocked, just missing the probe item.
+        if self.backend == KeychainBackendKind::LinuxSecretTool && self.is_not_found(&output) {
             return Ok(());
         }
         Err(self.classify_failure(&output))
@@ -630,9 +634,9 @@ impl OsKeyringClient {
         stdout: &[u8],
         vault_ref: &VaultRef,
     ) -> Result<SecretValue, BrokerError> {
-        let mut raw = std::str::from_utf8(stdout).map_err(|_| {
-            BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
-        })?;
+        let invalid_output =
+            || BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput);
+        let mut raw = std::str::from_utf8(stdout).map_err(|_| invalid_output())?;
         if let Some(stripped) = raw.strip_suffix('\n') {
             raw = stripped;
         }
@@ -646,33 +650,18 @@ impl OsKeyringClient {
         }
         if self.backend == KeychainBackendKind::MacOsKeychain {
             if let Some(hex_body) = raw.strip_prefix(MACOS_SECRET_ENVELOPE_PREFIX) {
-                let mut decoded = decode_hex(hex_body).ok_or_else(|| {
-                    BrokerError::store_unavailable(
-                        self.backend,
-                        StoreUnavailableReason::InvalidOutput,
-                    )
-                })?;
+                let mut decoded = decode_hex(hex_body).ok_or_else(invalid_output)?;
                 return match String::from_utf8(decoded) {
-                    Ok(text) => SecretValue::new(text).map_err(|_| {
-                        BrokerError::store_unavailable(
-                            self.backend,
-                            StoreUnavailableReason::InvalidOutput,
-                        )
-                    }),
+                    Ok(text) => SecretValue::new(text).map_err(|_| invalid_output()),
                     Err(err) => {
                         decoded = err.into_bytes();
                         zeroize_bytes(&mut decoded);
-                        Err(BrokerError::store_unavailable(
-                            self.backend,
-                            StoreUnavailableReason::InvalidOutput,
-                        ))
+                        Err(invalid_output())
                     }
                 };
             }
         }
-        SecretValue::new(raw.to_string()).map_err(|_| {
-            BrokerError::store_unavailable(self.backend, StoreUnavailableReason::InvalidOutput)
-        })
+        SecretValue::new(raw.to_string()).map_err(|_| invalid_output())
     }
 
     fn is_not_found(&self, output: &KeychainCommandOutput) -> bool {
