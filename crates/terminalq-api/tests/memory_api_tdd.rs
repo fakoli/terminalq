@@ -58,12 +58,10 @@ struct MemoryApiHarness {
     outsider_app: Router,
     bot_app: Router,
     store: MemoryStore,
-    pool: sqlx::SqlitePool,
     owner_cookie: String,
     member_cookie: String,
     outsider_cookie: String,
     bot_cookie: String,
-    clock_epoch: Arc<AtomicI64>,
     root: PathBuf,
 }
 
@@ -245,12 +243,10 @@ async fn boot_harness(label: &str) -> MemoryApiHarness {
         outsider_app,
         bot_app,
         store,
-        pool,
         owner_cookie,
         member_cookie,
         outsider_cookie,
         bot_cookie,
-        clock_epoch,
         root,
     }
 }
@@ -1272,5 +1268,281 @@ async fn brief_snapshot_and_evidence_citation_projections_withhold_private_and_r
     .expect("project contribution citations");
     assert_eq!(contrib_cits.len(), 1);
     assert_eq!(contrib_cits[0].visibility, "room_shared");
-    let _ = (&h.pool, &h.clock_epoch);
+}
+
+#[tokio::test]
+async fn idempotency_cache_blocks_bot_replay_and_forgetting_invalidates_cached_content() {
+    let h = boot_harness("idem_security_and_forget").await;
+
+    // 1. Owner creates a private memory with an idempotency key.
+    let create_body = json!({
+        "subject": "Private liquidity floor",
+        "content": "Hold 30 percent synthetic reserve in vault-99.",
+        "scope": "user_private",
+        "idempotency_key": "idem_priv_create_99"
+    })
+    .to_string();
+    let (status, _, created) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mem_id = created["memory_id"].as_str().unwrap().to_owned();
+
+    // 2. Owner updates the memory with a second idempotency key.
+    let update_body = json!({
+        "expected_revision": 1,
+        "excluded_from_recall": true,
+        "idempotency_key": "idem_priv_update_99"
+    })
+    .to_string();
+    let (status, _, _) = send_raw(
+        &h.owner_app,
+        Method::PATCH,
+        &format!("/api/v1/memories/{mem_id}"),
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(update_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Bot sharing the same owner_principal_id replaying owner's idempotency keys
+    // MUST receive 403 Forbidden (never 201/200 cached owner memory or 409 oracle).
+    let (status, _, bot_create_replay) = send_raw(
+        &h.bot_app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&h.bot_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(create_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!bot_create_replay.to_string().contains("vault-99"));
+
+    let (status, _, bot_create_probe) = send_raw(
+        &h.bot_app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&h.bot_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(
+            json!({
+                "subject": "Probe",
+                "content": "Probe body",
+                "scope": "user_private",
+                "idempotency_key": "idem_priv_create_99"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(bot_create_probe["code"], "forbidden");
+
+    let (status, _, bot_update_replay) = send_raw(
+        &h.bot_app,
+        Method::PATCH,
+        &format!("/api/v1/memories/{mem_id}"),
+        Some(&h.bot_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(update_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!bot_update_replay.to_string().contains("vault-99"));
+
+    // 4. Owner forgets the memory; replaying prior create/update idempotency keys
+    // MUST return 404 NotFound without leaking or resurrecting forgotten content.
+    let (status, _, _) = send_raw(
+        &h.owner_app,
+        Method::DELETE,
+        &format!("/api/v1/memories/{mem_id}"),
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, replay_after_forget_create) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!replay_after_forget_create.to_string().contains("vault-99"));
+
+    let (status, _, replay_after_forget_update) = send_raw(
+        &h.owner_app,
+        Method::PATCH,
+        &format!("/api/v1/memories/{mem_id}"),
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(update_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!replay_after_forget_update.to_string().contains("vault-99"));
+
+    // Confirm forgotten memory was NOT resurrected in the store.
+    let (status, _, listed) = send_raw(
+        &h.owner_app,
+        Method::GET,
+        "/api/v1/memories?q=vault-99&include_excluded=true&include_superseded=true",
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["total"], 0);
+
+    // 5. Verify suggestion-accept and correction idempotency caches are also
+    // invalidated when the resulting memory is forgotten.
+    let bot = resolve_bot(
+        "bot_desk_wire",
+        "prn_owner_human",
+        "room_night_wire",
+        "run_idem_sug",
+    );
+    h.store
+        .propose_suggestion(
+            &bot,
+            ProposeSuggestionRequest {
+                suggestion_id: Some("sug_idem_forget_01".to_owned()),
+                owner_principal_id: PrincipalId::parse("prn_owner_human").unwrap(),
+                proposing_bot_display_name: "Desk Wire".to_owned(),
+                origin_evidence_ref: ResourceId::parse("ctb_idem_01").unwrap(),
+                proposed_subject: "Ephemeral suggestion secret".to_owned(),
+                proposed_content: "Private sentinel sigma-42.".to_owned(),
+                proposed_scope: MemoryScope::UserPrivate,
+                proposed_room_id: None,
+                proposed_bot_id: None,
+                confidence: 0.8,
+                expires_at: None,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("propose suggestion");
+
+    let accept_body = json!({
+        "decision": "accept",
+        "expected_revision": 1,
+        "idempotency_key": "idem_sug_forget_42"
+    })
+    .to_string();
+    let (status, _, accepted) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/memories/suggestions/sug_idem_forget_01/decide",
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(accept_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let accepted_mem_id = accepted["created_memory"]["memory_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let correct_body = json!({
+        "expected_revision": 1,
+        "corrected_content": "Updated private sentinel sigma-43.",
+        "idempotency_key": "idem_corr_forget_43"
+    })
+    .to_string();
+    let (status, _, corrected) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        &format!("/api/v1/memories/{accepted_mem_id}/correct"),
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(correct_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let corrected_mem_id = corrected["current_memory"]["memory_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Forget both v1 and v2; replaying accept or correct idempotency keys must return 404.
+    for mid in [&accepted_mem_id, &corrected_mem_id] {
+        let (status, _, _) = send_raw(
+            &h.owner_app,
+            Method::DELETE,
+            &format!("/api/v1/memories/{mid}"),
+            Some(&h.owner_cookie),
+            Some(LOOPBACK_HOST),
+            Some(LOOPBACK_ORIGIN),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, _, accept_replay) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        "/api/v1/memories/suggestions/sug_idem_forget_01/decide",
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(accept_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!accept_replay.to_string().contains("sigma-42"));
+
+    let (status, _, correct_replay) = send_raw(
+        &h.owner_app,
+        Method::POST,
+        &format!("/api/v1/memories/{accepted_mem_id}/correct"),
+        Some(&h.owner_cookie),
+        Some(LOOPBACK_HOST),
+        Some(LOOPBACK_ORIGIN),
+        None,
+        Some(correct_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!correct_replay.to_string().contains("sigma-43"));
 }

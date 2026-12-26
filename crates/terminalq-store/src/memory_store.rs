@@ -33,11 +33,10 @@ use std::fmt;
 use terminalq_domain::bot::BotId;
 use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
-use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
+use terminalq_domain::ids::{EventId, Revision};
 use terminalq_domain::memory::{
     BotInferredMemoryRequest, ExplicitMemorySaveRequest, MAX_CITATION_EXCERPT_LEN,
-    MAX_CITATION_LABEL_LEN, MAX_MEMORY_CONTENT_LEN, MAX_MEMORY_SUBJECT_LEN,
-    MAX_PROPOSING_BOT_DISPLAY_NAME_LEN, MemoryCaptureMethod, MemoryCaptureMode, MemoryCitationId,
+    MAX_CITATION_LABEL_LEN, MemoryCaptureMethod, MemoryCaptureMode, MemoryCitationId,
     MemoryCitationProjection, MemoryConfidence, MemoryConfirmationStatus, MemoryCorrectionRequest,
     MemoryError, MemoryId, MemoryItem, MemoryItemSpec, MemoryLifecycleStatus, MemoryRecallContext,
     MemoryScope, MemorySuggestion, MemorySuggestionId, MemorySuggestionProposal,
@@ -4251,12 +4250,6 @@ fn map_memory_error(
     policy_rev: Revision,
     timestamp_epoch_ms: u64,
 ) -> MemoryStoreError {
-    let _ = (
-        MAX_MEMORY_SUBJECT_LEN,
-        MAX_MEMORY_CONTENT_LEN,
-        MAX_PROPOSING_BOT_DISPLAY_NAME_LEN,
-        IdempotencyKey::as_str,
-    );
     match err {
         MemoryError::BotCannotCreateConfirmedMemory
         | MemoryError::BotCannotUpgradeConfirmationStatus
