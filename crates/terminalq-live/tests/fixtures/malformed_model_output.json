@@ -1,0 +1,120 @@
+{
+  "fixture_id": "malformed_model_output",
+  "description": "Recorded offline LLM outputs covering malformed truncated JSON, fabricated citations, ungrounded synthetic demo numbers, and grounded repair payloads.",
+  "malformed_json_raw": "{ \"summary\": \"AAPL looks resilient\", \"observations\": [\"unterminated",
+  "ungrounded_citation_draft": {
+    "summary": "AAPL consensus EPS spans $2.15 to $2.19 across feeds.",
+    "observations": [
+      "Cited from fabricated filing accession."
+    ],
+    "interpretations": [
+      "TITLE: Filings & EPS Consensus",
+      "STANCE: supports",
+      "EPS spread is $0.04."
+    ],
+    "citations": ["ev_fabricated_filing_999"]
+  },
+  "ungrounded_synthetic_numeric_draft": {
+    "summary": "Demo book totals $121,890.05 with AAPL at 22.1% and target price $999.99.",
+    "observations": [
+      "Synthetic fallback figure $121,890.05 reported instead of live book."
+    ],
+    "interpretations": [
+      "TITLE: Single-Name Cap Breach Dissent",
+      "STANCE: challenges",
+      "DISSENT: true",
+      "Concentration risk remains elevated."
+    ],
+    "citations": ["__PORTFOLIO_EVIDENCE_ID__"]
+  },
+  "ungrounded_atlas_lede": {
+    "summary": "Trim AAPL at $543.21 targeting 99.5% liquidity with synthetic demo $121,890.05.",
+    "observations": [
+      "VIGIL dissents on single-name concentration."
+    ],
+    "interpretations": [
+      "HEADLINE: Fabricated AAPL price target",
+      "VERDICT: Trim AAPL by $543.21",
+      "VERDICT_CODE: trim_to_cap",
+      "CONFIDENCE: Grounded · live",
+      "DISSENT: VIGIL challenges AAPL weight."
+    ],
+    "citations": ["ev_invented_atlas_01"]
+  },
+  "grounded_specialist_templates": {
+    "MARA": {
+      "summary": "10Y Treasury yield DGS10 sits at 4.32% while AAPL trades at $200.00.",
+      "observations": [
+        "FRED DGS10 latest yield is 4.32%.",
+        "AAPL market quote is $200.00 versus previous close $196.00."
+      ],
+      "interpretations": [
+        "TITLE: Rates & Dollar Backdrop",
+        "STANCE: neutral",
+        "Higher long-end rates keep duration sensitivity elevated."
+      ],
+      "citations": ["__FRED_DGS10_ID__", "__QUOTE_AAPL_ID__"]
+    },
+    "VIGIL": {
+      "summary": "AAPL at 22.0% breaches the 15% balanced cap by 7.0 pts, requiring a $7,000 trim.",
+      "observations": [
+        "Live book total value is $100,000.00 with AAPL at $22,000.00 (22.0%).",
+        "Under Balanced 15% cap, AAPL exceeds limit by 7.0 pts (trim $7,000) and MSFT at 18.0% exceeds by 3.0 pts (trim $3,000)."
+      ],
+      "interpretations": [
+        "TITLE: Single-Name Cap Breach Dissent",
+        "STANCE: challenges",
+        "DISSENT: true",
+        "Concentration risk dominates heading into earnings."
+      ],
+      "citations": ["__PORTFOLIO_EVIDENCE_ID__", "__QUOTE_AAPL_ID__"]
+    },
+    "QUILL": {
+      "summary": "AAPL 10-K is filed and consensus EPS spans $2.15 to $2.19 across two feeds ($0.04 spread).",
+      "observations": [
+        "SEC EDGAR 10-K filing recorded for AAPL.",
+        "Consensus 2026Q4 EPS sits at $2.15 (38 analysts) vs $2.19 (35 analysts), while MSFT $3.12 consensus is stale."
+      ],
+      "interpretations": [
+        "TITLE: Filings & EPS Consensus",
+        "STANCE: supports",
+        "Providers diverge by $0.04 on AAPL Q4 EPS and MSFT consensus is stale."
+      ],
+      "citations": ["__SEC_FILINGS_AAPL_ID__", "__CONSENSUS_AAPL_A_ID__", "__CONSENSUS_AAPL_B_ID__", "__CONSENSUS_MSFT_STALE_ID__"]
+    },
+    "LEDGER": {
+      "summary": "Conflict ledger flags a $0.04 EPS spread across AAPL consensus feeds and warns on stale MSFT consensus.",
+      "observations": [
+        "Two consensus providers disagree on AAPL EPS ($2.15 vs $2.19, spread $0.04).",
+        "MSFT consensus estimate ($3.12) is flagged stale under freshness policy."
+      ],
+      "interpretations": [
+        "TITLE: Provenance & Conflict Audit",
+        "STANCE: neutral",
+        "EPS conflict is pinned to the top ledger rows."
+      ],
+      "citations": ["__CONSENSUS_AAPL_A_ID__", "__CONSENSUS_AAPL_B_ID__", "__CONSENSUS_MSFT_STALE_ID__", "__QUOTE_AAPL_ID__"]
+    },
+    "ATLAS": {
+      "summary": "AAPL at $200.00 sits at 22.0% against the 15% cap ($7,000 trim) with a $0.04 EPS feed conflict.",
+      "observations": [
+        "VIGIL dissents on single-name concentration: AAPL 22.0% breaches the 15% cap by 7.0 pts ($7,000 trim).",
+        "QUILL and LEDGER flag a $0.04 consensus EPS spread ($2.15 vs $2.19) and stale MSFT consensus; MARA notes DGS10 at 4.32%."
+      ],
+      "interpretations": [
+        "HEADLINE: Trim AAPL toward 15% cap into earnings",
+        "VERDICT: Trim AAPL by $7,000",
+        "VERDICT_CODE: trim_to_cap",
+        "CONFIDENCE: Grounded · live",
+        "DISSENT: VIGIL challenges holding 22.0% AAPL above the 15% cap."
+      ],
+      "citations": [
+        "__PORTFOLIO_EVIDENCE_ID__",
+        "__QUOTE_AAPL_ID__",
+        "__FRED_DGS10_ID__",
+        "__CONSENSUS_AAPL_A_ID__",
+        "__CONSENSUS_AAPL_B_ID__"
+      ]
+    }
+  }
+}

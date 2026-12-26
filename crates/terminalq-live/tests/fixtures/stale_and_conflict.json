@@ -1,0 +1,119 @@
+{
+  "fixture_id": "stale_and_conflict",
+  "description": "Recorded offline HTTP replay fixture with a >30-day stale consensus estimate, a $0.04 cross-provider EPS discrepancy, and a distinct local test portfolio book.",
+  "reference_now": "2026-12-22T22:00:00Z",
+  "live_portfolio_csv": "symbol,name,asset_class,shares,last_price,market_value,currency,as_of\nAAPL,Apple Inc.,single_name_equity,110,200.00,22000.00,USD,2026-12-22\nMSFT,Microsoft Corp.,single_name_equity,45,400.00,18000.00,USD,2026-12-22\nBND,Total Bond ETF,fixed_income_etf,500,80.00,40000.00,USD,2026-12-22\nSGOV,0-3 Month Treasury ETF,cash,200,100.00,20000.00,USD,2026-12-22\n",
+  "quote_aapl": {
+    "symbol": "AAPL",
+    "currency": "USD",
+    "price": 200.0,
+    "previous_close": 196.0,
+    "day_open": 197.5,
+    "day_high": 201.0,
+    "day_low": 196.5,
+    "volume": 42000000,
+    "exchange": "NASDAQ",
+    "market_state": "REGULAR",
+    "observation_time": "2026-12-22T21:55:00Z"
+  },
+  "quote_msft": {
+    "symbol": "MSFT",
+    "currency": "USD",
+    "price": 400.0,
+    "previous_close": 398.0,
+    "day_open": 399.0,
+    "day_high": 402.0,
+    "day_low": 397.5,
+    "volume": 19000000,
+    "exchange": "NASDAQ",
+    "market_state": "REGULAR",
+    "observation_time": "2026-12-22T21:55:00Z"
+  },
+  "ohlcv_aapl": {
+    "symbol": "AAPL",
+    "currency": "USD",
+    "interval": "1d",
+    "range": "1y",
+    "split_adjusted": true,
+    "observation_time": "2026-12-22T21:55:00Z",
+    "bars": [
+      {
+        "date": "2026-01-02",
+        "open": 180.0,
+        "high": 182.0,
+        "low": 179.0,
+        "close": 180.0,
+        "adjusted_close": 180.0,
+        "volume": 30000000
+      },
+      {
+        "date": "2026-12-22",
+        "open": 197.5,
+        "high": 201.0,
+        "low": 196.5,
+        "close": 200.0,
+        "adjusted_close": 200.0,
+        "volume": 42000000
+      }
+    ]
+  },
+  "fred_dgs10": {
+    "series_id": "DGS10",
+    "units": "Percent",
+    "frequency": "Daily",
+    "observation_time": "2026-12-22T21:00:00Z",
+    "observations": [
+      {"date": "2026-12-21", "value": "4.28"},
+      {"date": "2026-12-22", "value": "4.32"}
+    ]
+  },
+  "sec_filings_aapl": {
+    "symbol": "AAPL",
+    "cik": "0000320193",
+    "observation_time": "2026-12-22T21:00:00Z",
+    "filings": [
+      {
+        "accession_number": "0000320193-26-000010",
+        "form_type": "10-K",
+        "filing_date": "2026-11-01",
+        "report_date": "2026-09-26",
+        "document_locator": "https://sec.example.test/Archives/edgar/data/320193/aapl-10k.htm",
+        "sections": [
+          {
+            "section_id": "item-7",
+            "title": "Item 7 - Revenue & Margin Analysis",
+            "page": 32,
+            "locator": "/Archives/edgar/data/320193/aapl-10k.htm#item7"
+          }
+        ]
+      }
+    ]
+  },
+  "consensus_aapl_primary": {
+    "symbol": "AAPL",
+    "fiscal_period": "2026Q4",
+    "currency": "USD",
+    "eps_estimate": 2.15,
+    "revenue_estimate": 95400000000.0,
+    "analyst_count": 38,
+    "estimate_as_of": "2026-12-20T16:00:00Z"
+  },
+  "consensus_aapl_secondary": {
+    "symbol": "AAPL",
+    "fiscal_period": "2026Q4",
+    "currency": "USD",
+    "eps_estimate": 2.19,
+    "revenue_estimate": 95400000000.0,
+    "analyst_count": 35,
+    "estimate_as_of": "2026-12-20T16:00:00Z"
+  },
+  "consensus_msft_stale": {
+    "symbol": "MSFT",
+    "fiscal_period": "2026Q4",
+    "currency": "USD",
+    "eps_estimate": 3.12,
+    "revenue_estimate": 68900000000.0,
+    "analyst_count": 29,
+    "estimate_as_of": "2026-11-10T16:00:00Z"
+  }
+}

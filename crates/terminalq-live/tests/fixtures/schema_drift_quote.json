@@ -1,0 +1,19 @@
+{
+  "fixture_id": "schema_drift_quote",
+  "description": "Recorded offline HTTP schema-drift payloads (renamed fields, missing required fields, non-finite numeric strings, duplicate keys) across Market Quotes, FRED Macro, and SEC EDGAR adapters.",
+  "reference_now": "2026-12-22T22:00:00Z",
+  "quote_renamed_field": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"last_trade_price\":200.0,\"observation_time\":\"2026-12-22T21:58:00Z\"}",
+  "quote_missing_required_field": "{\"symbol\":\"AAPL\",\"price\":200.0}",
+  "quote_non_finite_string": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"price\":\"NaN\",\"observation_time\":\"2026-12-22T21:58:00Z\"}",
+  "quote_infinity_string": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"price\":\"Infinity\",\"observation_time\":\"2026-12-22T21:58:00Z\"}",
+  "quote_duplicate_key": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"price\":200.0,\"price\":250.0,\"observation_time\":\"2026-12-22T21:58:00Z\"}",
+  "ohlcv_unadjusted_drift": "{\"symbol\":\"AAPL\",\"currency\":\"USD\",\"interval\":\"1d\",\"range\":\"1y\",\"split_adjusted\":false,\"observation_time\":\"2026-12-22T21:58:00Z\",\"bars\":[{\"date\":\"2026-12-22\",\"open\":197.5,\"high\":201.0,\"low\":196.5,\"close\":200.0,\"adjusted_close\":200.0,\"volume\":42000000}]}",
+  "fred_renamed_field": "{\"series_id\":\"DGS10\",\"units\":\"Percent\",\"frequency\":\"Daily\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"points\":[{\"date\":\"2026-12-22\",\"value\":\"4.32\"}]}",
+  "fred_missing_required_field": "{\"series_id\":\"DGS10\",\"observation_time\":\"2026-12-22T21:00:00Z\"}",
+  "fred_non_finite_string": "{\"series_id\":\"DGS10\",\"units\":\"Percent\",\"frequency\":\"Daily\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"observations\":[{\"date\":\"2026-12-22\",\"value\":\"NaN\"}]}",
+  "fred_infinity_string": "{\"series_id\":\"DGS10\",\"units\":\"Percent\",\"frequency\":\"Daily\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"observations\":[{\"date\":\"2026-12-22\",\"value\":\"Infinity\"}]}",
+  "sec_filings_renamed_field": "{\"symbol\":\"AAPL\",\"cik\":\"0000320193\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"filings\":[{\"accession_id\":\"0000320193-26-000010\",\"form_type\":\"10-K\",\"filing_date\":\"2026-11-01\",\"sections\":[]}]}",
+  "sec_filings_missing_required_field": "{\"symbol\":\"AAPL\",\"observation_time\":\"2026-12-22T21:00:00Z\",\"filings\":[]}",
+  "sec_consensus_non_finite_string": "{\"symbol\":\"AAPL\",\"fiscal_period\":\"2026Q4\",\"currency\":\"USD\",\"eps_estimate\":\"NaN\",\"estimate_as_of\":\"2026-12-20T16:00:00Z\"}",
+  "sec_consensus_renamed_field": "{\"symbol\":\"AAPL\",\"fiscal_period\":\"2026Q4\",\"currency\":\"USD\",\"consensus_eps\":2.15,\"estimate_as_of\":\"2026-12-20T16:00:00Z\"}"
+}
