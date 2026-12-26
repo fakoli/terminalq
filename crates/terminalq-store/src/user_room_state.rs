@@ -1124,10 +1124,7 @@ struct ActiveMemberAuth {
 async fn begin_immediate(
     pool: &SqlitePool,
 ) -> Result<Transaction<'_, sqlx::Sqlite>, UserRoomStateError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("ROLLBACK").execute(&mut *tx).await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *tx).await?;
-    Ok(tx)
+    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
 }
 
 async fn load_room_context_tx(

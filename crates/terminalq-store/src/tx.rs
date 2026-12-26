@@ -1896,11 +1896,17 @@ impl AtomicMutationStore {
         Self::with_dispatcher(Self::lazy_pool(path), dispatcher)
     }
 
+    /// Returns the underlying SQLite connection pool.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     fn lazy_pool(path: impl AsRef<Path>) -> SqlitePool {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(false)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
         SqlitePoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(options)

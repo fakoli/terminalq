@@ -660,7 +660,8 @@ pub async fn open_local(path: &Path, seed_night_wire: bool) -> Result<SqlitePool
     let connect = SqliteConnectOptions::new()
         .filename(path)
         .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
         .connect_with(connect)
@@ -1015,7 +1016,8 @@ async fn inspect_store_before_open(path: &Path) -> Result<StoreOpenPlan, sqlx::E
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(copy.store_path())
-                .foreign_keys(true),
+                .foreign_keys(true)
+                .busy_timeout(crate::SQLITE_BUSY_TIMEOUT),
         )
         .await;
     let result = match inspect {
@@ -1152,7 +1154,7 @@ async fn baseline_initial_migration(pool: &SqlitePool) -> Result<(), sqlx::Error
         .iter()
         .find(|migration| migration.version == 1)
         .ok_or_else(incompatible_schema)?;
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "CREATE TABLE _sqlx_migrations (\
              version BIGINT PRIMARY KEY, \

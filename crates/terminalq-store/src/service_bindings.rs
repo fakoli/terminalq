@@ -824,6 +824,11 @@ impl ServiceBindingStore {
             });
         }
 
+        let revocation_epoch_i64 = i64::try_from(revocation_epoch)
+            .map_err(|_| ServiceBindingError::CorruptData("revocation_epoch overflow"))?;
+        let policy_version_i64 = i64::try_from(policy_version.get())
+            .map_err(|_| ServiceBindingError::CorruptData("policy_version overflow"))?;
+
         sqlx::query(
             "INSERT INTO service_bindings (
                  binding_id, owner_principal_id, provider, account_ref, account_label,
@@ -843,8 +848,8 @@ impl ServiceBindingStore {
         .bind(req.vault_status.as_str())
         .bind(&policy_json)
         .bind(req.expires_at.as_deref())
-        .bind(i64::try_from(revocation_epoch).unwrap_or(0))
-        .bind(i64::try_from(policy_version.get()).unwrap_or(1))
+        .bind(revocation_epoch_i64)
+        .bind(policy_version_i64)
         .bind(&req.now)
         .bind(&req.now)
         .execute(&mut *tx)
@@ -1388,6 +1393,13 @@ impl ServiceBindingStore {
             .execute(&mut *tx)
             .await?;
 
+        let next_revocation_epoch_i64 = i64::try_from(next_revocation_epoch)
+            .map_err(|_| ServiceBindingError::CorruptData("revocation_epoch overflow"))?;
+        let next_policy_version_i64 = i64::try_from(next_policy_version.get())
+            .map_err(|_| ServiceBindingError::CorruptData("policy_version overflow"))?;
+        let next_revision_i64 = i64::try_from(next_revision)
+            .map_err(|_| ServiceBindingError::CorruptData("revision overflow"))?;
+
         sqlx::query(
             "UPDATE service_bindings
              SET status = 'revoked',
@@ -1402,9 +1414,9 @@ impl ServiceBindingStore {
         )
         .bind(&req.now)
         .bind(sanitized_reason.as_deref())
-        .bind(i64::try_from(next_revocation_epoch).unwrap_or(1))
-        .bind(i64::try_from(next_policy_version.get()).unwrap_or(1))
-        .bind(i64::try_from(next_revision).unwrap_or(1))
+        .bind(next_revocation_epoch_i64)
+        .bind(next_policy_version_i64)
+        .bind(next_revision_i64)
         .bind(&req.now)
         .bind(binding_id)
         .execute(&mut *tx)
@@ -1453,6 +1465,36 @@ impl ServiceBindingStore {
             invalidated_disclosure_count: invalidated,
             revoked_at: req.now,
         })
+    }
+
+    /// Returns the owner's current monotonic `revocation_epoch` from
+    /// `privacy_policy_epochs` ([`crate::INITIAL_REVOCATION_EPOCH`] when no
+    /// policy epoch row exists yet, matching the schema `DEFAULT 1 CHECK
+    /// (revocation_epoch >= 1)`).
+    pub async fn current_owner_revocation_epoch(
+        &self,
+        owner_principal_id: &PrincipalId,
+    ) -> Result<u64, ServiceBindingError> {
+        let mut conn = self.pool.acquire().await?;
+        let raw: Option<i64> = sqlx::query_scalar(
+            "SELECT revocation_epoch
+             FROM privacy_policy_epochs
+             WHERE owner_principal_id = ?",
+        )
+        .bind(owner_principal_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        match raw {
+            Some(value) => {
+                let epoch = u64::try_from(value)
+                    .map_err(|_| ServiceBindingError::CorruptData("invalid revocation_epoch"))?;
+                if epoch < crate::INITIAL_REVOCATION_EPOCH {
+                    return Err(ServiceBindingError::CorruptData("invalid revocation_epoch"));
+                }
+                Ok(epoch)
+            }
+            None => Ok(crate::INITIAL_REVOCATION_EPOCH),
+        }
     }
 
     /// Evaluates intersectional service invocation authorization strictly as:
@@ -2090,7 +2132,15 @@ async fn advance_policy_epoch(
         Some(pair) => pair,
         None => {
             let initial_policy = 1 + policy_delta;
-            let initial_revocation = 1 + revocation_delta;
+            let initial_revocation_base =
+                i64::try_from(crate::INITIAL_REVOCATION_EPOCH).map_err(|_| {
+                    ServiceBindingError::CorruptData("invalid initial revocation_epoch")
+                })?;
+            let initial_revocation = initial_revocation_base
+                .checked_add(revocation_delta)
+                .ok_or(ServiceBindingError::CorruptData(
+                    "revocation_epoch overflow",
+                ))?;
             sqlx::query_as(
                 "INSERT INTO privacy_policy_epochs (
                      owner_principal_id, policy_version, revocation_epoch, updated_at
@@ -2110,6 +2160,9 @@ async fn advance_policy_epoch(
         .map_err(|_| ServiceBindingError::CorruptData("invalid policy_version epoch"))?;
     let epoch = u64::try_from(revocation_epoch)
         .map_err(|_| ServiceBindingError::CorruptData("invalid revocation_epoch"))?;
+    if epoch < crate::INITIAL_REVOCATION_EPOCH {
+        return Err(ServiceBindingError::CorruptData("invalid revocation_epoch"));
+    }
     Ok((rev, epoch))
 }
 
