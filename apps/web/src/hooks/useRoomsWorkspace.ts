@@ -161,7 +161,7 @@ function scopeKey(principalId: Identifier | null, roomId: Identifier): string {
   return `${principalId ?? "__anonymous__"}::${roomId}`;
 }
 
-function initialUnreadMap(rooms: readonly RoomSummary[]): Record<string, UnreadCounts> {
+function unreadMapFromRooms(rooms: readonly RoomSummary[]): Record<string, UnreadCounts> {
   const map: Record<string, UnreadCounts> = {};
   for (const room of rooms) {
     if (room.unread_counts) {
@@ -183,8 +183,7 @@ function pickInitialRoomId(
 }
 
 function summaryFromDetail(detail: RoomDetail, lastSelected: boolean): RoomSummary {
-  const role: RoomSummary["role"] =
-    detail.room.room_role === "owner" ? "owner" : "member";
+  const role: RoomSummary["role"] = detail.room.room_role === "owner" ? "owner" : "member";
   return {
     room_id: detail.room.room_id,
     title: detail.room.title,
@@ -218,13 +217,15 @@ export function useRoomsWorkspace({
   const defaultClientRef = useRef<RoomsApiClient | null>(null);
   const resolvedClient = roomsClient ?? (defaultClientRef.current ??= createRoomsApiClient());
 
-  const [rooms, setRooms] = useState<readonly RoomSummary[]>(initialRooms);
+  const [rooms, setRooms] = useState<readonly RoomSummary[]>(() =>
+    principalId ? initialRooms : [],
+  );
   const [activeRoomId, setActiveRoomId] = useState<Identifier | null>(() =>
-    pickInitialRoomId(initialRooms, initialActiveRoomId),
+    principalId ? pickInitialRoomId(initialRooms, initialActiveRoomId) : null,
   );
   const [roomDetailsById, setRoomDetailsById] = useState<Readonly<Record<string, RoomDetail>>>({});
   const [unreadByRoomId, setUnreadByRoomId] = useState<Readonly<Record<string, UnreadCounts>>>(() =>
-    initialUnreadMap(initialRooms),
+    principalId ? unreadMapFromRooms(initialRooms) : {},
   );
   const [presenceByRoomId, setPresenceByRoomId] = useState<
     Readonly<Record<string, RoomPresenceSnapshot>>
@@ -238,23 +239,47 @@ export function useRoomsWorkspace({
   const [readingPositionsByScopeKey, setReadingPositionsByScopeKey] = useState<
     Readonly<Record<string, RoomReadingPosition>>
   >({});
-  const [loading, setLoading] = useState<boolean>(autoLoad && initialRooms.length === 0);
+  const [loading, setLoading] = useState<boolean>(
+    Boolean(principalId) && autoLoad && initialRooms.length === 0,
+  );
   const [error, setError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
   const draftsRef = useRef(draftsByScopeKey);
   draftsRef.current = draftsByScopeKey;
+  const draftEditVersionRef = useRef<Record<string, number>>({});
   const readingPositionsRef = useRef(readingPositionsByScopeKey);
   readingPositionsRef.current = readingPositionsByScopeKey;
   const activeRoomIdRef = useRef(activeRoomId);
   activeRoomIdRef.current = activeRoomId;
   const principalIdRef = useRef(principalId);
   principalIdRef.current = principalId;
+  const prevPrincipalIdRef = useRef<Identifier | null>(principalId);
+
+  // Clear all principal-scoped room, invitation, unread, and presence state on principal change
+  // or sign-out so data from a prior principal can never leak across user switches.
+  useEffect(() => {
+    if (prevPrincipalIdRef.current === principalId) {
+      return;
+    }
+    prevPrincipalIdRef.current = principalId;
+    setRooms(principalId && !autoLoad ? initialRooms : []);
+    setActiveRoomId(
+      principalId && !autoLoad ? pickInitialRoomId(initialRooms, initialActiveRoomId) : null,
+    );
+    setRoomDetailsById({});
+    setUnreadByRoomId(principalId && !autoLoad ? unreadMapFromRooms(initialRooms) : {});
+    setPresenceByRoomId({});
+    setInvitationsByRoomId({});
+    setError(null);
+    setAnnouncement(null);
+    setLoading(Boolean(principalId) && autoLoad);
+  }, [autoLoad, initialActiveRoomId, initialRooms, principalId]);
 
   const loadRoomResources = useCallback(
     async (roomId: Identifier, signal?: AbortSignal): Promise<void> => {
-      const currentPrincipal = principalIdRef.current;
-      if (!currentPrincipal) {
+      const capturedPrincipal = principalIdRef.current;
+      if (!capturedPrincipal) {
         return;
       }
 
@@ -264,7 +289,7 @@ export function useRoomsWorkspace({
         resolvedClient.getPresence(roomId, signal),
       ]);
 
-      if (signal?.aborted || principalIdRef.current !== currentPrincipal) {
+      if (signal?.aborted || principalIdRef.current !== capturedPrincipal) {
         return;
       }
 
@@ -272,7 +297,7 @@ export function useRoomsWorkspace({
         const detail = detailResult.value;
         setRoomDetailsById((prev) => ({ ...prev, [roomId]: detail }));
         setUnreadByRoomId((prev) => ({ ...prev, [roomId]: detail.unread.unread_counts }));
-        const key = scopeKey(currentPrincipal, roomId);
+        const key = scopeKey(capturedPrincipal, roomId);
         setReadingPositionsByScopeKey((prev) => {
           const existing = prev[key];
           const nextLastReadSeq = Math.max(existing?.lastReadSeq ?? 0, detail.unread.last_read_seq);
@@ -293,9 +318,8 @@ export function useRoomsWorkspace({
 
       if (draftResult.status === "fulfilled" && draftResult.value.draft) {
         const serverDraft = draftResult.value.draft;
-        const key = scopeKey(currentPrincipal, roomId);
+        const key = scopeKey(capturedPrincipal, roomId);
         setDraftsByScopeKey((prev) => {
-          // Never overwrite unsent local edits for this user and room.
           if (prev[key]?.dirty) {
             return prev;
           }
@@ -322,23 +346,19 @@ export function useRoomsWorkspace({
   );
 
   const refreshRooms = useCallback(async (): Promise<void> => {
-    if (!principalIdRef.current) {
+    const capturedPrincipal = principalIdRef.current;
+    if (!capturedPrincipal) {
       return;
     }
     setLoading(true);
     setError(null);
     try {
       const list = await resolvedClient.listRooms();
+      if (principalIdRef.current !== capturedPrincipal) {
+        return;
+      }
       setRooms(list.rooms);
-      setUnreadByRoomId((prev) => {
-        const next: Record<string, UnreadCounts> = { ...prev };
-        for (const room of list.rooms) {
-          if (room.unread_counts) {
-            next[room.room_id] = room.unread_counts;
-          }
-        }
-        return next;
-      });
+      setUnreadByRoomId(unreadMapFromRooms(list.rooms));
       setActiveRoomId((current) => {
         if (current && list.rooms.some((r) => r.room_id === current)) {
           return current;
@@ -346,9 +366,14 @@ export function useRoomsWorkspace({
         return pickInitialRoomId(list.rooms, undefined);
       });
     } catch (err) {
+      if (principalIdRef.current !== capturedPrincipal) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load rooms");
     } finally {
-      setLoading(false);
+      if (principalIdRef.current === capturedPrincipal) {
+        setLoading(false);
+      }
     }
   }, [resolvedClient]);
 
@@ -356,6 +381,7 @@ export function useRoomsWorkspace({
     if (!autoLoad || !principalId) {
       return;
     }
+    const capturedPrincipal = principalId;
     const controller = new AbortController();
     let active = true;
     setLoading(true);
@@ -364,19 +390,11 @@ export function useRoomsWorkspace({
     void resolvedClient
       .listRooms(controller.signal)
       .then((list) => {
-        if (!active) {
+        if (!active || principalIdRef.current !== capturedPrincipal) {
           return;
         }
         setRooms(list.rooms);
-        setUnreadByRoomId((prev) => {
-          const next: Record<string, UnreadCounts> = { ...prev };
-          for (const room of list.rooms) {
-            if (room.unread_counts) {
-              next[room.room_id] = room.unread_counts;
-            }
-          }
-          return next;
-        });
+        setUnreadByRoomId(unreadMapFromRooms(list.rooms));
         setActiveRoomId((current) => {
           if (current && list.rooms.some((r) => r.room_id === current)) {
             return current;
@@ -385,13 +403,13 @@ export function useRoomsWorkspace({
         });
       })
       .catch((err) => {
-        if (!active || controller.signal.aborted) {
+        if (!active || controller.signal.aborted || principalIdRef.current !== capturedPrincipal) {
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load rooms");
       })
       .finally(() => {
-        if (active) {
+        if (active && principalIdRef.current === capturedPrincipal) {
           setLoading(false);
         }
       });
@@ -423,17 +441,35 @@ export function useRoomsWorkspace({
     ) {
       return;
     }
+    const capturedPrincipal = principalId;
+    const capturedRoomId = activeRoomId;
+    let active = true;
+    let pollController: AbortController | null = null;
+
     const timer = setInterval(() => {
+      pollController?.abort();
+      pollController = new AbortController();
+      const signal = pollController.signal;
       void resolvedClient
-        .getPresence(activeRoomId)
+        .getPresence(capturedRoomId, signal)
         .then((snapshot) => {
-          setPresenceByRoomId((prev) => ({ ...prev, [activeRoomId]: snapshot }));
+          if (
+            !active ||
+            signal.aborted ||
+            principalIdRef.current !== capturedPrincipal
+          ) {
+            return;
+          }
+          setPresenceByRoomId((prev) => ({ ...prev, [capturedRoomId]: snapshot }));
         })
         .catch(() => {
           // Presence polling is ephemeral and non-fatal.
         });
     }, presencePollIntervalMs);
+
     return () => {
+      active = false;
+      pollController?.abort();
       clearInterval(timer);
     };
   }, [activeRoomId, presencePollIntervalMs, principalId, resolvedClient]);
@@ -471,14 +507,16 @@ export function useRoomsWorkspace({
         readonly scrollTop?: number;
       },
     ) => {
+      const capturedPrincipal = principalIdRef.current;
       const prevRoomId = activeRoomIdRef.current;
       if (prevRoomId && prevRoomId !== nextRoomId && currentReadingSnapshot) {
         saveReadingPosition(prevRoomId, currentReadingSnapshot);
       }
-      if (prevRoomId && prevRoomId !== nextRoomId && principalIdRef.current) {
-        const prevKey = scopeKey(principalIdRef.current, prevRoomId);
+      if (prevRoomId && prevRoomId !== nextRoomId && capturedPrincipal) {
+        const prevKey = scopeKey(capturedPrincipal, prevRoomId);
         const prevDraft = draftsRef.current[prevKey];
         if (prevDraft?.dirty) {
+          const capturedVersion = draftEditVersionRef.current[prevKey] ?? 0;
           void resolvedClient
             .upsertDraft(prevRoomId, {
               body: prevDraft.body,
@@ -487,9 +525,15 @@ export function useRoomsWorkspace({
               starter_id: prevDraft.starter_id,
             })
             .then((saved) => {
+              if (
+                principalIdRef.current !== capturedPrincipal ||
+                (draftEditVersionRef.current[prevKey] ?? 0) !== capturedVersion
+              ) {
+                return;
+              }
               setDraftsByScopeKey((prev) => {
                 const latest = prev[prevKey];
-                if (!latest || latest.body !== prevDraft.body) {
+                if (!latest) {
                   return prev;
                 }
                 return {
@@ -523,6 +567,7 @@ export function useRoomsWorkspace({
   const updateDraft = useCallback(
     (roomId: Identifier, patch: Partial<RoomDraftUpsertRequest>) => {
       const key = scopeKey(principalIdRef.current, roomId);
+      draftEditVersionRef.current[key] = (draftEditVersionRef.current[key] ?? 0) + 1;
       setDraftsByScopeKey((prev) => {
         const current = prev[key] ?? EMPTY_DRAFT;
         return {
@@ -546,28 +591,35 @@ export function useRoomsWorkspace({
 
   const saveDraft = useCallback(
     async (roomId: Identifier): Promise<RoomDraft | null> => {
-      if (!principalIdRef.current) {
+      const capturedPrincipal = principalIdRef.current;
+      if (!capturedPrincipal) {
         return null;
       }
-      const key = scopeKey(principalIdRef.current, roomId);
+      const key = scopeKey(capturedPrincipal, roomId);
       const current = draftsRef.current[key] ?? EMPTY_DRAFT;
+      const capturedVersion = draftEditVersionRef.current[key] ?? 0;
       const saved = await resolvedClient.upsertDraft(roomId, {
         body: current.body,
         parent_contribution_id: current.parent_contribution_id,
         addressing: current.addressing,
         starter_id: current.starter_id,
       });
-      setDraftsByScopeKey((prev) => ({
-        ...prev,
-        [key]: {
-          body: saved.body,
-          parent_contribution_id: saved.parent_contribution_id ?? null,
-          addressing: saved.addressing,
-          starter_id: saved.starter_id ?? null,
-          updated_at: saved.updated_at,
-          dirty: false,
-        },
-      }));
+      if (
+        principalIdRef.current === capturedPrincipal &&
+        (draftEditVersionRef.current[key] ?? 0) === capturedVersion
+      ) {
+        setDraftsByScopeKey((prev) => ({
+          ...prev,
+          [key]: {
+            body: saved.body,
+            parent_contribution_id: saved.parent_contribution_id ?? null,
+            addressing: saved.addressing,
+            starter_id: saved.starter_id ?? null,
+            updated_at: saved.updated_at,
+            dirty: false,
+          },
+        }));
+      }
       return saved;
     },
     [resolvedClient],
@@ -575,13 +627,21 @@ export function useRoomsWorkspace({
 
   const clearDraft = useCallback(
     async (roomId: Identifier): Promise<void> => {
-      const key = scopeKey(principalIdRef.current, roomId);
-      setDraftsByScopeKey((prev) => ({
-        ...prev,
-        [key]: EMPTY_DRAFT,
-      }));
-      if (principalIdRef.current) {
+      const capturedPrincipal = principalIdRef.current;
+      const key = scopeKey(capturedPrincipal, roomId);
+      const capturedVersion = draftEditVersionRef.current[key] ?? 0;
+      if (capturedPrincipal) {
         await resolvedClient.deleteDraft(roomId);
+      }
+      if (
+        principalIdRef.current === capturedPrincipal &&
+        (draftEditVersionRef.current[key] ?? 0) === capturedVersion
+      ) {
+        draftEditVersionRef.current[key] = capturedVersion + 1;
+        setDraftsByScopeKey((prev) => ({
+          ...prev,
+          [key]: EMPTY_DRAFT,
+        }));
       }
     },
     [resolvedClient],
@@ -609,32 +669,46 @@ export function useRoomsWorkspace({
       lastReadSeq: number,
       options?: { readonly contributionId?: string | null; readonly markAllRead?: boolean },
     ): Promise<RoomReadState | null> => {
-      if (!principalIdRef.current) {
+      if (!Number.isSafeInteger(lastReadSeq) || lastReadSeq < 0) {
+        throw new RangeError("lastReadSeq must be a non-negative safe integer");
+      }
+      const capturedPrincipal = principalIdRef.current;
+      if (!capturedPrincipal) {
         return null;
       }
-      const key = scopeKey(principalIdRef.current, roomId);
+      const key = scopeKey(capturedPrincipal, roomId);
       const existing = readingPositionsRef.current[key] ?? EMPTY_READING_POSITION;
-      const monotonicSeq = Math.max(existing.lastReadSeq, lastReadSeq);
+      const isAdvancing = lastReadSeq >= existing.lastReadSeq;
+      const monotonicSeq = isAdvancing ? lastReadSeq : existing.lastReadSeq;
+      const nextContributionId =
+        isAdvancing && options?.contributionId !== undefined
+          ? options.contributionId
+          : existing.contributionId;
+
       const updated = await resolvedClient.updateReadState(roomId, {
         last_read_seq: monotonicSeq,
-        reading_position_contribution_id:
-          options?.contributionId !== undefined
-            ? options.contributionId
-            : existing.contributionId,
+        reading_position_contribution_id: nextContributionId,
         ...(options?.markAllRead !== undefined ? { mark_all_read: options.markAllRead } : {}),
         expected_revision: existing.revision,
       });
 
+      if (principalIdRef.current !== capturedPrincipal) {
+        return updated;
+      }
+
       setUnreadByRoomId((prev) => ({ ...prev, [roomId]: updated.unread_counts }));
       setReadingPositionsByScopeKey((prev) => {
         const current = prev[key] ?? EMPTY_READING_POSITION;
+        const serverAdvanced = updated.last_read_seq >= current.lastReadSeq;
         return {
           ...prev,
           [key]: {
             ...current,
             lastReadSeq: Math.max(current.lastReadSeq, updated.last_read_seq),
             contributionId:
-              updated.reading_position_contribution_id ?? current.contributionId,
+              serverAdvanced && updated.reading_position_contribution_id !== undefined
+                ? (updated.reading_position_contribution_id ?? current.contributionId)
+                : current.contributionId,
             revision: Math.max(current.revision, updated.revision),
           },
         };
@@ -649,11 +723,14 @@ export function useRoomsWorkspace({
       roomId: Identifier,
       request: RoomPresenceUpdateRequest,
     ): Promise<RoomPresenceSnapshot | null> => {
-      if (!principalIdRef.current) {
+      const capturedPrincipal = principalIdRef.current;
+      if (!capturedPrincipal) {
         return null;
       }
       const snapshot = await resolvedClient.updatePresence(roomId, request);
-      setPresenceByRoomId((prev) => ({ ...prev, [roomId]: snapshot }));
+      if (principalIdRef.current === capturedPrincipal) {
+        setPresenceByRoomId((prev) => ({ ...prev, [roomId]: snapshot }));
+      }
       return snapshot;
     },
     [resolvedClient],
@@ -661,11 +738,14 @@ export function useRoomsWorkspace({
 
   const refreshPresence = useCallback(
     async (roomId: Identifier): Promise<RoomPresenceSnapshot | null> => {
-      if (!principalIdRef.current) {
+      const capturedPrincipal = principalIdRef.current;
+      if (!capturedPrincipal) {
         return null;
       }
       const snapshot = await resolvedClient.getPresence(roomId);
-      setPresenceByRoomId((prev) => ({ ...prev, [roomId]: snapshot }));
+      if (principalIdRef.current === capturedPrincipal) {
+        setPresenceByRoomId((prev) => ({ ...prev, [roomId]: snapshot }));
+      }
       return snapshot;
     },
     [resolvedClient],
@@ -685,23 +765,15 @@ export function useRoomsWorkspace({
         [activity.roomId]: activity.presence as RoomPresenceSnapshot,
       }));
     }
-    if (activity.summaryPatch) {
+    if (activity.summaryPatch || activity.unreadCounts) {
       setRooms((prev) =>
         prev.map((room) =>
           room.room_id === activity.roomId
             ? {
                 ...room,
-                ...activity.summaryPatch,
+                ...(activity.summaryPatch ?? {}),
                 ...(activity.unreadCounts ? { unread_counts: activity.unreadCounts } : {}),
               }
-            : room,
-        ),
-      );
-    } else if (activity.unreadCounts) {
-      setRooms((prev) =>
-        prev.map((room) =>
-          room.room_id === activity.roomId
-            ? { ...room, unread_counts: activity.unreadCounts }
             : room,
         ),
       );
@@ -713,7 +785,11 @@ export function useRoomsWorkspace({
 
   const createRoom = useCallback(
     async (request: RoomCreateRequest): Promise<RoomDetail> => {
+      const capturedPrincipal = principalIdRef.current;
       const created = await resolvedClient.createRoom(request);
+      if (principalIdRef.current !== capturedPrincipal) {
+        return created;
+      }
       setRoomDetailsById((prev) => ({ ...prev, [created.room.room_id]: created }));
       setUnreadByRoomId((prev) => ({
         ...prev,
@@ -764,8 +840,11 @@ export function useRoomsWorkspace({
 
   const promoteRoom = useCallback(
     async (roomId: Identifier, request: RoomPromoteRequest): Promise<RoomLifecycleResult> => {
+      const capturedPrincipal = principalIdRef.current;
       const result = await resolvedClient.promoteRoom(roomId, request);
-      applyLifecycleUpdate(result);
+      if (principalIdRef.current === capturedPrincipal) {
+        applyLifecycleUpdate(result);
+      }
       return result;
     },
     [applyLifecycleUpdate, resolvedClient],
@@ -773,8 +852,11 @@ export function useRoomsWorkspace({
 
   const renewRoom = useCallback(
     async (roomId: Identifier, request: RoomRenewRequest): Promise<RoomLifecycleResult> => {
+      const capturedPrincipal = principalIdRef.current;
       const result = await resolvedClient.renewRoom(roomId, request);
-      applyLifecycleUpdate(result);
+      if (principalIdRef.current === capturedPrincipal) {
+        applyLifecycleUpdate(result);
+      }
       return result;
     },
     [applyLifecycleUpdate, resolvedClient],
@@ -782,8 +864,11 @@ export function useRoomsWorkspace({
 
   const archiveRoom = useCallback(
     async (roomId: Identifier, request: RoomArchiveRequest): Promise<RoomLifecycleResult> => {
+      const capturedPrincipal = principalIdRef.current;
       const result = await resolvedClient.archiveRoom(roomId, request);
-      applyLifecycleUpdate(result);
+      if (principalIdRef.current === capturedPrincipal) {
+        applyLifecycleUpdate(result);
+      }
       return result;
     },
     [applyLifecycleUpdate, resolvedClient],
@@ -794,11 +879,19 @@ export function useRoomsWorkspace({
       roomId: Identifier,
       request: RoomInvitationCreateRequest,
     ): Promise<RoomInvitation> => {
+      const capturedPrincipal = principalIdRef.current;
       const invitation = await resolvedClient.createInvitation(roomId, request);
-      setInvitationsByRoomId((prev) => ({
-        ...prev,
-        [roomId]: [invitation, ...(prev[roomId] ?? [])],
-      }));
+      if (principalIdRef.current === capturedPrincipal) {
+        setInvitationsByRoomId((prev) => ({
+          ...prev,
+          [roomId]: [
+            invitation,
+            ...(prev[roomId] ?? []).filter(
+              (existing) => existing.invitation_id !== invitation.invitation_id,
+            ),
+          ],
+        }));
+      }
       return invitation;
     },
     [resolvedClient],
@@ -810,13 +903,16 @@ export function useRoomsWorkspace({
       invitationId: Identifier,
       request: RoomInvitationRevokeRequest,
     ): Promise<RoomInvitation> => {
+      const capturedPrincipal = principalIdRef.current;
       const updated = await resolvedClient.revokeInvitation(roomId, invitationId, request);
-      setInvitationsByRoomId((prev) => ({
-        ...prev,
-        [roomId]: (prev[roomId] ?? []).map((inv) =>
-          inv.invitation_id === invitationId ? updated : inv,
-        ),
-      }));
+      if (principalIdRef.current === capturedPrincipal) {
+        setInvitationsByRoomId((prev) => ({
+          ...prev,
+          [roomId]: (prev[roomId] ?? []).map((inv) =>
+            inv.invitation_id === invitationId ? updated : inv,
+          ),
+        }));
+      }
       return updated;
     },
     [resolvedClient],
@@ -834,7 +930,11 @@ export function useRoomsWorkspace({
       invitationId: Identifier,
       request: RoomInvitationAcceptRequest,
     ): Promise<RoomInvitationAcceptResult> => {
+      const capturedPrincipal = principalIdRef.current;
       const accepted = await resolvedClient.acceptInvitation(invitationId, request);
+      if (principalIdRef.current !== capturedPrincipal) {
+        return accepted;
+      }
       setRoomDetailsById((prev) => {
         const existing = prev[accepted.room_id];
         if (!existing) {
@@ -847,8 +947,35 @@ export function useRoomsWorkspace({
           ...prev,
           [accepted.room_id]: {
             ...existing,
+            room: {
+              ...existing.room,
+              revision: accepted.room_revision,
+            },
+            policy: {
+              ...existing.policy,
+              roster_revision: accepted.roster_revision,
+            },
             members: [...filtered, accepted.member],
           },
+        };
+      });
+      setRooms((prev) =>
+        prev.map((room) =>
+          room.room_id === accepted.room_id
+            ? { ...room, revision: accepted.room_revision }
+            : room,
+        ),
+      );
+      setInvitationsByRoomId((prev) => {
+        const list = prev[accepted.room_id];
+        if (!list) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [accepted.room_id]: list.map((inv) =>
+            inv.invitation_id === accepted.invitation.invitation_id ? accepted.invitation : inv,
+          ),
         };
       });
       return accepted;

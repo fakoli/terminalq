@@ -524,17 +524,48 @@ describe("useRoomsWorkspace hook (drafts, reading positions, unread isolation, b
     });
     expect(result.current.activeReadingPosition.lastReadSeq).toBe(45);
 
-    // Attempting to send an older sequence must clamp to 45.
+    // Attempting to send an older sequence must clamp to 45 AND preserve contributionId ctb_0045.
     await act(async () => {
       await result.current.advanceReadState(ROOM_A.room_id, 20, {
         contributionId: "ctb_0020",
       });
     });
     expect(result.current.activeReadingPosition.lastReadSeq).toBe(45);
+    expect(result.current.activeReadingPosition.contributionId).toBe("ctb_0045");
     expect(stubClient.updateReadState).toHaveBeenLastCalledWith(
       ROOM_A.room_id,
-      expect.objectContaining({ last_read_seq: 45 }),
+      expect.objectContaining({
+        last_read_seq: 45,
+        reading_position_contribution_id: "ctb_0045",
+      }),
     );
+  });
+
+  it("clears rooms, presence, and invitations on principal sign-out", async () => {
+    const stubClient = createStubRoomsClient();
+    const { result, rerender } = renderHook(
+      ({ principalId }: { principalId: string | null }) =>
+        useRoomsWorkspace({
+          principalId,
+          initialRooms: [ROOM_A, ROOM_B],
+          initialActiveRoomId: ROOM_A.room_id,
+          roomsClient: stubClient,
+          autoLoad: false,
+        }),
+      { initialProps: { principalId: "prn_owner_human" as string | null } },
+    );
+
+    await act(async () => {
+      await result.current.refreshPresence(ROOM_A.room_id);
+    });
+    expect(result.current.rooms).toHaveLength(2);
+    expect(result.current.activePresence).not.toBeNull();
+
+    rerender({ principalId: null });
+    expect(result.current.rooms).toHaveLength(0);
+    expect(result.current.activeRoomId).toBeNull();
+    expect(result.current.activePresence).toBeNull();
+    expect(result.current.unreadByRoomId).toEqual({});
   });
 });
 
@@ -935,5 +966,33 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
         }),
       );
     });
+  });
+
+  it("rejects empty explicit-range sequence input instead of coercing to 0", () => {
+    const onCreateInvitation = vi.fn();
+    render(
+      <RoomInviteDialog
+        open
+        mode="create"
+        roomTitle="Night Wire"
+        onClose={vi.fn()}
+        onCreateInvitation={onCreateInvitation}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("INVITEE PRINCIPAL ID"), {
+      target: { value: "prn_reviewer_human" },
+    });
+    fireEvent.click(screen.getByLabelText(/Explicit history range/i));
+    fireEvent.change(screen.getByLabelText("VISIBLE FROM SEQUENCE"), {
+      target: { value: "" },
+    });
+
+    const form = screen.getByTestId("create-invite-submit").closest("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+
+    expect(onCreateInvitation).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toContain("non-negative sequence number");
   });
 });

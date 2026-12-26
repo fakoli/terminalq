@@ -202,7 +202,9 @@ function resolveBotAvailability(
   // Dissent belongs strictly to a contribution, never to bot availability.
   const status: RailBotAvailabilityStatus =
     presenceEntry?.availability_status ?? member.availability_status ?? "available";
-  const serverText = presenceEntry?.status_text?.trim() || member.availability_label?.trim() || "";
+  const serverText = presenceEntry
+    ? presenceEntry.status_text.trim()
+    : (member.availability_label?.trim() ?? "");
   const queuedTurns = presenceEntry?.queued_turns ?? 0;
   return {
     status,
@@ -308,7 +310,7 @@ export function RoomsRailView({
     activeRoom.room_kind === "temporary" &&
     activeRoom.room_status !== "archived" &&
     activeRoom.room_status !== "expired" &&
-    (activeRoom.room_role === "owner" || activeRoom.role === "owner");
+    (activeRoom.room_role ?? activeRoom.role) === "owner";
 
   return (
     <aside
@@ -709,7 +711,9 @@ export function RoomsRail(props: RoomsRailProps) {
       return;
     }
     const active = document.activeElement;
-    if (!active || active === document.body || !list.contains(active)) {
+    const focusLost =
+      !active || active === document.body || active === document.documentElement;
+    if (focusLost) {
       const firstButton = list.querySelector<HTMLButtonElement>("button[data-room-id]");
       if (firstButton) {
         focusedRoomRef.current = firstButton.getAttribute("data-room-id");

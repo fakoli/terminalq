@@ -470,7 +470,11 @@ export function RoomInviteDialogView({
                 style={INPUT_STYLE}
               >
                 <option value="human">Human participant</option>
-                <option value="bot">Bot participant</option>
+                <option value="bot" disabled={botCandidates.length === 0}>
+                  {botCandidates.length === 0
+                    ? "Bot participant (no disclosed bots available)"
+                    : "Bot participant"}
+                </option>
               </select>
             </div>
 
@@ -569,6 +573,7 @@ export function RoomInviteDialogView({
                       type="number"
                       min={0}
                       step={1}
+                      required
                       value={historyFromSeq}
                       onChange={(event) => onHistoryFromSeqChange(event.target.value)}
                       style={INPUT_STYLE}
@@ -593,22 +598,28 @@ export function RoomInviteDialogView({
               <p style={{ margin: 0, color: "var(--nw-bone-2)" }}>{includedContextSummary}</p>
             </div>
 
-            {inviteeKind === "bot" && selectedBot ? (
-              <>
-                <BotDisclosureSection disclosure={selectedBot.disclosure} />
-                <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
-                  <input
-                    type="checkbox"
-                    checked={confirmBotDisclosure}
-                    onChange={(event) => onConfirmBotDisclosureChange(event.target.checked)}
-                    data-testid="confirm-bot-disclosure-checkbox"
-                  />
-                  <span>
-                    I confirm this bot&apos;s operator, processing destination, requested
-                    capabilities, and effective room permissions.
-                  </span>
-                </label>
-              </>
+            {inviteeKind === "bot" ? (
+              selectedBot ? (
+                <>
+                  <BotDisclosureSection disclosure={selectedBot.disclosure} />
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                    <input
+                      type="checkbox"
+                      checked={confirmBotDisclosure}
+                      onChange={(event) => onConfirmBotDisclosureChange(event.target.checked)}
+                      data-testid="confirm-bot-disclosure-checkbox"
+                    />
+                    <span>
+                      I confirm this bot&apos;s operator, processing destination, requested
+                      capabilities, and effective room permissions.
+                    </span>
+                  </label>
+                </>
+              ) : (
+                <div role="alert" style={DISCLOSURE_BOX_STYLE}>
+                  No bots with verified capability disclosures are currently available to invite.
+                </div>
+              )
             ) : null}
 
             <div style={FOOTER_STYLE}>
@@ -651,6 +662,7 @@ export function RoomInviteDialog({
   const acceptCheckboxRef = useRef<HTMLInputElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const keyCounterRef = useRef(0);
+  const pendingKeyRef = useRef<{ signature: string; key: string } | null>(null);
 
   const [inviteeKind, setInviteeKind] = useState<"human" | "bot">("human");
   const [inviteePrincipalId, setInviteePrincipalId] = useState("");
@@ -673,8 +685,12 @@ export function RoomInviteDialog({
     acceptCheckboxRef.current = element;
   };
 
+  const previewInvitationId = preview?.invitation.invitation_id ?? null;
+  const previewCanAccept = Boolean(preview?.can_accept);
+
   useEffect(() => {
     if (!open) {
+      pendingKeyRef.current = null;
       return;
     }
     previousFocusRef.current =
@@ -682,6 +698,7 @@ export function RoomInviteDialog({
     setLocalError(null);
     setConfirmAcceptTerms(false);
     setConfirmBotDisclosure(false);
+    pendingKeyRef.current = null;
 
     if (mode === "accept") {
       acceptCheckboxRef.current?.focus();
@@ -697,6 +714,24 @@ export function RoomInviteDialog({
       }
     };
   }, [mode, open]);
+
+  useEffect(() => {
+    setConfirmAcceptTerms(false);
+    pendingKeyRef.current = null;
+  }, [previewInvitationId]);
+
+  useEffect(() => {
+    if (open && mode === "accept" && previewCanAccept) {
+      acceptCheckboxRef.current?.focus();
+    }
+  }, [mode, open, previewCanAccept, previewInvitationId]);
+
+  useEffect(() => {
+    if (botCandidates.length === 0) {
+      setInviteeKind((current) => (current === "bot" ? "human" : current));
+      setConfirmBotDisclosure(false);
+    }
+  }, [botCandidates.length]);
 
   const selectedBot =
     botCandidates.find((candidate) => candidate.principal_id === selectedBotId) ??
@@ -720,11 +755,21 @@ export function RoomInviteDialog({
     setConfirmBotDisclosure(false);
   };
 
+  const resolveStableIdempotencyKey = (prefix: string, signature: string): string => {
+    if (pendingKeyRef.current && pendingKeyRef.current.signature === signature) {
+      return pendingKeyRef.current.key;
+    }
+    keyCounterRef.current += 1;
+    const key = makeIdempotencyKey(prefix, keyCounterRef.current);
+    pendingKeyRef.current = { signature, key };
+    return key;
+  };
+
   const handleCreateSubmit = (event: FormEvent<HTMLElement>) => {
     event.preventDefault();
     const targetPrincipal =
       inviteeKind === "bot"
-        ? (selectedBot?.principal_id ?? inviteePrincipalId.trim())
+        ? (selectedBot?.principal_id ?? "")
         : inviteePrincipalId.trim();
 
     if (!targetPrincipal) {
@@ -734,7 +779,12 @@ export function RoomInviteDialog({
 
     let parsedFromSeq: number | null = null;
     if (historyMode === "explicit_range") {
-      const parsed = Number(historyFromSeq);
+      const trimmedSeq = historyFromSeq.trim();
+      if (!/^\d+$/.test(trimmedSeq)) {
+        setLocalError("Enter a valid non-negative sequence number for the history boundary.");
+        return;
+      }
+      const parsed = Number(trimmedSeq);
       if (!Number.isSafeInteger(parsed) || parsed < 0) {
         setLocalError("Enter a valid non-negative sequence number for the history boundary.");
         return;
@@ -750,7 +800,16 @@ export function RoomInviteDialog({
     }
 
     setLocalError(null);
-    keyCounterRef.current += 1;
+    const signature = JSON.stringify([
+      "invite_create",
+      targetPrincipal,
+      inviteeKind,
+      roomRole,
+      historyMode,
+      parsedFromSeq,
+      rosterRevision ?? null,
+    ]);
+    const idempotencyKey = resolveStableIdempotencyKey("idem_invite_create", signature);
 
     const request = buildInviteCreatePayload({
       targetPrincipal,
@@ -759,10 +818,16 @@ export function RoomInviteDialog({
       historyMode,
       parsedFromSeq,
       rosterRevision,
-      idempotencyKey: makeIdempotencyKey("idem_invite_create", keyCounterRef.current),
+      idempotencyKey,
     });
 
-    void onCreateInvitation?.(request);
+    void Promise.resolve(onCreateInvitation?.(request))
+      .then(() => {
+        pendingKeyRef.current = null;
+      })
+      .catch((err: unknown) => {
+        setLocalError(err instanceof Error ? err.message : "Failed to send invitation.");
+      });
   };
 
   const handleAcceptSubmit = (event: FormEvent<HTMLElement>) => {
@@ -776,15 +841,27 @@ export function RoomInviteDialog({
       return;
     }
     setLocalError(null);
-    keyCounterRef.current += 1;
+
+    const signature = JSON.stringify([
+      "invite_accept",
+      preview.invitation.invitation_id,
+      preview.invitation.invitation_code,
+    ]);
+    const idempotencyKey = resolveStableIdempotencyKey("idem_invite_accept", signature);
 
     const request: InviteAcceptPayload = {
       confirm_role_and_boundary: true,
       invitation_code: preview.invitation.invitation_code,
-      idempotency_key: makeIdempotencyKey("idem_invite_accept", keyCounterRef.current),
+      idempotency_key: idempotencyKey,
     };
 
-    void onAcceptInvitation?.(preview.invitation.invitation_id, request);
+    void Promise.resolve(onAcceptInvitation?.(preview.invitation.invitation_id, request))
+      .then(() => {
+        pendingKeyRef.current = null;
+      })
+      .catch((err: unknown) => {
+        setLocalError(err instanceof Error ? err.message : "Failed to accept invitation.");
+      });
   };
 
   return (

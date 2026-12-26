@@ -3,13 +3,14 @@ import {
   ApiProblemError,
   ApiResponseError,
   IDENTIFIER_PATTERN,
+  UTF8_ENCODER,
   createApiClient,
+  hasExactKeys,
   hasJsonObjectWithoutDuplicateKeys,
   hasMediaType,
   isIdentifier,
   isRecord,
   isSafeIntegerAtLeast,
-  isSafeProblemText,
   isUtcTimestamp,
   parseProblemText,
   PROBLEM_MEDIA_TYPE,
@@ -95,7 +96,14 @@ const ROOM_CONFLICT_CODES: ReadonlySet<string> = new Set<RoomConflictCode>([
 ]);
 
 const ROOM_CONFLICT_TYPE = "https://terminalq.local/problems/room-conflict";
+const ROOM_CONFLICT_TITLE = "Conflict";
+const ROOM_CONFLICT_DETAIL = "The room operation could not be completed because of a conflict.";
+const ROOM_CONFLICT_BASE_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
+const PROBLEM_INSTANCE_PATTERN = /^\/[A-Za-z0-9_./-]*$/;
+const MAX_PROBLEM_INSTANCE_LENGTH = 240;
+const INVITATION_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 const MAX_ROOM_PAYLOAD_BYTES = 1_000_000;
+const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 
 export class RoomConflictProblemError extends ApiResponseError {
   readonly problem: Readonly<RoomConflictProblem>;
@@ -212,9 +220,49 @@ function buildUrl(baseUrl: string, path: string): string {
   return `${baseUrl.replace(/\/$/, "")}/${path.replace(/^\//, "")}`;
 }
 
-async function readBoundedText(response: Response): Promise<string> {
+function isValidProblemInstance(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= MAX_PROBLEM_INSTANCE_LENGTH &&
+    PROBLEM_INSTANCE_PATTERN.test(value) &&
+    !value.split("/").includes("..")
+  );
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number = MAX_ROOM_PAYLOAD_BYTES,
+): Promise<string> {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    let totalBytes = 0;
+    let decoded = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new ApiPayloadError();
+          }
+          decoded += decoder.decode(value, { stream: true });
+        }
+      }
+      decoded += decoder.decode();
+      return decoded;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   const text = await response.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_ROOM_PAYLOAD_BYTES) {
+  if (UTF8_ENCODER.encode(text).byteLength > maxBytes) {
     throw new ApiPayloadError();
   }
   return text;
@@ -244,30 +292,34 @@ async function parseErrorResponse(response: Response): Promise<Error> {
 
   let rawPayload: string;
   try {
-    rawPayload = await readBoundedText(response);
+    rawPayload = await readBoundedText(response, MAX_PROBLEM_PAYLOAD_BYTES);
   } catch {
     return new ApiPayloadError();
   }
 
   if (response.status === 409) {
+    let parsed: Record<string, unknown>;
     try {
-      const parsed = parseJsonObjectStrict(rawPayload);
+      parsed = parseJsonObjectStrict(rawPayload);
+    } catch {
+      return new ApiPayloadError();
+    }
+
+    if (parsed.type === ROOM_CONFLICT_TYPE) {
       if (
-        parsed.type === ROOM_CONFLICT_TYPE &&
+        hasExactKeys(parsed, ROOM_CONFLICT_BASE_KEYS) &&
+        parsed.title === ROOM_CONFLICT_TITLE &&
         parsed.status === 409 &&
-        typeof parsed.title === "string" &&
-        typeof parsed.detail === "string" &&
-        isSafeProblemText(parsed.detail) &&
+        parsed.detail === ROOM_CONFLICT_DETAIL &&
         typeof parsed.code === "string" &&
         ROOM_CONFLICT_CODES.has(parsed.code) &&
-        typeof parsed.instance === "string"
+        isValidProblemInstance(parsed.instance)
       ) {
         return new RoomConflictProblemError(
           parsed as unknown as RoomConflictProblem,
           parsed.code as RoomConflictCode,
         );
       }
-    } catch {
       return new ApiPayloadError();
     }
   }
@@ -283,12 +335,93 @@ async function parseErrorResponse(response: Response): Promise<Error> {
   }
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isIdentifierArray(value: unknown): value is Identifier[] {
+  return Array.isArray(value) && value.every(isIdentifier);
+}
+
+function isNullableUtcTimestamp(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && isUtcTimestamp(value));
+}
+
+function isSafeIntInRange(value: unknown, min: number, max: number): value is number {
+  return isSafeIntegerAtLeast(value, min) && value <= max;
+}
+
+function isBotAvailabilityStatusValue(value: unknown): value is BotAvailabilityStatus {
+  return (
+    value === "available" ||
+    value === "queued" ||
+    value === "working" ||
+    value === "awaiting_approval" ||
+    value === "paused" ||
+    value === "unavailable"
+  );
+}
+
+function isHumanPresenceStatusValue(value: unknown): value is HumanPresenceStatus {
+  return value === "online" || value === "away";
+}
+
 function isUnreadCountsShape(value: unknown): value is UnreadCounts {
   return (
     isRecord(value) &&
     isSafeIntegerAtLeast(value.unread_replies, 0) &&
     isSafeIntegerAtLeast(value.unread_mentions, 0) &&
     isSafeIntegerAtLeast(value.unread_approvals, 0)
+  );
+}
+
+function isWatermarkShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isSafeIntegerAtLeast(value.event_seq, 0) &&
+    typeof value.captured_at === "string" &&
+    isUtcTimestamp(value.captured_at)
+  );
+}
+
+function isRoomReplyPolicyShape(value: unknown): value is RoomReplyPolicy {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (value.mode !== "explicit_only" && value.mode !== "coordinator_opt_in") {
+    return false;
+  }
+  if (typeof value.allow_broadcast !== "boolean" || typeof value.allow_handoffs !== "boolean") {
+    return false;
+  }
+  if (value.mode === "coordinator_opt_in") {
+    return isIdentifier(value.coordinator_principal_id);
+  }
+  return value.coordinator_principal_id === undefined || value.coordinator_principal_id === null;
+}
+
+function isRoomExecutionLimitsShape(value: unknown): value is RoomExecutionLimits {
+  return (
+    isRecord(value) &&
+    isSafeIntInRange(value.max_active_turns_per_bot, 1, 1) &&
+    isSafeIntInRange(value.max_bot_replies_per_message, 1, 3) &&
+    isSafeIntInRange(value.max_handoff_hops, 0, 2) &&
+    isSafeIntInRange(value.max_runs_per_turn, 1, 12) &&
+    isSafeIntInRange(value.max_tool_calls_per_turn, 0, 64) &&
+    isSafeIntInRange(value.token_budget, 256, 200000) &&
+    isSafeIntInRange(value.run_timeout_seconds, 5, 60)
+  );
+}
+
+function isTemporaryRoomRetentionShape(value: unknown): value is TemporaryRoomRetention {
+  return (
+    isRecord(value) &&
+    isSafeIntegerAtLeast(value.ttl_hours, 1) &&
+    isSafeIntInRange(value.purge_within_minutes, 1, 60) &&
+    typeof value.durable_memory_enabled === "boolean" &&
+    typeof value.backup_excluded === "boolean" &&
+    value.tombstone_retained === true &&
+    typeof value.retention_notice === "string"
   );
 }
 
@@ -313,11 +446,17 @@ function isRoomCoreDescriptorShape(value: unknown): value is RoomCoreDescriptor 
     isRecord(value) &&
     isIdentifier(value.room_id) &&
     typeof value.title === "string" &&
+    value.title.trim().length > 0 &&
     (value.profile === "night_wire" || value.profile === "general") &&
     isIdentifier(value.owner_principal_id) &&
     isSafeIntegerAtLeast(value.revision, 0) &&
     typeof value.created_at === "string" &&
-    isUtcTimestamp(value.created_at)
+    isUtcTimestamp(value.created_at) &&
+    (value.room_role === undefined ||
+      value.room_role === "owner" ||
+      value.room_role === "member" ||
+      value.room_role === "viewer") &&
+    (value.purpose === undefined || value.purpose === null || typeof value.purpose === "string")
   );
 }
 
@@ -328,13 +467,67 @@ function isRoomPolicyShape(value: unknown): value is RoomPolicy {
     (value.room_status === "active" ||
       value.room_status === "archived" ||
       value.room_status === "expired") &&
-    isRecord(value.reply_policy) &&
-    isRecord(value.execution_limits) &&
+    isRoomReplyPolicyShape(value.reply_policy) &&
+    isRoomExecutionLimitsShape(value.execution_limits) &&
     isSafeIntegerAtLeast(value.policy_revision, 0) &&
     isSafeIntegerAtLeast(value.roster_revision, 0) &&
     typeof value.durable_memory_enabled === "boolean" &&
     typeof value.backup_excluded === "boolean" &&
-    typeof value.shared_human_rooms_enabled === "boolean"
+    typeof value.shared_human_rooms_enabled === "boolean" &&
+    isNullableUtcTimestamp(value.expires_at) &&
+    isNullableUtcTimestamp(value.archived_at) &&
+    (value.temporary_retention === undefined ||
+      isTemporaryRoomRetentionShape(value.temporary_retention))
+  );
+}
+
+function isBotCapabilityDisclosureShape(value: unknown): value is BotCapabilityDisclosure {
+  return (
+    isRecord(value) &&
+    typeof value.operator_name === "string" &&
+    value.operator_name.trim().length > 0 &&
+    typeof value.processing_destination === "string" &&
+    value.processing_destination.trim().length > 0 &&
+    isStringArray(value.requested_capabilities) &&
+    isStringArray(value.effective_permissions) &&
+    value.personal_resource_access_granted === false &&
+    value.private_publish_permission_granted === false
+  );
+}
+
+function isHistoryBoundaryShape(value: unknown): value is HistoryBoundary {
+  return (
+    isRecord(value) &&
+    (value.mode === "future_only" || value.mode === "explicit_range") &&
+    isSafeIntegerAtLeast(value.visible_from_seq, 0) &&
+    (value.visible_through_seq === undefined ||
+      value.visible_through_seq === null ||
+      isSafeIntegerAtLeast(value.visible_through_seq, 0)) &&
+    typeof value.summary === "string"
+  );
+}
+
+function isRoomMemberShape(value: unknown): value is RoomMember {
+  return (
+    isRecord(value) &&
+    isIdentifier(value.principal_id) &&
+    (value.kind === "human" || value.kind === "bot") &&
+    typeof value.display_name === "string" &&
+    value.display_name.trim().length > 0 &&
+    (value.handle === undefined || typeof value.handle === "string") &&
+    (value.room_role === "owner" || value.room_role === "member" || value.room_role === "viewer") &&
+    (value.status === "active" || value.status === "invited" || value.status === "removed") &&
+    isSafeIntegerAtLeast(value.history_visible_from_seq, 0) &&
+    typeof value.joined_at === "string" &&
+    isUtcTimestamp(value.joined_at) &&
+    isNullableUtcTimestamp(value.removed_at) &&
+    (value.specialty === undefined || value.specialty === null || typeof value.specialty === "string") &&
+    (value.availability_status === undefined ||
+      isBotAvailabilityStatusValue(value.availability_status)) &&
+    (value.availability_label === undefined ||
+      value.availability_label === null ||
+      typeof value.availability_label === "string") &&
+    (value.bot_disclosure === undefined || isBotCapabilityDisclosureShape(value.bot_disclosure))
   );
 }
 
@@ -344,8 +537,8 @@ function isRoomDetailShape(value: unknown): value is RoomDetail {
     isRoomCoreDescriptorShape(value.room) &&
     isRoomPolicyShape(value.policy) &&
     Array.isArray(value.members) &&
-    isRecord(value.watermark) &&
-    isSafeIntegerAtLeast(value.watermark.event_seq, 0) &&
+    value.members.every(isRoomMemberShape) &&
+    isWatermarkShape(value.watermark) &&
     isRoomReadStateShape(value.unread) &&
     typeof value.updated_at === "string" &&
     isUtcTimestamp(value.updated_at)
@@ -357,9 +550,9 @@ function isRoomLifecycleResultShape(value: unknown): value is RoomLifecycleResul
     isRecord(value) &&
     isRoomCoreDescriptorShape(value.room) &&
     isRoomPolicyShape(value.policy) &&
-    Array.isArray(value.cancelled_turn_ids) &&
-    Array.isArray(value.cancelled_run_ids) &&
-    Array.isArray(value.revoked_invitation_ids) &&
+    isIdentifierArray(value.cancelled_turn_ids) &&
+    isIdentifierArray(value.cancelled_run_ids) &&
+    isIdentifierArray(value.revoked_invitation_ids) &&
     typeof value.occurred_at === "string" &&
     isUtcTimestamp(value.occurred_at)
   );
@@ -374,20 +567,6 @@ function isRoomTombstoneShape(value: unknown): value is RoomTombstone {
     (value.purged_at === null ||
       (typeof value.purged_at === "string" && isUtcTimestamp(value.purged_at))) &&
     typeof value.policy_reason === "string"
-  );
-}
-
-function isRoomMemberShape(value: unknown): value is RoomMember {
-  return (
-    isRecord(value) &&
-    isIdentifier(value.principal_id) &&
-    (value.kind === "human" || value.kind === "bot") &&
-    typeof value.display_name === "string" &&
-    (value.room_role === "owner" || value.room_role === "member" || value.room_role === "viewer") &&
-    (value.status === "active" || value.status === "invited" || value.status === "removed") &&
-    isSafeIntegerAtLeast(value.history_visible_from_seq, 0) &&
-    typeof value.joined_at === "string" &&
-    isUtcTimestamp(value.joined_at)
   );
 }
 
@@ -409,8 +588,8 @@ function isRoomMemberRemovalResultShape(value: unknown): value is RoomMemberRemo
     typeof value.removed === "boolean" &&
     isSafeIntegerAtLeast(value.roster_revision, 0) &&
     isSafeIntegerAtLeast(value.room_revision, 0) &&
-    Array.isArray(value.cancelled_turn_ids) &&
-    Array.isArray(value.cancelled_run_ids) &&
+    isIdentifierArray(value.cancelled_turn_ids) &&
+    isIdentifierArray(value.cancelled_run_ids) &&
     value.authorship_retained === true &&
     typeof value.removed_at === "string" &&
     isUtcTimestamp(value.removed_at)
@@ -423,7 +602,9 @@ function isRoomInvitationShape(value: unknown): value is RoomInvitation {
     isIdentifier(value.invitation_id) &&
     isIdentifier(value.room_id) &&
     typeof value.room_title === "string" &&
+    value.room_title.trim().length > 0 &&
     typeof value.invitation_code === "string" &&
+    INVITATION_CODE_PATTERN.test(value.invitation_code) &&
     isIdentifier(value.invitee_principal_id) &&
     (value.invitee_kind === "human" || value.invitee_kind === "bot") &&
     typeof value.invitee_display_name === "string" &&
@@ -433,14 +614,16 @@ function isRoomInvitationShape(value: unknown): value is RoomInvitation {
       value.status === "accepted" ||
       value.status === "revoked" ||
       value.status === "expired") &&
-    isSafeIntegerAtLeast(value.revision, 0) &&
-    isRecord(value.history_boundary) &&
+    isSafeIntegerAtLeast(value.revision, 1) &&
+    isHistoryBoundaryShape(value.history_boundary) &&
     typeof value.included_context_summary === "string" &&
+    (value.bot_disclosure === undefined || isBotCapabilityDisclosureShape(value.bot_disclosure)) &&
     typeof value.owner_confirmed_disclosure === "boolean" &&
     typeof value.created_at === "string" &&
     isUtcTimestamp(value.created_at) &&
     typeof value.expires_at === "string" &&
-    isUtcTimestamp(value.expires_at)
+    isUtcTimestamp(value.expires_at) &&
+    isNullableUtcTimestamp(value.resolved_at)
   );
 }
 
@@ -459,7 +642,10 @@ function isRoomInvitationPreviewShape(value: unknown): value is RoomInvitationPr
     isRoomInvitationShape(value.invitation) &&
     value.personal_resource_access_granted === false &&
     value.private_publish_permission_granted === false &&
-    typeof value.can_accept === "boolean"
+    typeof value.can_accept === "boolean" &&
+    (value.unavailable_reason === undefined ||
+      value.unavailable_reason === null ||
+      typeof value.unavailable_reason === "string")
   );
 }
 
@@ -474,13 +660,32 @@ function isRoomInvitationAcceptResultShape(value: unknown): value is RoomInvitat
   );
 }
 
+function isAddressingSelectionShape(value: unknown): value is AddressingSelection {
+  return (
+    isRecord(value) &&
+    (value.mode === "default_policy" ||
+      value.mode === "explicit_selection" ||
+      value.mode === "broadcast") &&
+    (value.selected_principal_ids === undefined ||
+      isIdentifierArray(value.selected_principal_ids)) &&
+    (value.mention_handles === undefined || isStringArray(value.mention_handles)) &&
+    (value.broadcast_confirmed === undefined || typeof value.broadcast_confirmed === "boolean")
+  );
+}
+
 function isRoomDraftShape(value: unknown): value is RoomDraft {
   return (
     isRecord(value) &&
     isIdentifier(value.room_id) &&
     isIdentifier(value.principal_id) &&
     typeof value.body === "string" &&
-    isRecord(value.addressing) &&
+    (value.parent_contribution_id === undefined ||
+      value.parent_contribution_id === null ||
+      isIdentifier(value.parent_contribution_id)) &&
+    isAddressingSelectionShape(value.addressing) &&
+    (value.starter_id === undefined ||
+      value.starter_id === null ||
+      typeof value.starter_id === "string") &&
     typeof value.updated_at === "string" &&
     isUtcTimestamp(value.updated_at)
   );
@@ -504,13 +709,44 @@ function isRoomDraftDeleteResultShape(value: unknown): value is RoomDraftDeleteR
   );
 }
 
+function isHumanPresenceEntryShape(value: unknown): value is HumanPresenceEntry {
+  return (
+    isRecord(value) &&
+    isIdentifier(value.principal_id) &&
+    typeof value.display_name === "string" &&
+    isHumanPresenceStatusValue(value.status) &&
+    typeof value.typing === "boolean" &&
+    typeof value.last_seen_at === "string" &&
+    isUtcTimestamp(value.last_seen_at)
+  );
+}
+
+function isBotAvailabilityEntryShape(value: unknown): value is BotAvailabilityEntry {
+  return (
+    isRecord(value) &&
+    isIdentifier(value.principal_id) &&
+    typeof value.display_name === "string" &&
+    isBotAvailabilityStatusValue(value.availability_status) &&
+    typeof value.status_text === "string" &&
+    (value.active_turn_id === undefined ||
+      value.active_turn_id === null ||
+      isIdentifier(value.active_turn_id)) &&
+    (value.active_run_id === undefined ||
+      value.active_run_id === null ||
+      isIdentifier(value.active_run_id)) &&
+    isSafeIntegerAtLeast(value.queued_turns, 0)
+  );
+}
+
 function isRoomPresenceSnapshotShape(value: unknown): value is RoomPresenceSnapshot {
   return (
     isRecord(value) &&
     isIdentifier(value.room_id) &&
     value.durable === false &&
     Array.isArray(value.human_presence) &&
+    value.human_presence.every(isHumanPresenceEntryShape) &&
     Array.isArray(value.bot_availability) &&
+    value.bot_availability.every(isBotAvailabilityEntryShape) &&
     typeof value.captured_at === "string" &&
     isUtcTimestamp(value.captured_at)
   );
@@ -550,7 +786,7 @@ export function createRoomsApiClient(options: ApiClientOptions = {}): RoomsApiCl
       throw await parseErrorResponse(response);
     }
 
-    const rawPayload = await readBoundedText(response);
+    const rawPayload = await readBoundedText(response, MAX_ROOM_PAYLOAD_BYTES);
     const parsed = parseJsonObjectStrict(rawPayload);
     if (!guard(parsed)) {
       throw new ApiPayloadError();
