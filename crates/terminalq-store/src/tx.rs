@@ -336,6 +336,198 @@ struct ApprovalResolvedPayload {
     resolved_at: OptionalStrict<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceProviderEventKind {
+    Portfolio,
+    Watchlist,
+    MarketData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceVaultEventStatus {
+    Available,
+    Unavailable,
+    Revoked,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceRevokedEventStatus {
+    Revoked,
+    Unavailable,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRevokedPayload {
+    binding_id: String,
+    owner_principal_id: String,
+    provider: ServiceProviderEventKind,
+    vault_status: ServiceVaultEventStatus,
+    status: ServiceRevokedEventStatus,
+    revocation_epoch: u64,
+    policy_version: u64,
+    revision: u64,
+    #[serde(default)]
+    invalidated_disclosure_count: OptionalStrict<u64>,
+    revoked_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisclosureAudienceScopeEvent {
+    OwnerOnly,
+    RoomMembers,
+    RoomAllParticipants,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisclosureRequestedEventStatus {
+    Pending,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisclosureRequestedPayload {
+    disclosure_id: String,
+    owner_principal_id: String,
+    requester_bot_id: String,
+    source_run_id: String,
+    destination_room_id: String,
+    audience_scope: DisclosureAudienceScopeEvent,
+    content_sha256: String,
+    policy_version: u64,
+    status: DisclosureRequestedEventStatus,
+    revision: u64,
+    expires_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisclosureResolvedEventStatus {
+    Approved,
+    Denied,
+    Expired,
+    Invalidated,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DisclosureEventDecisionKind {
+    ApproveOnce,
+    Deny,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisclosureResolvedPayload {
+    disclosure_id: String,
+    owner_principal_id: String,
+    destination_room_id: String,
+    status: DisclosureResolvedEventStatus,
+    #[serde(default)]
+    decision: Option<DisclosureEventDecisionKind>,
+    #[serde(default)]
+    published_contribution_id: Option<String>,
+    #[serde(default)]
+    invalidation_reason: Option<String>,
+    policy_version: u64,
+    revision: u64,
+    resolved_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryScopeEventKind {
+    UserPrivate,
+    UserBot,
+    RoomShared,
+    RoomBot,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResourceVisibilityEventKind {
+    OwnerPrivate,
+    RoomShared,
+    Restricted,
+    Deleted,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryConfirmationEventStatus {
+    Confirmed,
+    Inferred,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MemoryLifecycleEventStatus {
+    Active,
+    Superseded,
+    Excluded,
+    Forgetting,
+    Forgotten,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryUpdatedPayload {
+    memory_id: String,
+    owner_principal_id: String,
+    scope: MemoryScopeEventKind,
+    visibility: ResourceVisibilityEventKind,
+    confirmation_status: MemoryConfirmationEventStatus,
+    status: MemoryLifecycleEventStatus,
+    version: u64,
+    revision: u64,
+    policy_version: u64,
+    #[serde(default)]
+    excluded_from_recall: OptionalStrict<bool>,
+    #[serde(default)]
+    supersedes_memory_id: Option<String>,
+    #[serde(default)]
+    superseded_by_memory_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeletionTargetEventKind {
+    SavedMemory,
+    TemporaryRoom,
+    ServiceBinding,
+    DerivedArtifact,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeletionJobEventStatus {
+    Queued,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeletionProgressedPayload {
+    deletion_id: String,
+    owner_principal_id: String,
+    target_kind: DeletionTargetEventKind,
+    target_id_digest: String,
+    status: DeletionJobEventStatus,
+    completed_surface_count: u64,
+    total_surface_count: u64,
+    revision: u64,
+    updated_at: String,
+    #[serde(default)]
+    completed_at: Option<String>,
+}
+
 impl NewEvent {
     pub fn new(
         event_id: EventId,
@@ -906,6 +1098,308 @@ fn parse_event_payload(
             }
             Ok(EventBinding::EntityRevision(
                 parse_event_resource_id(approval_id)?,
+                revision,
+            ))
+        }
+        "service.revoked" => {
+            let payload: ServiceRevokedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "service.revoked payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.provider, &payload.vault_status, &payload.status);
+            let ServiceRevokedPayload {
+                binding_id,
+                owner_principal_id,
+                provider: _,
+                vault_status: _,
+                status: _,
+                revocation_epoch,
+                policy_version,
+                revision,
+                invalidated_disclosure_count,
+                revoked_at,
+            } = payload;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "service.revoked owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_positive_sqlite_int(
+                revocation_epoch,
+                "service.revoked revocation_epoch must be at least one",
+            )?;
+            validate_positive_sqlite_int(
+                policy_version,
+                "service.revoked policy_version must be at least one",
+            )?;
+            if let Some(count) = invalidated_disclosure_count.0 {
+                validate_non_negative_sqlite_int(
+                    count,
+                    "service.revoked invalidated_disclosure_count must fit a non-negative SQLite integer",
+                )?;
+            }
+            validate_utc_timestamp(
+                &revoked_at,
+                "service.revoked revoked_at must be an RFC 3339 UTC timestamp ending in Z",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "service.revoked revision must be at least one",
+            )?;
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(binding_id)?,
+                revision,
+            ))
+        }
+        "disclosure.requested" => {
+            let payload: DisclosureRequestedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "disclosure.requested payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = &payload.audience_scope;
+            let DisclosureRequestedPayload {
+                disclosure_id,
+                owner_principal_id,
+                requester_bot_id,
+                source_run_id,
+                destination_room_id,
+                audience_scope: _,
+                content_sha256,
+                policy_version,
+                status: DisclosureRequestedEventStatus::Pending,
+                revision,
+                expires_at,
+            } = payload;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "disclosure.requested owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &requester_bot_id,
+                "disclosure.requested requester_bot_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &source_run_id,
+                "disclosure.requested source_run_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &destination_room_id,
+                "disclosure.requested destination_room_id must match the contract identifier pattern",
+            )?;
+            validate_sha256_hex(
+                &content_sha256,
+                "disclosure.requested content_sha256 must be a 64-char lowercase SHA-256 hex digest",
+            )?;
+            validate_positive_sqlite_int(
+                policy_version,
+                "disclosure.requested policy_version must be at least one",
+            )?;
+            validate_utc_timestamp(
+                &expires_at,
+                "disclosure.requested expires_at must be an RFC 3339 UTC timestamp ending in Z",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "disclosure.requested revision must be at least one",
+            )?;
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(disclosure_id)?,
+                revision,
+            ))
+        }
+        "disclosure.resolved" => {
+            let payload: DisclosureResolvedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "disclosure.resolved payload must match contracts/events.yaml",
+                    )
+                })?;
+            let DisclosureResolvedPayload {
+                disclosure_id,
+                owner_principal_id,
+                destination_room_id,
+                status,
+                decision,
+                published_contribution_id,
+                invalidation_reason,
+                policy_version,
+                revision,
+                resolved_at,
+            } = payload;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "disclosure.resolved owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_contract_identifier(
+                &destination_room_id,
+                "disclosure.resolved destination_room_id must match the contract identifier pattern",
+            )?;
+            if let Some(ctb_id) = published_contribution_id.as_deref() {
+                validate_contract_identifier(
+                    ctb_id,
+                    "disclosure.resolved published_contribution_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(reason) = invalidation_reason.as_deref()
+                && reason.chars().count() > 200
+            {
+                return Err(MutationError::InvalidMutation(
+                    "disclosure.resolved invalidation_reason must be at most 200 characters",
+                ));
+            }
+            let coherent = match status {
+                DisclosureResolvedEventStatus::Approved => {
+                    matches!(decision, Some(DisclosureEventDecisionKind::ApproveOnce))
+                }
+                DisclosureResolvedEventStatus::Denied => {
+                    matches!(decision, Some(DisclosureEventDecisionKind::Deny))
+                        && published_contribution_id.is_none()
+                }
+                DisclosureResolvedEventStatus::Expired
+                | DisclosureResolvedEventStatus::Invalidated => {
+                    decision.is_none() && published_contribution_id.is_none()
+                }
+            };
+            if !coherent {
+                return Err(MutationError::InvalidMutation(
+                    "disclosure.resolved status, decision and published_contribution_id must be mutually consistent",
+                ));
+            }
+            validate_positive_sqlite_int(
+                policy_version,
+                "disclosure.resolved policy_version must be at least one",
+            )?;
+            validate_utc_timestamp(
+                &resolved_at,
+                "disclosure.resolved resolved_at must be an RFC 3339 UTC timestamp ending in Z",
+            )?;
+            let revision = parse_positive_event_revision(
+                revision,
+                "disclosure.resolved revision must be at least one",
+            )?;
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(disclosure_id)?,
+                revision,
+            ))
+        }
+        "memory.updated" => {
+            let payload: MemoryUpdatedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "memory.updated payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (
+                &payload.scope,
+                &payload.visibility,
+                &payload.confirmation_status,
+                &payload.status,
+                &payload.excluded_from_recall.0,
+            );
+            let MemoryUpdatedPayload {
+                memory_id,
+                owner_principal_id,
+                scope: _,
+                visibility: _,
+                confirmation_status: _,
+                status: _,
+                version,
+                revision,
+                policy_version,
+                excluded_from_recall: _,
+                supersedes_memory_id,
+                superseded_by_memory_id,
+            } = payload;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "memory.updated owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_positive_sqlite_int(version, "memory.updated version must be at least one")?;
+            validate_positive_sqlite_int(
+                policy_version,
+                "memory.updated policy_version must be at least one",
+            )?;
+            if let Some(id) = supersedes_memory_id.as_deref() {
+                validate_contract_identifier(
+                    id,
+                    "memory.updated supersedes_memory_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(id) = superseded_by_memory_id.as_deref() {
+                validate_contract_identifier(
+                    id,
+                    "memory.updated superseded_by_memory_id must match the contract identifier pattern",
+                )?;
+            }
+            let revision = parse_positive_event_revision(
+                revision,
+                "memory.updated revision must be at least one",
+            )?;
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(memory_id)?,
+                revision,
+            ))
+        }
+        "deletion.progressed" => {
+            let payload: DeletionProgressedPayload =
+                serde_json::from_str(payload_json).map_err(|_| {
+                    MutationError::InvalidMutation(
+                        "deletion.progressed payload must match contracts/events.yaml",
+                    )
+                })?;
+            let _ = (&payload.target_kind, &payload.status);
+            let DeletionProgressedPayload {
+                deletion_id,
+                owner_principal_id,
+                target_kind: _,
+                target_id_digest,
+                status: _,
+                completed_surface_count,
+                total_surface_count,
+                revision,
+                updated_at,
+                completed_at,
+            } = payload;
+            validate_contract_identifier(
+                &owner_principal_id,
+                "deletion.progressed owner_principal_id must match the contract identifier pattern",
+            )?;
+            validate_sha256_hex(
+                &target_id_digest,
+                "deletion.progressed target_id_digest must be a 64-char lowercase SHA-256 hex digest",
+            )?;
+            validate_positive_sqlite_int(
+                total_surface_count,
+                "deletion.progressed total_surface_count must be at least one",
+            )?;
+            validate_non_negative_sqlite_int(
+                completed_surface_count,
+                "deletion.progressed completed_surface_count must fit a non-negative SQLite integer",
+            )?;
+            if completed_surface_count > total_surface_count {
+                return Err(MutationError::InvalidMutation(
+                    "deletion.progressed completed_surface_count must not exceed total_surface_count",
+                ));
+            }
+            validate_utc_timestamp(
+                &updated_at,
+                "deletion.progressed updated_at must be an RFC 3339 UTC timestamp ending in Z",
+            )?;
+            if let Some(completed_at) = completed_at.as_deref() {
+                validate_utc_timestamp(
+                    completed_at,
+                    "deletion.progressed completed_at must be an RFC 3339 UTC timestamp ending in Z",
+                )?;
+            }
+            let revision = parse_positive_event_revision(
+                revision,
+                "deletion.progressed revision must be at least one",
+            )?;
+            Ok(EventBinding::EntityRevision(
+                parse_event_resource_id(deletion_id)?,
                 revision,
             ))
         }
