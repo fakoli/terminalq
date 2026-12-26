@@ -24,6 +24,7 @@ pub mod runtime_bots;
 pub mod service_bindings;
 pub mod startup;
 pub mod tool_calls;
+pub mod turns;
 pub mod tx;
 
 /// Short identifier of the store crate used in diagnostics.
