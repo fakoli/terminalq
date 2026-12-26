@@ -132,10 +132,13 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly selectedMessage: InspectorSelectedMessage | null;
   readonly replyParent: ThreadContribution | null;
   readonly batchedLiveText: string;
+  readonly markingRead: boolean;
+  readonly readStateError: string | null;
   readonly onMainElement: (element: HTMLElement | null) => void;
   readonly onWireScrollElement: (element: HTMLElement | null) => void;
   readonly onRoomsTriggerElement: (element: HTMLButtonElement | null) => void;
   readonly onInspectorTriggerElement: (element: HTMLButtonElement | null) => void;
+  readonly onDrawerContainerElement: (element: HTMLElement | null) => void;
   readonly onDrawerCloseElement: (element: HTMLButtonElement | null) => void;
   readonly onSkipToMain: () => void;
   readonly onToggleInspector: () => void;
@@ -154,7 +157,12 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly onWireScroll: () => void;
   readonly onReply: (contribution: ThreadContribution) => void;
   readonly onClearReplyParent: () => void;
+  readonly onMarkAllRead: (roomId: string, highestVisibleSeq: number) => void;
 }
+
+const MAX_SEEN_ANNOUNCEMENT_IDS = 500;
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 function detectViewportMode(): WorkspaceViewportMode {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -278,6 +286,57 @@ function toSelectedInspectorMessage(found: ThreadContribution): InspectorSelecte
   };
 }
 
+function resolveArtifactTargetTab(
+  targetId: string,
+  briefing: InspectorBriefingData | null,
+  verdict: InspectorVerdictData | null,
+  ledger: InspectorLedgerData | null,
+  book: InspectorBookData | null,
+  rebriefProps: RebriefComparisonProps | null,
+): InspectorTab | null {
+  if (
+    targetId === briefing?.artifact_id ||
+    targetId === verdict?.artifact_id ||
+    targetId === ledger?.artifact_id ||
+    targetId === book?.artifact_id
+  ) {
+    return "overview";
+  }
+  if (
+    rebriefProps &&
+    (rebriefProps.mandateVersions.some((m) => m.artifact_id === targetId) ||
+      rebriefProps.syntheses.some((s) => s.artifact_id === targetId))
+  ) {
+    return "rebrief";
+  }
+  return null;
+}
+
+function isVisibleFocusable(element: HTMLElement): boolean {
+  if (element.hasAttribute("disabled")) {
+    return false;
+  }
+  if (element.closest("[hidden]")) {
+    return false;
+  }
+  return true;
+}
+
+function rememberAnnouncementId(seen: Set<string>, id: string): boolean {
+  if (seen.has(id)) {
+    return false;
+  }
+  seen.add(id);
+  while (seen.size > MAX_SEEN_ANNOUNCEMENT_IDS) {
+    const oldest = seen.values().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    seen.delete(oldest);
+  }
+  return true;
+}
+
 export function RoomsWorkspaceLayoutView({
   baseId,
   productName = "TerminalQ",
@@ -325,10 +384,13 @@ export function RoomsWorkspaceLayoutView({
   selectedMessage,
   replyParent,
   batchedLiveText,
+  markingRead,
+  readStateError,
   onMainElement,
   onWireScrollElement,
   onRoomsTriggerElement,
   onInspectorTriggerElement,
+  onDrawerContainerElement,
   onDrawerCloseElement,
   onSkipToMain,
   onToggleInspector,
@@ -347,6 +409,7 @@ export function RoomsWorkspaceLayoutView({
   onWireScroll,
   onReply,
   onClearReplyParent,
+  onMarkAllRead,
   onDraftChange,
   onMessageSent,
   onAdvanceReadState,
@@ -357,34 +420,47 @@ export function RoomsWorkspaceLayoutView({
   onCancelTurn,
 }: RoomsWorkspaceLayoutViewProps) {
   const effectiveViewport = viewportMode ?? detectedViewport;
+  const isMobileDrawerOpen = effectiveViewport === "mobile" && openMobileDrawer !== null;
   const mainLandmarkId = `${baseId}-main`;
   const railLandmarkId = `${baseId}-rail`;
   const inspectorLandmarkId = `${baseId}-inspector`;
 
   const highestVisibleSeq = contributions.reduce((max, item) => Math.max(max, item.order), 0);
   const activeUnread = activeRoomId ? unreadByRoomId[activeRoomId] : undefined;
-  const totalUnread =
-    (activeUnread?.unread_replies ?? 0) +
-    (activeUnread?.unread_mentions ?? 0) +
-    (activeUnread?.unread_approvals ?? 0);
+  // Never sum overlapping server unread categories into an invented total (F22).
+  const hasAnyUnread =
+    (activeUnread?.unread_replies ?? 0) > 0 ||
+    (activeUnread?.unread_mentions ?? 0) > 0 ||
+    (activeUnread?.unread_approvals ?? 0) > 0;
 
   const allMissingVoices = mergeMissingVoices(missingVoices, turns);
   const participantsById = mapParticipantsById(members);
   const resolvedComposerMembers = mapComposerMembers(composerMembers, members);
   const replyParentSummary = resolveReplyParentSummary(replyParent, parentSummariesById);
 
+  // Only install jump navigation when external callback exists OR target can be resolved locally (F08).
   const enhancedSearchPinsProps: RoomSearchPinsPanelProps | null = searchPinsProps
     ? {
         ...searchPinsProps,
-        onJumpToTarget: (kind, targetId, seq) => {
-          searchPinsProps.onJumpToTarget?.(kind, targetId, seq);
-          onJumpToTarget(kind, targetId);
-        },
+        onJumpToTarget:
+          searchPinsProps.onJumpToTarget !== undefined ||
+          contributions.length > 0 ||
+          briefing !== null ||
+          verdict !== null ||
+          ledger !== null ||
+          book !== null ||
+          rebriefProps !== null
+            ? (kind, targetId, seq) => {
+                searchPinsProps.onJumpToTarget?.(kind, targetId, seq);
+                onJumpToTarget(kind, targetId);
+              }
+            : undefined,
       }
     : null;
 
   const inspectorNode = (
     <RoomInspector
+      key={activeRoomId ?? "no-room"}
       roomProfile={activeRoomProfile}
       briefing={briefing}
       verdict={verdict}
@@ -441,7 +517,10 @@ export function RoomsWorkspaceLayoutView({
       data-room-profile={activeRoomProfile}
       data-inspector-collapsed={effectiveViewport !== "mobile" && inspectorCollapsed ? "true" : "false"}
     >
-      <div className="tq-skip-links">
+      <div
+        className="tq-skip-links"
+        aria-hidden={isMobileDrawerOpen || undefined}
+      >
         <a className="tq-skip-link" href={`#${mainLandmarkId}`} onClick={onSkipToMain}>
           Skip to conversation
         </a>
@@ -457,7 +536,10 @@ export function RoomsWorkspaceLayoutView({
         ) : null}
       </div>
 
-      <header className="tq-rooms-masthead">
+      <header
+        className="tq-rooms-masthead"
+        aria-hidden={isMobileDrawerOpen || undefined}
+      >
         <div className="tq-rooms-masthead-left">
           <h1 className="tq-rooms-wordmark">{productName}</h1>
           <span className="tq-rooms-mast-badge" data-testid="room-profile-badge">
@@ -510,7 +592,10 @@ export function RoomsWorkspaceLayoutView({
         </div>
       </header>
 
-      <div className={gridClassName}>
+      <div
+        className={gridClassName}
+        aria-hidden={isMobileDrawerOpen || undefined}
+      >
         {effectiveViewport !== "mobile" ? (
           <div id={railLandmarkId} className="tq-rooms-rail-pane">
             {railNode}
@@ -546,17 +631,15 @@ export function RoomsWorkspaceLayoutView({
             </div>
 
             <div className="tq-rooms-main-actions">
-              {activeRoomId && onAdvanceReadState && totalUnread > 0 ? (
+              {activeRoomId && onAdvanceReadState && hasAnyUnread ? (
                 <button
                   type="button"
                   className="tq-button"
-                  onClick={() =>
-                    void onAdvanceReadState(activeRoomId, highestVisibleSeq, {
-                      markAllRead: true,
-                    })
-                  }
+                  disabled={markingRead}
+                  aria-busy={markingRead || undefined}
+                  onClick={() => onMarkAllRead(activeRoomId, highestVisibleSeq)}
                 >
-                  Mark all read ({totalUnread})
+                  {markingRead ? "Marking read…" : "Mark all read"}
                 </button>
               ) : null}
               {rebriefProps ? (
@@ -579,6 +662,12 @@ export function RoomsWorkspaceLayoutView({
               ) : null}
             </div>
           </div>
+
+          {readStateError ? (
+            <div className="tq-error-alert" role="alert" data-testid="read-state-error">
+              {readStateError}
+            </div>
+          ) : null}
 
           <div
             ref={onWireScrollElement}
@@ -703,7 +792,7 @@ export function RoomsWorkspaceLayoutView({
         ) : null}
       </div>
 
-      {effectiveViewport === "mobile" && openMobileDrawer !== null ? (
+      {isMobileDrawerOpen ? (
         <div
           className={`tq-drawer-backdrop ${
             openMobileDrawer === "rooms"
@@ -718,6 +807,7 @@ export function RoomsWorkspaceLayoutView({
           }}
         >
           <div
+            ref={onDrawerContainerElement}
             id={`${baseId}-drawer-${openMobileDrawer}`}
             className="tq-drawer"
             role="dialog"
@@ -773,15 +863,20 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [selectedMessage, setSelectedMessage] = useState<InspectorSelectedMessage | null>(null);
   const [replyParent, setReplyParent] = useState<ThreadContribution | null>(null);
   const [batchedLiveText, setBatchedLiveText] = useState<string>("");
+  const [markingRead, setMarkingRead] = useState(false);
+  const [readStateError, setReadStateError] = useState<string | null>(null);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const wireScrollRef = useRef<HTMLElement | null>(null);
   const roomsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const drawerContainerRef = useRef<HTMLElement | null>(null);
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const drawerRestoreFocusRef = useRef<HTMLButtonElement | null>(null);
+  const drawerNeedsInitialFocusRef = useRef(false);
   const prevViewportRef = useRef<WorkspaceViewportMode>(props.viewportMode ?? detectViewportMode());
   const prevRoomIdRef = useRef<string | null>(props.activeRoomId);
+  const readOpEpochRef = useRef(0);
   const localReadingPositionsRef = useRef<
     Record<string, { readonly contributionId: string | null; readonly scrollTop: number }>
   >({});
@@ -802,9 +897,14 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleInspectorTriggerElement = (element: HTMLButtonElement | null) => {
     inspectorTriggerRef.current = element;
   };
+  const handleDrawerContainerElement = (element: HTMLElement | null) => {
+    drawerContainerRef.current = element;
+  };
+  // Focus Close drawer strictly once on drawer open, NEVER on subsequent renders (F03).
   const handleDrawerCloseElement = (element: HTMLButtonElement | null) => {
     drawerCloseRef.current = element;
-    if (element) {
+    if (element && drawerNeedsInitialFocusRef.current) {
+      drawerNeedsInitialFocusRef.current = false;
       element.focus();
     }
   };
@@ -862,8 +962,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     const batchMs = props.announcementBatchMs ?? 400;
     const newlyArrived: string[] = [];
     for (const item of liveAnnouncements) {
-      if (!seenAnnouncementIdsRef.current.has(item.id)) {
-        seenAnnouncementIdsRef.current.add(item.id);
+      if (rememberAnnouncementId(seenAnnouncementIdsRef.current, item.id)) {
         const trimmed = item.text.trim();
         if (trimmed.length > 0) {
           newlyArrived.push(trimmed);
@@ -876,7 +975,10 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     pendingAnnouncementsRef.current.push(...newlyArrived);
 
     const flush = () => {
-      batchTimerRef.current = null;
+      if (batchTimerRef.current !== null) {
+        clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
+      }
       const batch = pendingAnnouncementsRef.current.splice(0);
       if (batch.length === 0) {
         return;
@@ -889,6 +991,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     };
 
     if (batchMs <= 0) {
+      // Cancel any previously scheduled delayed timer before flushing immediately (F25).
       flush();
       return;
     }
@@ -902,19 +1005,25 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     return () => {
       if (batchTimerRef.current !== null) {
         clearTimeout(batchTimerRef.current);
+        batchTimerRef.current = null;
       }
     };
   }, []);
 
+  // Reset room-scoped inspector/thread state and restore saved reading position on room change (F06).
   useLayoutEffect(() => {
     if (prevRoomIdRef.current === props.activeRoomId) {
       return;
     }
     prevRoomIdRef.current = props.activeRoomId;
+    readOpEpochRef.current += 1;
+    setInspectorTab("overview");
     setSelectedPrincipalId(null);
     setSelectedMessage(null);
     setReplyParent(null);
     setHighlightedEvidenceId(null);
+    setMarkingRead(false);
+    setReadStateError(null);
 
     if (!props.activeRoomId) {
       return;
@@ -929,12 +1038,14 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleCloseDrawer = () => {
     const restoreButton = drawerRestoreFocusRef.current;
     drawerRestoreFocusRef.current = null;
+    drawerNeedsInitialFocusRef.current = false;
     setOpenMobileDrawer(null);
     restoreButton?.focus();
   };
 
   const handleOpenRoomsDrawer = () => {
     drawerRestoreFocusRef.current = roomsTriggerRef.current;
+    drawerNeedsInitialFocusRef.current = true;
     setOpenMobileDrawer("rooms");
   };
 
@@ -942,15 +1053,45 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     if (tab) {
       setInspectorTab(tab);
     }
-    drawerRestoreFocusRef.current = inspectorTriggerRef.current;
-    setOpenMobileDrawer("inspector");
+    if (openMobileDrawer !== "inspector") {
+      drawerRestoreFocusRef.current = inspectorTriggerRef.current;
+      drawerNeedsInitialFocusRef.current = true;
+      setOpenMobileDrawer("inspector");
+    }
   };
 
+  // Escape dismissal AND strict Tab/Shift+Tab focus containment inside modal drawer (F04).
   const handleDrawerKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       handleCloseDrawer();
+      return;
+    }
+    if (event.key === "Tab") {
+      const container = drawerContainerRef.current;
+      if (!container) {
+        return;
+      }
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter(isVisibleFocusable);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (event.shiftKey) {
+        if (!active || active === first || !container.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !container.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   };
 
@@ -993,16 +1134,27 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
 
   const handleJumpToTarget = (targetKind: "contribution" | "artifact", targetId: string) => {
-    if (openMobileDrawer === "inspector") {
-      handleCloseDrawer();
-    }
     if (targetKind === "contribution") {
+      if (openMobileDrawer === "inspector") {
+        handleCloseDrawer();
+      }
       const element = mainRef.current?.querySelector<HTMLElement>(
         `[data-contribution-id="${targetId}"]`,
       );
       element?.focus();
-    } else {
-      openInspectorToTab("overview");
+      return;
+    }
+    // Resolve artifact target to its matching inspector tab without closing/reopening drawer (F08).
+    const resolvedTab = resolveArtifactTargetTab(
+      targetId,
+      props.briefing ?? null,
+      props.verdict ?? null,
+      props.ledger ?? null,
+      props.book ?? null,
+      props.rebriefProps ?? null,
+    );
+    if (resolvedTab !== null) {
+      openInspectorToTab(resolvedTab);
     }
   };
 
@@ -1016,6 +1168,34 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
         selectedMessage?.contribution_id ?? props.readingPosition?.contributionId ?? null,
       scrollTop: nextTop,
     };
+  };
+
+  const handleMarkAllRead = (roomId: string, highestVisibleSeq: number) => {
+    if (!props.onAdvanceReadState || markingRead) {
+      return;
+    }
+    const opEpoch = (readOpEpochRef.current += 1);
+    setMarkingRead(true);
+    setReadStateError(null);
+    void (async () => {
+      try {
+        await props.onAdvanceReadState?.(roomId, highestVisibleSeq, {
+          markAllRead: true,
+        });
+      } catch (error: unknown) {
+        if (readOpEpochRef.current === opEpoch) {
+          setReadStateError(
+            error instanceof Error && error.message.trim()
+              ? error.message
+              : "Could not update read state. Please retry.",
+          );
+        }
+      } finally {
+        if (readOpEpochRef.current === opEpoch) {
+          setMarkingRead(false);
+        }
+      }
+    })();
   };
 
   const handleSkipToMain = () => {
@@ -1047,10 +1227,13 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       selectedMessage={selectedMessage}
       replyParent={replyParent}
       batchedLiveText={batchedLiveText}
+      markingRead={markingRead}
+      readStateError={readStateError}
       onMainElement={handleMainElement}
       onWireScrollElement={handleWireScrollElement}
       onRoomsTriggerElement={handleRoomsTriggerElement}
       onInspectorTriggerElement={handleInspectorTriggerElement}
+      onDrawerContainerElement={handleDrawerContainerElement}
       onDrawerCloseElement={handleDrawerCloseElement}
       onSkipToMain={handleSkipToMain}
       onToggleInspector={handleToggleInspector}
@@ -1069,6 +1252,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onWireScroll={handleWireScroll}
       onReply={setReplyParent}
       onClearReplyParent={handleClearReplyParent}
+      onMarkAllRead={handleMarkAllRead}
     />
   );
 }

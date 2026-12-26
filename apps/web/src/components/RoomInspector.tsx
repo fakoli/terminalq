@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
 import {
@@ -235,6 +235,7 @@ export interface RoomInspectorViewProps extends RoomInspectorProps {
   readonly internalHighlightedId: string | null;
   readonly expandedEvidenceIds: ReadonlySet<string>;
   readonly expandedReceiptIds: ReadonlySet<string>;
+  readonly onRootElement?: (element: HTMLElement | null) => void;
   readonly onTabListElement?: (element: HTMLElement | null) => void;
   readonly onChooseTab: (tab: InspectorTab) => void;
   readonly onTabKeyDown: (
@@ -242,6 +243,7 @@ export interface RoomInspectorViewProps extends RoomInspectorProps {
     resolvedTab: InspectorTab,
   ) => KeyboardEventHandler<HTMLButtonElement>;
   readonly onInspectEvidence: (evidenceId: string) => void;
+  readonly onInspectRebriefEvidence: (evidenceId: string) => void;
   readonly onToggleEvidenceExpanded: (evidenceId: string) => void;
   readonly onToggleReceiptExpanded: (toolCallId: string) => void;
 }
@@ -306,35 +308,14 @@ function sortLedgerConflictFirst(
   return [...entries].sort((a, b) => rank(a.status) - rank(b.status));
 }
 
-function deriveInspectorClaims(
-  claims: readonly InspectorClaimLink[],
-  selectedMessage: InspectorSelectedMessage | null,
-  briefing: InspectorBriefingData | null,
-): readonly InspectorClaimLink[] {
-  if (claims.length > 0) {
-    return claims;
+function resolveAuthoritativeConflictCount(ledger: InspectorLedgerData | null | undefined): number {
+  if (!ledger) {
+    return 0;
   }
-  const generated: InspectorClaimLink[] = [];
-  if (selectedMessage && selectedMessage.evidence_ids.length > 0) {
-    generated.push({
-      claim_id: `claim_${selectedMessage.contribution_id}`,
-      statement: selectedMessage.summary || selectedMessage.title,
-      contribution_id: selectedMessage.contribution_id,
-      author_display_name: selectedMessage.author_display_name,
-      recorded_at: selectedMessage.created_at,
-      evidence_ids: selectedMessage.evidence_ids,
-    });
+  if (ledger.conflict_count !== undefined) {
+    return ledger.conflict_count;
   }
-  if (briefing && briefing.evidence_ids.length > 0) {
-    generated.push({
-      claim_id: `claim_${briefing.artifact_id}`,
-      statement: briefing.lede,
-      contribution_id: briefing.question_contribution_id ?? briefing.artifact_id,
-      recorded_at: briefing.created_at,
-      evidence_ids: briefing.evidence_ids,
-    });
-  }
-  return generated;
+  return ledger.entries.filter((entry) => entry.status === "flag").length;
 }
 
 export function InspectorAlertsBanner({
@@ -346,9 +327,11 @@ export function InspectorAlertsBanner({
   onSelectEvidence,
 }: InspectorAlertsBannerProps) {
   const conflictEntries = (ledger?.entries ?? []).filter((entry) => entry.status === "flag");
-  const conflictCount = Math.max(conflictEntries.length, ledger?.conflict_count ?? 0);
+  // Always align with server-authoritative conflict_count (F20).
+  const conflictCount = resolveAuthoritativeConflictCount(ledger);
+  const hasConflictAlert = conflictCount > 0 || conflictEntries.length > 0;
 
-  if (conflictCount === 0 && missingVoices.length === 0) {
+  if (!hasConflictAlert && missingVoices.length === 0) {
     return null;
   }
 
@@ -371,7 +354,7 @@ export function InspectorAlertsBanner({
             : ""}
         </h2>
         <div className="tq-chip-row">
-          {conflictCount > 0 && onInspectConflicts ? (
+          {hasConflictAlert && onInspectConflicts ? (
             <button type="button" className="tq-button" onClick={onInspectConflicts}>
               {inspectorCollapsed ? "Open inspector: conflicts" : "Inspect conflicts"}
             </button>
@@ -433,7 +416,7 @@ export function RoomInspectorView({
   missingVoices = [],
   book = null,
   toolReceipts = [],
-  highlightedEvidenceId = null,
+  highlightedEvidenceId,
   activeTab,
   uncontrolledTab,
   internalHighlightedId,
@@ -442,10 +425,12 @@ export function RoomInspectorView({
   rebriefProps = null,
   searchPinsProps = null,
   closeLabel = "Collapse inspector",
+  onRootElement,
   onTabListElement,
   onChooseTab,
   onTabKeyDown,
   onInspectEvidence,
+  onInspectRebriefEvidence,
   onToggleEvidenceExpanded,
   onToggleReceiptExpanded,
   onJumpToQuestion,
@@ -473,15 +458,17 @@ export function RoomInspectorView({
     evidenceById.set(item.evidence_id, item);
   }
 
-  const effectiveHighlightedId = highlightedEvidenceId ?? internalHighlightedId;
-
-  const derivedClaims = deriveInspectorClaims(claims, selectedMessage, briefing);
+  // Distinguish controlled explicit `null` from omitted uncontrolled prop (F07).
+  const effectiveHighlightedId =
+    highlightedEvidenceId !== undefined ? highlightedEvidenceId : internalHighlightedId;
 
   const sortedLedgerEntries = ledger ? sortLedgerConflictFirst(ledger.entries) : [];
+  const authoritativeConflictCount = resolveAuthoritativeConflictCount(ledger);
   const showFinanceBookPanel = roomProfile === "night_wire";
 
   return (
     <aside
+      ref={onRootElement}
       className="tq-inspector"
       aria-label="Contextual room inspector"
       data-testid="room-inspector"
@@ -529,166 +516,292 @@ export function RoomInspectorView({
         })}
       </div>
 
-      {resolvedTab === "overview" ? (
-        <div
-          id={`${baseId}-panel-overview`}
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-overview`}
-          className="tq-rebrief"
-        >
-          {selectedMessage ? (
-            <section className="tq-inspector-section" aria-label="Inspected dispatch">
-              <div className="tq-inspector-section-head">
-                <h3 className="tq-inspector-section-title">Inspected message</h3>
-                <span className="tq-meta-line">
-                  {selectedMessage.author_display_name} ·{" "}
-                  {formatUtcClock(selectedMessage.created_at)}
-                </span>
-              </div>
-              <div className="tq-dissent-head">
-                <strong>{selectedMessage.title}</strong>
-                {selectedMessage.dissent ? (
-                  <span className="tq-dissent-badge">DISSENT</span>
-                ) : null}
-              </div>
-              <p className="tq-status-note">{selectedMessage.body}</p>
-              {selectedMessage.evidence_ids.length > 0 ? (
-                <div className="tq-chip-row" aria-label="Inspected message evidence">
-                  {selectedMessage.evidence_ids.map((evidenceId) => {
-                    const matched = evidenceById.get(evidenceId);
-                    return (
-                      <button
-                        key={evidenceId}
-                        type="button"
-                        className="tq-evidence-chip"
-                        aria-pressed={effectiveHighlightedId === evidenceId}
-                        onClick={() => onInspectEvidence(evidenceId)}
-                      >
-                        {matched
-                          ? `${matched.source_name} (${formatUtcClock(matched.observation_time, false)})`
-                          : `Evidence ${evidenceId}`}
-                      </button>
-                    );
-                  })}
+      {/* Keep panel containers mounted (hidden when inactive) so aria-controls always resolves (F26) */}
+      <div
+        id={`${baseId}-panel-overview`}
+        role="tabpanel"
+        aria-labelledby={`${baseId}-tab-overview`}
+        className="tq-rebrief"
+        hidden={resolvedTab !== "overview"}
+      >
+        {resolvedTab === "overview" ? (
+          <>
+            {selectedMessage ? (
+              <section className="tq-inspector-section" aria-label="Inspected dispatch">
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">Inspected message</h3>
+                  <span className="tq-meta-line">
+                    {selectedMessage.author_display_name} ·{" "}
+                    {formatUtcClock(selectedMessage.created_at)}
+                  </span>
                 </div>
-              ) : null}
-            </section>
-          ) : null}
-
-          {briefing ? (
-            <section
-              className="tq-synthesis-card"
-              aria-labelledby={`${baseId}-briefing-heading`}
-              data-briefing-artifact-id={briefing.artifact_id}
-            >
-              <div className="tq-synthesis-slug">
-                <span>
-                  SYNTHESIS LEDE · v{briefing.version} ·{" "}
-                  {briefing.status === "current" ? "Current" : "Superseded"}
-                </span>
-                <span>{formatUtcClock(briefing.created_at)}</span>
-              </div>
-              <h3 id={`${baseId}-briefing-heading`} className="tq-synthesis-title">
-                {briefing.title}
-              </h3>
-              <p className="tq-synthesis-lede">{briefing.lede}</p>
-
-              <div className="tq-synthesis-lineage">
-                {briefing.question_title ? (
-                  <span>
-                    Question:{" "}
-                    {briefing.question_contribution_id && onJumpToQuestion ? (
-                      <button
-                        type="button"
-                        className="tq-evidence-chip"
-                        onClick={() => onJumpToQuestion(briefing.question_contribution_id!)}
-                      >
-                        {briefing.question_title}
-                      </button>
-                    ) : (
-                      briefing.question_title
-                    )}
-                  </span>
-                ) : null}
-                {briefing.mandate_summary ? (
-                  <span>
-                    Mandate{briefing.mandate_version ? ` v${briefing.mandate_version}` : ""}:{" "}
-                    {briefing.mandate_summary}
-                  </span>
-                ) : null}
-                {briefing.contributors && briefing.contributors.length > 0 ? (
-                  <span>
-                    Contributors:{" "}
-                    {briefing.contributors.map((c) => c.display_name).join(", ")}
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="tq-conclusion-split">
-                {verdict ? (
-                  <div
-                    className="tq-verdict-box"
-                    aria-label="Server-authored verdict"
-                    data-verdict-artifact-id={verdict.artifact_id}
-                  >
-                    <div className="tq-verdict-grid">
-                      <div className="tq-verdict-cell">
-                        <span className="tq-verdict-label">Verdict</span>
-                        <span className="tq-verdict-value">{verdict.verdict}</span>
-                      </div>
-                      {verdict.stance_label ? (
-                        <div className="tq-verdict-cell">
-                          <span className="tq-verdict-label">Stance</span>
-                          <span className="tq-verdict-value tq-verdict-value--amber">
-                            {verdict.stance_label}
-                          </span>
-                        </div>
-                      ) : null}
-                      <div className="tq-verdict-cell">
-                        <span className="tq-verdict-label">Code</span>
-                        <span className="tq-verdict-value">{verdict.verdict_code}</span>
-                      </div>
-                      <div className="tq-verdict-cell">
-                        <span className="tq-verdict-label">Confidence</span>
-                        <span className="tq-verdict-value">{verdict.confidence_label}</span>
-                      </div>
-                    </div>
-                    {verdict.move_summary ? (
-                      <p className="tq-meta-line">Move: {verdict.move_summary}</p>
-                    ) : null}
-                    {verdict.window_label ? (
-                      <p className="tq-meta-line">Window: {verdict.window_label}</p>
-                    ) : null}
-                    {verdict.foot_note ? (
-                      <p className="tq-meta-line">{verdict.foot_note}</p>
-                    ) : null}
+                <div className="tq-dissent-head">
+                  <strong>{selectedMessage.title}</strong>
+                  {selectedMessage.dissent ? (
+                    <span className="tq-dissent-badge">DISSENT</span>
+                  ) : null}
+                </div>
+                <p className="tq-status-note">{selectedMessage.body}</p>
+                {selectedMessage.evidence_ids.length > 0 ? (
+                  <div className="tq-chip-row" aria-label="Inspected message evidence">
+                    {selectedMessage.evidence_ids.map((evidenceId) => {
+                      const matched = evidenceById.get(evidenceId);
+                      return (
+                        <button
+                          key={evidenceId}
+                          type="button"
+                          className="tq-evidence-chip"
+                          aria-pressed={effectiveHighlightedId === evidenceId}
+                          onClick={() => onInspectEvidence(evidenceId)}
+                        >
+                          {matched
+                            ? `${matched.source_name} (${formatUtcClock(matched.observation_time, false)})`
+                            : `Evidence ${evidenceId}`}
+                        </button>
+                      );
+                    })}
                   </div>
                 ) : null}
+              </section>
+            ) : null}
 
-                {verdict && verdict.dissent.length > 0 ? (
-                  <ul className="tq-dissent-list" aria-label="Dissent beside conclusion">
-                    {verdict.dissent.map((entry) => (
-                      <li
-                        key={entry.dissent_id}
-                        className="tq-dissent-item"
-                        data-dissent-id={entry.dissent_id}
-                      >
-                        <div className="tq-dissent-head">
-                          <span className="tq-dissent-badge">DISSENT</span>
-                          <span className="tq-meta-line">{entry.label}</span>
-                          <strong>{entry.contributor.display_name}</strong>
+            {briefing ? (
+              <section
+                className="tq-synthesis-card"
+                aria-labelledby={`${baseId}-briefing-heading`}
+                data-briefing-artifact-id={briefing.artifact_id}
+              >
+                <div className="tq-synthesis-slug">
+                  <span>
+                    SYNTHESIS LEDE · v{briefing.version} ·{" "}
+                    {briefing.status === "current" ? "Current" : "Superseded"}
+                  </span>
+                  <span>{formatUtcClock(briefing.created_at)}</span>
+                </div>
+                <h3 id={`${baseId}-briefing-heading`} className="tq-synthesis-title">
+                  {briefing.title}
+                </h3>
+                <p className="tq-synthesis-lede">{briefing.lede}</p>
+
+                <div className="tq-synthesis-lineage">
+                  {briefing.question_title ? (
+                    <span>
+                      Question:{" "}
+                      {briefing.question_contribution_id && onJumpToQuestion ? (
+                        <button
+                          type="button"
+                          className="tq-evidence-chip"
+                          onClick={() => onJumpToQuestion(briefing.question_contribution_id!)}
+                        >
+                          {briefing.question_title}
+                        </button>
+                      ) : (
+                        briefing.question_title
+                      )}
+                    </span>
+                  ) : null}
+                  {briefing.mandate_summary ? (
+                    <span>
+                      Mandate{briefing.mandate_version ? ` v${briefing.mandate_version}` : ""}:{" "}
+                      {briefing.mandate_summary}
+                    </span>
+                  ) : null}
+                  {briefing.contributors && briefing.contributors.length > 0 ? (
+                    <span>
+                      Contributors:{" "}
+                      {briefing.contributors.map((c) => c.display_name).join(", ")}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="tq-conclusion-split">
+                  {verdict ? (
+                    <div
+                      className="tq-verdict-box"
+                      aria-label="Server-authored verdict"
+                      data-verdict-artifact-id={verdict.artifact_id}
+                    >
+                      <div className="tq-verdict-grid">
+                        <div className="tq-verdict-cell">
+                          <span className="tq-verdict-label">Verdict</span>
+                          <span className="tq-verdict-value">{verdict.verdict}</span>
                         </div>
-                        <p className="tq-dissent-body">
-                          {entry.position} — {entry.rationale}
+                        {verdict.stance_label ? (
+                          <div className="tq-verdict-cell">
+                            <span className="tq-verdict-label">Stance</span>
+                            <span className="tq-verdict-value tq-verdict-value--amber">
+                              {verdict.stance_label}
+                            </span>
+                          </div>
+                        ) : null}
+                        <div className="tq-verdict-cell">
+                          <span className="tq-verdict-label">Code</span>
+                          <span className="tq-verdict-value">{verdict.verdict_code}</span>
+                        </div>
+                        <div className="tq-verdict-cell">
+                          <span className="tq-verdict-label">Confidence</span>
+                          <span className="tq-verdict-value">{verdict.confidence_label}</span>
+                        </div>
+                      </div>
+                      {verdict.move_summary ? (
+                        <p className="tq-meta-line">Move: {verdict.move_summary}</p>
+                      ) : null}
+                      {verdict.window_label ? (
+                        <p className="tq-meta-line">Window: {verdict.window_label}</p>
+                      ) : null}
+                      {verdict.foot_note ? (
+                        <p className="tq-meta-line">{verdict.foot_note}</p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {verdict && verdict.dissent.length > 0 ? (
+                    <ul className="tq-dissent-list" aria-label="Dissent beside conclusion">
+                      {verdict.dissent.map((entry) => (
+                        <li
+                          key={entry.dissent_id}
+                          className="tq-dissent-item"
+                          data-dissent-id={entry.dissent_id}
+                        >
+                          <div className="tq-dissent-head">
+                            <span className="tq-dissent-badge">DISSENT</span>
+                            <span className="tq-meta-line">{entry.label}</span>
+                            <strong>{entry.contributor.display_name}</strong>
+                          </div>
+                          <p className="tq-dissent-body">
+                            {entry.position} — {entry.rationale}
+                          </p>
+                          {entry.evidence_ids.length > 0 ? (
+                            <div className="tq-chip-row">
+                              {entry.evidence_ids.map((evidenceId) => (
+                                <button
+                                  key={evidenceId}
+                                  type="button"
+                                  className="tq-evidence-chip"
+                                  aria-pressed={effectiveHighlightedId === evidenceId}
+                                  onClick={() => onInspectEvidence(evidenceId)}
+                                >
+                                  Source {evidenceId}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+
+                {briefing.evidence_ids.length > 0 ? (
+                  <div className="tq-chip-row" aria-label="Synthesis evidence links">
+                    {briefing.evidence_ids.map((evidenceId) => {
+                      const matched = evidenceById.get(evidenceId);
+                      return (
+                        <button
+                          key={evidenceId}
+                          type="button"
+                          className="tq-evidence-chip"
+                          aria-pressed={effectiveHighlightedId === evidenceId}
+                          onClick={() => onInspectEvidence(evidenceId)}
+                        >
+                          {matched
+                            ? `${matched.source_name} · ${formatUtcClock(matched.observation_time, false)}`
+                            : `Evidence ${evidenceId}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {missingVoices.length > 0 ? (
+              <section
+                className="tq-inspector-section"
+                aria-label="Missing voices"
+                data-testid="inspector-missing-voices"
+              >
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">Missing voices</h3>
+                  <span className="tq-alert-badge tq-alert-badge--warn">
+                    {missingVoices.length} missing
+                  </span>
+                </div>
+                <ul className="tq-inspector-list">
+                  {missingVoices.map((voice) => (
+                    <li
+                      key={`${voice.principal_id}-${voice.reason}`}
+                      className="tq-claim-card"
+                      data-missing-voice={voice.principal_id}
+                    >
+                      <div className="tq-inspector-section-head">
+                        <strong>{voice.display_name}</strong>
+                        <span className="tq-alert-badge tq-alert-badge--warn">
+                          {missingReasonWords(voice.reason)}
+                        </span>
+                      </div>
+                      <p className="tq-status-note">{voice.detail}</p>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+
+            {ledger ? (
+              <section
+                className="tq-inspector-section"
+                aria-label="Provenance and conflict ledger"
+                data-testid="inspector-ledger"
+              >
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">Provenance ledger</h3>
+                  <span className="tq-meta-line">
+                    {ledger.source_count ?? sortedLedgerEntries.length} sources ·{" "}
+                    {authoritativeConflictCount}{" "}
+                    {authoritativeConflictCount === 1 ? "conflict" : "conflicts"}
+                  </span>
+                </div>
+                {sortedLedgerEntries.length === 0 ? (
+                  <p className="tq-status-note">No ledger rows recorded.</p>
+                ) : (
+                  <ul className="tq-inspector-list">
+                    {sortedLedgerEntries.map((entry) => (
+                      <li
+                        key={entry.entry_id}
+                        className={`tq-ledger-card tq-ledger-card--${entry.status}`}
+                        data-ledger-entry-id={entry.entry_id}
+                        data-ledger-status={entry.status}
+                      >
+                        <div className="tq-inspector-section-head">
+                          <strong>{entry.tag}</strong>
+                          <span
+                            className={`tq-alert-badge${
+                              entry.status === "warn"
+                                ? " tq-alert-badge--warn"
+                                : entry.status === "ok"
+                                  ? " tq-alert-badge--ok"
+                                  : ""
+                            }`}
+                          >
+                            {ledgerStatusBadgeText(entry.status)}
+                          </span>
+                        </div>
+                        <p className="tq-status-note">
+                          {entry.text}
+                          {entry.amount_display ? ` (${entry.amount_display})` : ""}
                         </p>
-                        {entry.evidence_ids.length > 0 ? (
+                        {entry.recorded_at ? (
+                          <span className="tq-meta-line">
+                            Recorded {formatUtcClock(entry.recorded_at)}
+                          </span>
+                        ) : null}
+                        {entry.evidence_ids && entry.evidence_ids.length > 0 ? (
                           <div className="tq-chip-row">
                             {entry.evidence_ids.map((evidenceId) => (
                               <button
                                 key={evidenceId}
                                 type="button"
                                 className="tq-evidence-chip"
-                                aria-pressed={effectiveHighlightedId === evidenceId}
                                 onClick={() => onInspectEvidence(evidenceId)}
                               >
                                 Source {evidenceId}
@@ -699,375 +812,260 @@ export function RoomInspectorView({
                       </li>
                     ))}
                   </ul>
-                ) : null}
-              </div>
+                )}
+                {ledger.note ? <p className="tq-meta-line">{ledger.note}</p> : null}
+              </section>
+            ) : null}
 
-              {briefing.evidence_ids.length > 0 ? (
-                <div className="tq-chip-row" aria-label="Synthesis evidence links">
-                  {briefing.evidence_ids.map((evidenceId) => {
-                    const matched = evidenceById.get(evidenceId);
-                    return (
-                      <button
-                        key={evidenceId}
-                        type="button"
-                        className="tq-evidence-chip"
-                        aria-pressed={effectiveHighlightedId === evidenceId}
-                        onClick={() => onInspectEvidence(evidenceId)}
-                      >
-                        {matched
-                          ? `${matched.source_name} · ${formatUtcClock(matched.observation_time, false)}`
-                          : `Evidence ${evidenceId}`}
-                      </button>
-                    );
-                  })}
+            {showFinanceBookPanel ? (
+              <section
+                className="tq-inspector-section"
+                aria-label="Authorized book snapshot"
+                data-testid="inspector-book-panel"
+              >
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">The book (Night Wire)</h3>
+                  {book ? (
+                    <span className="tq-meta-line">
+                      as of {formatUtcClock(book.as_of)} · {book.totals.market_value_display}
+                    </span>
+                  ) : (
+                    <span className="tq-meta-line">No authorized book</span>
+                  )}
                 </div>
-              ) : null}
-            </section>
-          ) : null}
 
-          {missingVoices.length > 0 ? (
-            <section
-              className="tq-inspector-section"
-              aria-label="Missing voices"
-              data-testid="inspector-missing-voices"
-            >
-              <div className="tq-inspector-section-head">
-                <h3 className="tq-inspector-section-title">Missing voices</h3>
-                <span className="tq-alert-badge tq-alert-badge--warn">
-                  {missingVoices.length} missing
-                </span>
-              </div>
-              <ul className="tq-inspector-list">
-                {missingVoices.map((voice) => (
-                  <li
-                    key={`${voice.principal_id}-${voice.reason}`}
-                    className="tq-claim-card"
-                    data-missing-voice={voice.principal_id}
-                  >
-                    <div className="tq-inspector-section-head">
-                      <strong>{voice.display_name}</strong>
-                      <span className="tq-alert-badge tq-alert-badge--warn">
-                        {missingReasonWords(voice.reason)}
-                      </span>
+                {book ? (
+                  <>
+                    {book.cap_status ? (
+                      <p className="tq-meta-line" data-cap-status={book.cap_status.status}>
+                        {book.cap_status.text}
+                      </p>
+                    ) : null}
+                    {book.target_mix_display ? (
+                      <p className="tq-meta-line">{book.target_mix_display}</p>
+                    ) : null}
+
+                    <div className="tq-book-table-wrap">
+                      <table className="tq-book-table">
+                        <caption className="nw-sr-only">Authorized portfolio book snapshot</caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">Symbol</th>
+                            <th scope="col" className="tq-book-num">
+                              Weight
+                            </th>
+                            <th scope="col" className="tq-book-num">
+                              Value
+                            </th>
+                            <th scope="col">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {book.positions.map((pos) => (
+                            <tr key={pos.position_id} data-position-id={pos.position_id}>
+                              <td>
+                                <strong>{pos.symbol}</strong>
+                                <span className="nw-sr-only"> {pos.name}</span>
+                                {pos.last_display ? (
+                                  <div className="tq-meta-line">
+                                    {pos.last_display}
+                                    {pos.change_display ? ` (${pos.change_display})` : ""}
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="tq-book-num">{pos.weight_display}</td>
+                              <td className="tq-book-num">{pos.market_value_display}</td>
+                              <td>
+                                {pos.status_label}
+                                {pos.flags && pos.flags.length > 0
+                                  ? ` [${pos.flags.join(", ")}]`
+                                  : ""}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
-                    <p className="tq-status-note">{voice.detail}</p>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
 
-          {ledger ? (
-            <section
-              className="tq-inspector-section"
-              aria-label="Provenance and conflict ledger"
-              data-testid="inspector-ledger"
-            >
+                    <p className="tq-meta-line">
+                      {book.totals.position_count}{" "}
+                      {book.totals.position_count === 1 ? "position" : "positions"} · Total{" "}
+                      {book.totals.market_value_display}
+                    </p>
+
+                    {book.warnings.length > 0 ? (
+                      <ul className="tq-inspector-list" aria-label="Book warnings">
+                        {book.warnings.map((warning, idx) => (
+                          <li key={`${idx}-${warning}`} className="tq-meta-line">
+                            Warning: {warning}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="tq-status-note">No authorized book snapshot available for this view.</p>
+                )}
+              </section>
+            ) : null}
+          </>
+        ) : null}
+      </div>
+
+      <div
+        id={`${baseId}-panel-evidence`}
+        role="tabpanel"
+        aria-labelledby={`${baseId}-tab-evidence`}
+        className="tq-rebrief"
+        hidden={resolvedTab !== "evidence"}
+      >
+        {resolvedTab === "evidence" ? (
+          <>
+            {/* Strictly render only supplied analytical claim links without inventing attribution (F21) */}
+            <section className="tq-inspector-section" aria-label="Analytical claims linked to evidence">
               <div className="tq-inspector-section-head">
-                <h3 className="tq-inspector-section-title">Provenance ledger</h3>
-                <span className="tq-meta-line">
-                  {ledger.source_count ?? sortedLedgerEntries.length} sources ·{" "}
-                  {ledger.conflict_count ??
-                    sortedLedgerEntries.filter((e) => e.status === "flag").length}{" "}
-                  conflicts
-                </span>
+                <h3 className="tq-inspector-section-title">Analytical claims</h3>
+                <span className="tq-meta-line">{claims.length} linked</span>
               </div>
-              {sortedLedgerEntries.length === 0 ? (
-                <p className="tq-status-note">No ledger rows recorded.</p>
+              {claims.length === 0 ? (
+                <p className="tq-status-note">
+                  No server-authored claim-level links provided for this selection.
+                </p>
               ) : (
                 <ul className="tq-inspector-list">
-                  {sortedLedgerEntries.map((entry) => (
+                  {claims.map((claim) => (
                     <li
-                      key={entry.entry_id}
-                      className={`tq-ledger-card tq-ledger-card--${entry.status}`}
-                      data-ledger-entry-id={entry.entry_id}
-                      data-ledger-status={entry.status}
+                      key={claim.claim_id}
+                      className="tq-claim-card"
+                      data-claim-id={claim.claim_id}
                     >
-                      <div className="tq-inspector-section-head">
-                        <strong>{entry.tag}</strong>
-                        <span
-                          className={`tq-alert-badge${
-                            entry.status === "warn"
-                              ? " tq-alert-badge--warn"
-                              : entry.status === "ok"
-                                ? " tq-alert-badge--ok"
-                                : ""
-                          }`}
-                        >
-                          {ledgerStatusBadgeText(entry.status)}
-                        </span>
-                      </div>
-                      <p className="tq-status-note">
-                        {entry.text}
-                        {entry.amount_display ? ` (${entry.amount_display})` : ""}
+                      <p className="tq-status-note" style={{ color: "var(--nw-bone)" }}>
+                        {claim.statement}
                       </p>
-                      {entry.recorded_at ? (
+                      {claim.author_display_name || claim.recorded_at ? (
                         <span className="tq-meta-line">
-                          Recorded {formatUtcClock(entry.recorded_at)}
+                          {claim.author_display_name ?? "Synthesis"}
+                          {claim.recorded_at ? ` · ${formatUtcClock(claim.recorded_at)}` : ""}
                         </span>
                       ) : null}
-                      {entry.evidence_ids && entry.evidence_ids.length > 0 ? (
-                        <div className="tq-chip-row">
-                          {entry.evidence_ids.map((evidenceId) => (
+                      <div className="tq-chip-row">
+                        {claim.evidence_ids.map((evidenceId) => {
+                          const matched = evidenceById.get(evidenceId);
+                          return (
                             <button
                               key={evidenceId}
                               type="button"
                               className="tq-evidence-chip"
+                              aria-pressed={effectiveHighlightedId === evidenceId}
                               onClick={() => onInspectEvidence(evidenceId)}
                             >
-                              Source {evidenceId}
+                              {matched
+                                ? `${matched.source_name} · ${formatUtcClock(matched.observation_time, false)}`
+                                : `Evidence ${evidenceId}`}
                             </button>
-                          ))}
-                        </div>
-                      ) : null}
+                          );
+                        })}
+                      </div>
                     </li>
                   ))}
                 </ul>
               )}
-              {ledger.note ? <p className="tq-meta-line">{ledger.note}</p> : null}
             </section>
-          ) : null}
 
-          {showFinanceBookPanel ? (
-            <section
-              className="tq-inspector-section"
-              aria-label="Authorized book snapshot"
-              data-testid="inspector-book-panel"
-            >
+            <section className="tq-inspector-section" aria-label="Timestamped evidence records">
               <div className="tq-inspector-section-head">
-                <h3 className="tq-inspector-section-title">The book (Night Wire)</h3>
-                {book ? (
-                  <span className="tq-meta-line">
-                    as of {formatUtcClock(book.as_of)} · {book.totals.market_value_display}
-                  </span>
-                ) : (
-                  <span className="tq-meta-line">No authorized book</span>
-                )}
+                <h3 className="tq-inspector-section-title">Timestamped evidence</h3>
+                <span className="tq-meta-line">{evidence.length} records</span>
               </div>
-
-              {book ? (
-                <>
-                  {book.cap_status ? (
-                    <p className="tq-meta-line" data-cap-status={book.cap_status.status}>
-                      {book.cap_status.text}
-                    </p>
-                  ) : null}
-                  {book.target_mix_display ? (
-                    <p className="tq-meta-line">{book.target_mix_display}</p>
-                  ) : null}
-
-                  <div className="tq-book-table-wrap">
-                    <table className="tq-book-table">
-                      <caption className="nw-sr-only">Authorized portfolio book snapshot</caption>
-                      <thead>
-                        <tr>
-                          <th scope="col">Symbol</th>
-                          <th scope="col" className="tq-book-num">
-                            Weight
-                          </th>
-                          <th scope="col" className="tq-book-num">
-                            Value
-                          </th>
-                          <th scope="col">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {book.positions.map((pos) => (
-                          <tr key={pos.position_id} data-position-id={pos.position_id}>
-                            <td>
-                              <strong>{pos.symbol}</strong>
-                              <span className="nw-sr-only"> {pos.name}</span>
-                              {pos.last_display ? (
-                                <div className="tq-meta-line">
-                                  {pos.last_display}
-                                  {pos.change_display ? ` (${pos.change_display})` : ""}
-                                </div>
-                              ) : null}
-                            </td>
-                            <td className="tq-book-num">{pos.weight_display}</td>
-                            <td className="tq-book-num">{pos.market_value_display}</td>
-                            <td>
-                              {pos.status_label}
-                              {pos.flags && pos.flags.length > 0
-                                ? ` [${pos.flags.join(", ")}]`
-                                : ""}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <p className="tq-meta-line">
-                    {book.totals.position_count}{" "}
-                    {book.totals.position_count === 1 ? "position" : "positions"} · Total{" "}
-                    {book.totals.market_value_display}
-                  </p>
-
-                  {book.warnings.length > 0 ? (
-                    <ul className="tq-inspector-list" aria-label="Book warnings">
-                      {book.warnings.map((warning, idx) => (
-                        <li key={`${idx}-${warning}`} className="tq-meta-line">
-                          Warning: {warning}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </>
+              {evidence.length === 0 ? (
+                <p className="tq-status-note">No authorized evidence records available.</p>
               ) : (
-                <p className="tq-status-note">No authorized book snapshot available for this view.</p>
+                <ul className="tq-inspector-list">
+                  {evidence.map((item) => {
+                    const isHighlighted = effectiveHighlightedId === item.evidence_id;
+                    const isExpanded = expandedEvidenceIds.has(item.evidence_id);
+                    return (
+                      <li
+                        key={item.evidence_id}
+                        tabIndex={-1}
+                        className={`tq-evidence-card${
+                          isHighlighted ? " tq-evidence-card--highlighted" : ""
+                        }`}
+                        data-evidence-id={item.evidence_id}
+                        data-highlighted={isHighlighted ? "true" : "false"}
+                      >
+                        <div className="tq-inspector-section-head">
+                          <strong>{item.title}</strong>
+                          <button
+                            type="button"
+                            className="tq-button"
+                            aria-expanded={isExpanded}
+                            onClick={() => onToggleEvidenceExpanded(item.evidence_id)}
+                          >
+                            {isExpanded ? "Hide provenance" : "Provenance"}
+                          </button>
+                        </div>
+                        <p className="tq-status-note" style={{ color: "var(--nw-bone-2)" }}>
+                          {item.excerpt}
+                        </p>
+                        <span className="tq-meta-line">
+                          {item.source_name} · {item.source_kind} · observed{" "}
+                          {formatUtcClock(item.observation_time)}
+                        </span>
+                        {item.conflict_group_id ? (
+                          <span className="tq-alert-badge">
+                            Cross-provider conflict group: {item.conflict_group_id}
+                          </span>
+                        ) : null}
+                        {item.redaction_reason ? (
+                          <span className="tq-alert-badge tq-alert-badge--warn">
+                            Redacted: {item.redaction_reason}
+                          </span>
+                        ) : null}
+                        {isExpanded ? (
+                          <dl className="tq-detail-dl">
+                            <div className="tq-detail-row">
+                              <dt>Evidence ID</dt>
+                              <dd>{item.evidence_id}</dd>
+                            </div>
+                            <div className="tq-detail-row">
+                              <dt>Locator</dt>
+                              <dd>{item.locator}</dd>
+                            </div>
+                            <div className="tq-detail-row">
+                              <dt>Observed</dt>
+                              <dd>{item.observation_time}</dd>
+                            </div>
+                            <div className="tq-detail-row">
+                              <dt>Retrieved</dt>
+                              <dd>{item.retrieved_at}</dd>
+                            </div>
+                            {item.visibility ? (
+                              <div className="tq-detail-row">
+                                <dt>Visibility</dt>
+                                <dd>{item.visibility}</dd>
+                              </div>
+                            ) : null}
+                          </dl>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
             </section>
-          ) : null}
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </div>
 
-      {resolvedTab === "evidence" ? (
-        <div
-          id={`${baseId}-panel-evidence`}
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-evidence`}
-          className="tq-rebrief"
-        >
-          <section className="tq-inspector-section" aria-label="Analytical claims linked to evidence">
-            <div className="tq-inspector-section-head">
-              <h3 className="tq-inspector-section-title">Analytical claims</h3>
-              <span className="tq-meta-line">{derivedClaims.length} linked</span>
-            </div>
-            {derivedClaims.length === 0 ? (
-              <p className="tq-status-note">No claim-to-evidence links in this selection.</p>
-            ) : (
-              <ul className="tq-inspector-list">
-                {derivedClaims.map((claim) => (
-                  <li
-                    key={claim.claim_id}
-                    className="tq-claim-card"
-                    data-claim-id={claim.claim_id}
-                  >
-                    <p className="tq-status-note" style={{ color: "var(--nw-bone)" }}>
-                      {claim.statement}
-                    </p>
-                    {claim.author_display_name || claim.recorded_at ? (
-                      <span className="tq-meta-line">
-                        {claim.author_display_name ?? "Synthesis"}
-                        {claim.recorded_at ? ` · ${formatUtcClock(claim.recorded_at)}` : ""}
-                      </span>
-                    ) : null}
-                    <div className="tq-chip-row">
-                      {claim.evidence_ids.map((evidenceId) => {
-                        const matched = evidenceById.get(evidenceId);
-                        return (
-                          <button
-                            key={evidenceId}
-                            type="button"
-                            className="tq-evidence-chip"
-                            aria-pressed={effectiveHighlightedId === evidenceId}
-                            onClick={() => onInspectEvidence(evidenceId)}
-                          >
-                            {matched
-                              ? `${matched.source_name} · ${formatUtcClock(matched.observation_time, false)}`
-                              : `Evidence ${evidenceId}`}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          <section className="tq-inspector-section" aria-label="Timestamped evidence records">
-            <div className="tq-inspector-section-head">
-              <h3 className="tq-inspector-section-title">Timestamped evidence</h3>
-              <span className="tq-meta-line">{evidence.length} records</span>
-            </div>
-            {evidence.length === 0 ? (
-              <p className="tq-status-note">No authorized evidence records available.</p>
-            ) : (
-              <ul className="tq-inspector-list">
-                {evidence.map((item) => {
-                  const isHighlighted = effectiveHighlightedId === item.evidence_id;
-                  const isExpanded = expandedEvidenceIds.has(item.evidence_id);
-                  return (
-                    <li
-                      key={item.evidence_id}
-                      className={`tq-evidence-card${
-                        isHighlighted ? " tq-evidence-card--highlighted" : ""
-                      }`}
-                      data-evidence-id={item.evidence_id}
-                      data-highlighted={isHighlighted ? "true" : "false"}
-                    >
-                      <div className="tq-inspector-section-head">
-                        <strong>{item.title}</strong>
-                        <button
-                          type="button"
-                          className="tq-button"
-                          aria-expanded={isExpanded}
-                          onClick={() => onToggleEvidenceExpanded(item.evidence_id)}
-                        >
-                          {isExpanded ? "Hide provenance" : "Provenance"}
-                        </button>
-                      </div>
-                      <p className="tq-status-note" style={{ color: "var(--nw-bone-2)" }}>
-                        {item.excerpt}
-                      </p>
-                      <span className="tq-meta-line">
-                        {item.source_name} · {item.source_kind} · observed{" "}
-                        {formatUtcClock(item.observation_time)}
-                      </span>
-                      {item.conflict_group_id ? (
-                        <span className="tq-alert-badge">
-                          Cross-provider conflict group: {item.conflict_group_id}
-                        </span>
-                      ) : null}
-                      {item.redaction_reason ? (
-                        <span className="tq-alert-badge tq-alert-badge--warn">
-                          Redacted: {item.redaction_reason}
-                        </span>
-                      ) : null}
-                      {isExpanded ? (
-                        <dl className="tq-detail-dl">
-                          <div className="tq-detail-row">
-                            <dt>Evidence ID</dt>
-                            <dd>{item.evidence_id}</dd>
-                          </div>
-                          <div className="tq-detail-row">
-                            <dt>Locator</dt>
-                            <dd>{item.locator}</dd>
-                          </div>
-                          <div className="tq-detail-row">
-                            <dt>Observed</dt>
-                            <dd>{item.observation_time}</dd>
-                          </div>
-                          <div className="tq-detail-row">
-                            <dt>Retrieved</dt>
-                            <dd>{item.retrieved_at}</dd>
-                          </div>
-                          {item.visibility ? (
-                            <div className="tq-detail-row">
-                              <dt>Visibility</dt>
-                              <dd>{item.visibility}</dd>
-                            </div>
-                          ) : null}
-                        </dl>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </section>
-        </div>
-      ) : null}
-
-      {resolvedTab === "receipts" ? (
-        <div
-          id={`${baseId}-panel-receipts`}
-          role="tabpanel"
-          aria-labelledby={`${baseId}-tab-receipts`}
-          className="tq-rebrief"
-        >
+      <div
+        id={`${baseId}-panel-receipts`}
+        role="tabpanel"
+        aria-labelledby={`${baseId}-tab-receipts`}
+        className="tq-rebrief"
+        hidden={resolvedTab !== "receipts"}
+      >
+        {resolvedTab === "receipts" ? (
           <section
             className="tq-inspector-section"
             aria-label="Sanitized activity receipts"
@@ -1178,26 +1176,30 @@ export function RoomInspectorView({
               </ul>
             )}
           </section>
-        </div>
-      ) : null}
+        ) : null}
+      </div>
 
-      {resolvedTab === "rebrief" && rebriefProps ? (
+      {rebriefProps ? (
         <div
           id={`${baseId}-panel-rebrief`}
           role="tabpanel"
           aria-labelledby={`${baseId}-tab-rebrief`}
+          hidden={resolvedTab !== "rebrief"}
         >
-          <RebriefComparison {...rebriefProps} onSelectEvidence={onInspectEvidence} />
+          {resolvedTab === "rebrief" ? (
+            <RebriefComparison {...rebriefProps} onSelectEvidence={onInspectRebriefEvidence} />
+          ) : null}
         </div>
       ) : null}
 
-      {resolvedTab === "search" && searchPinsProps ? (
+      {searchPinsProps ? (
         <div
           id={`${baseId}-panel-search`}
           role="tabpanel"
           aria-labelledby={`${baseId}-tab-search`}
+          hidden={resolvedTab !== "search"}
         >
-          <RoomSearchPinsPanel {...searchPinsProps} />
+          {resolvedTab === "search" ? <RoomSearchPinsPanel {...searchPinsProps} /> : null}
         </div>
       ) : null}
     </aside>
@@ -1216,16 +1218,26 @@ export function RoomInspector(props: RoomInspectorProps) {
   const [expandedReceiptIds, setExpandedReceiptIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const rootRef = useRef<HTMLElement | null>(null);
   const tabListRef = useRef<HTMLElement | null>(null);
+  const pendingFocusEvidenceIdRef = useRef<string | null>(null);
+
+  const handleRootElement = (element: HTMLElement | null) => {
+    rootRef.current = element;
+  };
 
   const handleTabListElement = (element: HTMLElement | null) => {
     tabListRef.current = element;
   };
 
+  // Sync controlled highlight including explicit null clearing (F07).
   useEffect(() => {
-    const targetId = props.highlightedEvidenceId ?? null;
-    if (targetId !== null) {
-      setInternalHighlightedId(targetId);
+    if (props.highlightedEvidenceId === undefined) {
+      return;
+    }
+    setInternalHighlightedId(props.highlightedEvidenceId);
+    if (props.highlightedEvidenceId !== null) {
+      const targetId = props.highlightedEvidenceId;
       setExpandedEvidenceIds((prev) => {
         if (prev.has(targetId)) {
           return prev;
@@ -1236,6 +1248,31 @@ export function RoomInspector(props: RoomInspectorProps) {
       });
     }
   }, [props.highlightedEvidenceId]);
+
+  // Transfer focus to the target evidence card only after explicit user evidence navigation (F05).
+  useLayoutEffect(() => {
+    const targetId = pendingFocusEvidenceIdRef.current;
+    if (!targetId) {
+      return;
+    }
+    const root = rootRef.current;
+    if (!root) {
+      return;
+    }
+    const evidenceCard = root.querySelector<HTMLElement>(`li[data-evidence-id="${targetId}"]`);
+    if (evidenceCard) {
+      pendingFocusEvidenceIdRef.current = null;
+      evidenceCard.focus();
+      return;
+    }
+    const evidenceTab = tabListRef.current?.querySelector<HTMLButtonElement>(
+      'button[data-inspector-tab="evidence"]',
+    );
+    if (evidenceTab) {
+      pendingFocusEvidenceIdRef.current = null;
+      evidenceTab.focus();
+    }
+  });
 
   const handleChooseTab = (tab: InspectorTab) => {
     if (props.onSelectTab) {
@@ -1279,6 +1316,7 @@ export function RoomInspector(props: RoomInspectorProps) {
     };
 
   const handleInspectEvidence = (evidenceId: string) => {
+    pendingFocusEvidenceIdRef.current = evidenceId;
     setInternalHighlightedId(evidenceId);
     setExpandedEvidenceIds((prev) => {
       const next = new Set(prev);
@@ -1287,6 +1325,15 @@ export function RoomInspector(props: RoomInspectorProps) {
     });
     handleChooseTab("evidence");
     props.onSelectEvidence?.(evidenceId);
+  };
+
+  // Compose nested re-brief evidence callback with inspector navigation (F24).
+  const handleInspectRebriefEvidence = (evidenceId: string) => {
+    const nested = props.rebriefProps?.onSelectEvidence;
+    if (nested && nested !== props.onSelectEvidence) {
+      nested(evidenceId);
+    }
+    handleInspectEvidence(evidenceId);
   };
 
   const toggleEvidenceExpanded = (evidenceId: string) => {
@@ -1321,10 +1368,12 @@ export function RoomInspector(props: RoomInspectorProps) {
       internalHighlightedId={internalHighlightedId}
       expandedEvidenceIds={expandedEvidenceIds}
       expandedReceiptIds={expandedReceiptIds}
+      onRootElement={handleRootElement}
       onTabListElement={handleTabListElement}
       onChooseTab={handleChooseTab}
       onTabKeyDown={handleTabKeyDown}
       onInspectEvidence={handleInspectEvidence}
+      onInspectRebriefEvidence={handleInspectRebriefEvidence}
       onToggleEvidenceExpanded={toggleEvidenceExpanded}
       onToggleReceiptExpanded={toggleReceiptExpanded}
     />

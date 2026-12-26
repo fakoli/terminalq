@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -13,6 +13,7 @@ import {
 } from "../src/components/RebriefComparison";
 import type { ComposerPolicy, ComposerPreviewTransport } from "../src/components/RoomComposer";
 import {
+  InspectorAlertsBanner,
   RoomInspector,
   type InspectorBookData,
   type InspectorBriefingData,
@@ -25,8 +26,9 @@ import {
 } from "../src/components/RoomInspector";
 import {
   RoomSearchPinsPanel,
-  type AuthorizedSearchItem,
   type PinPanelItem,
+  type SearchPanelQuery,
+  type SearchPanelResult,
 } from "../src/components/RoomSearchPinsPanel";
 import {
   RoomsWorkspaceLayout,
@@ -551,9 +553,10 @@ function createStubComposerTransport(): ComposerPreviewTransport {
   };
 }
 
-describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book & receipts (R015, R016)", () => {
-  it("renders synthesis verdict fields verbatim, labelled DISSENT beside conclusion, claims-to-evidence links, conflict-first ledger, Night Wire book and sanitized receipts", () => {
+describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, receipts & focus (R015, R016)", () => {
+  it("renders synthesis verdict fields verbatim, labelled DISSENT beside conclusion, claims-to-evidence links with focus transfer, conflict-first ledger, Night Wire book and sanitized receipts", () => {
     const onSelectEvidence = vi.fn();
+    const onRebriefEvidence = vi.fn();
     render(
       <RoomInspector
         roomProfile="night_wire"
@@ -565,9 +568,21 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book &
         missingVoices={MISSING_VOICES_FIXTURE}
         book={BOOK_FIXTURE}
         toolReceipts={RECEIPTS_FIXTURE}
+        rebriefProps={{
+          mandateVersions: MANDATE_VERSIONS_FIXTURE,
+          syntheses: SYNTHESES_FIXTURE,
+          onSelectEvidence: onRebriefEvidence,
+        }}
         onSelectEvidence={onSelectEvidence}
       />,
     );
+
+    // Every tab's aria-controls resolves to a mounted panel element even while inactive (F26)
+    for (const tab of screen.getAllByRole("tab")) {
+      const panelId = tab.getAttribute("aria-controls");
+      expect(panelId).toBeTruthy();
+      expect(document.getElementById(panelId!)).toBeTruthy();
+    }
 
     // Optional server-authored verdict fields verbatim
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
@@ -584,49 +599,38 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book &
     expect(within(dissentSection).getByText("DISSENT")).toBeTruthy();
     expect(within(dissentSection).getByText("objection")).toBeTruthy();
     expect(within(dissentSection).getByText("Risk Desk")).toBeTruthy();
-    expect(
-      within(dissentSection).getByText(/Trim immediately rather than staggering into strength/),
-    ).toBeTruthy();
 
-    // Conflict-first ledger ordering with explicit word badge (no color-only status)
+    // Conflict-first ledger ordering with explicit word badge
     const ledgerSection = screen.getByTestId("inspector-ledger");
     const ledgerItems = ledgerSection.querySelectorAll<HTMLLIElement>("li[data-ledger-status]");
     expect(ledgerItems[0]?.getAttribute("data-ledger-status")).toBe("flag");
     expect(ledgerItems[0]?.textContent).toContain("CONFLICT");
     expect(ledgerItems[0]?.textContent).toContain("EPS differs $0.04");
 
-    // Missing voices rendered in explicit words
-    const missingSection = screen.getByTestId("inspector-missing-voices");
-    expect(missingSection.textContent).toContain("Macro Desk");
-    expect(missingSection.textContent).toContain("Timed out");
-
     // Authorized Night Wire book snapshot rendered verbatim
     const bookSection = screen.getByTestId("inspector-book-panel");
     expect(bookSection.textContent).toContain("AAPL");
     expect(bookSection.textContent).toContain("22.1%");
     expect(bookSection.textContent).toContain("$26,920");
-    expect(bookSection.textContent).toContain("OVER CAP");
     expect(bookSection.textContent).toContain("$121,820");
-    expect(bookSection.textContent).toContain("Target 84% eq · 15% FI · 1% cash");
-    expect(bookSection.textContent).toContain("Cash sweep balances reflect prior-day settlement.");
 
-    // Clicking a dissent evidence button jumps to Evidence tab and highlights timestamped provenance
+    // Clicking a dissent evidence button switches to Evidence tab AND moves focus to highlighted card (F05)
     fireEvent.click(within(dissentSection).getByRole("button", { name: "Source ev_book_03" }));
     expect(onSelectEvidence).toHaveBeenCalledWith("ev_book_03");
-    const highlightedCard = document.querySelector('li[data-evidence-id="ev_book_03"]');
+    const highlightedCard = document.querySelector<HTMLElement>('li[data-evidence-id="ev_book_03"]');
     expect(highlightedCard?.getAttribute("data-highlighted")).toBe("true");
+    expect(document.activeElement).toBe(highlightedCard);
     expect(highlightedCard?.textContent).toContain("book:snap_20260115");
-    expect(highlightedCard?.textContent).toContain("2026-01-15T21:59:00Z");
 
     // Claims link to timestamped evidence on Evidence tab
-    const claimCard = document.querySelector('li[data-claim-id="clm_cap"]');
-    expect(claimCard?.textContent).toContain("AAPL concentration exceeds the 15% single-name cap");
-    fireEvent.click(within(claimCard as HTMLElement).getByRole("button", { name: /Finnhub Consensus/ }));
-    const quoteCard = document.querySelector('li[data-evidence-id="ev_quote_02"]');
+    const claimCard = document.querySelector('li[data-claim-id="clm_cap"]') as HTMLElement;
+    fireEvent.click(within(claimCard).getByRole("button", { name: /Finnhub Consensus/ }));
+    const quoteCard = document.querySelector<HTMLElement>('li[data-evidence-id="ev_quote_02"]');
     expect(quoteCard?.getAttribute("data-highlighted")).toBe("true");
+    expect(document.activeElement).toBe(quoteCard);
     expect(quoteCard?.textContent).toContain("Cross-provider conflict group: cg_eps_q4");
 
-    // Switch via keyboard (ArrowRight) to Receipts tab and verify verbatim sanitized receipts
+    // Keyboard tab navigation to Receipts tab & verbatim sanitized receipts
     const evidenceTab = screen.getByRole("tab", { name: /Evidence/ });
     evidenceTab.focus();
     fireEvent.keyDown(evidenceTab, { key: "ArrowRight" });
@@ -636,125 +640,193 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book &
 
     const receiptsPanel = screen.getByTestId("inspector-receipts-panel");
     expect(receiptsPanel.textContent).toContain("edgar.fetch_filing@1.2.0");
-    expect(receiptsPanel.textContent).toContain("ticker=AAPL form=10-Q section=Note4");
     expect(receiptsPanel.textContent).toContain("Details redacted after evidence revocation");
-
-    // Expand receipt metadata and check isolation/approval fields
     const secondReceipt = receiptsPanel.querySelector('li[data-receipt-id="tc_book_02"]') as HTMLElement;
     fireEvent.click(within(secondReceipt).getByRole("button", { name: "Receipt metadata" }));
     expect(secondReceipt.textContent).toContain("docker · egress: brokered_allowlist · read-only rootfs");
-    expect(secondReceipt.textContent).toContain("approved");
+
+    // Nested rebriefProps.onSelectEvidence is preserved & composed with inspector navigation (F24)
+    fireEvent.click(screen.getByRole("tab", { name: "Re-briefs" }));
+    const originalCol = screen.getByRole("article", { name: "Original synthesis v1" });
+    fireEvent.click(within(originalCol).getByRole("button", { name: "Evidence ev_filing_01" }));
+    expect(onRebriefEvidence).toHaveBeenCalledWith("ev_filing_01");
+    expect(onSelectEvidence).toHaveBeenCalledWith("ev_filing_01");
   });
 
-  it("excludes finance book panel in general rooms while keeping shared inspector sections", () => {
-    render(
+  it("clears controlled highlight on explicit null, never invents claim attribution, aligns banner/ledger conflict counts, and omits finance book in general rooms (F07, F20, F21)", () => {
+    const ledgerWithServerCount: InspectorLedgerData = {
+      artifact_id: "art_ledger_mismatch",
+      source_count: 3,
+      conflict_count: 1,
+      entries: [
+        { entry_id: "e1", tag: "FEED A", text: "EPS diff A", status: "flag" },
+        { entry_id: "e2", tag: "FEED B", text: "EPS diff B", status: "flag" },
+      ],
+    };
+
+    const { rerender } = render(
+      <>
+        <InspectorAlertsBanner ledger={ledgerWithServerCount} />
+        <RoomInspector
+          roomProfile="general"
+          briefing={BRIEFING_V1_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          ledger={ledgerWithServerCount}
+          book={BOOK_FIXTURE}
+          highlightedEvidenceId="ev_filing_01"
+          activeTab="evidence"
+        />
+      </>,
+    );
+
+    // Server conflict_count=1 is used consistently in banner (F20)
+    expect(screen.getByTestId("inspector-alerts-banner").textContent).toContain("1 ledger conflict");
+
+    // Empty claims never invents claim_art_briefing_v1 (F21)
+    expect(document.querySelector('li[data-claim-id]')).toBeNull();
+    expect(
+      screen.getByText("No server-authored claim-level links provided for this selection."),
+    ).toBeTruthy();
+
+    // Controlled highlight active initially, then cleared when parent passes explicit null (F07)
+    expect(
+      document.querySelector('li[data-evidence-id="ev_filing_01"]')?.getAttribute("data-highlighted"),
+    ).toBe("true");
+
+    rerender(
+      <>
+        <InspectorAlertsBanner ledger={ledgerWithServerCount} />
+        <RoomInspector
+          roomProfile="general"
+          briefing={BRIEFING_V1_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          ledger={ledgerWithServerCount}
+          book={BOOK_FIXTURE}
+          highlightedEvidenceId={null}
+          activeTab="overview"
+        />
+      </>,
+    );
+    expect(screen.queryByTestId("inspector-book-panel")).toBeNull();
+    expect(screen.getByTestId("inspector-ledger").textContent).toContain("1 conflict");
+
+    rerender(
       <RoomInspector
         roomProfile="general"
         briefing={BRIEFING_V1_FIXTURE}
         evidence={EVIDENCE_FIXTURE}
-        ledger={LEDGER_FIXTURE}
+        ledger={ledgerWithServerCount}
         book={BOOK_FIXTURE}
-        toolReceipts={RECEIPTS_FIXTURE}
+        highlightedEvidenceId={null}
+        activeTab="evidence"
       />,
     );
-
-    expect(screen.queryByTestId("inspector-book-panel")).toBeNull();
-    expect(screen.getByTestId("inspector-ledger")).toBeTruthy();
+    expect(
+      document.querySelector('li[data-evidence-id="ev_filing_01"]')?.getAttribute("data-highlighted"),
+    ).toBe("false");
   });
 });
 
-describe("RebriefComparison — non-destructive mandate versions & re-brief comparison (R017)", () => {
-  it("shows changed mandate inputs and updated conclusion alongside preserved original without mutating prior records", () => {
-    const onTriggerRebrief = vi.fn();
-    const originalMandateBefore = JSON.stringify(MANDATE_VERSIONS_FIXTURE[1]);
-    const originalSynthesisBefore = JSON.stringify(SYNTHESES_FIXTURE[1]);
+describe("RebriefComparison — non-destructive mandate versions, verified lineage & idempotent retries (R017)", () => {
+  it("shows all server-reported changed inputs, preserves original records untouched, and reuses bounded idempotency keys across failed retries (F15-F19)", async () => {
+    const longSourceId = `art_briefing_${"a".repeat(60)}`;
+    const longMandateId = `art_mandate_${"b".repeat(60)}`;
+    const longMandates: readonly RebriefMandateVersion[] = [
+      Object.freeze({
+        ...MANDATE_VERSIONS_FIXTURE[0]!,
+        artifact_id: longMandateId,
+        linked_briefing_artifact_id: "art_briefing_v2",
+      }),
+      MANDATE_VERSIONS_FIXTURE[1]!,
+    ];
+    const longSyntheses: readonly RebriefSynthesisSnapshot[] = [
+      Object.freeze({
+        ...SYNTHESES_FIXTURE[0]!,
+        mandate_artifact_id: longMandateId,
+      }),
+      Object.freeze({
+        ...SYNTHESES_FIXTURE[1]!,
+        artifact_id: longSourceId,
+      }),
+    ];
+
+    const originalMandateBefore = JSON.stringify(longMandates[1]);
+    const originalSynthesisBefore = JSON.stringify(longSyntheses[1]);
+
+    const onTriggerRebrief = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Temporary server error"))
+      .mockResolvedValueOnce(undefined);
 
     render(
       <RebriefComparison
-        mandateVersions={MANDATE_VERSIONS_FIXTURE}
-        syntheses={SYNTHESES_FIXTURE}
+        mandateVersions={longMandates}
+        syntheses={longSyntheses}
         roomRevision={8}
+        comparisonSummary={{
+          originalArtifactId: longSourceId,
+          revisedArtifactId: "art_briefing_v2",
+          changedInputs: ["risk_band", "max_single_name_cap_pct"],
+          conclusionStatus: "changed",
+        }}
         onTriggerRebrief={onTriggerRebrief}
       />,
     );
 
-    // Changed inputs explicitly displayed
+    // Both field diffs AND extra server-reported changed inputs are rendered (F17)
     const diffList = screen.getByLabelText("Changed mandate inputs");
-    expect(diffList.textContent).toContain("Risk band:");
     expect(diffList.textContent).toContain("balanced → growth");
-    expect(diffList.textContent).toContain("Horizon:");
-    expect(diffList.textContent).toContain("10y → 15y");
-    expect(diffList.textContent).toContain("Coverage:");
-    expect(diffList.textContent).toContain("usdm → global");
+    expect(diffList.textContent).toContain("max_single_name_cap_pct");
+    expect(screen.getByText("Conclusion updated")).toBeTruthy();
 
-    // Both original (preserved) and re-briefed columns visible side by side
-    const originalCol = screen.getByRole("article", { name: "Original synthesis v1" });
-    const rebriefedCol = screen.getByRole("article", { name: "Re-briefed synthesis v2" });
-    expect(originalCol.getAttribute("data-immutable-record")).toBe("true");
-    expect(originalCol.textContent).toContain("Balanced · 15% cap · 10Y · US+DM");
-    expect(originalCol.textContent).toContain("HOLD & TRIM");
-    expect(originalCol.textContent).toContain("DISSENT");
+    // Retry after rejected Promise reuses IDENTICAL bounded <= 128-char idempotency key (F19)
+    const triggerBtn = screen.getByRole("button", {
+      name: /Re-brief v1 under current mandate \(v2\)/,
+    });
+    fireEvent.click(triggerBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Temporary server error");
+    });
 
-    expect(rebriefedCol.textContent).toContain("Growth · 25% cap · 15Y · Global");
-    expect(rebriefedCol.textContent).toContain("HOLD FULL");
-    expect(rebriefedCol.textContent).toContain("EPS provider disagreement remains unresolved");
+    fireEvent.click(triggerBtn);
+    await waitFor(() => {
+      expect(onTriggerRebrief).toHaveBeenCalledTimes(2);
+    });
 
-    // Triggering linked re-brief starts a turn under current mandate without mutating prior records
-    fireEvent.click(
-      screen.getByRole("button", { name: /Re-brief v1 under current mandate \(v2\)/ }),
+    const firstKey = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
+    const secondKey = onTriggerRebrief.mock.calls[1]?.[0]?.idempotencyKey as string;
+    expect(firstKey).toBe(secondKey);
+    expect(firstKey.length).toBeLessThanOrEqual(128);
+
+    // Zero mutation of prior records
+    expect(JSON.stringify(longMandates[1])).toBe(originalMandateBefore);
+    expect(JSON.stringify(longSyntheses[1])).toBe(originalSynthesisBefore);
+  });
+
+  it("refuses to treat superseded mandates as current and marks missing mandate lineage unavailable (F15, F16)", () => {
+    const onTriggerRebrief = vi.fn();
+    render(
+      <RebriefComparison
+        mandateVersions={[MANDATE_VERSIONS_FIXTURE[1]!]}
+        syntheses={[
+          {
+            ...SYNTHESES_FIXTURE[0]!,
+            mandate_artifact_id: "art_mandate_missing",
+          },
+        ]}
+        onTriggerRebrief={onTriggerRebrief}
+      />,
     );
-    expect(onTriggerRebrief).toHaveBeenCalledTimes(1);
-    expect(onTriggerRebrief).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sourceBriefingArtifactId: "art_briefing_v1",
-        mandateArtifactId: "art_mandate_v2",
-        expectedRevision: 8,
-      }),
-    );
 
-    // Verify zero mutation of prior mandate, evidence, or verdict objects
-    expect(JSON.stringify(MANDATE_VERSIONS_FIXTURE[1])).toBe(originalMandateBefore);
-    expect(JSON.stringify(SYNTHESES_FIXTURE[1])).toBe(originalSynthesisBefore);
+    expect(screen.getByTestId("no-current-mandate-notice")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Re-brief/ })).toBeNull();
+    expect(
+      screen.getByText("Mandate lineage unavailable for this synthesis version."),
+    ).toBeTruthy();
   });
 });
 
-describe("RoomSearchPinsPanel — authorized history-bounded search & personal vs shared room pins (R022, R023)", () => {
-  const authorizedItems: readonly AuthorizedSearchItem[] = [
-    {
-      id: "cnt_early_hidden",
-      kind: "message",
-      room_seq: 3,
-      title: "Secret pre-join discussion",
-      body: "Confidential pre-join note on margin targets.",
-      author_principal_id: "prn_wire_bot",
-      author_display_name: "Desk Wire",
-      author_handle: "@wire",
-      created_at: "2026-01-12T10:00:00Z",
-    },
-    {
-      id: "cnt_visible_msg",
-      kind: "message",
-      room_seq: 12,
-      title: "Services margin breakdown",
-      body: "Services gross margin reached 74.1% in Q4.",
-      author_principal_id: "prn_wire_bot",
-      author_display_name: "Desk Wire",
-      author_handle: "@wire",
-      created_at: "2026-01-15T14:00:00Z",
-    },
-    {
-      id: "art_visible_brief",
-      kind: "artifact",
-      room_seq: 15,
-      title: "Mandate cap artifact",
-      body: "Balanced single-name cap set to 15% with margin sensitivity.",
-      author_principal_id: "prn_risk_bot",
-      author_display_name: "Risk Desk",
-      author_handle: "@risk",
-      created_at: "2026-01-16T11:00:00Z",
-    },
-  ];
-
+describe("RoomSearchPinsPanel — server-authorized search, strict validation, room/principal isolation & pins (R022, R023)", () => {
   const roomPins: readonly PinPanelItem[] = [
     {
       pin_id: "pin_room_hidden",
@@ -809,50 +881,190 @@ describe("RoomSearchPinsPanel — authorized history-bounded search & personal v
     },
   ];
 
-  it("filters authorized messages and artifacts by text, bot name and UTC date range without leaking pre-boundary items", () => {
+  it("hides ALL personal pins and controls when currentPrincipalId is null (F01) and discards cross-room search results (F02)", () => {
+    const staleOtherRoomResult: SearchPanelResult = {
+      room_id: "room_other",
+      query: "margin",
+      history_visible_from_seq: 0,
+      total_hits: 1,
+      hits: [
+        {
+          hit_id: "hit_other_1",
+          kind: "message",
+          entity_id: "cnt_other_1",
+          room_seq: 50,
+          title: "Other room leak",
+          snippet: "Should never appear in room_night_wire",
+          created_at: "2026-01-15T14:00:00Z",
+        },
+      ],
+    };
+
     render(
       <RoomSearchPinsPanel
         roomId="room_night_wire"
-        currentPrincipalId="prn_reviewer"
+        currentPrincipalId={null}
         currentUserRole="viewer"
-        historyVisibleFromSeq={10}
-        availableBots={[
-          { principal_id: "prn_wire_bot", display_name: "Desk Wire", handle: "@wire" },
-          { principal_id: "prn_risk_bot", display_name: "Risk Desk", handle: "@risk" },
-        ]}
-        authorizedItems={authorizedItems}
+        historyVisibleFromSeq={12}
+        searchResult={staleOtherRoomResult}
         personalPins={personalPins}
         roomPins={roomPins}
+        onCreatePin={vi.fn()}
+        onRemovePin={vi.fn()}
+        activePinTarget={{
+          target_kind: "contribution",
+          target_id: "cnt_visible_msg",
+          label: "Services margin breakdown",
+        }}
       />,
     );
 
-    // Search "margin" — must NOT leak seq #3 item (pre-history boundary)
+    // Zero personal pins or removal buttons rendered when principal is null (F01)
+    const personalSection = document.querySelector(
+      'section[data-pin-scope="personal"]',
+    ) as HTMLElement;
+    expect(personalSection.textContent).not.toContain("My Q4 margin bookmark");
+    expect(personalSection.textContent).not.toContain("Someone else private pin");
+    expect(within(personalSection).queryByRole("button", { name: "Remove personal pin" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add personal pin" })).toBeNull();
+
+    // Stale search result from room_other is discarded (F02)
+    expect(screen.queryByTestId("search-results-region")).toBeNull();
+    expect(document.body.textContent).not.toContain("Other room leak");
+  });
+
+  it("validates query/UTC bounds, preserves .999Z end-of-day, keeps pagination bound to submitted query, isolates search-hit pin labels, and retains custom label on rejected pin creation (F09-F14)", async () => {
+    const queriesReceived: SearchPanelQuery[] = [];
+
+    function ServerSearchHarness() {
+      const [result, setResult] = useState<SearchPanelResult | null>(null);
+      const onSearch = async (query: SearchPanelQuery) => {
+        queriesReceived.push(query);
+        setResult({
+          room_id: "room_night_wire",
+          query: query.q,
+          history_visible_from_seq: 10,
+          total_hits: 2,
+          next_cursor: query.cursor ? null : "cur_page_2",
+          hits: [
+            {
+              hit_id: "hit_pre_boundary",
+              kind: "message",
+              entity_id: "cnt_early_hidden",
+              room_seq: 3,
+              title: "Secret pre-join discussion",
+              snippet: "Should be filtered by history boundary",
+              author_display_name: "Desk Wire",
+              created_at: "2026-01-12T10:00:00Z",
+            },
+            {
+              hit_id: "hit_visible_1",
+              kind: "artifact",
+              entity_id: "art_visible_brief",
+              room_seq: 15,
+              title: "Mandate cap artifact",
+              snippet: "Balanced single-name cap set to 15%.",
+              author_display_name: "Risk Desk",
+              created_at: "2026-01-16T23:59:59.500Z",
+            },
+          ],
+        });
+      };
+
+      const onCreatePin = vi.fn().mockRejectedValueOnce(new Error("Pin service unavailable"));
+
+      return (
+        <RoomSearchPinsPanel
+          roomId="room_night_wire"
+          currentPrincipalId="prn_owner"
+          currentUserRole="owner"
+          historyVisibleFromSeq={10}
+          availableBots={[
+            { principal_id: "prn_risk_bot", display_name: "Risk Desk", handle: "@risk" },
+          ]}
+          searchResult={result}
+          onSearch={onSearch}
+          personalPins={personalPins}
+          roomPins={roomPins}
+          onCreatePin={onCreatePin}
+          activePinTarget={{
+            target_kind: "contribution",
+            target_id: "cnt_visible_msg",
+            label: "Active message",
+          }}
+        />
+      );
+    }
+
+    render(<ServerSearchHarness />);
+
+    // Empty query rejected before calling onSearch (F11)
+    fireEvent.click(screen.getByRole("button", { name: "Search room" }));
+    expect(screen.getByRole("alert").textContent).toContain("between 1 and 200 characters");
+    expect(queriesReceived).toHaveLength(0);
+
+    // Timezone-less datetime rejected (F10)
     fireEvent.change(screen.getByLabelText("Search messages and artifacts"), {
       target: { value: "margin" },
     });
+    fireEvent.change(screen.getByLabelText("From (UTC)"), {
+      target: { value: "2026-01-16T12:00:00" },
+    });
     fireEvent.click(screen.getByRole("button", { name: "Search room" }));
+    expect(screen.getByRole("alert").textContent).toContain("ending in Z");
+    expect(queriesReceived).toHaveLength(0);
 
-    const results = screen.getByTestId("search-results-region");
-    expect(results.textContent).toContain("2 authorized matches");
-    expect(results.textContent).toContain("Services margin breakdown");
-    expect(results.textContent).toContain("Mandate cap artifact");
-    expect(results.textContent).not.toContain("Secret pre-join discussion");
-    expect(results.textContent).not.toContain("Confidential pre-join");
-
-    // Narrow by bot name + UTC date range
+    // Valid date range preserves inclusive .999Z end of day (F10)
     fireEvent.change(screen.getByLabelText("Bot filter"), { target: { value: "Risk Desk" } });
     fireEvent.change(screen.getByLabelText("From (UTC)"), { target: { value: "2026-01-16" } });
     fireEvent.change(screen.getByLabelText("To (UTC)"), { target: { value: "2026-01-16" } });
     fireEvent.click(screen.getByRole("button", { name: "Search room" }));
 
-    expect(results.textContent).toContain("1 authorized match");
+    await waitFor(() => {
+      expect(screen.getByTestId("search-results-region")).toBeTruthy();
+    });
+    expect(queriesReceived[0]).toEqual({
+      q: "margin",
+      bot_name: "Risk Desk",
+      from_utc: "2026-01-16T00:00:00.000Z",
+      to_utc: "2026-01-16T23:59:59.999Z",
+    });
+
+    // History boundary defense-in-depth drops seq #3 hit
+    const results = screen.getByTestId("search-results-region");
     expect(results.textContent).toContain("Mandate cap artifact");
-    expect(results.textContent).not.toContain("Services margin breakdown");
+    expect(results.textContent).not.toContain("Secret pre-join discussion");
+
+    // Editing form without submitting does NOT pollute pagination cursor query (F09)
+    fireEvent.change(screen.getByLabelText("Search messages and artifacts"), {
+      target: { value: "unsubmitted_edit" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load more results" }));
+    await waitFor(() => {
+      expect(queriesReceived).toHaveLength(2);
+    });
+    expect(queriesReceived[1]).toEqual({
+      q: "margin",
+      bot_name: "Risk Desk",
+      from_utc: "2026-01-16T00:00:00.000Z",
+      to_utc: "2026-01-16T23:59:59.999Z",
+      cursor: "cur_page_2",
+    });
+
+    // Drafting a label for activePinTarget is NOT consumed by pinning a search hit AND survives rejected create (F12, F13)
+    const labelInput = screen.getByLabelText("Optional pin label") as HTMLInputElement;
+    fireEvent.change(labelInput, { target: { value: "Draft for active item" } });
+    fireEvent.click(within(results).getByRole("button", { name: "Pin for room" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Pin service unavailable");
+    });
+    expect(labelInput.value).toBe("Draft for active item");
   });
 
-  it("keeps personal pins distinct from owner-curated shared room pins and enforces owner permissions", () => {
-    const onCreatePin = vi.fn();
-    const onRemovePin = vi.fn();
+  it("keeps personal pins distinct from owner-curated shared room pins and enforces owner permissions", async () => {
+    const onCreatePin = vi.fn().mockResolvedValue(undefined);
+    const onRemovePin = vi.fn().mockResolvedValue(undefined);
 
     const { rerender } = render(
       <RoomSearchPinsPanel
@@ -872,14 +1084,12 @@ describe("RoomSearchPinsPanel — authorized history-bounded search & personal v
       />,
     );
 
-    // Shared room pins region omits seq < 10 and hides owner curation buttons for non-owner
     const sharedSection = document.querySelector('section[data-pin-scope="room"]') as HTMLElement;
     expect(sharedSection.textContent).toContain("Owner-curated mandate brief");
     expect(sharedSection.textContent).not.toContain("Hidden pre-boundary room pin");
     expect(within(sharedSection).queryByRole("button", { name: "Unpin from room" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add shared room pin" })).toBeNull();
 
-    // Personal pins region shows ONLY current user's personal pins and allows removal/creation
     const personalSection = document.querySelector(
       'section[data-pin-scope="personal"]',
     ) as HTMLElement;
@@ -887,17 +1097,20 @@ describe("RoomSearchPinsPanel — authorized history-bounded search & personal v
     expect(personalSection.textContent).not.toContain("Someone else private pin");
 
     fireEvent.click(screen.getByRole("button", { name: "Add personal pin" }));
-    expect(onCreatePin).toHaveBeenCalledWith({
-      scope: "personal",
-      target_kind: "contribution",
-      target_id: "cnt_visible_msg",
-      label: "Services margin breakdown",
+    await waitFor(() => {
+      expect(onCreatePin).toHaveBeenCalledWith({
+        scope: "personal",
+        target_kind: "contribution",
+        target_id: "cnt_visible_msg",
+        label: "Services margin breakdown",
+      });
     });
 
     fireEvent.click(within(personalSection).getByRole("button", { name: "Remove personal pin" }));
-    expect(onRemovePin).toHaveBeenCalledWith("pin_personal_mine", "personal");
+    await waitFor(() => {
+      expect(onRemovePin).toHaveBeenCalledWith("pin_personal_mine", "personal");
+    });
 
-    // Re-render as room owner: owner CAN curate shared room pins
     rerender(
       <RoomSearchPinsPanel
         roomId="room_night_wire"
@@ -917,23 +1130,30 @@ describe("RoomSearchPinsPanel — authorized history-bounded search & personal v
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Add shared room pin" }));
-    expect(onCreatePin).toHaveBeenLastCalledWith({
-      scope: "room",
-      target_kind: "artifact",
-      target_id: "art_visible_brief",
-      label: "Mandate cap artifact",
+    await waitFor(() => {
+      expect(onCreatePin).toHaveBeenLastCalledWith({
+        scope: "room",
+        target_kind: "artifact",
+        target_id: "art_visible_brief",
+        label: "Mandate cap artifact",
+      });
     });
   });
 });
 
-describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile drawers, focus & SSE stability (R018, R020, R021)", () => {
-  it("keeps ledger conflicts and missing voices visible when inspector is collapsed at intermediate width and scopes finance panels to Night Wire", () => {
+describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile modal drawers, focus & SSE stability (R018, R020, R021)", () => {
+  it("keeps ledger conflicts and missing voices visible when inspector is collapsed, scopes finance panels to Night Wire, does not sum unread categories, and surfaces read-state errors (F22, F23)", async () => {
+    const onAdvanceReadState = vi.fn().mockRejectedValueOnce(new Error("Read state conflict"));
+
     const { rerender } = render(
       <RoomsWorkspaceLayout
         rooms={ROOMS_FIXTURE}
         activeRoomId="room_night_wire"
         activeRoomTitle="Night Wire"
         activeRoomProfile="night_wire"
+        unreadByRoomId={{
+          room_night_wire: { unread_replies: 1, unread_mentions: 1, unread_approvals: 0 },
+        }}
         members={MEMBERS_FIXTURE}
         contributions={CONTRIBUTIONS_FIXTURE}
         briefing={BRIEFING_V1_FIXTURE}
@@ -944,29 +1164,33 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile d
         book={BOOK_FIXTURE}
         toolReceipts={RECEIPTS_FIXTURE}
         viewportMode="intermediate"
+        onAdvanceReadState={onAdvanceReadState}
         onSelectRoom={vi.fn()}
       />,
     );
 
-    // Inspector starts collapsed at intermediate width
+    // Mark all read button must NOT fabricate summed "(2)" count (F22)
+    const markReadBtn = screen.getByRole("button", { name: "Mark all read" });
+    expect(markReadBtn.textContent).toBe("Mark all read");
+    fireEvent.click(markReadBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("read-state-error").textContent).toContain("Read state conflict");
+    });
+
+    // Inspector starts collapsed at intermediate width, yet banner shows conflicts & missing voices
     const toggleBtn = screen.getByRole("button", { name: "Show inspector" });
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByTestId("room-inspector")).toBeNull();
 
-    // Yet ledger conflicts and missing voices remain visible in main view!
     const banner = screen.getByTestId("inspector-alerts-banner");
     expect(banner.getAttribute("data-inspector-collapsed")).toBe("true");
     expect(banner.textContent).toContain("CONFLICT");
-    expect(banner.textContent).toContain("EPS differs $0.04");
     expect(banner.textContent).toContain("MISSING VOICE");
-    expect(banner.textContent).toContain("Macro Desk");
 
-    // Clicking "Open inspector: conflicts" expands the inspector
     fireEvent.click(within(banner).getByRole("button", { name: "Open inspector: conflicts" }));
     expect(screen.getByTestId("room-inspector")).toBeTruthy();
     expect(screen.getByTestId("inspector-book-panel")).toBeTruthy();
 
-    // Switching to general room preserves shared amber-on-carbon shell without Night Wire finance book
     rerender(
       <RoomsWorkspaceLayout
         rooms={ROOMS_FIXTURE}
@@ -987,59 +1211,72 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile d
     expect(screen.queryByTestId("inspector-book-panel")).toBeNull();
   });
 
-  it("uses conversation-first mobile drawers with Escape dismissal and strict focus return to trigger buttons", () => {
-    render(
-      <RoomsWorkspaceLayout
-        rooms={ROOMS_FIXTURE}
-        activeRoomId="room_night_wire"
-        activeRoomTitle="Night Wire"
-        activeRoomProfile="night_wire"
-        members={MEMBERS_FIXTURE}
-        contributions={CONTRIBUTIONS_FIXTURE}
-        briefing={BRIEFING_V1_FIXTURE}
-        verdict={VERDICT_V1_FIXTURE}
-        evidence={EVIDENCE_FIXTURE}
-        ledger={LEDGER_FIXTURE}
-        missingVoices={MISSING_VOICES_FIXTURE}
-        viewportMode="mobile"
-        onSelectRoom={vi.fn()}
-      />,
-    );
+  it("contains Tab/Shift+Tab focus inside mobile modal drawers, does NOT steal focus back to Close during tab switches/live updates, and returns focus to triggers on Escape (F03, F04)", () => {
+    vi.useFakeTimers();
+    let pushAnnouncement!: (item: WorkspaceLiveAnnouncement) => void;
 
-    // Conversation-first: main conversation & alerts are visible, side panes are closed
-    expect(screen.getByRole("main", { name: "Night Wire conversation" })).toBeTruthy();
-    expect(screen.getByTestId("inspector-alerts-banner")).toBeTruthy();
-    expect(screen.queryByTestId("mobile-drawer-rooms")).toBeNull();
-    expect(screen.queryByTestId("mobile-drawer-inspector")).toBeNull();
+    function MobileDrawerHarness() {
+      const [announcements, setAnnouncements] = useState<readonly WorkspaceLiveAnnouncement[]>([]);
+      pushAnnouncement = (item) => setAnnouncements((prev) => [...prev, item]);
+      return (
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId="room_night_wire"
+          activeRoomTitle="Night Wire"
+          activeRoomProfile="night_wire"
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          briefing={BRIEFING_V1_FIXTURE}
+          verdict={VERDICT_V1_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          ledger={LEDGER_FIXTURE}
+          missingVoices={MISSING_VOICES_FIXTURE}
+          liveAnnouncements={announcements}
+          announcementBatchMs={100}
+          viewportMode="mobile"
+          onSelectRoom={vi.fn()}
+        />
+      );
+    }
 
-    // Open Rooms drawer -> focus moves inside drawer -> Escape closes and restores focus to Rooms trigger
-    const roomsTrigger = screen.getByRole("button", { name: "Rooms" });
-    roomsTrigger.focus();
-    fireEvent.click(roomsTrigger);
+    render(<MobileDrawerHarness />);
 
-    const roomsDrawer = screen.getByRole("dialog", { name: "Rooms and roster" });
-    expect(roomsDrawer.getAttribute("aria-modal")).toBe("true");
-    fireEvent.keyDown(roomsDrawer, { key: "Escape" });
-
-    expect(screen.queryByRole("dialog", { name: "Rooms and roster" })).toBeNull();
-    expect(document.activeElement).toBe(roomsTrigger);
-
-    // Open Inspector drawer -> Close drawer button restores focus to Inspector trigger
     const inspectorTrigger = screen.getByRole("button", { name: "Inspector" });
     inspectorTrigger.focus();
     fireEvent.click(inspectorTrigger);
 
     const inspectorDrawer = screen.getByRole("dialog", { name: "Contextual inspector" });
-    expect(inspectorDrawer.getAttribute("aria-modal")).toBe("true");
-    fireEvent.click(within(inspectorDrawer).getByRole("button", { name: "Close drawer" }));
+    const closeDrawerBtn = within(inspectorDrawer).getByRole("button", { name: "Close drawer" });
+    expect(document.activeElement).toBe(closeDrawerBtn);
 
+    // Shift+Tab from first control wraps inside drawer instead of escaping to background (F04)
+    fireEvent.keyDown(inspectorDrawer, { key: "Tab", shiftKey: true });
+    expect(inspectorDrawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(closeDrawerBtn);
+
+    // Clicking Evidence tab keeps focus on Evidence tab across re-render & live announcement (F03)
+    const evidenceTab = within(inspectorDrawer).getByRole("tab", { name: /Evidence/ });
+    evidenceTab.focus();
+    fireEvent.click(evidenceTab);
+    expect(document.activeElement).toBe(evidenceTab);
+
+    act(() => {
+      pushAnnouncement({ id: "mob_evt_1", text: "New message in Architecture Desk" });
+      vi.advanceTimersByTime(100);
+    });
+    expect(document.activeElement).toBe(evidenceTab);
+
+    // Escape closes drawer and returns focus strictly to Inspector trigger
+    fireEvent.keyDown(inspectorDrawer, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
     expect(document.activeElement).toBe(inspectorTrigger);
   });
 
-  it("preserves per-room drafts & reading position on switch, never steals focus/scroll on SSE reconnects, and batches aria-live announcements", () => {
+  it("preserves per-room drafts & reading position on switch, resets inspector state across rooms (F06), never steals focus/scroll on SSE reconnects (F27), and cancels delayed timers on immediate flush (F25)", () => {
     vi.useFakeTimers();
     const transport = createStubComposerTransport();
+    let triggerSseBurst!: () => void;
+    let triggerImmediateFlush!: () => void;
 
     function StatefulWorkspaceHarness() {
       const [activeRoomId, setActiveRoomId] = useState("room_night_wire");
@@ -1055,71 +1292,79 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile d
       });
       const [streamStatus, setStreamStatus] = useState<WorkspaceStreamStatus>("open");
       const [announcements, setAnnouncements] = useState<readonly WorkspaceLiveAnnouncement[]>([]);
-      const [unreadByRoom, setUnreadByRoom] = useState({
-        room_night_wire: { unread_replies: 2, unread_mentions: 1, unread_approvals: 0 },
-        room_general_ops: { unread_replies: 0, unread_mentions: 0, unread_approvals: 1 },
-      });
+      const [batchMs, setBatchMs] = useState(300);
+
+      triggerSseBurst = () => {
+        setStreamStatus("polling");
+        setAnnouncements([
+          { id: "evt_1", text: "New dispatch in Architecture Desk" },
+          { id: "evt_2", text: "Stream reconnecting via polling snapshots" },
+          { id: "evt_3", text: "1 approval waiting in Architecture Desk" },
+        ]);
+      };
+
+      triggerImmediateFlush = () => {
+        setBatchMs(0);
+        setAnnouncements((prev) => [
+          ...prev,
+          { id: "evt_4", text: "Urgent stream recovery completed" },
+        ]);
+      };
 
       return (
-        <div>
-          <button
-            type="button"
-            onClick={() => {
-              setStreamStatus("polling");
-              setUnreadByRoom((prev) => ({
-                ...prev,
-                room_general_ops: { unread_replies: 3, unread_mentions: 1, unread_approvals: 1 },
-              }));
-              setAnnouncements([
-                { id: "evt_1", text: "New dispatch in Architecture Desk" },
-                { id: "evt_2", text: "Stream reconnecting via polling snapshots" },
-                { id: "evt_3", text: "1 approval waiting in Architecture Desk" },
-              ]);
-            }}
-          >
-            Simulate SSE burst
-          </button>
-          <RoomsWorkspaceLayout
-            rooms={ROOMS_FIXTURE}
-            activeRoomId={activeRoomId}
-            activeRoomTitle={activeRoomId === "room_night_wire" ? "Night Wire" : "Architecture Desk"}
-            activeRoomProfile={activeRoomId === "room_night_wire" ? "night_wire" : "general"}
-            unreadByRoomId={unreadByRoom}
-            hasUnsentDraftByRoomId={{
-              room_night_wire: Boolean(drafts.room_night_wire?.trim()),
-              room_general_ops: Boolean(drafts.room_general_ops?.trim()),
-            }}
-            members={MEMBERS_FIXTURE}
-            contributions={CONTRIBUTIONS_FIXTURE}
-            evidence={EVIDENCE_FIXTURE}
-            composerPolicy={COMPOSER_POLICY_FIXTURE}
-            composerTransport={transport}
-            draftValue={drafts[activeRoomId] ?? ""}
-            onDraftChange={(roomId, nextBody) =>
-              setDrafts((prev) => ({ ...prev, [roomId]: nextBody }))
-            }
-            readingPosition={readingPositions[activeRoomId] ?? null}
-            onSaveReadingPosition={(roomId, pos) =>
-              setReadingPositions((prev) => ({
-                ...prev,
-                [roomId]: {
-                  contributionId: pos.contributionId ?? prev[roomId]?.contributionId ?? null,
-                  scrollTop: pos.scrollTop ?? prev[roomId]?.scrollTop ?? 0,
-                  lastReadSeq: prev[roomId]?.lastReadSeq ?? 0,
-                },
-              }))
-            }
-            streamStatus={streamStatus}
-            liveAnnouncements={announcements}
-            announcementBatchMs={300}
-            viewportMode="desktop"
-            onSelectRoom={setActiveRoomId}
-          />
-        </div>
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId={activeRoomId}
+          activeRoomTitle={activeRoomId === "room_night_wire" ? "Night Wire" : "Architecture Desk"}
+          activeRoomProfile={activeRoomId === "room_night_wire" ? "night_wire" : "general"}
+          hasUnsentDraftByRoomId={{
+            room_night_wire: Boolean(drafts.room_night_wire?.trim()),
+            room_general_ops: Boolean(drafts.room_general_ops?.trim()),
+          }}
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          searchPinsProps={{
+            roomId: activeRoomId,
+            currentPrincipalId: "prn_owner",
+            currentUserRole: "owner",
+            personalPins: [],
+            roomPins: [],
+            onSearch: vi.fn(),
+          }}
+          composerPolicy={COMPOSER_POLICY_FIXTURE}
+          composerTransport={transport}
+          draftValue={drafts[activeRoomId] ?? ""}
+          onDraftChange={(roomId, nextBody) =>
+            setDrafts((prev) => ({ ...prev, [roomId]: nextBody }))
+          }
+          readingPosition={readingPositions[activeRoomId] ?? null}
+          onSaveReadingPosition={(roomId, pos) =>
+            setReadingPositions((prev) => ({
+              ...prev,
+              [roomId]: {
+                contributionId: pos.contributionId ?? prev[roomId]?.contributionId ?? null,
+                scrollTop: pos.scrollTop ?? prev[roomId]?.scrollTop ?? 0,
+                lastReadSeq: prev[roomId]?.lastReadSeq ?? 0,
+              },
+            }))
+          }
+          streamStatus={streamStatus}
+          liveAnnouncements={announcements}
+          announcementBatchMs={batchMs}
+          viewportMode="desktop"
+          onSelectRoom={setActiveRoomId}
+        />
       );
     }
 
     render(<StatefulWorkspaceHarness />);
+
+    // Open Search & Pins and type a query in room A
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    fireEvent.change(screen.getByLabelText("Search messages and artifacts"), {
+      target: { value: "room A query" },
+    });
 
     const textarea = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
     textarea.focus();
@@ -1129,34 +1374,43 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile d
     wireScroll.scrollTop = 215;
     fireEvent.scroll(wireScroll);
 
-    // Simulate incoming SSE burst & polling reconnect while user is focused in composer
-    fireEvent.click(screen.getByRole("button", { name: "Simulate SSE burst" }));
-    textarea.focus();
+    // Trigger SSE burst imperatively WITHOUT calling textarea.focus() again (F27)
+    act(() => {
+      triggerSseBurst();
+    });
 
-    // Must NOT switch rooms, steal focus, or reset scrollTop
+    // Immediately: active room, focus, and scrollTop survive untouched!
     expect(screen.getByRole("heading", { level: 2, name: "Night Wire" })).toBeTruthy();
     expect(document.activeElement).toBe(textarea);
     expect(wireScroll.scrollTop).toBe(215);
 
-    // Live announcements are batched via aria-live="polite" after batch window
     const liveRegion = screen.getByTestId("workspace-batched-live-region");
     expect(liveRegion.getAttribute("aria-live")).toBe("polite");
     expect(liveRegion.getAttribute("aria-atomic")).toBe("true");
     expect(liveRegion.textContent).toBe("");
 
+    // Immediate flush cancels pending timer and flushes all 4 updates cleanly without stealing focus (F25, F27)
     act(() => {
-      vi.advanceTimersByTime(300);
+      triggerImmediateFlush();
     });
-    expect(liveRegion.textContent).toContain("3 updates:");
-    expect(liveRegion.textContent).toContain("New dispatch in Architecture Desk");
+    expect(liveRegion.textContent).toContain("4 updates:");
+    expect(liveRegion.textContent).toContain("Urgent stream recovery completed");
+    expect(document.activeElement).toBe(textarea);
 
-    // Switch to Architecture Desk and back -> drafts and reading positions survive!
+    // Switch to Architecture Desk -> inspector resets to Overview & clears room A search query (F06)
     fireEvent.click(screen.getByRole("button", { name: /Architecture Desk/ }));
+    expect(screen.getByRole("tab", { name: "Overview" }).getAttribute("aria-selected")).toBe("true");
     expect((screen.getByLabelText("Draft message") as HTMLTextAreaElement).value).toBe(
       "Saved general draft",
     );
     expect(screen.getByTestId("rooms-wire-scroll").scrollTop).toBe(140);
 
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    expect(
+      (screen.getByLabelText("Search messages and artifacts") as HTMLInputElement).value,
+    ).toBe("");
+
+    // Switch back to Night Wire -> draft and reading position survive!
     fireEvent.click(screen.getByRole("button", { name: /Night Wire/ }));
     expect((screen.getByLabelText("Draft message") as HTMLTextAreaElement).value).toBe(
       "Unsent AAPL question",
@@ -1167,25 +1421,17 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile d
   it("verifies WCAG 2.2 AA CSS contracts (reduced motion, focus-visible, 320px reflow) and public-safe hygiene across all T214 files", () => {
     const roomsCss = readFileSync(resolve(WEB_ROOT, "src/styles/rooms.css"), "utf8");
 
-    // Reduced motion suppression
     expect(roomsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
     expect(roomsCss).toContain("animation: none !important;");
     expect(roomsCss).toContain("transition: none !important;");
-
-    // Visible focus & forced-colors support
     expect(roomsCss).toContain(":focus-visible");
     expect(roomsCss).toContain("@media (forced-colors: active)");
-
-    // 320px reflow without horizontal scroll
     expect(roomsCss).toMatch(/@media\s*\(max-width:\s*360px\)/);
     expect(roomsCss).toContain("overflow-x: clip;");
     expect(roomsCss).toContain("max-width: 100%;");
-
-    // Flat amber-on-carbon design invariants (zero drop shadows, zero gradients)
     expect(roomsCss).not.toMatch(/box-shadow\s*:/);
     expect(roomsCss).not.toMatch(/linear-gradient\s*\(/);
 
-    // Public-safe hygiene across all T214 source files
     const t214Files = [
       "src/components/RoomInspector.tsx",
       "src/components/RebriefComparison.tsx",

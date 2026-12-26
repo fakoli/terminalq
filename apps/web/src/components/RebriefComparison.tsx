@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 export interface RebriefMandateVersion {
   readonly artifact_id: string;
@@ -70,6 +70,13 @@ export interface RebriefActionRequest {
   readonly idempotencyKey: string;
 }
 
+export interface RebriefPairComparisonSummary {
+  readonly originalArtifactId: string;
+  readonly revisedArtifactId: string;
+  readonly changedInputs?: readonly string[];
+  readonly conclusionStatus?: "changed" | "unchanged" | null;
+}
+
 export interface RebriefComparisonProps {
   readonly mandateVersions: readonly RebriefMandateVersion[];
   readonly syntheses: readonly RebriefSynthesisSnapshot[];
@@ -78,7 +85,7 @@ export interface RebriefComparisonProps {
   readonly canTriggerRebrief?: boolean;
   readonly rebriefPending?: boolean;
   readonly rebriefError?: string | null;
-  readonly latestRebriefChangedInputs?: readonly string[];
+  readonly comparisonSummary?: RebriefPairComparisonSummary | null;
   readonly onTriggerRebrief?: (request: RebriefActionRequest) => Promise<void> | void;
   readonly onSelectEvidence?: (evidenceId: string) => void;
   readonly onSelectMandateVersion?: (artifactId: string) => void;
@@ -89,6 +96,8 @@ export interface RebriefComparisonViewProps extends RebriefComparisonProps {
   readonly revisedSelectId: string;
   readonly selectedOriginalId: string | null;
   readonly selectedRevisedId: string | null;
+  readonly localPending: boolean;
+  readonly localError: string | null;
   readonly onSelectOriginalId: (artifactId: string) => void;
   readonly onSelectRevisedId: (artifactId: string) => void;
   readonly onRequestRebrief: (
@@ -118,6 +127,19 @@ function formatUtcTimestamp(iso: string | null | undefined): string {
   }
   const date = new Date(parsed);
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())} UTC`;
+}
+
+function stableShortDigest(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let idx = 0; idx < input.length; idx += 1) {
+    const ch = input.charCodeAt(idx);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + idx;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
 }
 
 function computeFieldDiffs(
@@ -248,7 +270,7 @@ export function RebriefComparisonView({
   canTriggerRebrief = true,
   rebriefPending = false,
   rebriefError = null,
-  latestRebriefChangedInputs = [],
+  comparisonSummary = null,
   onTriggerRebrief,
   onSelectEvidence,
   onSelectMandateVersion,
@@ -256,6 +278,8 @@ export function RebriefComparisonView({
   revisedSelectId,
   selectedOriginalId,
   selectedRevisedId,
+  localPending,
+  localError,
   onSelectOriginalId,
   onSelectRevisedId,
   onRequestRebrief,
@@ -274,8 +298,9 @@ export function RebriefComparisonView({
     }
   }
 
+  // Strictly require an explicit current mandate before allowing current-mandate re-brief (F16).
   const currentMandate =
-    sortedMandates.find((version) => version.status === "current") ?? sortedMandates[0] ?? null;
+    sortedMandates.find((version) => version.status === "current") ?? null;
 
   const defaultRevisedId =
     sortedSyntheses.find((item) => item.status === "current")?.artifact_id ??
@@ -295,58 +320,72 @@ export function RebriefComparisonView({
     sortedSyntheses.find((item) => item.artifact_id === defaultRevisedId) ??
     null;
 
-  const resolveMandateForSynthesis = (
+  // Strictly resolve mandate lineage by explicit ID or verified reverse link only (F15).
+  const resolveVerifiedMandate = (
     synthesis: RebriefSynthesisSnapshot | null,
-    fallbackIndex: number,
   ): RebriefMandateVersion | null => {
     if (!synthesis) {
-      return sortedMandates[fallbackIndex] ?? null;
+      return null;
     }
     if (synthesis.mandate_artifact_id) {
-      const explicit = mandateById.get(synthesis.mandate_artifact_id);
-      if (explicit) {
-        return explicit;
-      }
+      return mandateById.get(synthesis.mandate_artifact_id) ?? null;
     }
-    const linked = mandateByBriefingId.get(synthesis.artifact_id);
-    if (linked) {
-      return linked;
-    }
-    return sortedMandates[fallbackIndex] ?? null;
+    return mandateByBriefingId.get(synthesis.artifact_id) ?? null;
   };
 
-  const originalMandate = resolveMandateForSynthesis(
-    originalSynthesis,
-    sortedMandates.length > 1 ? 1 : 0,
-  );
-  const revisedMandate = resolveMandateForSynthesis(revisedSynthesis, 0);
+  const originalMandate = resolveVerifiedMandate(originalSynthesis);
+  const revisedMandate = resolveVerifiedMandate(revisedSynthesis);
 
-  const fieldDiffs = computeFieldDiffs(originalMandate, revisedMandate);
-  const mergedChanged = new Set<string>();
-  for (const field of revisedMandate?.changed_fields ?? []) {
-    mergedChanged.add(field);
-  }
-  for (const input of latestRebriefChangedInputs) {
-    mergedChanged.add(input);
-  }
-  for (const diff of fieldDiffs) {
-    mergedChanged.add(diff.field);
-  }
-  const changedInputsList = Array.from(mergedChanged);
-
-  const conclusionChanged =
+  const isComparingDistinctPair =
     originalSynthesis !== null &&
     revisedSynthesis !== null &&
-    originalSynthesis.artifact_id !== revisedSynthesis.artifact_id &&
-    (originalSynthesis.lede !== revisedSynthesis.lede ||
-      originalSynthesis.verdict?.verdict !== revisedSynthesis.verdict?.verdict ||
-      originalSynthesis.verdict?.verdict_code !== revisedSynthesis.verdict?.verdict_code);
+    originalSynthesis.artifact_id !== revisedSynthesis.artifact_id;
 
+  const matchedServerComparison =
+    isComparingDistinctPair &&
+    comparisonSummary &&
+    comparisonSummary.originalArtifactId === originalSynthesis.artifact_id &&
+    comparisonSummary.revisedArtifactId === revisedSynthesis.artifact_id
+      ? comparisonSummary
+      : null;
+
+  const fieldDiffs = isComparingDistinctPair
+    ? computeFieldDiffs(originalMandate, revisedMandate)
+    : [];
+
+  // Preserve ALL server-reported changed inputs for the selected pair without suppression (F17).
+  const diffFieldKeys = new Set(fieldDiffs.map((diff) => diff.field));
+  const extraServerChangedInputs: string[] = [];
+  const seenExtra = new Set<string>();
+  if (isComparingDistinctPair) {
+    for (const input of matchedServerComparison?.changedInputs ?? []) {
+      if (!diffFieldKeys.has(input) && !seenExtra.has(input)) {
+        seenExtra.add(input);
+        extraServerChangedInputs.push(input);
+      }
+    }
+    if (
+      revisedMandate &&
+      originalMandate &&
+      revisedMandate.artifact_id !== originalMandate.artifact_id &&
+      revisedMandate.supersedes_artifact_id === originalMandate.artifact_id
+    ) {
+      for (const field of revisedMandate.changed_fields) {
+        if (!diffFieldKeys.has(field) && !seenExtra.has(field)) {
+          seenExtra.add(field);
+          extraServerChangedInputs.push(field);
+        }
+      }
+    }
+  }
+
+  const effectivePending = rebriefPending || localPending;
+  const displayedError = rebriefError ?? localError;
   const canStartRebrief =
     Boolean(onTriggerRebrief) &&
     canTriggerRebrief &&
     !roomReadOnly &&
-    !rebriefPending &&
+    !effectivePending &&
     originalSynthesis !== null &&
     currentMandate !== null;
 
@@ -419,21 +458,27 @@ export function RebriefComparisonView({
           </ul>
         ) : null}
 
-        {onTriggerRebrief && currentMandate && originalSynthesis ? (
+        {onTriggerRebrief && originalSynthesis ? (
           <div>
-            <button
-              type="button"
-              className="tq-button tq-button--primary"
-              disabled={!canStartRebrief}
-              aria-busy={rebriefPending || undefined}
-              onClick={() =>
-                onRequestRebrief(originalSynthesis.artifact_id, currentMandate.artifact_id)
-              }
-            >
-              {rebriefPending
-                ? "Starting linked re-brief…"
-                : `Re-brief v${originalSynthesis.version} under current mandate (v${currentMandate.version})`}
-            </button>
+            {currentMandate ? (
+              <button
+                type="button"
+                className="tq-button tq-button--primary"
+                disabled={!canStartRebrief}
+                aria-busy={effectivePending || undefined}
+                onClick={() =>
+                  onRequestRebrief(originalSynthesis.artifact_id, currentMandate.artifact_id)
+                }
+              >
+                {effectivePending
+                  ? "Starting linked re-brief…"
+                  : `Re-brief v${originalSynthesis.version} under current mandate (v${currentMandate.version})`}
+              </button>
+            ) : (
+              <p className="tq-status-note" data-testid="no-current-mandate-notice">
+                No active current mandate version is available to start a new re-brief.
+              </p>
+            )}
             {roomReadOnly ? (
               <p className="tq-status-note">
                 Room is read-only; historical versions remain inspectable but new re-briefs are disabled.
@@ -442,9 +487,9 @@ export function RebriefComparisonView({
           </div>
         ) : null}
 
-        {rebriefError ? (
+        {displayedError ? (
           <div className="tq-error-alert" role="alert">
-            {rebriefError}
+            {displayedError}
           </div>
         ) : null}
       </div>
@@ -453,11 +498,11 @@ export function RebriefComparisonView({
         <div className="tq-inspector-section">
           <div className="tq-inspector-section-head">
             <h4 className="tq-inspector-section-title">Side-by-side synthesis comparison</h4>
-            {conclusionChanged ? (
+            {matchedServerComparison?.conclusionStatus === "changed" ? (
               <span className="tq-alert-badge tq-alert-badge--warn">Conclusion updated</span>
-            ) : (
-              <span className="tq-meta-line">Unchanged or single version</span>
-            )}
+            ) : matchedServerComparison?.conclusionStatus === "unchanged" ? (
+              <span className="tq-alert-badge tq-alert-badge--ok">Conclusion unchanged</span>
+            ) : null}
           </div>
 
           {sortedSyntheses.length > 1 ? (
@@ -495,7 +540,7 @@ export function RebriefComparisonView({
             </div>
           ) : null}
 
-          {fieldDiffs.length > 0 || changedInputsList.length > 0 ? (
+          {fieldDiffs.length > 0 || extraServerChangedInputs.length > 0 ? (
             <div aria-label="Changed mandate inputs">
               <span className="tq-verdict-label">Changed inputs</span>
               <ul className="tq-rebrief-diff-list">
@@ -508,11 +553,15 @@ export function RebriefComparisonView({
                     <strong>{diff.label}:</strong> {diff.before} → {diff.after}
                   </li>
                 ))}
-                {fieldDiffs.length === 0 && changedInputsList.length > 0 ? (
-                  <li className="tq-rebrief-diff-item">
-                    Changed inputs: {changedInputsList.join(", ")}
+                {extraServerChangedInputs.map((input) => (
+                  <li
+                    key={input}
+                    className="tq-rebrief-diff-item"
+                    data-changed-field={input}
+                  >
+                    <strong>Changed input:</strong> {input}
                   </li>
-                ) : null}
+                ))}
               </ul>
             </div>
           ) : null}
@@ -539,7 +588,11 @@ export function RebriefComparisonView({
                   <p className="tq-meta-line" data-original-mandate-id={originalMandate.artifact_id}>
                     Mandate v{originalMandate.version}: {originalMandate.summary}
                   </p>
-                ) : null}
+                ) : (
+                  <p className="tq-meta-line" data-mandate-lineage="unavailable">
+                    Mandate lineage unavailable for this synthesis version.
+                  </p>
+                )}
                 <h5 className="tq-synthesis-title">{originalSynthesis.title}</h5>
                 <p className="tq-synthesis-lede">{originalSynthesis.lede}</p>
                 {renderVerdictSummary(originalSynthesis.verdict, onSelectEvidence)}
@@ -578,7 +631,11 @@ export function RebriefComparisonView({
                   <p className="tq-meta-line" data-rebrief-mandate-id={revisedMandate.artifact_id}>
                     Mandate v{revisedMandate.version}: {revisedMandate.summary}
                   </p>
-                ) : null}
+                ) : (
+                  <p className="tq-meta-line" data-mandate-lineage="unavailable">
+                    Mandate lineage unavailable for this synthesis version.
+                  </p>
+                )}
                 <h5 className="tq-synthesis-title">{revisedSynthesis.title}</h5>
                 <p className="tq-synthesis-lede">{revisedSynthesis.lede}</p>
                 {renderVerdictSummary(revisedSynthesis.verdict, onSelectEvidence)}
@@ -606,26 +663,59 @@ export function RebriefComparisonView({
 export function RebriefComparison(props: RebriefComparisonProps) {
   const originalSelectId = useId();
   const revisedSelectId = useId();
-  const rebriefAttemptRef = useRef(0);
+  const pendingKeyRef = useRef<{ readonly signature: string; readonly key: string } | null>(null);
+  const keyCounterRef = useRef(0);
+  const inFlightRef = useRef(false);
   const [selectedOriginalId, setSelectedOriginalId] = useState<string | null>(null);
   const [selectedRevisedId, setSelectedRevisedId] = useState<string | null>(null);
+  const [localPending, setLocalPending] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
-  const handleRequestRebrief = useCallback(
-    (sourceBriefingArtifactId: string, mandateArtifactId: string) => {
-      if (!props.onTriggerRebrief) {
-        return;
+  const handleRequestRebrief = (
+    sourceBriefingArtifactId: string,
+    mandateArtifactId: string,
+  ) => {
+    if (!props.onTriggerRebrief || inFlightRef.current || props.rebriefPending) {
+      return;
+    }
+    const signature = `${sourceBriefingArtifactId}|${mandateArtifactId}|${props.roomRevision ?? ""}`;
+    let idempotencyKey: string;
+    if (pendingKeyRef.current?.signature === signature) {
+      // Reuse identical bounded opaque key across uncertain retries (F19).
+      idempotencyKey = pendingKeyRef.current.key;
+    } else {
+      keyCounterRef.current += 1;
+      idempotencyKey = `idem_rebrief_${keyCounterRef.current}_${stableShortDigest(signature)}`;
+      pendingKeyRef.current = { signature, key: idempotencyKey };
+    }
+
+    inFlightRef.current = true;
+    setLocalPending(true);
+    setLocalError(null);
+
+    void (async () => {
+      try {
+        await props.onTriggerRebrief?.({
+          sourceBriefingArtifactId,
+          mandateArtifactId,
+          ...(props.roomRevision !== undefined ? { expectedRevision: props.roomRevision } : {}),
+          idempotencyKey,
+        });
+        if (pendingKeyRef.current?.key === idempotencyKey) {
+          pendingKeyRef.current = null;
+        }
+      } catch (error: unknown) {
+        setLocalError(
+          error instanceof Error && error.message.trim()
+            ? error.message
+            : "Could not start linked re-brief.",
+        );
+      } finally {
+        inFlightRef.current = false;
+        setLocalPending(false);
       }
-      rebriefAttemptRef.current += 1;
-      const key = `rebrief-${sourceBriefingArtifactId}-${mandateArtifactId}-${props.roomRevision ?? 0}-${rebriefAttemptRef.current}`;
-      void props.onTriggerRebrief({
-        sourceBriefingArtifactId,
-        mandateArtifactId,
-        ...(props.roomRevision !== undefined ? { expectedRevision: props.roomRevision } : {}),
-        idempotencyKey: key,
-      });
-    },
-    [props.onTriggerRebrief, props.roomRevision],
-  );
+    })();
+  };
 
   return (
     <RebriefComparisonView
@@ -634,6 +724,8 @@ export function RebriefComparison(props: RebriefComparisonProps) {
       revisedSelectId={revisedSelectId}
       selectedOriginalId={selectedOriginalId}
       selectedRevisedId={selectedRevisedId}
+      localPending={localPending}
+      localError={localError}
       onSelectOriginalId={setSelectedOriginalId}
       onSelectRevisedId={setSelectedRevisedId}
       onRequestRebrief={handleRequestRebrief}
