@@ -821,4 +821,105 @@ async fn policy_intersection_and_no_grant_fallback_fail_closed_and_enforce_stric
             ..
         }
     ));
+
+    // F13a: Custom local-endpoint bot without a room grant resolves cleanly (preserving custom
+    // local endpoint, stripping external destinations, zero CorruptData).
+    let custom_bot_id = BotId::parse("bot_custom_local").unwrap();
+    let mut custom_cmd =
+        sample_register_command(custom_bot_id.as_str(), &operator, "2026-12-26T05:04:00Z");
+    custom_cmd.processing_policy = ProcessingPolicyRecord {
+        default_destination: ProcessingDestinationRecord::local("local_vllm"),
+        allowed_local_endpoints: vec!["local_vllm".to_owned()],
+        selected_external_destinations: vec!["ext_remote".to_owned()],
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+        spending_policy: None,
+    };
+    store
+        .register_bot(custom_cmd)
+        .await
+        .expect("register custom local-endpoint bot");
+
+    let custom_resolved = store
+        .resolve_effective_permissions(&room_id, &custom_bot_id, None)
+        .await
+        .expect("resolve custom local bot without grant");
+    assert_eq!(
+        custom_resolved
+            .effective_permissions
+            .effective_processing_policy
+            .allowed_local_endpoints,
+        vec!["local_vllm"]
+    );
+    assert!(
+        custom_resolved
+            .effective_permissions
+            .effective_processing_policy
+            .selected_external_destinations
+            .is_empty()
+    );
+    let custom_domain = store
+        .resolve_domain_effective_permissions(&room_id, &custom_bot_id, None, &operator_principal)
+        .await
+        .expect("domain resolve custom local bot without grant must not fail");
+    assert!(
+        custom_domain
+            .effective_processing_policy()
+            .allowed_local_endpoints()
+            .contains("local_vllm")
+    );
+    assert!(
+        custom_domain
+            .effective_processing_policy()
+            .selected_external_destinations()
+            .is_empty()
+    );
+
+    // F13b: Bot version rotating away from an existing room grant's local endpoint yields
+    // StalePolicyRevision conflict rather than CorruptData.
+    store
+        .publish_bot_version(PublishBotVersionCommand {
+            bot_id: bot_id.clone(),
+            operator_principal_id: operator.clone(),
+            expected_version: BotVersion::new(1).unwrap(),
+            expected_revision: Revision::new(1).unwrap(),
+            target_version: None,
+            display_name: "Cross Policy v2".to_owned(),
+            role: "Rotated to local_vllm".to_owned(),
+            instructions: "v2 instructions".to_owned(),
+            instructions_summary: "v2 summary".to_owned(),
+            harness_id: HarnessId::parse("synthetic").unwrap(),
+            model_selection: ModelSelection::new("local_vllm", "vllm-v2").unwrap(),
+            declared_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            required_tools: BTreeSet::new(),
+            supported_output_types: BTreeSet::from([BotOutputType::Contribution]),
+            processing_policy: ProcessingPolicyRecord {
+                default_destination: ProcessingDestinationRecord::local("local_vllm"),
+                allowed_local_endpoints: vec!["local_vllm".to_owned()],
+                selected_external_destinations: Vec::new(),
+                paid_api_opt_in: false,
+                paid_api_disabled_in_v1: true,
+                spending_policy: None,
+            },
+            occurred_at: "2026-12-26T05:05:00Z".to_owned(),
+        })
+        .await
+        .expect("publish v2 with rotated local endpoint");
+
+    let drifted = store
+        .resolve_domain_effective_permissions(
+            &room_id,
+            &bot_id,
+            Some(BotVersion::new(2).unwrap()),
+            &operator_principal,
+        )
+        .await
+        .expect_err("version drift from room grant local endpoint must return conflict");
+    assert!(matches!(
+        drifted,
+        RuntimeBotStoreError::Conflict {
+            code: RuntimeConflictCode::StalePolicyRevision,
+            ..
+        }
+    ));
 }

@@ -817,6 +817,7 @@ async fn scoped_cancellation_propagates_to_branch_tool_calls_and_approvals_witho
             selected_harness_id: None,
             selected_model_id: None,
             destination: ProcessingDestinationRecord::local_default(),
+            child_policy_revision: Revision::new(1).unwrap(),
             requested_budget: TurnBudget::new(90_000, 10_000, 6, 2).unwrap(),
             actor_principal_id: Some(fx.human.clone()),
             occurred_at: "2026-12-26T03:00:02Z".to_owned(),
@@ -844,6 +845,7 @@ async fn scoped_cancellation_propagates_to_branch_tool_calls_and_approvals_witho
             selected_harness_id: None,
             selected_model_id: None,
             destination: ProcessingDestinationRecord::local_default(),
+            child_policy_revision: Revision::new(1).unwrap(),
             requested_budget: TurnBudget::new(20_000, 3_000, 2, 1).unwrap(),
             actor_principal_id: Some(fx.human.clone()),
             occurred_at: "2026-12-26T03:00:03Z".to_owned(),
@@ -1615,6 +1617,7 @@ async fn room_grant_policy_and_membership_are_enforced_on_root_and_handoff_dispa
             selected_harness_id: None,
             selected_model_id: None,
             destination: ProcessingDestinationRecord::external("ext_partner"),
+            child_policy_revision: Revision::new(2).unwrap(),
             requested_budget: TurnBudget::new(10_000, 1_000, 1, 0).unwrap(),
             actor_principal_id: Some(fx.human.clone()),
             occurred_at: "2026-12-26T05:06:01Z".to_owned(),
@@ -1650,6 +1653,136 @@ async fn room_grant_policy_and_membership_are_enforced_on_root_and_handoff_dispa
         .await
         .expect_err("narrowed local-only room grant must forbid external destination");
     assert!(matches!(blocked_root_v3, BotRunStoreError::Forbidden(_)));
+
+    // 5. F12 regression: Cross-bot handoff where parent bot_a (grant rev 2) delegates to
+    //    child bot_b (grant rev 1) succeeds with child_policy_revision=1 and rejects stale rev 2.
+    bot_store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: fx.room.clone(),
+            bot_id: fx.bot_a.clone(),
+            granted_by_principal_id: fx.human.clone(),
+            policy_revision: Revision::new(2).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([
+                BotCapability::ReadRoomContext,
+                BotCapability::DelegateHandoff,
+            ]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: ProcessingPolicyRecord::local_default(),
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:08:00Z".to_owned(),
+        })
+        .await
+        .expect("grant bot_a rev 2");
+    bot_store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: fx.room.clone(),
+            bot_id: fx.bot_b.clone(),
+            granted_by_principal_id: fx.human.clone(),
+            policy_revision: Revision::new(1).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: ProcessingPolicyRecord::local_default(),
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:08:01Z".to_owned(),
+        })
+        .await
+        .expect("grant bot_b rev 1");
+
+    let cross_parent = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_cross_parent").unwrap(),
+            turn_id: TurnId::parse("turn_cross_1").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: fx.bot_a.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            policy_revision: Revision::new(2).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 2).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:08:02Z".to_owned(),
+        })
+        .await
+        .expect("create cross-bot parent at rev 2");
+    run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: cross_parent.run.run_id.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: None,
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: None,
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T05:08:03Z".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    // Wrong child_policy_revision (2 != bot_b's rev 1) fails closed.
+    let stale_child_rev = run_store
+        .spawn_handoff_run(SpawnHandoffRunCommand {
+            parent_run_id: cross_parent.run.run_id.clone(),
+            expected_parent_generation: ExecutionGeneration::initial(),
+            expected_parent_revision: None,
+            child_run_id: BotRunId::parse("run_cross_child_stale").unwrap(),
+            child_bot_id: fx.bot_b.clone(),
+            child_bot_version: None,
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            child_policy_revision: Revision::new(2).unwrap(),
+            requested_budget: TurnBudget::new(10_000, 1_000, 1, 0).unwrap(),
+            actor_principal_id: Some(fx.human.clone()),
+            occurred_at: "2026-12-26T05:08:04Z".to_owned(),
+        })
+        .await
+        .expect_err("mismatched child_policy_revision must fail");
+    assert!(matches!(
+        stale_child_rev,
+        BotRunStoreError::Conflict {
+            code: RuntimeConflictCode::StalePolicyRevision,
+            ..
+        }
+    ));
+
+    // Exact child_policy_revision (1 == bot_b's rev 1) succeeds even though parent is at rev 2.
+    let cross_child = run_store
+        .spawn_handoff_run(SpawnHandoffRunCommand {
+            parent_run_id: cross_parent.run.run_id.clone(),
+            expected_parent_generation: ExecutionGeneration::initial(),
+            expected_parent_revision: None,
+            child_run_id: BotRunId::parse("run_cross_child_ok").unwrap(),
+            child_bot_id: fx.bot_b.clone(),
+            child_bot_version: None,
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            child_policy_revision: Revision::new(1).unwrap(),
+            requested_budget: TurnBudget::new(10_000, 1_000, 1, 0).unwrap(),
+            actor_principal_id: Some(fx.human.clone()),
+            occurred_at: "2026-12-26T05:08:05Z".to_owned(),
+        })
+        .await
+        .expect("cross-bot handoff with distinct per-bot grant revisions succeeds");
+    assert_eq!(cross_child.run.policy_revision, Revision::new(1).unwrap());
 }
 
 #[tokio::test]

@@ -1777,6 +1777,12 @@ impl RuntimeBotStore {
             &definition_record.processing_policy,
             grant.as_ref(),
         );
+        if effective_policy_record.allowed_local_endpoints.is_empty() {
+            return Err(RuntimeBotStoreError::Conflict {
+                code: RuntimeConflictCode::StalePolicyRevision,
+                detail: "bot version local endpoints are disjoint from the active room grant; update the room grant to match the new bot version".to_owned(),
+            });
+        }
         let policy = effective_policy_record
             .to_domain()
             .map_err(|_| RuntimeBotStoreError::CorruptData("invalid effective room policy"))?;
@@ -2336,15 +2342,22 @@ pub(crate) async fn load_room_grant_tx(
 
 /// Computes the room-narrowed effective processing policy from a bot's declared
 /// policy and an optional room grant. When no room grant exists, fails closed
-/// to the intersection with the local-only v1 default policy so external
-/// destinations and non-default local endpoints are never implicitly allowed.
+/// to local-only processing by stripping external destinations and paid-API
+/// opt-in while preserving the bot's declared local endpoints.
 pub(crate) fn effective_processing_policy_for_room(
     declared: &ProcessingPolicyRecord,
     grant: Option<&StoredBotRoomGrant>,
 ) -> ProcessingPolicyRecord {
     match grant {
         Some(grant) => declared.intersect(&grant.effective_processing_policy),
-        None => declared.intersect(&ProcessingPolicyRecord::local_default()),
+        None => ProcessingPolicyRecord {
+            default_destination: declared.default_destination.clone(),
+            allowed_local_endpoints: declared.allowed_local_endpoints.clone(),
+            selected_external_destinations: Vec::new(),
+            paid_api_opt_in: false,
+            paid_api_disabled_in_v1: true,
+            spending_policy: None,
+        },
     }
 }
 

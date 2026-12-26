@@ -378,6 +378,9 @@ pub struct SpawnHandoffRunCommand {
     pub selected_harness_id: Option<HarnessId>,
     pub selected_model_id: Option<String>,
     pub destination: ProcessingDestinationRecord,
+    /// Room grant policy revision expected for `child_bot_id` (independent of
+    /// the parent bot's own room grant revision).
+    pub child_policy_revision: Revision,
     pub requested_budget: TurnBudget,
     pub actor_principal_id: Option<PrincipalId>,
     pub occurred_at: String,
@@ -732,6 +735,13 @@ impl BotRunStore {
         }
 
         ensure_room_member_tx(&mut tx, &parent.room_id, &parent.initiating_principal_id).await?;
+        verify_bot_room_grant_revision_tx(
+            &mut tx,
+            &parent.room_id,
+            &parent.bot_id,
+            parent.policy_revision,
+        )
+        .await?;
         let child_bot =
             load_active_bot_dispatch_tx(&mut tx, &cmd.child_bot_id, cmd.child_bot_version).await?;
         enforce_room_dispatch_policy_tx(
@@ -740,7 +750,7 @@ impl BotRunStore {
             &cmd.child_bot_id,
             &child_bot.processing_policy,
             &cmd.destination,
-            parent.policy_revision,
+            cmd.child_policy_revision,
         )
         .await?;
 
@@ -821,7 +831,7 @@ impl BotRunStore {
                 selected_model_id: &selected_model,
                 destination_kind: cmd.destination.kind,
                 destination_json: &destination_json,
-                policy_revision: parent.policy_revision,
+                policy_revision: cmd.child_policy_revision,
                 budget: child_budget,
                 occurred_at: &cmd.occurred_at,
             },
@@ -2405,14 +2415,12 @@ async fn insert_queued_bot_run_tx(
     Ok(())
 }
 
-async fn enforce_room_dispatch_policy_tx(
+async fn verify_bot_room_grant_revision_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
     bot_id: &BotId,
-    declared_policy: &ProcessingPolicyRecord,
-    destination: &ProcessingDestinationRecord,
-    policy_revision: Revision,
-) -> Result<(), BotRunStoreError> {
+    expected_policy_revision: Revision,
+) -> Result<Option<crate::runtime_bots::StoredBotRoomGrant>, BotRunStoreError> {
     let grant = load_room_grant_tx(conn, room_id, bot_id)
         .await
         .map_err(|err| match err {
@@ -2424,19 +2432,31 @@ async fn enforce_room_dispatch_policy_tx(
             }
             other => BotRunStoreError::Forbidden(other.to_string()),
         })?;
-    if let Some(grant) = grant.as_ref() {
-        let active_rev = Revision::new(grant.policy_revision)
+    if let Some(grant_ref) = grant.as_ref() {
+        let active_rev = Revision::new(grant_ref.policy_revision)
             .map_err(|_| BotRunStoreError::CorruptData("invalid stored room grant revision"))?;
-        if policy_revision != active_rev {
+        if expected_policy_revision != active_rev {
             return Err(BotRunStoreError::Conflict {
                 code: RuntimeConflictCode::StalePolicyRevision,
                 detail: format!(
-                    "dispatch policy_revision {} does not match active room grant policy_revision {}",
-                    policy_revision, active_rev
+                    "dispatch policy_revision {} does not match active room grant policy_revision {} for bot {}",
+                    expected_policy_revision, active_rev, bot_id
                 ),
             });
         }
     }
+    Ok(grant)
+}
+
+async fn enforce_room_dispatch_policy_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    bot_id: &BotId,
+    declared_policy: &ProcessingPolicyRecord,
+    destination: &ProcessingDestinationRecord,
+    policy_revision: Revision,
+) -> Result<(), BotRunStoreError> {
+    let grant = verify_bot_room_grant_revision_tx(conn, room_id, bot_id, policy_revision).await?;
     let effective_policy = effective_processing_policy_for_room(declared_policy, grant.as_ref());
     validate_destination_against_policy(destination, &effective_policy)
 }
