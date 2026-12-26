@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bot_runs;
 pub mod disclosures;
 pub mod dispatch;
 pub mod events;
@@ -15,6 +16,8 @@ pub mod migrations;
 pub mod preferences;
 pub mod provision;
 pub mod room_lifecycle;
+pub mod run_recovery;
+pub mod runtime_bots;
 pub mod service_bindings;
 pub mod startup;
 pub mod tx;
