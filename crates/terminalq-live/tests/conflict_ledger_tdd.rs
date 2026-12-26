@@ -919,3 +919,326 @@ fn provider_health_redacts_credentials_raw_bodies_paths_and_private_holdings() {
         Err(ProviderHealthError::InvalidDisplayName { .. })
     ));
 }
+
+#[test]
+fn review_regressions_redaction_probe_outage_whitespace_id_multibyte_and_benign_names() {
+    let checked_at = utc("2026-12-20T22:05:00Z");
+    let fresh_obs = utc("2026-12-20T22:04:00Z");
+
+    // F001: colon-delimited credentials (inline and whitespace-separated) must be redacted.
+    // F002: secondary URL userinfo after a clean primary URL must be redacted.
+    let redaction_cases = vec![
+        ("colon_space_pwd", "Upstream auth failed: password: short"),
+        ("colon_inline_tok", "Upstream rejected token:abc123"),
+        ("colon_space_key", "Rejected api_key: tiny"),
+        (
+            "multi_url_userinfo",
+            "Primary https://primary.example.test/v1 failed; fallback https://alice:hunter2@fallback.example.test/v1 timed out",
+        ),
+    ];
+    for (idx, (code, raw_summary)) in redaction_cases.into_iter().enumerate() {
+        let mut input = ProviderHealthInput::configured(
+            format!("redact_{idx}"),
+            LiveProviderKind::MarketQuotes,
+            "Quotes Feed",
+            LiveProviderEndpointKind::ExternalReadonly,
+        );
+        input.unreachable = true;
+        input.probe_error_code = Some(code.to_string());
+        input.probe_error_summary = Some(raw_summary.to_string());
+
+        let summary =
+            evaluate_provider_health(&input, checked_at).expect("sanitizes rather than leaking");
+        assert!(summary.invariants_hold());
+        let wire = serde_json::to_string(&summary).expect("serializes");
+        assert!(!wire.contains("short"));
+        assert!(!wire.contains("abc123"));
+        assert!(!wire.contains("tiny"));
+        assert!(!wire.contains("hunter2"));
+    }
+
+    // F003: fresh cached observation must NOT mask an active probe outage.
+    let mut cached_outage = ProviderHealthInput::configured(
+        "market_quotes",
+        LiveProviderKind::MarketQuotes,
+        "Market Quotes",
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    cached_outage.unreachable = true;
+    cached_outage.probe_error_code = Some("transport_connect_refused".to_string());
+    cached_outage.probe_error_summary =
+        Some("Live quote endpoint unreachable during health probe.".to_string());
+    let mut cached_quote = quote_envelope(
+        "ev_q_cached",
+        "market_quotes",
+        "AAPL",
+        "USD",
+        230.0,
+        fresh_obs,
+        checked_at,
+        EvidenceFreshnessStatus::Fresh,
+    );
+    cached_quote.cache_status = EvidenceCacheStatus::CacheHit;
+    cached_outage
+        .observations
+        .push(ProviderObservationSignal::from_envelope(&cached_quote));
+    let summary = evaluate_provider_health(&cached_outage, checked_at).expect("evaluates");
+    assert!(summary.invariants_hold());
+    assert_eq!(summary.status, LiveProviderStatus::Degraded);
+    assert_eq!(
+        summary.diagnostic_code.as_deref(),
+        Some("transport_connect_refused")
+    );
+    assert!(summary.last_observation_at.is_some());
+
+    // F006: whitespace in provider_id still receives its canonical conflict_count.
+    let mut ws_input = ProviderHealthInput::configured(
+        " sec_edgar ",
+        LiveProviderKind::SecEdgar,
+        "SEC EDGAR",
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    ws_input.last_observation_at = Some(fresh_obs);
+    let mut counts = BTreeMap::new();
+    counts.insert("sec_edgar".to_string(), 2);
+    let summaries =
+        evaluate_live_providers(&[ws_input], &counts, checked_at).expect("normalizes id");
+    assert_eq!(summaries[0].provider_id, "sec_edgar");
+    assert_eq!(summaries[0].conflict_count, 2);
+    assert_eq!(summaries[0].status, LiveProviderStatus::Degraded);
+
+    // F007: valid 61-character multibyte UTF-8 display_name (122 bytes, 61 chars) succeeds.
+    let localized_name = "é".repeat(61);
+    let localized_input = ProviderHealthInput::unconfigured(
+        "fred_macro",
+        LiveProviderKind::MacroFred,
+        localized_name,
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    let localized_summary =
+        evaluate_provider_health(&localized_input, checked_at).expect("accepts 61-char UTF-8");
+    assert!(localized_summary.invariants_hold());
+
+    // F011: ordinary financial provider name containing "sk-" inside "Risk-Free" succeeds.
+    let benign = ProviderHealthInput::unconfigured(
+        "treasury_feed",
+        LiveProviderKind::MacroFred,
+        "Risk-Free Treasury Feed",
+        LiveProviderEndpointKind::ExternalReadonly,
+    );
+    let benign_summary =
+        evaluate_provider_health(&benign, checked_at).expect("accepts Risk-Free Treasury Feed");
+    assert!(benign_summary.invariants_hold());
+    assert_eq!(benign_summary.display_name, "Risk-Free Treasury Feed");
+}
+
+#[test]
+fn review_regressions_consensus_recomputed_age_custom_threshold_macro_overlap_and_partial_outages()
+{
+    // F004 & F008: consensus retrieved at age 29d and aggregated 3 days later (32d)
+    // must become stale, and custom thresholds must not print hardcoded `> 30d window`.
+    let retrieved_at = utc("2026-12-17T22:00:00Z");
+    let estimate_as_of = utc("2026-11-18T22:00:00Z"); // 29d old at retrieved_at, 32d old at now
+    let now = utc("2026-12-20T22:00:00Z");
+
+    let mut batch = LiveObservationBatch::new();
+    batch.consensus_estimates.push(consensus_envelope(
+        "ev_eps_1",
+        "sec_edgar",
+        "AAPL",
+        "2026Q4",
+        "USD",
+        2.10,
+        estimate_as_of,
+        retrieved_at,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+    batch.consensus_estimates.push(consensus_envelope(
+        "ev_eps_2",
+        "consensus_alt",
+        "AAPL",
+        "2026Q4",
+        "USD",
+        2.10,
+        estimate_as_of,
+        retrieved_at,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+
+    let custom_cfg = ConflictLedgerConfig {
+        consensus_staleness_threshold: Duration::from_secs(7 * 86_400),
+        ..Default::default()
+    };
+    let report =
+        aggregate_conflict_ledger(&batch, &custom_cfg, now).expect("recomputes age against now");
+    assert_eq!(report.ledger.provenance_entries.len(), 1);
+    assert_eq!(
+        report.ledger.provenance_entries[0].status,
+        ProvenanceStatus::Warn
+    );
+    assert!(
+        report.ledger.provenance_entries[0]
+            .text
+            .contains("> 7d window"),
+        "expected actual custom threshold in warning text, got: {}",
+        report.ledger.provenance_entries[0].text
+    );
+
+    // F005: macro series from two providers on different dates emit Warn (no false Flag),
+    // while disagreement on the same date emits Flag.
+    let mut macro_batch = LiveObservationBatch::new();
+    macro_batch.macro_series.push(fred_envelope(
+        "ev_fred_day1",
+        "fred_primary",
+        "DGS10",
+        4.00,
+        utc("2026-12-19T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+    macro_batch.macro_series.push(fred_envelope(
+        "ev_fred_day2",
+        "fred_secondary",
+        "DGS10",
+        4.25,
+        utc("2026-12-20T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+    let non_overlap =
+        aggregate_conflict_ledger(&macro_batch, &ConflictLedgerConfig::default(), now)
+            .expect("disjoint macro dates warn");
+    assert_eq!(non_overlap.ledger.conflict_count, 0);
+    assert_eq!(
+        non_overlap.ledger.provenance_entries[0].status,
+        ProvenanceStatus::Warn
+    );
+    assert!(
+        non_overlap.ledger.provenance_entries[0]
+            .text
+            .contains("non-overlapping")
+    );
+
+    // Same date disagreement -> Flag.
+    let mut same_date_batch = LiveObservationBatch::new();
+    same_date_batch.macro_series.push(fred_envelope(
+        "ev_fred_same_1",
+        "fred_primary",
+        "DGS10",
+        4.00,
+        utc("2026-12-20T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+    same_date_batch.macro_series.push(fred_envelope(
+        "ev_fred_same_2",
+        "fred_secondary",
+        "DGS10",
+        4.25,
+        utc("2026-12-20T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    ));
+    let overlap_conflict =
+        aggregate_conflict_ledger(&same_date_batch, &ConflictLedgerConfig::default(), now)
+            .expect("overlapping macro disagreement flags");
+    assert_eq!(overlap_conflict.ledger.conflict_count, 1);
+    assert_eq!(
+        overlap_conflict.conflicts[0].kind,
+        ConflictKind::MacroSeriesDiscrepancy
+    );
+
+    // F009 & F010: fresh SEC filings and fresh OHLCV paired with an unavailable envelope
+    // for the same symbol must say "partial availability", never "stale".
+    let mut partial_batch = LiveObservationBatch::new();
+    partial_batch.sec_filings.push(EvidenceEnvelope {
+        evidence_id: "ev_sec_fresh_msft".to_string(),
+        provider_id: "sec_edgar".to_string(),
+        provider_kind: LiveProviderKind::SecEdgar,
+        source_name: "SEC EDGAR".to_string(),
+        source_kind: EvidenceSourceKind::Filing,
+        locator: "https://data.sec.gov/v1/sec/filings".to_string(),
+        query: "symbol=MSFT".to_string(),
+        observation_time: Some(now),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(0),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(SecFilingsPayload {
+            symbol: "MSFT".to_string(),
+            cik: "0000789019".to_string(),
+            observation_time: now,
+            filings: vec![],
+        }),
+    });
+    partial_batch.sec_filings.push(EvidenceEnvelope {
+        evidence_id: "ev_sec_unavail_msft".to_string(),
+        provider_id: "sec_edgar_mirror".to_string(),
+        provider_kind: LiveProviderKind::SecEdgar,
+        source_name: "SEC Mirror".to_string(),
+        source_kind: EvidenceSourceKind::Filing,
+        locator: "https://sec-mirror.example.test/v1/sec/filings".to_string(),
+        query: "symbol=MSFT".to_string(),
+        observation_time: None,
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Unavailable,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: None,
+        diagnostic_code: Some("upstream_503".to_string()),
+        diagnostic_summary: Some("Upstream returned 503.".to_string()),
+        payload: None,
+    });
+    partial_batch.ohlcv.push(EvidenceEnvelope {
+        evidence_id: "ev_ohlcv_fresh_msft".to_string(),
+        provider_id: "market_quotes".to_string(),
+        provider_kind: LiveProviderKind::MarketQuotes,
+        source_name: "Market OHLCV".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://quotes.example.test/v1/ohlcv".to_string(),
+        query: "range=1y&symbol=MSFT".to_string(),
+        observation_time: Some(now),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(0),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(OhlcvSeries {
+            symbol: "MSFT".to_string(),
+            currency: "USD".to_string(),
+            interval: "1d".to_string(),
+            range: "1y".to_string(),
+            split_adjusted: true,
+            observation_time: now,
+            bars: vec![],
+        }),
+    });
+    partial_batch.ohlcv.push(EvidenceEnvelope {
+        evidence_id: "ev_ohlcv_unavail_msft".to_string(),
+        provider_id: "market_quotes_secondary".to_string(),
+        provider_kind: LiveProviderKind::MarketQuotes,
+        source_name: "Market OHLCV 2".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://quotes2.example.test/v1/ohlcv".to_string(),
+        query: "range=1y&symbol=MSFT".to_string(),
+        observation_time: None,
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Unavailable,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: None,
+        diagnostic_code: Some("upstream_503".to_string()),
+        diagnostic_summary: Some("Upstream returned 503.".to_string()),
+        payload: None,
+    });
+
+    let partial_report =
+        aggregate_conflict_ledger(&partial_batch, &ConflictLedgerConfig::default(), now)
+            .expect("partial outage report builds");
+    for row in &partial_report.ledger.provenance_entries {
+        assert_eq!(row.status, ProvenanceStatus::Warn);
+        assert!(row.text.contains("partial availability"));
+        assert!(!row.text.contains("stale"));
+    }
+}

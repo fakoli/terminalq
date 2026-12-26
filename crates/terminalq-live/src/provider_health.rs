@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::adapters::{
     EvidenceCacheStatus, EvidenceEnvelope, EvidenceFreshnessStatus, LiveProviderEndpointKind,
-    LiveProviderKind, LiveProviderStatus, age_seconds, sanitize_bounded_label,
+    LiveProviderKind, LiveProviderStatus, age_seconds,
 };
 use crate::cache::validate_provider_id;
 use crate::conflict_ledger::{format_utc_z, is_valid_contract_identifier};
@@ -82,7 +82,7 @@ impl ProviderHealthSummary {
         if validate_provider_id(self.provider_id.clone()).is_err()
             || !self.read_only
             || self.display_name.trim().is_empty()
-            || self.display_name.len() > 120
+            || self.display_name.chars().count() > 120
             || self.checked_at.trim().is_empty()
         {
             return false;
@@ -307,14 +307,11 @@ pub fn evaluate_provider_health(
             reason: "provider_id must match ^[a-z][a-z0-9_.-]{0,63}$",
         }
     })?;
-    let display_name = sanitize_bounded_label(
-        &input.display_name,
-        120,
-        "display_name must be 1..=120 printable non-blank characters",
-    )
-    .map_err(|reason| ProviderHealthError::InvalidDisplayName {
-        provider_id: provider_id.clone(),
-        reason,
+    let display_name = validate_display_name(&input.display_name).map_err(|reason| {
+        ProviderHealthError::InvalidDisplayName {
+            provider_id: provider_id.clone(),
+            reason,
+        }
     })?;
     if contains_forbidden_diagnostic_content(&display_name, &input.redacted_terms) {
         return Err(ProviderHealthError::InvalidDisplayName {
@@ -575,6 +572,7 @@ fn evaluate_from_observations(
         input.default_cache_status
     };
 
+    let probe_failed = input.unreachable || input.probe_error_code.is_some();
     let (status, freshness_status, default_code, default_summary) =
         if !has_fresh && !has_stale && has_unavailable {
             (
@@ -582,6 +580,18 @@ fn evaluate_from_observations(
                 EvidenceFreshnessStatus::Unavailable,
                 Some("provider_unavailable"),
                 Some("Provider observations are unavailable; no synthetic fallback was used."),
+            )
+        } else if probe_failed {
+            let eff_freshness = if has_stale {
+                EvidenceFreshnessStatus::Stale
+            } else {
+                EvidenceFreshnessStatus::Fresh
+            };
+            (
+                LiveProviderStatus::Degraded,
+                eff_freshness,
+                Some("provider_unreachable"),
+                Some("Provider health probe failed while serving prior cached observations."),
             )
         } else if has_unavailable {
             let eff_freshness = if has_stale {
@@ -667,8 +677,14 @@ pub fn evaluate_live_providers(
     let mut summaries = Vec::with_capacity(inputs.len());
 
     for input in inputs {
+        let canonical_id = validate_provider_id(input.provider_id.clone()).map_err(|_| {
+            ProviderHealthError::InvalidProviderId {
+                reason: "provider_id must match ^[a-z][a-z0-9_.-]{0,63}$",
+            }
+        })?;
         let mut adjusted = input.clone();
-        if let Some(&conflicts) = provider_conflict_counts.get(&adjusted.provider_id) {
+        adjusted.provider_id = canonical_id.clone();
+        if let Some(&conflicts) = provider_conflict_counts.get(&canonical_id) {
             adjusted.conflict_count = adjusted.conflict_count.max(conflicts);
         }
         let summary = evaluate_provider_health(&adjusted, checked_at)?;
@@ -842,13 +858,24 @@ fn sanitize_diagnostic_summary(
     fallback.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect()
 }
 
+fn validate_display_name(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 120
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err("display_name must be 1..=120 printable non-blank characters");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Returns `true` when `text` contains credential-shaped values, raw upstream
 /// JSON/HTML bodies, personal home paths, tailnet addresses, or caller-specified
 /// private holding terms.
 pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: &[String]) -> bool {
     let lower = text.to_ascii_lowercase();
 
-    // Raw JSON/HTML response body fragments or URL userinfo.
+    // Raw JSON/HTML response body fragments or unambiguous secret markers.
     const FORBIDDEN_SUBSTRINGS: &[&str] = &[
         "{\"",
         "[{\"",
@@ -863,10 +890,6 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
         "secret=",
         "password=",
         "passwd=",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "eyj",
         "/home/",
         "/users/",
         "c:\\users\\",
@@ -877,30 +900,66 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
         return true;
     }
 
-    // URL userinfo (`://user:pass@host`).
-    if let Some(scheme_idx) = lower.find("://") {
+    // URL userinfo (`://user:pass@host`) across EVERY URL present in `text`.
+    for (scheme_idx, _) in lower.match_indices("://") {
         let after_scheme = &lower[scheme_idx + 3..];
-        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        let authority = after_scheme
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .next()
+            .unwrap_or(after_scheme);
         if authority.contains('@') {
             return true;
         }
     }
 
-    // High-entropy or secret-shaped tokens.
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'')) {
-        let clean =
-            token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ':'));
-        if clean.is_empty() {
+    // Token-boundary-aware credential prefixes, `key=val`, `key:val`, and
+    // whitespace-separated `key: val` / `key= val` sensitive assignments.
+    let raw_tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut prev_sensitive_key = false;
+    for raw_token in &raw_tokens {
+        let trimmed =
+            raw_token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}'));
+        if trimmed.is_empty() {
+            prev_sensitive_key = false;
             continue;
         }
-        if looks_like_secret_value(clean) {
+
+        // If the previous token was a sensitive key with a trailing delimiter
+        // (for example `password: hunter2` or `token: abc123`), reject any
+        // non-empty value token that follows it.
+        if prev_sensitive_key {
             return true;
         }
+
+        let clean = trimmed.trim_end_matches(':');
+        if has_secret_token_prefix(clean) || looks_like_secret_value(clean) {
+            return true;
+        }
+
+        // Inline `key=value` or `key:value` assignments.
         if let Some((k, v)) = clean.split_once('=') {
             if is_sensitive_param_name(k) && !v.is_empty() {
                 return true;
             }
+            if has_secret_token_prefix(v) || looks_like_secret_value(v) {
+                return true;
+            }
         }
+        if let Some((k, v)) = clean.split_once(':') {
+            if is_sensitive_param_name(k) && !v.is_empty() {
+                return true;
+            }
+            if has_secret_token_prefix(v) || looks_like_secret_value(v) {
+                return true;
+            }
+        }
+
+        prev_sensitive_key = (trimmed.ends_with(':') || trimmed.ends_with('='))
+            && is_sensitive_param_name(trimmed.trim_end_matches([':', '=']));
     }
 
     // Caller-supplied private holding symbols or sensitive strings.
@@ -912,4 +971,12 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
     }
 
     false
+}
+
+fn has_secret_token_prefix(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("eyj")
 }
