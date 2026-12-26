@@ -2574,6 +2574,11 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: VIGIL did not agree and retracted it.",
         "DISSENT: VIGIL raised a risk note; VIGIL and MARA agree.",
         "DISSENT: VIGIL raised a risk note; MARA and VIGIL agree.",
+        // Round 7 F01, F05, F07 regressions:
+        "DISSENT: VIGIL raised a risk note, but retracted it immediately.",
+        "DISSENT: VIGIL raised a risk note and dropped it today.",
+        "DISSENT: VIGIL flagged breach risk, but no longer flags it.",
+        "DISSENT: VIGIL raised a risk note; every specialist agrees.",
     ] {
         let bypass_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
             &json!({
@@ -2601,8 +2606,8 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         );
     }
 
-    // F01 (Round 5) & F02/F04 (Round 6): Valid multi-sentence financial dissent prose
-    // and separate-specialist agreement must PASS cleanly!
+    // F01 (Round 5) & F02/F04 (Round 6) & F02/F03/F04/F06 (Round 7): Valid multi-sentence
+    // financial dissent prose, negated agreement/unanimity, and separate-party statements must PASS!
     for valid_financial_dissent in [
         "DISSENT: VIGIL warned of AAPL concentration risk. AAPL shares dropped at open.",
         "DISSENT: VIGIL raised a risk warning. VIGIL does not agree with the cap.",
@@ -2615,6 +2620,15 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         "DISSENT: VIGIL warned of AAPL concentration risk. Management withdrew guidance.",
         "DISSENT: VIGIL flagged breach risk, while the Fed is no longer trimming rates.",
         "DISSENT: VIGIL raised a risk note and MARA later agreed.",
+        // Round 7 F02, F03, F04, F06 regressions:
+        "DISSENT: VIGIL warned of AAPL concentration risk. Investors abandoned the stock due to risk.",
+        "DISSENT: VIGIL raised a risk note; VIGIL did not agree or concur.",
+        "DISSENT: VIGIL raised a risk note without retracting it.",
+        "DISSENT: VIGIL warned of AAPL concentration risk, noting management agreed on margin pressure.",
+        "DISSENT: VIGIL raised a risk note; there is no unanimous view.",
+        "DISSENT: VIGIL raised a risk note without unanimous support.",
+        "DISSENT: VIGIL raised a risk note; not every specialist agrees.",
+        "DISSENT: VIGIL dissents on concentration; all other specialists agree.",
     ] {
         let valid_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
             &json!({
