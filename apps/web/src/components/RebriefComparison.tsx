@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 export interface RebriefMandateVersion {
   readonly artifact_id: string;
@@ -86,6 +86,7 @@ export interface RebriefComparisonProps {
   readonly rebriefPending?: boolean;
   readonly rebriefError?: string | null;
   readonly comparisonSummary?: RebriefPairComparisonSummary | null;
+  readonly focusedArtifactId?: string | null;
   readonly onTriggerRebrief?: (request: RebriefActionRequest) => Promise<void> | void;
   readonly onSelectEvidence?: (evidenceId: string) => void;
   readonly onSelectMandateVersion?: (artifactId: string) => void;
@@ -112,6 +113,9 @@ interface MandateFieldDiff {
   readonly before: string;
   readonly after: string;
 }
+
+// Module-scoped monotonic nonce prevents idempotency key collisions across remounts (F19).
+let globalRebriefNonce = 0;
 
 function pad2(value: number): string {
   return value < 10 ? `0${value}` : String(value);
@@ -140,6 +144,37 @@ function stableShortDigest(input: string): string {
     h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
   }
   return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+function nextBoundedIdempotencyKey(signature: string): string {
+  globalRebriefNonce += 1;
+  const epochToken = Date.now().toString(36);
+  return `idem_rb_${epochToken}_${globalRebriefNonce}_${stableShortDigest(signature)}`;
+}
+
+function resolveFocusedSynthesisId(
+  focusedArtifactId: string | null | undefined,
+  mandateVersions: readonly RebriefMandateVersion[],
+  syntheses: readonly RebriefSynthesisSnapshot[],
+): string | null {
+  if (!focusedArtifactId) {
+    return null;
+  }
+  const direct = syntheses.find((item) => item.artifact_id === focusedArtifactId);
+  if (direct) {
+    return direct.artifact_id;
+  }
+  const matchedMandate = mandateVersions.find((m) => m.artifact_id === focusedArtifactId);
+  if (matchedMandate?.linked_briefing_artifact_id) {
+    const linked = syntheses.find(
+      (item) => item.artifact_id === matchedMandate.linked_briefing_artifact_id,
+    );
+    if (linked) {
+      return linked.artifact_id;
+    }
+  }
+  const byMandateRef = syntheses.find((item) => item.mandate_artifact_id === focusedArtifactId);
+  return byMandateRef?.artifact_id ?? null;
 }
 
 function computeFieldDiffs(
@@ -664,12 +699,32 @@ export function RebriefComparison(props: RebriefComparisonProps) {
   const originalSelectId = useId();
   const revisedSelectId = useId();
   const pendingKeyRef = useRef<{ readonly signature: string; readonly key: string } | null>(null);
-  const keyCounterRef = useRef(0);
   const inFlightRef = useRef(false);
   const [selectedOriginalId, setSelectedOriginalId] = useState<string | null>(null);
   const [selectedRevisedId, setSelectedRevisedId] = useState<string | null>(null);
   const [localPending, setLocalPending] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+
+  // Sync comparison selection to an explicitly focused historical artifact from search/pins (F08).
+  useEffect(() => {
+    const resolvedId = resolveFocusedSynthesisId(
+      props.focusedArtifactId,
+      props.mandateVersions,
+      props.syntheses,
+    );
+    if (!resolvedId) {
+      return;
+    }
+    const matched = props.syntheses.find((item) => item.artifact_id === resolvedId);
+    if (!matched) {
+      return;
+    }
+    if (matched.status === "current") {
+      setSelectedRevisedId(matched.artifact_id);
+    } else {
+      setSelectedOriginalId(matched.artifact_id);
+    }
+  }, [props.focusedArtifactId, props.mandateVersions, props.syntheses]);
 
   const handleRequestRebrief = (
     sourceBriefingArtifactId: string,
@@ -684,8 +739,7 @@ export function RebriefComparison(props: RebriefComparisonProps) {
       // Reuse identical bounded opaque key across uncertain retries (F19).
       idempotencyKey = pendingKeyRef.current.key;
     } else {
-      keyCounterRef.current += 1;
-      idempotencyKey = `idem_rebrief_${keyCounterRef.current}_${stableShortDigest(signature)}`;
+      idempotencyKey = nextBoundedIdempotencyKey(signature);
       pendingKeyRef.current = { signature, key: idempotencyKey };
     }
 

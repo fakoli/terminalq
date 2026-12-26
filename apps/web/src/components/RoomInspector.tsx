@@ -1179,6 +1179,7 @@ export function RoomInspectorView({
         ) : null}
       </div>
 
+      {/* Keep RebriefComparison and RoomSearchPinsPanel mounted inside hidden tabpanels to preserve retry/pagination state across tab switches (F19, F31) */}
       {rebriefProps ? (
         <div
           id={`${baseId}-panel-rebrief`}
@@ -1186,9 +1187,7 @@ export function RoomInspectorView({
           aria-labelledby={`${baseId}-tab-rebrief`}
           hidden={resolvedTab !== "rebrief"}
         >
-          {resolvedTab === "rebrief" ? (
-            <RebriefComparison {...rebriefProps} onSelectEvidence={onInspectRebriefEvidence} />
-          ) : null}
+          <RebriefComparison {...rebriefProps} onSelectEvidence={onInspectRebriefEvidence} />
         </div>
       ) : null}
 
@@ -1199,7 +1198,7 @@ export function RoomInspectorView({
           aria-labelledby={`${baseId}-tab-search`}
           hidden={resolvedTab !== "search"}
         >
-          {resolvedTab === "search" ? <RoomSearchPinsPanel {...searchPinsProps} /> : null}
+          <RoomSearchPinsPanel {...searchPinsProps} />
         </div>
       ) : null}
     </aside>

@@ -584,18 +584,23 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, 
       expect(document.getElementById(panelId!)).toBeTruthy();
     }
 
-    // Optional server-authored verdict fields verbatim
-    expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
-    expect(screen.getByText("HOLD_AND_TRIM")).toBeTruthy();
-    expect(screen.getByText("High confidence")).toBeTruthy();
-    expect(screen.getByText(/−7\.1 pts to 15% · ≈ \$8,650/)).toBeTruthy();
-    expect(screen.getByText(/into strength, before 06 Jan/)).toBeTruthy();
+    // Optional server-authored verdict fields verbatim inside visible Overview panel
+    const overviewPanel = screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overviewPanel).getByText("HOLD & TRIM")).toBeTruthy();
+    expect(within(overviewPanel).getByText("HOLD_AND_TRIM")).toBeTruthy();
+    expect(within(overviewPanel).getByText("High confidence")).toBeTruthy();
+    expect(within(overviewPanel).getByText(/−7\.1 pts to 15% · ≈ \$8,650/)).toBeTruthy();
+    expect(within(overviewPanel).getByText(/into strength, before 06 Jan/)).toBeTruthy();
     expect(
-      screen.getByText("3 sources · quotes 21:59 UTC · filings FY2025 · high confidence"),
+      within(overviewPanel).getByText(
+        "3 sources · quotes 21:59 UTC · filings FY2025 · high confidence",
+      ),
     ).toBeTruthy();
 
     // Labelled DISSENT beside conclusion
-    const dissentSection = screen.getByRole("list", { name: "Dissent beside conclusion" });
+    const dissentSection = within(overviewPanel).getByRole("list", {
+      name: "Dissent beside conclusion",
+    });
     expect(within(dissentSection).getByText("DISSENT")).toBeTruthy();
     expect(within(dissentSection).getByText("objection")).toBeTruthy();
     expect(within(dissentSection).getByText("Risk Desk")).toBeTruthy();
@@ -801,6 +806,53 @@ describe("RebriefComparison — non-destructive mandate versions, verified linea
     // Zero mutation of prior records
     expect(JSON.stringify(longMandates[1])).toBe(originalMandateBefore);
     expect(JSON.stringify(longSyntheses[1])).toBe(originalSynthesisBefore);
+  });
+
+  it("generates distinct bounded keys across remounts and preserves retry identity across inspector tab switches (F19)", async () => {
+    const onTriggerRebrief = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("Transient timeout"))
+      .mockResolvedValueOnce(undefined);
+
+    const { unmount } = render(
+      <RebriefComparison
+        mandateVersions={MANDATE_VERSIONS_FIXTURE}
+        syntheses={SYNTHESES_FIXTURE}
+        onTriggerRebrief={onTriggerRebrief}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(1));
+    const keyBeforeRemount = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
+    unmount();
+
+    // Fresh mount inside RoomInspector must NOT collide with earlier completed key
+    render(
+      <RoomInspector
+        roomProfile="night_wire"
+        evidence={EVIDENCE_FIXTURE}
+        activeTab="rebrief"
+        rebriefProps={{
+          mandateVersions: MANDATE_VERSIONS_FIXTURE,
+          syntheses: SYNTHESES_FIXTURE,
+          onTriggerRebrief,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(2));
+    const failedKey = onTriggerRebrief.mock.calls[1]?.[0]?.idempotencyKey as string;
+    expect(failedKey).not.toBe(keyBeforeRemount);
+
+    // Switch to Overview and back to Re-briefs -> pending retry key survives!
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Re-briefs" }));
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(3));
+    expect(onTriggerRebrief.mock.calls[2]?.[0]?.idempotencyKey).toBe(failedKey);
   });
 
   it("refuses to treat superseded mandates as current and marks missing mandate lineage unavailable (F15, F16)", () => {
@@ -1139,6 +1191,125 @@ describe("RoomSearchPinsPanel — server-authorized search, strict validation, r
       });
     });
   });
+
+  it("keeps search/pin epochs independent (F30), preserves pagination across tab switches (F31), rejects failed-query cursor mixing (F09), and resets drafts on principal change (F32)", async () => {
+    let resolvePin!: () => void;
+    const onCreatePin = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePin = resolve;
+        }),
+    );
+    const searchCalls: SearchPanelQuery[] = [];
+    let failNextSearch = false;
+
+    function SearchLifecycleHarness({ principalId }: { readonly principalId: string }) {
+      const [result, setResult] = useState<SearchPanelResult | null>(null);
+      const onSearch = async (query: SearchPanelQuery) => {
+        searchCalls.push(query);
+        if (failNextSearch) {
+          throw new Error("Search backend busy");
+        }
+        setResult({
+          room_id: "room_night_wire",
+          query: query.q,
+          history_visible_from_seq: 0,
+          total_hits: 1,
+          next_cursor: "cur_from_bot_a",
+          hits: [
+            {
+              hit_id: "hit_a",
+              kind: "message",
+              entity_id: "cnt_visible_msg",
+              room_seq: 12,
+              title: "Margin report",
+              snippet: "Services margin 74.1%",
+              created_at: "2026-01-15T14:00:00Z",
+            },
+          ],
+        });
+      };
+
+      return (
+        <RoomInspector
+          roomProfile="night_wire"
+          evidence={EVIDENCE_FIXTURE}
+          searchPinsProps={{
+            roomId: "room_night_wire",
+            currentPrincipalId: principalId,
+            currentUserRole: "owner",
+            availableBots: [
+              { principal_id: "prn_wire_bot", display_name: "Desk Wire", handle: "@wire" },
+              { principal_id: "prn_risk_bot", display_name: "Risk Desk", handle: "@risk" },
+            ],
+            searchResult: result,
+            onSearch,
+            personalPins: [],
+            roomPins: [],
+            onCreatePin,
+            activePinTarget: {
+              target_kind: "contribution",
+              target_id: "cnt_visible_msg",
+              label: "Margin report",
+            },
+          }}
+        />
+      );
+    }
+
+    const { rerender } = render(<SearchLifecycleHarness principalId="prn_owner" />);
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+
+    // Start deferred pin mutation AND click Clear filters concurrently -> pin controls must re-enable after settlement (F30)
+    fireEvent.click(screen.getByRole("button", { name: "Add personal pin" }));
+    expect(
+      (screen.getByRole("button", { name: "Add personal pin" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await act(async () => {
+      resolvePin();
+    });
+    expect(
+      (screen.getByRole("button", { name: "Add personal pin" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Run successful search with Desk Wire -> switch tabs and return -> Load more results stays enabled (F31)
+    fireEvent.change(screen.getByLabelText("Search messages and artifacts"), {
+      target: { value: "margin" },
+    });
+    fireEvent.change(screen.getByLabelText("Bot filter"), { target: { value: "Desk Wire" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search room" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Load more results" })).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    expect(
+      (screen.getByRole("button", { name: "Load more results" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Submit same query with Risk Desk and reject -> Load more results must still use Desk Wire, NOT Risk Desk (F09)
+    failNextSearch = true;
+    fireEvent.change(screen.getByLabelText("Bot filter"), { target: { value: "Risk Desk" } });
+    fireEvent.click(screen.getByRole("button", { name: "Search room" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Search backend busy"));
+
+    failNextSearch = false;
+    fireEvent.click(screen.getByRole("button", { name: "Load more results" }));
+    await waitFor(() => expect(searchCalls).toHaveLength(3));
+    expect(searchCalls[2]).toEqual({
+      q: "margin",
+      bot_name: "Desk Wire",
+      cursor: "cur_from_bot_a",
+    });
+
+    // Draft custom pin label, then switch principal -> drafts & search inputs reset cleanly (F32)
+    fireEvent.change(screen.getByLabelText("Optional pin label"), {
+      target: { value: "Owner secret note" },
+    });
+    rerender(<SearchLifecycleHarness principalId="prn_reviewer" />);
+    expect((screen.getByLabelText("Optional pin label") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("Search messages and artifacts") as HTMLInputElement).value).toBe("");
+  });
 });
 
 describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile modal drawers, focus & SSE stability (R018, R020, R021)", () => {
@@ -1270,6 +1441,161 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     fireEvent.keyDown(inspectorDrawer, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
     expect(document.activeElement).toBe(inspectorTrigger);
+  });
+
+  it("excludes inactive tabIndex=-1 tabs from mobile drawer Tab/Shift+Tab focus cycle even when active tabpanel has no focusable children (F04)", () => {
+    render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="general"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={[]}
+        viewportMode="mobile"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    const drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    const closeDrawerBtn = within(drawer).getByRole("button", { name: "Close drawer" });
+    const overviewTab = within(drawer).getByRole("tab", { name: "Overview" });
+
+    // Shift+Tab from Close drawer must land on active Overview tab, NEVER an inactive tabIndex=-1 tab
+    fireEvent.keyDown(drawer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(overviewTab);
+
+    // Forward Tab from active Overview tab must wrap back to Close drawer
+    fireEvent.keyDown(drawer, { key: "Tab" });
+    expect(document.activeElement).toBe(closeDrawerBtn);
+  });
+
+  it("opens pinned historical synthesis v1 in RebriefComparison, omits dead jump buttons for unresolvable targets (F08), reconciles delay-only changes (F25), and never replays history past 500 announcements (F33)", () => {
+    vi.useFakeTimers();
+
+    const threeSyntheses: readonly RebriefSynthesisSnapshot[] = [
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v3",
+        version: 3,
+        status: "current",
+        title: "Synthesis v3 (Current)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v2",
+        version: 2,
+        status: "superseded",
+        title: "Synthesis v2",
+      },
+      {
+        ...SYNTHESES_FIXTURE[1]!,
+        artifact_id: "art_briefing_v1",
+        version: 1,
+        status: "superseded",
+        title: "Synthesis v1 (Historical target)",
+      },
+    ];
+
+    let setDelayOnly!: (ms: number) => void;
+    let appendAnnouncements!: (items: readonly WorkspaceLiveAnnouncement[]) => void;
+
+    function EdgeCasesHarness() {
+      const [delayMs, setDelayMs] = useState(1000);
+      const [announcements, setAnnouncements] = useState<readonly WorkspaceLiveAnnouncement[]>([
+        { id: "ann_0", text: "Initial delayed announcement" },
+      ]);
+      setDelayOnly = setDelayMs;
+      appendAnnouncements = (next) => setAnnouncements((prev) => [...prev, ...next]);
+
+      return (
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId="room_night_wire"
+          activeRoomTitle="Night Wire"
+          activeRoomProfile="night_wire"
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          rebriefProps={{
+            mandateVersions: MANDATE_VERSIONS_FIXTURE,
+            syntheses: threeSyntheses,
+          }}
+          searchPinsProps={{
+            roomId: "room_night_wire",
+            currentPrincipalId: "prn_owner",
+            currentUserRole: "owner",
+            personalPins: [],
+            roomPins: [
+              {
+                pin_id: "pin_hist_v1",
+                room_id: "room_night_wire",
+                scope: "room",
+                target_kind: "artifact",
+                target_id: "art_briefing_v1",
+                target_seq: 1,
+                revision: 1,
+                label: "Historical v1 brief",
+                created_by_principal_id: "prn_owner",
+                created_at: "2026-01-15T22:00:00Z",
+              },
+              {
+                pin_id: "pin_unknown_art",
+                room_id: "room_night_wire",
+                scope: "room",
+                target_kind: "artifact",
+                target_id: "art_unresolvable_999",
+                target_seq: 2,
+                revision: 1,
+                label: "Unloaded archive artifact",
+                created_by_principal_id: "prn_owner",
+                created_at: "2026-01-15T22:01:00Z",
+              },
+            ],
+          }}
+          liveAnnouncements={announcements}
+          announcementBatchMs={delayMs}
+          viewportMode="desktop"
+          onSelectRoom={vi.fn()}
+        />
+      );
+    }
+
+    render(<EdgeCasesHarness />);
+
+    // Delay-only change from 1000ms -> 0ms flushes pending announcement immediately without new arrival (F25)
+    const liveRegion = screen.getByTestId("workspace-batched-live-region");
+    expect(liveRegion.textContent).toBe("");
+    act(() => {
+      setDelayOnly(0);
+    });
+    expect(liveRegion.textContent).toBe("Initial delayed announcement");
+
+    // Appending past 500 entries only emits the newly appended item, NEVER replaying 1..501 (F33)
+    const bulk501: WorkspaceLiveAnnouncement[] = Array.from({ length: 501 }, (_, i) => ({
+      id: `bulk_${i + 1}`,
+      text: `Bulk update ${i + 1}`,
+    }));
+    act(() => {
+      appendAnnouncements(bulk501);
+    });
+    act(() => {
+      appendAnnouncements([{ id: "bulk_502", text: "Single latest update 502" }]);
+    });
+    expect(liveRegion.textContent).toBe("Single latest update 502");
+
+    // In Search & Pins, unresolvable artifact pin has NO dead Open button; historical v1 pin opens v1 in Re-briefs (F08)
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    const unknownPin = document.querySelector('li[data-pin-id="pin_unknown_art"]') as HTMLElement;
+    expect(within(unknownPin).queryByRole("button", { name: "Open" })).toBeNull();
+
+    const v1Pin = document.querySelector('li[data-pin-id="pin_hist_v1"]') as HTMLElement;
+    fireEvent.click(within(v1Pin).getByRole("button", { name: "Open" }));
+    expect(screen.getByRole("tab", { name: "Re-briefs" }).getAttribute("aria-selected")).toBe("true");
+    const originalCol = screen.getByRole("article", { name: "Original synthesis v1" });
+    expect(originalCol.textContent).toContain("Synthesis v1 (Historical target)");
   });
 
   it("preserves per-room drafts & reading position on switch, resets inspector state across rooms (F06), never steals focus/scroll on SSE reconnects (F27), and cancels delayed timers on immediate flush (F25)", () => {

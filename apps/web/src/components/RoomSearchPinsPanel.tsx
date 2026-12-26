@@ -80,6 +80,10 @@ export interface RoomSearchPinsPanelProps {
     targetId: string,
     seq?: number,
   ) => void;
+  readonly canJumpToTarget?: (
+    targetKind: "contribution" | "artifact",
+    targetId: string,
+  ) => boolean;
   readonly activePinTarget?: {
     readonly target_kind: "contribution" | "artifact";
     readonly target_id: string;
@@ -98,7 +102,7 @@ export interface RoomSearchPinsPanelViewProps extends RoomSearchPinsPanelProps {
   readonly fromUtc: string;
   readonly toUtc: string;
   readonly customPinLabel: string;
-  readonly submittedQuery: SearchPanelQuery | null;
+  readonly successfulQuery: SearchPanelQuery | null;
   readonly validationError: string | null;
   readonly localSearchPending: boolean;
   readonly localSearchError: string | null;
@@ -250,6 +254,7 @@ export function RoomSearchPinsPanelView({
   onCreatePin,
   onRemovePin,
   onJumpToTarget,
+  canJumpToTarget,
   activePinTarget = null,
   queryInputId,
   botFilterId,
@@ -261,7 +266,7 @@ export function RoomSearchPinsPanelView({
   fromUtc,
   toUtc,
   customPinLabel,
-  submittedQuery,
+  successfulQuery,
   validationError,
   localSearchPending,
   localSearchError,
@@ -318,13 +323,23 @@ export function RoomSearchPinsPanelView({
   const canCreatePersonalPin = Boolean(onCreatePin) && hasResolvedPrincipal;
   const canCreateRoomPin = Boolean(onCreatePin) && isOwner;
 
-  // Pagination stays locked to the validated submitted query (F09).
+  // Pagination stays locked strictly to the last SUCCESSFUL query (F09).
   const canPaginate =
     Boolean(roomMatchedResult?.next_cursor) &&
     Boolean(onSearch) &&
-    submittedQuery !== null &&
-    roomMatchedResult?.query === submittedQuery.q &&
+    successfulQuery !== null &&
+    roomMatchedResult?.query === successfulQuery.q &&
     !isSearching;
+
+  const isTargetJumpable = (
+    targetKind: "contribution" | "artifact",
+    targetId: string,
+  ): boolean => {
+    if (!onJumpToTarget) {
+      return false;
+    }
+    return canJumpToTarget ? canJumpToTarget(targetKind, targetId) : true;
+  };
 
   return (
     <section
@@ -462,6 +477,7 @@ export function RoomSearchPinsPanelView({
               <ul className="tq-inspector-list">
                 {boundedHits.map((hit) => {
                   const targetKind = hit.kind === "message" ? "contribution" : "artifact";
+                  const canJump = isTargetJumpable(targetKind, hit.entity_id);
                   return (
                     <li
                       key={hit.hit_id}
@@ -482,12 +498,12 @@ export function RoomSearchPinsPanelView({
                         {formatUtcTimestamp(hit.created_at)}
                       </span>
                       <div className="tq-chip-row">
-                        {onJumpToTarget ? (
+                        {canJump ? (
                           <button
                             type="button"
                             className="tq-button"
                             onClick={() =>
-                              onJumpToTarget(targetKind, hit.entity_id, hit.room_seq)
+                              onJumpToTarget?.(targetKind, hit.entity_id, hit.room_seq)
                             }
                           >
                             Jump to item
@@ -626,47 +642,50 @@ export function RoomSearchPinsPanelView({
           <p className="tq-status-note">No shared room pins visible.</p>
         ) : (
           <ul className="tq-inspector-list">
-            {visibleRoomPins.map((pin) => (
-              <li
-                key={pin.pin_id}
-                className="tq-pin-card"
-                data-pin-id={pin.pin_id}
-                data-pin-item-scope="room"
-              >
-                <div className="tq-inspector-section-head">
-                  <strong>{pin.label || `${pin.target_kind} ${pin.target_id}`}</strong>
-                  <span className="tq-pin-scope-badge tq-pin-scope-badge--room">
-                    Shared room pin
+            {visibleRoomPins.map((pin) => {
+              const canJump = isTargetJumpable(pin.target_kind, pin.target_id);
+              return (
+                <li
+                  key={pin.pin_id}
+                  className="tq-pin-card"
+                  data-pin-id={pin.pin_id}
+                  data-pin-item-scope="room"
+                >
+                  <div className="tq-inspector-section-head">
+                    <strong>{pin.label || `${pin.target_kind} ${pin.target_id}`}</strong>
+                    <span className="tq-pin-scope-badge tq-pin-scope-badge--room">
+                      Shared room pin
+                    </span>
+                  </div>
+                  <span className="tq-meta-line">
+                    {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
                   </span>
-                </div>
-                <span className="tq-meta-line">
-                  {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
-                </span>
-                <div className="tq-chip-row">
-                  {onJumpToTarget ? (
-                    <button
-                      type="button"
-                      className="tq-button"
-                      onClick={() =>
-                        onJumpToTarget(pin.target_kind, pin.target_id, pin.target_seq)
-                      }
-                    >
-                      Open
-                    </button>
-                  ) : null}
-                  {isOwner && onRemovePin ? (
-                    <button
-                      type="button"
-                      className="tq-button tq-button--danger"
-                      disabled={localPinPending}
-                      onClick={() => onRequestRemovePin(pin.pin_id, "room")}
-                    >
-                      Unpin from room
-                    </button>
-                  ) : null}
-                </div>
-              </li>
-            ))}
+                  <div className="tq-chip-row">
+                    {canJump ? (
+                      <button
+                        type="button"
+                        className="tq-button"
+                        onClick={() =>
+                          onJumpToTarget?.(pin.target_kind, pin.target_id, pin.target_seq)
+                        }
+                      >
+                        Open
+                      </button>
+                    ) : null}
+                    {isOwner && onRemovePin ? (
+                      <button
+                        type="button"
+                        className="tq-button tq-button--danger"
+                        disabled={localPinPending}
+                        onClick={() => onRequestRemovePin(pin.pin_id, "room")}
+                      >
+                        Unpin from room
+                      </button>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -694,47 +713,50 @@ export function RoomSearchPinsPanelView({
           <p className="tq-status-note">No personal pins saved in this room.</p>
         ) : (
           <ul className="tq-inspector-list">
-            {visiblePersonalPins.map((pin) => (
-              <li
-                key={pin.pin_id}
-                className="tq-pin-card"
-                data-pin-id={pin.pin_id}
-                data-pin-item-scope="personal"
-              >
-                <div className="tq-inspector-section-head">
-                  <strong>{pin.label || `${pin.target_kind} ${pin.target_id}`}</strong>
-                  <span className="tq-pin-scope-badge tq-pin-scope-badge--personal">
-                    Personal pin
+            {visiblePersonalPins.map((pin) => {
+              const canJump = isTargetJumpable(pin.target_kind, pin.target_id);
+              return (
+                <li
+                  key={pin.pin_id}
+                  className="tq-pin-card"
+                  data-pin-id={pin.pin_id}
+                  data-pin-item-scope="personal"
+                >
+                  <div className="tq-inspector-section-head">
+                    <strong>{pin.label || `${pin.target_kind} ${pin.target_id}`}</strong>
+                    <span className="tq-pin-scope-badge tq-pin-scope-badge--personal">
+                      Personal pin
+                    </span>
+                  </div>
+                  <span className="tq-meta-line">
+                    {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
                   </span>
-                </div>
-                <span className="tq-meta-line">
-                  {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
-                </span>
-                <div className="tq-chip-row">
-                  {onJumpToTarget ? (
-                    <button
-                      type="button"
-                      className="tq-button"
-                      onClick={() =>
-                        onJumpToTarget(pin.target_kind, pin.target_id, pin.target_seq)
-                      }
-                    >
-                      Open
-                    </button>
-                  ) : null}
-                  {onRemovePin ? (
-                    <button
-                      type="button"
-                      className="tq-button tq-button--danger"
-                      disabled={localPinPending}
-                      onClick={() => onRequestRemovePin(pin.pin_id, "personal")}
-                    >
-                      Remove personal pin
-                    </button>
-                  ) : null}
-                </div>
-              </li>
-            ))}
+                  <div className="tq-chip-row">
+                    {canJump ? (
+                      <button
+                        type="button"
+                        className="tq-button"
+                        onClick={() =>
+                          onJumpToTarget?.(pin.target_kind, pin.target_id, pin.target_seq)
+                        }
+                      >
+                        Open
+                      </button>
+                    ) : null}
+                    {onRemovePin ? (
+                      <button
+                        type="button"
+                        className="tq-button tq-button--danger"
+                        disabled={localPinPending}
+                        onClick={() => onRequestRemovePin(pin.pin_id, "personal")}
+                      >
+                        Remove personal pin
+                      </button>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -754,37 +776,48 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
   const [fromUtc, setFromUtc] = useState("");
   const [toUtc, setToUtc] = useState("");
   const [customPinLabel, setCustomPinLabel] = useState("");
-  const [submittedQuery, setSubmittedQuery] = useState<SearchPanelQuery | null>(null);
+  const [successfulQuery, setSuccessfulQuery] = useState<SearchPanelQuery | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [localSearchPending, setLocalSearchPending] = useState(false);
   const [localSearchError, setLocalSearchError] = useState<string | null>(null);
   const [localPinPending, setLocalPinPending] = useState(false);
   const [localPinError, setLocalPinError] = useState<string | null>(null);
 
-  const epochRef = useRef(0);
-  const prevRoomIdRef = useRef(props.roomId);
+  // Independent operation epochs for search vs. pin mutations (F30).
+  const searchEpochRef = useRef(0);
+  const pinEpochRef = useRef(0);
+  const prevScopeRef = useRef<{ readonly roomId: string; readonly principalId: string | null }>({
+    roomId: props.roomId,
+    principalId: props.currentPrincipalId,
+  });
   const prevTargetIdRef = useRef(props.activePinTarget?.target_id ?? null);
 
-  // Invalidate search and pin draft state when switching rooms (F02, F06).
+  // Reset all drafts, queries, and in-flight epochs on room OR principal transitions (F02, F06, F32).
   useEffect(() => {
-    if (prevRoomIdRef.current !== props.roomId) {
-      prevRoomIdRef.current = props.roomId;
-      epochRef.current += 1;
+    if (
+      prevScopeRef.current.roomId !== props.roomId ||
+      prevScopeRef.current.principalId !== props.currentPrincipalId
+    ) {
+      prevScopeRef.current = {
+        roomId: props.roomId,
+        principalId: props.currentPrincipalId,
+      };
+      searchEpochRef.current += 1;
+      pinEpochRef.current += 1;
       setQueryText("");
       setBotFilter("");
       setFromUtc("");
       setToUtc("");
       setCustomPinLabel("");
-      setSubmittedQuery(null);
+      setSuccessfulQuery(null);
       setValidationError(null);
       setLocalSearchPending(false);
       setLocalSearchError(null);
       setLocalPinPending(false);
       setLocalPinError(null);
     }
-  }, [props.roomId]);
+  }, [props.currentPrincipalId, props.roomId]);
 
-  // Scope drafted custom pin label strictly to the active pin target (F12).
   useEffect(() => {
     const nextTargetId = props.activePinTarget?.target_id ?? null;
     if (prevTargetIdRef.current !== nextTargetId) {
@@ -793,18 +826,27 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     }
   }, [props.activePinTarget?.target_id]);
 
-  const executeSearch = (nextQuery: SearchPanelQuery) => {
+  const executeSearch = (nextQuery: SearchPanelQuery, recordAsBaseQuery: boolean) => {
     if (!props.onSearch) {
       return;
     }
-    const opEpoch = (epochRef.current += 1);
+    const opEpoch = (searchEpochRef.current += 1);
     setLocalSearchPending(true);
     setLocalSearchError(null);
     void (async () => {
       try {
         await props.onSearch?.(nextQuery);
+        // Only bind pagination to the new query after it actually succeeds (F09).
+        if (searchEpochRef.current === opEpoch && recordAsBaseQuery) {
+          setSuccessfulQuery({
+            q: nextQuery.q,
+            ...(nextQuery.bot_name ? { bot_name: nextQuery.bot_name } : {}),
+            ...(nextQuery.from_utc ? { from_utc: nextQuery.from_utc } : {}),
+            ...(nextQuery.to_utc ? { to_utc: nextQuery.to_utc } : {}),
+          });
+        }
       } catch (error: unknown) {
-        if (epochRef.current === opEpoch) {
+        if (searchEpochRef.current === opEpoch) {
           setLocalSearchError(
             error instanceof Error && error.message.trim()
               ? error.message
@@ -812,7 +854,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
           );
         }
       } finally {
-        if (epochRef.current === opEpoch) {
+        if (searchEpochRef.current === opEpoch) {
           setLocalSearchPending(false);
         }
       }
@@ -859,17 +901,17 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
       ...(parsedFrom ? { from_utc: parsedFrom.wireIso } : {}),
       ...(parsedTo ? { to_utc: parsedTo.wireIso } : {}),
     };
-    setSubmittedQuery(validatedQuery);
-    executeSearch(validatedQuery);
+    executeSearch(validatedQuery, true);
   };
 
   const handleResetSearch = () => {
-    epochRef.current += 1;
+    // Only invalidate search epoch; never cancel an active pin mutation cleanup (F30).
+    searchEpochRef.current += 1;
     setQueryText("");
     setBotFilter("");
     setFromUtc("");
     setToUtc("");
-    setSubmittedQuery(null);
+    setSuccessfulQuery(null);
     setValidationError(null);
     setLocalSearchPending(false);
     setLocalSearchError(null);
@@ -877,13 +919,16 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
   };
 
   const handleLoadMore = (cursor: string) => {
-    if (!submittedQuery || localSearchPending || props.searchLoading) {
+    if (!successfulQuery || localSearchPending || props.searchLoading) {
       return;
     }
-    executeSearch({
-      ...submittedQuery,
-      cursor,
-    });
+    executeSearch(
+      {
+        ...successfulQuery,
+        cursor,
+      },
+      false,
+    );
   };
 
   const executePinCreate = (
@@ -899,17 +944,17 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     if (scope === "room" && props.currentUserRole !== "owner") {
       return;
     }
-    const opEpoch = epochRef.current;
+    const opEpoch = pinEpochRef.current;
     setLocalPinPending(true);
     setLocalPinError(null);
     void (async () => {
       try {
         await props.onCreatePin?.(buildPinCreateInput(scope, targetKind, targetId, label));
-        if (epochRef.current === opEpoch && clearDraftOnSuccess) {
+        if (pinEpochRef.current === opEpoch && clearDraftOnSuccess) {
           setCustomPinLabel("");
         }
       } catch (error: unknown) {
-        if (epochRef.current === opEpoch) {
+        if (pinEpochRef.current === opEpoch) {
           setLocalPinError(
             error instanceof Error && error.message.trim()
               ? error.message
@@ -917,14 +962,13 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
           );
         }
       } finally {
-        if (epochRef.current === opEpoch) {
+        if (pinEpochRef.current === opEpoch) {
           setLocalPinPending(false);
         }
       }
     })();
   };
 
-  // Search-hit pin buttons NEVER read or clear activePinTarget's customPinLabel (F12).
   const handlePinSearchHit = (
     scope: PinPanelScope,
     targetKind: "contribution" | "artifact",
@@ -956,14 +1000,14 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     if (scope === "room" && props.currentUserRole !== "owner") {
       return;
     }
-    const opEpoch = epochRef.current;
+    const opEpoch = pinEpochRef.current;
     setLocalPinPending(true);
     setLocalPinError(null);
     void (async () => {
       try {
         await props.onRemovePin?.(pinId, scope);
       } catch (error: unknown) {
-        if (epochRef.current === opEpoch) {
+        if (pinEpochRef.current === opEpoch) {
           setLocalPinError(
             error instanceof Error && error.message.trim()
               ? error.message
@@ -971,7 +1015,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
           );
         }
       } finally {
-        if (epochRef.current === opEpoch) {
+        if (pinEpochRef.current === opEpoch) {
           setLocalPinPending(false);
         }
       }
@@ -991,7 +1035,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
       fromUtc={fromUtc}
       toUtc={toUtc}
       customPinLabel={customPinLabel}
-      submittedQuery={submittedQuery}
+      successfulQuery={successfulQuery}
       validationError={validationError}
       localSearchPending={localSearchPending}
       localSearchError={localSearchError}
