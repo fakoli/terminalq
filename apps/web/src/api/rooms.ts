@@ -336,8 +336,16 @@ async function parseErrorResponse(response: Response): Promise<Error> {
   }
 }
 
+function isBoundedString(value: unknown, min: number, max: number): value is string {
+  return typeof value === "string" && value.length >= min && value.length <= max;
+}
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isBoundedStringArray(value: unknown, min: number, max: number): value is string[] {
+  return Array.isArray(value) && value.every((entry) => isBoundedString(entry, min, max));
 }
 
 function isIdentifierArray(value: unknown): value is Identifier[] {
@@ -370,6 +378,7 @@ function isHumanPresenceStatusValue(value: unknown): value is HumanPresenceStatu
 function isUnreadCountsShape(value: unknown): value is UnreadCounts {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["unread_replies", "unread_mentions", "unread_approvals"]) &&
     isSafeIntegerAtLeast(value.unread_replies, 0) &&
     isSafeIntegerAtLeast(value.unread_mentions, 0) &&
     isSafeIntegerAtLeast(value.unread_approvals, 0)
@@ -379,6 +388,7 @@ function isUnreadCountsShape(value: unknown): value is UnreadCounts {
 function isWatermarkShape(value: unknown): boolean {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["event_seq", "captured_at"]) &&
     isSafeIntegerAtLeast(value.event_seq, 0) &&
     typeof value.captured_at === "string" &&
     isUtcTimestamp(value.captured_at)
@@ -386,7 +396,14 @@ function isWatermarkShape(value: unknown): boolean {
 }
 
 function isRoomReplyPolicyShape(value: unknown): value is RoomReplyPolicy {
-  if (!isRecord(value)) {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      ["mode", "allow_broadcast", "allow_handoffs"],
+      ["coordinator_principal_id"],
+    )
+  ) {
     return false;
   }
   if (value.mode !== "explicit_only" && value.mode !== "coordinator_opt_in") {
@@ -404,6 +421,15 @@ function isRoomReplyPolicyShape(value: unknown): value is RoomReplyPolicy {
 function isRoomExecutionLimitsShape(value: unknown): value is RoomExecutionLimits {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "max_active_turns_per_bot",
+      "max_bot_replies_per_message",
+      "max_handoff_hops",
+      "max_runs_per_turn",
+      "max_tool_calls_per_turn",
+      "token_budget",
+      "run_timeout_seconds",
+    ]) &&
     isSafeIntInRange(value.max_active_turns_per_bot, 1, 1) &&
     isSafeIntInRange(value.max_bot_replies_per_message, 1, 3) &&
     isSafeIntInRange(value.max_handoff_hops, 0, 2) &&
@@ -528,12 +554,12 @@ function isBotCapabilityDisclosureShape(value: unknown): value is BotCapabilityD
       "personal_resource_access_granted",
       "private_publish_permission_granted",
     ]) &&
-    typeof value.operator_name === "string" &&
+    isBoundedString(value.operator_name, 1, 120) &&
     value.operator_name.trim().length > 0 &&
-    typeof value.processing_destination === "string" &&
+    isBoundedString(value.processing_destination, 1, 160) &&
     value.processing_destination.trim().length > 0 &&
-    isStringArray(value.requested_capabilities) &&
-    isStringArray(value.effective_permissions) &&
+    isBoundedStringArray(value.requested_capabilities, 1, 80) &&
+    isBoundedStringArray(value.effective_permissions, 1, 80) &&
     value.personal_resource_access_granted === false &&
     value.private_publish_permission_granted === false
   );
@@ -552,7 +578,7 @@ function isHistoryBoundaryShape(value: unknown): value is HistoryBoundary {
     (value.visible_through_seq === undefined ||
       value.visible_through_seq === null ||
       isSafeIntegerAtLeast(value.visible_through_seq, 0)) &&
-    typeof value.summary === "string"
+    isBoundedString(value.summary, 1, 240)
   );
 }
 
@@ -673,7 +699,7 @@ function isRoomTombstoneShape(value: unknown): value is RoomTombstone {
     isUtcTimestamp(value.expired_at) &&
     (value.purged_at === null ||
       (typeof value.purged_at === "string" && isUtcTimestamp(value.purged_at))) &&
-    typeof value.policy_reason === "string"
+    isBoundedString(value.policy_reason, 1, 240)
   );
 }
 
@@ -752,7 +778,7 @@ function isRoomInvitationShape(value: unknown): value is RoomInvitation {
     !INVITATION_CODE_PATTERN.test(value.invitation_code) ||
     !isIdentifier(value.invitee_principal_id) ||
     (value.invitee_kind !== "human" && value.invitee_kind !== "bot") ||
-    typeof value.invitee_display_name !== "string" ||
+    !isBoundedString(value.invitee_display_name, 1, 120) ||
     !isIdentifier(value.invited_by_principal_id) ||
     (value.room_role !== "member" && value.room_role !== "viewer") ||
     (value.status !== "pending" &&
@@ -761,7 +787,7 @@ function isRoomInvitationShape(value: unknown): value is RoomInvitation {
       value.status !== "expired") ||
     !isSafeIntegerAtLeast(value.revision, 1) ||
     !isHistoryBoundaryShape(value.history_boundary) ||
-    typeof value.included_context_summary !== "string" ||
+    !isBoundedString(value.included_context_summary, 1, 400) ||
     typeof value.owner_confirmed_disclosure !== "boolean" ||
     typeof value.created_at !== "string" ||
     !isUtcTimestamp(value.created_at) ||

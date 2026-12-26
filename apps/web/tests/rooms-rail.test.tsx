@@ -387,13 +387,45 @@ describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("accepts HTTP 200 RoomDetail from renewRoom and promoteRoom and rejects invalid bot invitations", async () => {
+  it("accepts HTTP 200 RoomDetail from renewRoom and promoteRoom and rejects single-defect bot invitations", async () => {
     const promotedDetail = makeRoomDetail({
       ...ROOM_B,
       room_kind: "persistent",
       expires_at: null,
       revision: 3,
     });
+    const validBotInvitation = {
+      invitation_id: "inv_bot_1",
+      room_id: "room_night_wire",
+      room_title: "Night Wire",
+      invitation_code: "code_valid123",
+      invitee_principal_id: "prn_wire_bot",
+      invitee_kind: "bot",
+      invitee_display_name: "Desk Wire",
+      invited_by_principal_id: "prn_owner_human",
+      room_role: "member",
+      status: "pending",
+      revision: 1,
+      history_boundary: {
+        mode: "future_only",
+        visible_from_seq: 10,
+        summary: "Future only",
+      },
+      included_context_summary: "Future only",
+      bot_disclosure: {
+        operator_name: "TerminalQ Local Runtime",
+        processing_destination: "local-loopback-synthetic",
+        requested_capabilities: ["room.read"],
+        effective_permissions: ["room.read"],
+        personal_resource_access_granted: false,
+        private_publish_permission_granted: false,
+      },
+      owner_confirmed_disclosure: true,
+      created_at: "2026-01-15T14:00:00Z",
+      expires_at: "2026-01-16T14:00:00Z",
+    };
+
+    let invitationPayload: Record<string, unknown> = validBotInvitation;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/renew") || url.endsWith("/promote")) {
@@ -403,34 +435,10 @@ describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
         });
       }
       if (url.endsWith("/invitations")) {
-        return new Response(
-          JSON.stringify({
-            invitation_id: "inv_bad_bot",
-            room_id: "room_night_wire",
-            room_title: "Night Wire",
-            invitation_code: "bad.code",
-            invitee_principal_id: "prn_wire_bot",
-            invitee_kind: "bot",
-            invitee_display_name: "Desk Wire",
-            invited_by_principal_id: "prn_owner_human",
-            room_role: "member",
-            status: "pending",
-            revision: 1,
-            history_boundary: {
-              mode: "future_only",
-              visible_from_seq: 10,
-              summary: "Future only",
-            },
-            included_context_summary: "Future only",
-            owner_confirmed_disclosure: false,
-            created_at: "2026-01-15T14:00:00Z",
-            expires_at: "2026-01-16T14:00:00Z",
-          }),
-          {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          },
-        );
+        return new Response(JSON.stringify(invitationPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
       }
       return new Response("{}", { status: 404 });
     });
@@ -447,16 +455,34 @@ describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
     expect(renewed.room.room_id).toBe("room_temp_scratch");
     expect(promoted.policy.room_kind).toBe("persistent");
 
-    await expect(
-      client.createInvitation("room_night_wire", {
-        invitee_principal_id: "prn_wire_bot",
-        invitee_kind: "bot",
-        room_role: "member",
-        history_mode: "future_only",
-        confirm_bot_disclosure: true,
-        idempotency_key: "idem_inv_bad",
-      }),
-    ).rejects.toBeInstanceOf(ApiPayloadError);
+    const inviteRequest = {
+      invitee_principal_id: "prn_wire_bot",
+      invitee_kind: "bot" as const,
+      room_role: "member" as const,
+      history_mode: "future_only" as const,
+      confirm_bot_disclosure: true,
+      idempotency_key: "idem_inv_check",
+    };
+
+    // Single defect 1: invalid invitation_code (contains period)
+    invitationPayload = { ...validBotInvitation, invitation_code: "bad.code" };
+    await expect(client.createInvitation("room_night_wire", inviteRequest)).rejects.toBeInstanceOf(
+      ApiPayloadError,
+    );
+
+    // Single defect 2: owner_confirmed_disclosure false on bot invitation
+    invitationPayload = { ...validBotInvitation, owner_confirmed_disclosure: false };
+    await expect(client.createInvitation("room_night_wire", inviteRequest)).rejects.toBeInstanceOf(
+      ApiPayloadError,
+    );
+
+    // Single defect 3: missing bot_disclosure on bot invitation
+    const { bot_disclosure: _omitted, ...withoutDisclosure } = validBotInvitation;
+    void _omitted;
+    invitationPayload = withoutDisclosure;
+    await expect(client.createInvitation("room_night_wire", inviteRequest)).rejects.toBeInstanceOf(
+      ApiPayloadError,
+    );
   });
 
   it("parses HTTP 409 RoomConflictProblem into RoomConflictProblemError and rejects invalid IDs or payloads", async () => {

@@ -246,13 +246,25 @@ export function useRoomsWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
+  const isCurrentPrincipal = ownerPrincipalId === principalId;
+  const scopedRooms = isCurrentPrincipal
+    ? rooms
+    : principalId && !autoLoad
+      ? initialRooms
+      : [];
+  const scopedActiveRoomId = isCurrentPrincipal
+    ? activeRoomId
+    : principalId && !autoLoad
+      ? pickInitialRoomId(initialRooms, initialActiveRoomId)
+      : null;
+
   const draftsRef = useRef(draftsByScopeKey);
   draftsRef.current = draftsByScopeKey;
   const draftEditVersionRef = useRef<Record<string, number>>({});
   const readingPositionsRef = useRef(readingPositionsByScopeKey);
   readingPositionsRef.current = readingPositionsByScopeKey;
-  const activeRoomIdRef = useRef(activeRoomId);
-  activeRoomIdRef.current = activeRoomId;
+  const activeRoomIdRef = useRef(scopedActiveRoomId);
+  activeRoomIdRef.current = scopedActiveRoomId;
   const principalIdRef = useRef(principalId);
   principalIdRef.current = principalId;
   const prevPrincipalIdRef = useRef<Identifier | null>(principalId);
@@ -430,20 +442,21 @@ export function useRoomsWorkspace({
   }, [autoLoad, principalId, resolvedClient]);
 
   useEffect(() => {
-    if (!autoLoad || !principalId || !activeRoomId) {
+    if (!autoLoad || !principalId || !isCurrentPrincipal || !scopedActiveRoomId) {
       return;
     }
     const controller = new AbortController();
-    void loadRoomResources(activeRoomId, controller.signal);
+    void loadRoomResources(scopedActiveRoomId, controller.signal);
     return () => {
       controller.abort();
     };
-  }, [activeRoomId, autoLoad, loadRoomResources, principalId]);
+  }, [autoLoad, isCurrentPrincipal, loadRoomResources, principalId, scopedActiveRoomId]);
 
   useEffect(() => {
     if (
       !principalId ||
-      !activeRoomId ||
+      !isCurrentPrincipal ||
+      !scopedActiveRoomId ||
       presencePollIntervalMs === null ||
       !Number.isFinite(presencePollIntervalMs) ||
       presencePollIntervalMs <= 0
@@ -451,7 +464,7 @@ export function useRoomsWorkspace({
       return;
     }
     const capturedPrincipal = principalId;
-    const capturedRoomId = activeRoomId;
+    const capturedRoomId = scopedActiveRoomId;
     let active = true;
     let pollController: AbortController | null = null;
 
@@ -481,7 +494,7 @@ export function useRoomsWorkspace({
       pollController?.abort();
       clearInterval(timer);
     };
-  }, [activeRoomId, presencePollIntervalMs, principalId, resolvedClient]);
+  }, [isCurrentPrincipal, presencePollIntervalMs, principalId, resolvedClient, scopedActiveRoomId]);
 
   const saveReadingPosition = useCallback(
     (
@@ -1020,17 +1033,6 @@ export function useRoomsWorkspace({
     [resolvedClient],
   );
 
-  const isCurrentPrincipal = ownerPrincipalId === principalId;
-  const scopedRooms = isCurrentPrincipal
-    ? rooms
-    : principalId && !autoLoad
-      ? initialRooms
-      : [];
-  const scopedActiveRoomId = isCurrentPrincipal
-    ? activeRoomId
-    : principalId && !autoLoad
-      ? pickInitialRoomId(initialRooms, initialActiveRoomId)
-      : null;
   const scopedRoomDetailsById = isCurrentPrincipal ? roomDetailsById : {};
   const scopedPresenceByRoomId = isCurrentPrincipal ? presenceByRoomId : {};
   const scopedInvitationsByRoomId = isCurrentPrincipal ? invitationsByRoomId : {};
@@ -1065,10 +1067,7 @@ export function useRoomsWorkspace({
   const normalizedUnreadByRoomId = useMemo(() => {
     const map: Record<string, UnreadCounts> = {};
     for (const room of scopedRooms) {
-      map[room.room_id] =
-        (isCurrentPrincipal ? unreadByRoomId[room.room_id] : undefined) ??
-        room.unread_counts ??
-        ZERO_UNREAD;
+      map[room.room_id] = room.unread_counts ?? ZERO_UNREAD;
     }
     if (isCurrentPrincipal) {
       for (const [roomId, counts] of Object.entries(unreadByRoomId)) {

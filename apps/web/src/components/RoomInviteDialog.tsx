@@ -733,7 +733,9 @@ export function RoomInviteDialog({
 
   useEffect(() => {
     setConfirmAcceptTerms(false);
+    setLocalError(null);
     pendingKeyRef.current = null;
+    submitGenRef.current += 1;
   }, [previewInvitationId]);
 
   useEffect(() => {
