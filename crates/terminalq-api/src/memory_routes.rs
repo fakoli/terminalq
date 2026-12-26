@@ -98,6 +98,8 @@ struct BoundedIdempotencyMap {
     order: VecDeque<(String, String, String)>,
     entries: HashMap<(String, String, String), CachedIdempotencyEntry>,
     in_flight_locks: HashMap<(String, String, String), Arc<tokio::sync::Mutex<()>>>,
+    forgotten_order: VecDeque<String>,
+    forgotten_memories: HashSet<String>,
 }
 
 impl BoundedIdempotencyMap {
@@ -119,7 +121,14 @@ impl BoundedIdempotencyMap {
         )
     }
 
-    fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
+    fn insert(&mut self, key: (String, String, String), mut entry: CachedIdempotencyEntry) {
+        if entry
+            .referenced_memory_ids
+            .iter()
+            .any(|id| self.forgotten_memories.contains(id))
+        {
+            entry.outcome = CachedIdempotencyOutcome::Forgotten;
+        }
         if !self.entries.contains_key(&key) {
             if self.entries.len() >= MAX_IDEMPOTENCY_ENTRIES {
                 if let Some(oldest) = self.order.pop_front() {
@@ -131,10 +140,19 @@ impl BoundedIdempotencyMap {
         self.entries.insert(key, entry);
     }
 
-    /// Scrubs all cached response bodies referencing `memory_id` immediately upon
-    /// forgetting, replacing them with a content-free tombstone so replaying a
-    /// stale idempotency key can neither leak nor resurrect forgotten memory.
+    /// Records `memory_id` as forgotten and scrubs all cached response bodies
+    /// referencing it immediately, replacing them with a content-free tombstone
+    /// so neither prior nor concurrently racing mutations can cache or replay
+    /// forgotten memory content.
     fn invalidate_memory(&mut self, memory_id: &str) {
+        if self.forgotten_memories.insert(memory_id.to_owned()) {
+            if self.forgotten_order.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                if let Some(oldest) = self.forgotten_order.pop_front() {
+                    self.forgotten_memories.remove(&oldest);
+                }
+            }
+            self.forgotten_order.push_back(memory_id.to_owned());
+        }
         for entry in self.entries.values_mut() {
             if entry.referenced_memory_ids.iter().any(|id| id == memory_id) {
                 entry.outcome = CachedIdempotencyOutcome::Forgotten;
@@ -803,18 +821,18 @@ async fn create_memory(
         return ProblemDetails::forbidden(ForbiddenCode::Forbidden, MEMORIES_PATH).into_response();
     }
 
-    let actor_key = caller_idempotency_actor_id(&caller);
+    let actor_key = caller.initiating_user_id().as_str();
     let fingerprint = fingerprint_memory_create(&req);
     let _idem_guard = match req.idempotency_key.as_deref() {
         Some(key) => {
-            acquire_idempotency_lock(&state.idempotency, &actor_key, "memory_create", key).await
+            acquire_idempotency_lock(&state.idempotency, actor_key, "memory_create", key).await
         }
         None => None,
     };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached) = check_idempotency(
             &state.idempotency,
-            &actor_key,
+            actor_key,
             "memory_create",
             key,
             &fingerprint,
@@ -859,7 +877,7 @@ async fn create_memory(
         if let Ok(value) = serde_json::to_value(&outcome.memory) {
             store_idempotency(
                 &state.idempotency,
-                &actor_key,
+                actor_key,
                 "memory_create",
                 key,
                 fingerprint,
@@ -1038,18 +1056,18 @@ async fn update_memory(
         return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
     }
 
-    let actor_key = caller_idempotency_actor_id(&caller);
+    let actor_key = caller.initiating_user_id().as_str();
     let fingerprint = fingerprint_memory_update(&memory_id, &req);
     let _idem_guard = match req.idempotency_key.as_deref() {
         Some(key) => {
-            acquire_idempotency_lock(&state.idempotency, &actor_key, "memory_update", key).await
+            acquire_idempotency_lock(&state.idempotency, actor_key, "memory_update", key).await
         }
         None => None,
     };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached) = check_idempotency(
             &state.idempotency,
-            &actor_key,
+            actor_key,
             "memory_update",
             key,
             &fingerprint,
@@ -1091,7 +1109,7 @@ async fn update_memory(
         if let Ok(value) = serde_json::to_value(&outcome.memory) {
             store_idempotency(
                 &state.idempotency,
-                &actor_key,
+                actor_key,
                 "memory_update",
                 key,
                 fingerprint,
@@ -1191,18 +1209,18 @@ async fn correct_memory(
         return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
     }
 
-    let actor_key = caller_idempotency_actor_id(&caller);
+    let actor_key = caller.initiating_user_id().as_str();
     let fingerprint = fingerprint_memory_correct(&memory_id, &req);
     let _idem_guard = match req.idempotency_key.as_deref() {
         Some(key) => {
-            acquire_idempotency_lock(&state.idempotency, &actor_key, "memory_correct", key).await
+            acquire_idempotency_lock(&state.idempotency, actor_key, "memory_correct", key).await
         }
         None => None,
     };
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached) = check_idempotency(
             &state.idempotency,
-            &actor_key,
+            actor_key,
             "memory_correct",
             key,
             &fingerprint,
@@ -1244,7 +1262,7 @@ async fn correct_memory(
         if let Ok(value) = serde_json::to_value(&outcome.result) {
             store_idempotency(
                 &state.idempotency,
-                &actor_key,
+                actor_key,
                 "memory_correct",
                 key,
                 fingerprint,
@@ -1506,13 +1524,13 @@ async fn decide_suggestion(
         return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
     }
 
-    let actor_key = caller_idempotency_actor_id(&caller);
+    let actor_key = caller.initiating_user_id().as_str();
     let fingerprint = fingerprint_suggestion_decide(&suggestion_id, &req);
     let _idem_guard = match req.idempotency_key.as_deref() {
         Some(key) => {
             acquire_idempotency_lock(
                 &state.idempotency,
-                &actor_key,
+                actor_key,
                 "memory_suggestion_decide",
                 key,
             )
@@ -1523,7 +1541,7 @@ async fn decide_suggestion(
     if let Some(key) = req.idempotency_key.as_deref() {
         if let Some(cached) = check_idempotency(
             &state.idempotency,
-            &actor_key,
+            actor_key,
             "memory_suggestion_decide",
             key,
             &fingerprint,
@@ -1569,7 +1587,7 @@ async fn decide_suggestion(
                 .unwrap_or_default();
             store_idempotency(
                 &state.idempotency,
-                &actor_key,
+                actor_key,
                 "memory_suggestion_decide",
                 key,
                 fingerprint,
@@ -1977,17 +1995,6 @@ fn is_prefixed_identifier(value: &str) -> bool {
 // Idempotency helpers
 // ============================================================================
 
-fn caller_idempotency_actor_id(caller: &ResolvedCaller) -> String {
-    match caller.bot_attribution() {
-        Some(bot) => format!(
-            "bot:{}:owner:{}",
-            bot.acting_bot_id().as_str(),
-            caller.initiating_user_id().as_str()
-        ),
-        None => format!("human:{}", caller.initiating_user_id().as_str()),
-    }
-}
-
 async fn acquire_idempotency_lock(
     cache: &MemoryIdempotencyCache,
     principal_id: &str,
@@ -2317,4 +2324,51 @@ where
     D: Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_forget_before_cache_insert_tombstones_entry_without_retaining_content() {
+        let cache: MemoryIdempotencyCache = Arc::new(Mutex::new(BoundedIdempotencyMap::default()));
+        let fingerprint = [7u8; 32];
+
+        // Simulate concurrent DELETE committing and invalidating `mem_race_01`
+        // before an in-flight mutation inserts its cached response.
+        invalidate_idempotency_for_memory(&cache, "mem_race_01");
+        store_idempotency(
+            &cache,
+            "prn_owner_human",
+            "memory_update",
+            "idem_race_001",
+            fingerprint,
+            vec!["mem_race_01".to_owned()],
+            StatusCode::OK,
+            serde_json::json!({ "subject": "Sensitive secret", "content": "Private body" }),
+        );
+
+        let guard = cache.lock().expect("lock cache");
+        let entry = guard
+            .get(&(
+                "prn_owner_human".to_owned(),
+                "memory_update".to_owned(),
+                "idem_race_001".to_owned(),
+            ))
+            .expect("tombstone entry present");
+        assert!(matches!(entry.outcome, CachedIdempotencyOutcome::Forgotten));
+        drop(guard);
+
+        let replayed = check_idempotency(
+            &cache,
+            "prn_owner_human",
+            "memory_update",
+            "idem_race_001",
+            &fingerprint,
+            "/api/v1/memories/mem_race_01",
+        )
+        .expect("replayed tombstone must respond");
+        assert_eq!(replayed.status(), StatusCode::NOT_FOUND);
+    }
 }
