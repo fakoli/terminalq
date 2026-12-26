@@ -7,8 +7,9 @@
 use crate::runtime_bots::{
     BotLifecycleStatus, ProcessingDestinationKind, ProcessingDestinationRecord,
     ProcessingPolicyRecord, RuntimeConflictCode, RuntimeValidationError, derive_audit_event_id,
-    encode_hex, is_valid_contract_identifier, is_valid_dotted_code, is_valid_runtime_slug,
-    validate_utc_timestamp,
+    effective_processing_policy_for_room, encode_hex, is_valid_contract_identifier,
+    is_valid_dotted_code, is_valid_runtime_slug, load_room_grant_tx, principal_kind_tx,
+    room_exists_tx, validate_utc_timestamp,
 };
 use crate::tx::NewEvent;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use std::fmt;
 use terminalq_domain::bot::{BotId, BotVersion, HarnessId};
 use terminalq_domain::bot_run::{
-    BotRun, BotRunError, BotRunId, BotRunState, BudgetUsage, CancellationScope,
-    ExecutionGeneration, TurnBudget, TurnId,
+    BotRunError, BotRunId, BotRunState, BudgetUsage, CancellationScope, ExecutionGeneration,
+    TurnBudget, TurnId,
 };
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, Revision};
@@ -211,62 +212,49 @@ pub struct BotRunRecord {
 }
 
 impl BotRunRecord {
-    /// Reconstructs a domain [`BotRun`] reflecting this persisted state for
-    /// recovery and fencing checks.
-    pub fn to_domain_run(&self) -> Result<BotRun, BotRunStoreError> {
-        let budget = self
-            .budget
-            .to_turn_budget()
-            .map_err(|_| BotRunStoreError::CorruptData("stored bot_run budget out of bounds"))?;
-        let mut run = BotRun::new_root(
-            self.run_id.clone(),
-            self.turn_id.clone(),
-            self.room_id.clone(),
-            self.bot_id.clone(),
-            self.bot_version,
-            budget,
-            self.policy_revision,
-        );
-        match self.status {
-            BotRunState::Queued => {}
-            BotRunState::Running => {
-                run.transition_to(BotRunState::Running)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct running state"))?;
-            }
-            BotRunState::AwaitingApproval => {
-                run.transition_to(BotRunState::Running)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct running state"))?;
-                run.transition_to(BotRunState::AwaitingApproval)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct awaiting_approval"))?;
-            }
-            BotRunState::Completed => {
-                run.transition_to(BotRunState::Running)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct running state"))?;
-                run.transition_to(BotRunState::Completed)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct completed state"))?;
-            }
-            BotRunState::Failed => {
-                run.transition_to(BotRunState::Failed)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct failed state"))?;
-            }
-            BotRunState::Cancelled => {
-                run.transition_to(BotRunState::Cancelled)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct cancelled state"))?;
-            }
-            BotRunState::TimedOut => {
-                run.transition_to(BotRunState::TimedOut)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct timed_out state"))?;
-            }
-            BotRunState::Interrupted => {
-                run.mark_interrupted(self.has_uncertain_external_effect)
-                    .map_err(|_| BotRunStoreError::CorruptData("reconstruct interrupted state"))?;
-            }
+    /// Verifies in O(1) time that this persisted run can be safely recovered
+    /// without silently repeating uncertain external effects.
+    pub fn require_safe_recovery(&self) -> Result<(), BotRunError> {
+        if self.status != BotRunState::Interrupted {
+            return Err(BotRunError::RecoveryRequiresInterruptedState { state: self.status });
         }
-        while run.execution_generation() < self.execution_generation {
-            run.advance_execution_generation()
-                .map_err(|_| BotRunStoreError::CorruptData("generation advance overflow"))?;
+        if self.has_uncertain_external_effect {
+            return Err(BotRunError::UncertainExternalEffectBlocksRetry {
+                run_id: self.run_id.clone(),
+            });
         }
-        Ok(run)
+        Ok(())
+    }
+
+    /// Validates in O(1) time that an incoming worker output matches the
+    /// current `execution_generation` and that the run is currently `Running`.
+    pub fn validate_output_generation(
+        &self,
+        output_generation: ExecutionGeneration,
+    ) -> Result<(), BotRunError> {
+        if output_generation != self.execution_generation {
+            return Err(BotRunError::StaleExecutionGeneration {
+                expected: self.execution_generation,
+                actual: output_generation,
+            });
+        }
+        if self.status != BotRunState::Running {
+            return Err(BotRunError::OutputRejectedInState { state: self.status });
+        }
+        Ok(())
+    }
+
+    /// True when this persisted run (preserving `parent_run_id` / `root_run_id`
+    /// branch lineage) falls inside `scope`.
+    pub fn matches_cancellation_scope(&self, scope: &CancellationScope) -> bool {
+        match scope {
+            CancellationScope::Run(run_id) => &self.run_id == run_id,
+            CancellationScope::Branch { root_run_id } => &self.root_run_id == root_run_id,
+            CancellationScope::Bot { room_id, bot_id } => {
+                &self.room_id == room_id && &self.bot_id == bot_id
+            }
+            CancellationScope::Turn(turn_id) => &self.turn_id == turn_id,
+        }
     }
 }
 
@@ -508,7 +496,11 @@ impl BotRunStore {
     /// Creates a root `BotRun` in `queued` state and commits its initial
     /// `botrun.status` durable event in one `BEGIN IMMEDIATE` transaction.
     ///
-    /// Rejects disabled bots with [`RuntimeConflictCode::BotDisabled`].
+    /// Rejects disabled bots with [`RuntimeConflictCode::BotDisabled`],
+    /// validates `destination` against the room-narrowed effective processing
+    /// policy in `bot_room_grants` (failing closed to local-only when no grant
+    /// exists), verifies `policy_revision` against any active room grant, and
+    /// requires the initiating human principal to be a member of the room.
     pub async fn create_root_run(
         &self,
         cmd: CreateRootRunCommand,
@@ -535,36 +527,13 @@ impl BotRunStore {
                 "bot_id must match the contract identifier pattern",
             ));
         }
-        if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
-            errors.push(err);
-        }
-        if let Err(err) = cmd.destination.to_domain() {
-            errors.push(err);
-        } else if cmd.destination.kind == ProcessingDestinationKind::PaidApi {
-            errors.push(RuntimeValidationError::new(
-                "destination",
-                "paid_api_disabled_in_v1",
-                "paid API processing destinations are disabled in v1",
-            ));
-        }
-        if let Some(model_id) = cmd.selected_model_id.as_deref()
-            && (model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS)
-        {
-            errors.push(RuntimeValidationError::new(
-                "selected_model_id",
-                "invalid_length",
-                "selected_model_id must be 1..=128 non-blank characters",
-            ));
-        }
-        if let Some(harness) = cmd.selected_harness_id.as_ref()
-            && !is_valid_runtime_slug(harness.as_str())
-        {
-            errors.push(RuntimeValidationError::new(
-                "selected_harness_id",
-                "invalid_identifier",
-                "selected_harness_id must be a lowercase runtime slug",
-            ));
-        }
+        validate_dispatch_common_fields(
+            &cmd.destination,
+            cmd.selected_harness_id.as_ref(),
+            cmd.selected_model_id.as_deref(),
+            &cmd.occurred_at,
+            &mut errors,
+        );
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
         }
@@ -580,6 +549,7 @@ impl BotRunStore {
             "initiating_principal_id",
         )
         .await?;
+        ensure_room_member_tx(&mut tx, &cmd.room_id, &cmd.initiating_principal_id).await?;
 
         let existing: Option<String> =
             sqlx::query_scalar("SELECT run_id FROM bot_runs WHERE run_id = ?")
@@ -595,7 +565,16 @@ impl BotRunStore {
 
         let bot_dispatch =
             load_active_bot_dispatch_tx(&mut tx, &cmd.bot_id, cmd.bot_version).await?;
-        validate_destination_against_policy(&cmd.destination, &bot_dispatch.processing_policy)?;
+        enforce_room_dispatch_policy_tx(
+            &mut tx,
+            &cmd.room_id,
+            &cmd.bot_id,
+            &bot_dispatch.processing_policy,
+            &cmd.destination,
+            cmd.policy_revision,
+        )
+        .await?;
+
         let selected_harness = cmd
             .selected_harness_id
             .unwrap_or(bot_dispatch.default_harness_id);
@@ -603,52 +582,28 @@ impl BotRunStore {
             .selected_model_id
             .unwrap_or(bot_dispatch.default_model_id);
 
-        sqlx::query(
-            "INSERT INTO bot_runs (
-                run_id, turn_id, room_id, bot_id, bot_version,
-                bot_principal_id, initiating_principal_id, parent_run_id, root_run_id,
-                status, revision, execution_generation, execution_mode,
-                selected_harness_id, actual_harness_id, selected_model_id, actual_model_id,
-                destination_kind, destination_json, policy_revision,
-                remaining_time_ms, remaining_tokens, remaining_tool_calls, remaining_handoffs,
-                elapsed_ms, tokens_used, tool_calls_used,
-                has_uncertain_external_effect, completion_outcome,
-                context_receipt_json, contribution_id, failure_code, failure_detail,
-                started_at, completed_at, created_at, updated_at
-             ) VALUES (
-                ?, ?, ?, ?, ?,
-                ?, ?, NULL, ?,
-                'queued', 1, 1, ?,
-                ?, NULL, ?, NULL,
-                ?, ?, ?,
-                ?, ?, ?, ?,
-                0, 0, 0,
-                0, NULL,
-                NULL, NULL, NULL, NULL,
-                NULL, NULL, ?, ?
-             )",
+        insert_queued_bot_run_tx(
+            &mut tx,
+            NewBotRunRow {
+                run_id: &cmd.run_id,
+                turn_id: &cmd.turn_id,
+                room_id: &cmd.room_id,
+                bot_id: &cmd.bot_id,
+                bot_version: bot_dispatch.bot_version,
+                bot_principal_id: &bot_dispatch.bot_principal_id,
+                initiating_principal_id: &cmd.initiating_principal_id,
+                parent_run_id: None,
+                root_run_id: &cmd.run_id,
+                execution_mode: cmd.execution_mode,
+                selected_harness_id: &selected_harness,
+                selected_model_id: &selected_model,
+                destination_kind: cmd.destination.kind,
+                destination_json: &destination_json,
+                policy_revision: cmd.policy_revision,
+                budget: cmd.budget,
+                occurred_at: &cmd.occurred_at,
+            },
         )
-        .bind(cmd.run_id.as_str())
-        .bind(cmd.turn_id.as_str())
-        .bind(cmd.room_id.as_str())
-        .bind(cmd.bot_id.as_str())
-        .bind(i64::from(bot_dispatch.bot_version.get()))
-        .bind(bot_dispatch.bot_principal_id.as_str())
-        .bind(cmd.initiating_principal_id.as_str())
-        .bind(cmd.run_id.as_str())
-        .bind(cmd.execution_mode.as_str())
-        .bind(selected_harness.as_str())
-        .bind(&selected_model)
-        .bind(cmd.destination.kind.as_str())
-        .bind(&destination_json)
-        .bind(cmd.policy_revision.as_i64())
-        .bind(checked_i64(cmd.budget.remaining_time_ms())?)
-        .bind(checked_i64(cmd.budget.remaining_tokens())?)
-        .bind(i64::from(cmd.budget.remaining_tool_calls()))
-        .bind(i64::from(cmd.budget.remaining_handoffs()))
-        .bind(&cmd.occurred_at)
-        .bind(&cmd.occurred_at)
-        .execute(&mut *tx)
         .await?;
 
         let run = load_run_by_id_tx(&mut tx, &cmd.run_id).await?;
@@ -689,8 +644,10 @@ impl BotRunStore {
     }
 
     /// Spawns a child handoff run bounded by the parent's remaining budgets,
-    /// atomically deducting the allocated budget from the parent and emitting
-    /// ordered `botrun.status` events for both parent and child.
+    /// enforcing the child bot's room-narrowed effective processing policy and
+    /// `policy_revision`, atomically deducting the allocated budget from the
+    /// parent and emitting ordered `botrun.status` events for both parent and
+    /// child.
     pub async fn spawn_handoff_run(
         &self,
         cmd: SpawnHandoffRunCommand,
@@ -710,27 +667,13 @@ impl BotRunStore {
                 "child_bot_id must match the contract identifier pattern",
             ));
         }
-        if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
-            errors.push(err);
-        }
-        if let Err(err) = cmd.destination.to_domain() {
-            errors.push(err);
-        } else if cmd.destination.kind == ProcessingDestinationKind::PaidApi {
-            errors.push(RuntimeValidationError::new(
-                "destination",
-                "paid_api_disabled_in_v1",
-                "paid API processing destinations are disabled in v1",
-            ));
-        }
-        if let Some(model_id) = cmd.selected_model_id.as_deref()
-            && (model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS)
-        {
-            errors.push(RuntimeValidationError::new(
-                "selected_model_id",
-                "invalid_length",
-                "selected_model_id must be 1..=128 non-blank characters",
-            ));
-        }
+        validate_dispatch_common_fields(
+            &cmd.destination,
+            cmd.selected_harness_id.as_ref(),
+            cmd.selected_model_id.as_deref(),
+            &cmd.occurred_at,
+            &mut errors,
+        );
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
         }
@@ -788,9 +731,19 @@ impl BotRunStore {
             });
         }
 
+        ensure_room_member_tx(&mut tx, &parent.room_id, &parent.initiating_principal_id).await?;
         let child_bot =
             load_active_bot_dispatch_tx(&mut tx, &cmd.child_bot_id, cmd.child_bot_version).await?;
-        validate_destination_against_policy(&cmd.destination, &child_bot.processing_policy)?;
+        enforce_room_dispatch_policy_tx(
+            &mut tx,
+            &parent.room_id,
+            &cmd.child_bot_id,
+            &child_bot.processing_policy,
+            &cmd.destination,
+            parent.policy_revision,
+        )
+        .await?;
+
         let parent_budget = parent.budget.to_turn_budget()?;
         let (updated_parent_budget, child_budget) = parent_budget
             .derive_handoff_budget(cmd.requested_budget)
@@ -851,53 +804,28 @@ impl BotRunStore {
             .unwrap_or(child_bot.default_harness_id);
         let selected_model = cmd.selected_model_id.unwrap_or(child_bot.default_model_id);
 
-        sqlx::query(
-            "INSERT INTO bot_runs (
-                run_id, turn_id, room_id, bot_id, bot_version,
-                bot_principal_id, initiating_principal_id, parent_run_id, root_run_id,
-                status, revision, execution_generation, execution_mode,
-                selected_harness_id, actual_harness_id, selected_model_id, actual_model_id,
-                destination_kind, destination_json, policy_revision,
-                remaining_time_ms, remaining_tokens, remaining_tool_calls, remaining_handoffs,
-                elapsed_ms, tokens_used, tool_calls_used,
-                has_uncertain_external_effect, completion_outcome,
-                context_receipt_json, contribution_id, failure_code, failure_detail,
-                started_at, completed_at, created_at, updated_at
-             ) VALUES (
-                ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                'queued', 1, 1, ?,
-                ?, NULL, ?, NULL,
-                ?, ?, ?,
-                ?, ?, ?, ?,
-                0, 0, 0,
-                0, NULL,
-                NULL, NULL, NULL, NULL,
-                NULL, NULL, ?, ?
-             )",
+        insert_queued_bot_run_tx(
+            &mut tx,
+            NewBotRunRow {
+                run_id: &cmd.child_run_id,
+                turn_id: &parent.turn_id,
+                room_id: &parent.room_id,
+                bot_id: &cmd.child_bot_id,
+                bot_version: child_bot.bot_version,
+                bot_principal_id: &child_bot.bot_principal_id,
+                initiating_principal_id: &parent.initiating_principal_id,
+                parent_run_id: Some(&parent.run_id),
+                root_run_id: &parent.root_run_id,
+                execution_mode: cmd.execution_mode,
+                selected_harness_id: &selected_harness,
+                selected_model_id: &selected_model,
+                destination_kind: cmd.destination.kind,
+                destination_json: &destination_json,
+                policy_revision: parent.policy_revision,
+                budget: child_budget,
+                occurred_at: &cmd.occurred_at,
+            },
         )
-        .bind(cmd.child_run_id.as_str())
-        .bind(parent.turn_id.as_str())
-        .bind(parent.room_id.as_str())
-        .bind(cmd.child_bot_id.as_str())
-        .bind(i64::from(child_bot.bot_version.get()))
-        .bind(child_bot.bot_principal_id.as_str())
-        .bind(parent.initiating_principal_id.as_str())
-        .bind(parent.run_id.as_str())
-        .bind(parent.root_run_id.as_str())
-        .bind(cmd.execution_mode.as_str())
-        .bind(selected_harness.as_str())
-        .bind(&selected_model)
-        .bind(cmd.destination.kind.as_str())
-        .bind(&destination_json)
-        .bind(parent.policy_revision.as_i64())
-        .bind(checked_i64(child_budget.remaining_time_ms())?)
-        .bind(checked_i64(child_budget.remaining_tokens())?)
-        .bind(i64::from(child_budget.remaining_tool_calls()))
-        .bind(i64::from(child_budget.remaining_handoffs()))
-        .bind(&cmd.occurred_at)
-        .bind(&cmd.occurred_at)
-        .execute(&mut *tx)
         .await?;
 
         let child = load_run_by_id_tx(&mut tx, &cmd.child_run_id).await?;
@@ -1327,6 +1255,15 @@ impl BotRunStore {
                 )),
             }
         }
+        validate_transition_fields_for_target(
+            cmd.target_state,
+            cmd.completion_outcome,
+            cmd.contribution_id.as_ref(),
+            cmd.failure_code.as_deref(),
+            cmd.failure_detail.as_deref(),
+            cmd.has_uncertain_external_effect,
+            &mut errors,
+        );
         if !errors.is_empty() {
             return Err(BotRunStoreError::Validation(errors));
         }
@@ -1433,7 +1370,53 @@ impl BotRunStore {
             .checked_add(cmd.budget_usage.tool_calls_used)
             .ok_or(BotRunStoreError::CorruptData("tool_calls_used overflow"))?;
 
-        // 5. Monotonic generation & uncertain-effect rules.
+        // 5. Reconcile active approvals and tool calls on terminal transitions
+        //    so non-Cancelled terminal states never leave dangling pending
+        //    approvals or active tool invocations.
+        let mut reconciled_uncertain_tool_calls = false;
+        if cmd.target_state.is_terminal() {
+            let _ = cancel_run_approvals_tx(
+                &mut tx,
+                &current.room_id,
+                &current.run_id,
+                cmd.actor_principal_id.as_ref(),
+                &cmd.occurred_at,
+            )
+            .await?;
+            if cmd.target_state == BotRunState::Interrupted {
+                let (uncertain_ids, _cancelled_ids, had_existing_uncertain) =
+                    reconcile_run_tool_calls_for_interruption_tx(
+                        &mut tx,
+                        &current.room_id,
+                        &current.run_id,
+                        cmd.actor_principal_id.as_ref(),
+                        &cmd.occurred_at,
+                    )
+                    .await?;
+                reconciled_uncertain_tool_calls =
+                    !uncertain_ids.is_empty() || had_existing_uncertain;
+            } else if cmd.target_state != BotRunState::Completed {
+                let summary = match cmd.target_state {
+                    BotRunState::Cancelled => {
+                        "Tool call cancelled because owning BotRun transitioned to cancelled."
+                    }
+                    BotRunState::TimedOut => "Tool call cancelled because owning BotRun timed out.",
+                    BotRunState::Failed => "Tool call cancelled because owning BotRun failed.",
+                    _ => "Tool call cancelled because owning BotRun terminated.",
+                };
+                let _ = cancel_run_tool_calls_tx(
+                    &mut tx,
+                    &current.room_id,
+                    &current.run_id,
+                    cmd.actor_principal_id.as_ref(),
+                    summary,
+                    &cmd.occurred_at,
+                )
+                .await?;
+            }
+        }
+
+        // 6. Monotonic generation & uncertain-effect rules.
         let next_generation = if matches!(
             cmd.target_state,
             BotRunState::Cancelled | BotRunState::TimedOut | BotRunState::Interrupted
@@ -1452,20 +1435,30 @@ impl BotRunStore {
 
         let next_uncertain = if cmd.target_state == BotRunState::Interrupted {
             current.has_uncertain_external_effect
+                || reconciled_uncertain_tool_calls
                 || cmd.has_uncertain_external_effect.unwrap_or(true)
         } else {
             current.has_uncertain_external_effect
                 || cmd.has_uncertain_external_effect.unwrap_or(false)
         };
 
-        let next_outcome = cmd.completion_outcome.or(match cmd.target_state {
+        let next_outcome = match cmd.target_state {
+            BotRunState::Queued | BotRunState::Running | BotRunState::AwaitingApproval => None,
+            BotRunState::Completed => Some(
+                cmd.completion_outcome
+                    .unwrap_or(CompletionOutcome::Complete),
+            ),
+            BotRunState::Failed => cmd.completion_outcome,
             BotRunState::Cancelled => Some(CompletionOutcome::Cancelled),
             BotRunState::TimedOut => Some(CompletionOutcome::TimedOut),
-            BotRunState::Interrupted if next_uncertain => {
-                Some(CompletionOutcome::InterruptedUncertain)
+            BotRunState::Interrupted => {
+                if next_uncertain {
+                    Some(CompletionOutcome::InterruptedUncertain)
+                } else {
+                    None
+                }
             }
-            _ => current.completion_outcome,
-        });
+        };
 
         let started_at = if current.started_at.is_none() && cmd.target_state == BotRunState::Running
         {
@@ -1492,19 +1485,25 @@ impl BotRunStore {
             .context_receipt_json
             .as_deref()
             .or(current.context_receipt_json.as_deref());
-        let contribution_id = cmd
-            .contribution_id
-            .as_ref()
-            .map(ResourceId::as_str)
-            .or(current.contribution_id.as_ref().map(ResourceId::as_str));
-        let failure_code = cmd
-            .failure_code
-            .as_deref()
-            .or(current.failure_code.as_deref());
-        let failure_detail = cmd
-            .failure_detail
-            .as_deref()
-            .or(current.failure_detail.as_deref());
+        let contribution_id = if cmd.target_state == BotRunState::Completed {
+            cmd.contribution_id
+                .as_ref()
+                .map(ResourceId::as_str)
+                .or(current.contribution_id.as_ref().map(ResourceId::as_str))
+        } else {
+            None
+        };
+        let (failure_code, failure_detail) = if matches!(
+            cmd.target_state,
+            BotRunState::Failed
+                | BotRunState::Cancelled
+                | BotRunState::TimedOut
+                | BotRunState::Interrupted
+        ) {
+            (cmd.failure_code.as_deref(), cmd.failure_detail.as_deref())
+        } else {
+            (None, None)
+        };
 
         let updated = sqlx::query(
             "UPDATE bot_runs
@@ -1562,26 +1561,6 @@ impl BotRunStore {
                 code: RuntimeConflictCode::StaleRevision,
                 detail: "bot run changed concurrently inside transaction".to_owned(),
             });
-        }
-
-        if cmd.target_state == BotRunState::Cancelled {
-            let _ = cancel_run_approvals_tx(
-                &mut tx,
-                &current.room_id,
-                &current.run_id,
-                cmd.actor_principal_id.as_ref(),
-                &cmd.occurred_at,
-            )
-            .await?;
-            let _ = cancel_run_tool_calls_tx(
-                &mut tx,
-                &current.room_id,
-                &current.run_id,
-                cmd.actor_principal_id.as_ref(),
-                "Tool call cancelled because owning BotRun transitioned to cancelled.",
-                &cmd.occurred_at,
-            )
-            .await?;
         }
 
         if cmd.target_state.is_terminal() {
@@ -1832,12 +1811,8 @@ impl BotRunStore {
         let mut already_terminal_run_ids = Vec::new();
 
         for run in scoped_runs {
-            if run.status.is_terminal() {
-                already_terminal_run_ids.push(run.run_id);
-                continue;
-            }
-
-            // 1. Propagate cancellation to pending/approved unconsumed approvals.
+            // 1. Propagate cancellation to pending/approved unconsumed approvals
+            //    (including any residual approvals on already-terminal runs).
             let approvals_cancelled = cancel_run_approvals_tx(
                 &mut tx,
                 &run.room_id,
@@ -1848,7 +1823,8 @@ impl BotRunStore {
             .await?;
             cancelled_approval_ids.extend(approvals_cancelled);
 
-            // 2. Propagate cancellation to active tool calls.
+            // 2. Propagate cancellation to active tool calls (including any
+            //    residual active calls on already-terminal runs).
             let tool_calls_cancelled = cancel_run_tool_calls_tx(
                 &mut tx,
                 &run.room_id,
@@ -1860,6 +1836,11 @@ impl BotRunStore {
             .await?;
             cancelled_tool_call_ids.extend(tool_calls_cancelled);
 
+            if run.status.is_terminal() {
+                already_terminal_run_ids.push(run.run_id);
+                continue;
+            }
+
             // 3. Advance execution_generation + revision and mark run cancelled.
             let next_generation = run
                 .execution_generation
@@ -1870,7 +1851,7 @@ impl BotRunStore {
                 .checked_next()
                 .map_err(|_| BotRunStoreError::CorruptData("bot run revision overflow"))?;
 
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE bot_runs
                  SET status = 'cancelled',
                      revision = ?,
@@ -1893,6 +1874,12 @@ impl BotRunStore {
             .bind(run.execution_generation.as_i64())
             .execute(&mut *tx)
             .await?;
+            if updated.rows_affected() != 1 {
+                return Err(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: "bot run changed concurrently during scoped cancellation".to_owned(),
+                });
+            }
 
             sqlx::query("DELETE FROM bot_run_leases WHERE run_id = ?")
                 .bind(run.run_id.as_str())
@@ -2152,15 +2139,335 @@ async fn load_active_bot_dispatch_tx(
     })
 }
 
+fn validate_dispatch_common_fields(
+    destination: &ProcessingDestinationRecord,
+    selected_harness_id: Option<&HarnessId>,
+    selected_model_id: Option<&str>,
+    occurred_at: &str,
+    errors: &mut Vec<RuntimeValidationError>,
+) {
+    if let Err(err) = validate_utc_timestamp(occurred_at, "occurred_at") {
+        errors.push(err);
+    }
+    if let Err(err) = destination.to_domain() {
+        errors.push(err);
+    } else if destination.kind == ProcessingDestinationKind::PaidApi {
+        errors.push(RuntimeValidationError::new(
+            "destination",
+            "paid_api_disabled_in_v1",
+            "paid API processing destinations are disabled in v1",
+        ));
+    }
+    if let Some(model_id) = selected_model_id
+        && (model_id.trim().is_empty() || model_id.chars().count() > MAX_MODEL_ID_CHARS)
+    {
+        errors.push(RuntimeValidationError::new(
+            "selected_model_id",
+            "invalid_length",
+            "selected_model_id must be 1..=128 non-blank characters",
+        ));
+    }
+    if let Some(harness) = selected_harness_id
+        && !is_valid_runtime_slug(harness.as_str())
+    {
+        errors.push(RuntimeValidationError::new(
+            "selected_harness_id",
+            "invalid_identifier",
+            "selected_harness_id must be a lowercase runtime slug",
+        ));
+    }
+}
+
+fn validate_transition_fields_for_target(
+    target_state: BotRunState,
+    completion_outcome: Option<CompletionOutcome>,
+    contribution_id: Option<&ResourceId>,
+    failure_code: Option<&str>,
+    failure_detail: Option<&str>,
+    has_uncertain_external_effect: Option<bool>,
+    errors: &mut Vec<RuntimeValidationError>,
+) {
+    match target_state {
+        BotRunState::Queued | BotRunState::Running | BotRunState::AwaitingApproval => {
+            if completion_outcome.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "non-terminal transitions must not set completion_outcome",
+                ));
+            }
+            if contribution_id.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "incompatible_with_state",
+                    "non-terminal transitions must not set contribution_id",
+                ));
+            }
+            if failure_code.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "failure_code",
+                    "incompatible_with_state",
+                    "non-terminal transitions must not set failure_code",
+                ));
+            }
+            if failure_detail.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "failure_detail",
+                    "incompatible_with_state",
+                    "non-terminal transitions must not set failure_detail",
+                ));
+            }
+        }
+        BotRunState::Completed => {
+            if let Some(outcome) = completion_outcome
+                && !matches!(
+                    outcome,
+                    CompletionOutcome::Complete | CompletionOutcome::Partial
+                )
+            {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "completed transitions only allow complete or partial outcomes",
+                ));
+            }
+            if failure_code.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "failure_code",
+                    "incompatible_with_state",
+                    "completed transitions must not set failure_code",
+                ));
+            }
+            if failure_detail.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "failure_detail",
+                    "incompatible_with_state",
+                    "completed transitions must not set failure_detail",
+                ));
+            }
+        }
+        BotRunState::Failed => {
+            if let Some(outcome) = completion_outcome
+                && !matches!(
+                    outcome,
+                    CompletionOutcome::FailedMissingEvidence
+                        | CompletionOutcome::FailedMissingSynthesis
+                        | CompletionOutcome::FailedProvider
+                        | CompletionOutcome::FailedAuthorization
+                        | CompletionOutcome::FailedInvalidOutput
+                        | CompletionOutcome::FailedUnavailableSelection
+                )
+            {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "failed transitions only allow failed_* completion outcomes",
+                ));
+            }
+            if contribution_id.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "incompatible_with_state",
+                    "failed transitions must not set contribution_id",
+                ));
+            }
+        }
+        BotRunState::Cancelled => {
+            if let Some(outcome) = completion_outcome
+                && outcome != CompletionOutcome::Cancelled
+            {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "cancelled transitions only allow the cancelled completion outcome",
+                ));
+            }
+            if contribution_id.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "incompatible_with_state",
+                    "cancelled transitions must not set contribution_id",
+                ));
+            }
+        }
+        BotRunState::TimedOut => {
+            if let Some(outcome) = completion_outcome
+                && outcome != CompletionOutcome::TimedOut
+            {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "timed_out transitions only allow the timed_out completion outcome",
+                ));
+            }
+            if contribution_id.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "incompatible_with_state",
+                    "timed_out transitions must not set contribution_id",
+                ));
+            }
+        }
+        BotRunState::Interrupted => {
+            let explicit_uncertain = has_uncertain_external_effect.unwrap_or(true);
+            if let Some(outcome) = completion_outcome
+                && (outcome != CompletionOutcome::InterruptedUncertain || !explicit_uncertain)
+            {
+                errors.push(RuntimeValidationError::new(
+                    "completion_outcome",
+                    "incompatible_with_state",
+                    "interrupted transitions only allow interrupted_uncertain when uncertain",
+                ));
+            }
+            if contribution_id.is_some() {
+                errors.push(RuntimeValidationError::new(
+                    "contribution_id",
+                    "incompatible_with_state",
+                    "interrupted transitions must not set contribution_id",
+                ));
+            }
+        }
+    }
+}
+
+struct NewBotRunRow<'a> {
+    run_id: &'a BotRunId,
+    turn_id: &'a TurnId,
+    room_id: &'a RoomId,
+    bot_id: &'a BotId,
+    bot_version: BotVersion,
+    bot_principal_id: &'a PrincipalId,
+    initiating_principal_id: &'a PrincipalId,
+    parent_run_id: Option<&'a BotRunId>,
+    root_run_id: &'a BotRunId,
+    execution_mode: ExecutionMode,
+    selected_harness_id: &'a HarnessId,
+    selected_model_id: &'a str,
+    destination_kind: ProcessingDestinationKind,
+    destination_json: &'a str,
+    policy_revision: Revision,
+    budget: TurnBudget,
+    occurred_at: &'a str,
+}
+
+async fn insert_queued_bot_run_tx(
+    conn: &mut SqliteConnection,
+    row: NewBotRunRow<'_>,
+) -> Result<(), BotRunStoreError> {
+    sqlx::query(
+        "INSERT INTO bot_runs (
+            run_id, turn_id, room_id, bot_id, bot_version,
+            bot_principal_id, initiating_principal_id, parent_run_id, root_run_id,
+            status, revision, execution_generation, execution_mode,
+            selected_harness_id, actual_harness_id, selected_model_id, actual_model_id,
+            destination_kind, destination_json, policy_revision,
+            remaining_time_ms, remaining_tokens, remaining_tool_calls, remaining_handoffs,
+            elapsed_ms, tokens_used, tool_calls_used,
+            has_uncertain_external_effect, completion_outcome,
+            context_receipt_json, contribution_id, failure_code, failure_detail,
+            started_at, completed_at, created_at, updated_at
+         ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            'queued', 1, 1, ?,
+            ?, NULL, ?, NULL,
+            ?, ?, ?,
+            ?, ?, ?, ?,
+            0, 0, 0,
+            0, NULL,
+            NULL, NULL, NULL, NULL,
+            NULL, NULL, ?, ?
+         )",
+    )
+    .bind(row.run_id.as_str())
+    .bind(row.turn_id.as_str())
+    .bind(row.room_id.as_str())
+    .bind(row.bot_id.as_str())
+    .bind(i64::from(row.bot_version.get()))
+    .bind(row.bot_principal_id.as_str())
+    .bind(row.initiating_principal_id.as_str())
+    .bind(row.parent_run_id.map(BotRunId::as_str))
+    .bind(row.root_run_id.as_str())
+    .bind(row.execution_mode.as_str())
+    .bind(row.selected_harness_id.as_str())
+    .bind(row.selected_model_id)
+    .bind(row.destination_kind.as_str())
+    .bind(row.destination_json)
+    .bind(row.policy_revision.as_i64())
+    .bind(checked_i64(row.budget.remaining_time_ms())?)
+    .bind(checked_i64(row.budget.remaining_tokens())?)
+    .bind(i64::from(row.budget.remaining_tool_calls()))
+    .bind(i64::from(row.budget.remaining_handoffs()))
+    .bind(row.occurred_at)
+    .bind(row.occurred_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn enforce_room_dispatch_policy_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    bot_id: &BotId,
+    declared_policy: &ProcessingPolicyRecord,
+    destination: &ProcessingDestinationRecord,
+    policy_revision: Revision,
+) -> Result<(), BotRunStoreError> {
+    let grant = load_room_grant_tx(conn, room_id, bot_id)
+        .await
+        .map_err(|err| match err {
+            crate::runtime_bots::RuntimeBotStoreError::Storage(sql_err) => {
+                BotRunStoreError::Storage(sql_err)
+            }
+            crate::runtime_bots::RuntimeBotStoreError::CorruptData(msg) => {
+                BotRunStoreError::CorruptData(msg)
+            }
+            other => BotRunStoreError::Forbidden(other.to_string()),
+        })?;
+    if let Some(grant) = grant.as_ref() {
+        let active_rev = Revision::new(grant.policy_revision)
+            .map_err(|_| BotRunStoreError::CorruptData("invalid stored room grant revision"))?;
+        if policy_revision != active_rev {
+            return Err(BotRunStoreError::Conflict {
+                code: RuntimeConflictCode::StalePolicyRevision,
+                detail: format!(
+                    "dispatch policy_revision {} does not match active room grant policy_revision {}",
+                    policy_revision, active_rev
+                ),
+            });
+        }
+    }
+    let effective_policy = effective_processing_policy_for_room(declared_policy, grant.as_ref());
+    validate_destination_against_policy(destination, &effective_policy)
+}
+
+async fn ensure_room_member_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    principal_id: &PrincipalId,
+) -> Result<(), BotRunStoreError> {
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(principal_id.as_str())
+    .fetch_one(conn)
+    .await?;
+    if is_member {
+        Ok(())
+    } else {
+        Err(BotRunStoreError::Forbidden(format!(
+            "principal {} is not a member of room {}",
+            principal_id, room_id
+        )))
+    }
+}
+
 async fn ensure_room_exists_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
 ) -> Result<(), BotRunStoreError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
-        .bind(room_id.as_str())
-        .fetch_one(conn)
-        .await?;
-    if exists {
+    if room_exists_tx(conn, room_id).await? {
         Ok(())
     } else {
         Err(BotRunStoreError::NotFound(format!(
@@ -2175,11 +2482,7 @@ async fn ensure_human_principal_tx(
     principal_id: &PrincipalId,
     field: &'static str,
 ) -> Result<(), BotRunStoreError> {
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
-        .bind(principal_id.as_str())
-        .fetch_optional(conn)
-        .await?;
-    match kind.as_deref() {
+    match principal_kind_tx(conn, principal_id).await?.as_deref() {
         Some("human") => Ok(()),
         Some("bot") => Err(BotRunStoreError::Forbidden(format!(
             "{field} must be a human principal, not a bot"
@@ -2694,7 +2997,7 @@ pub(crate) async fn cancel_run_approvals_tx(
         let next_rev = current_rev
             .checked_next()
             .map_err(|_| BotRunStoreError::CorruptData("approval revision overflow"))?;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE approvals
              SET status = 'cancelled',
                  revision = ?,
@@ -2707,6 +3010,12 @@ pub(crate) async fn cancel_run_approvals_tx(
         .bind(current_rev.as_i64())
         .execute(&mut *conn)
         .await?;
+        if updated.rows_affected() != 1 {
+            return Err(BotRunStoreError::Conflict {
+                code: RuntimeConflictCode::StaleRevision,
+                detail: "approval changed concurrently during cancellation".to_owned(),
+            });
+        }
 
         let payload = json!({
             "approval_id": approval_id,
@@ -2739,21 +3048,27 @@ pub(crate) async fn cancel_run_approvals_tx(
     Ok(cancelled_ids)
 }
 
-pub(crate) type ActiveToolCallRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-    String,
-    Option<String>,
-    String,
-    String,
-);
+#[derive(sqlx::FromRow)]
+pub(crate) struct ActiveToolCallRow {
+    pub(crate) room_id: String,
+    pub(crate) tool_call_id: String,
+    pub(crate) run_id: String,
+    pub(crate) turn_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) tool_id: String,
+    pub(crate) tool_version: String,
+    pub(crate) status: String,
+    pub(crate) revision: i64,
+    pub(crate) execution_generation: i64,
+    pub(crate) execution_mode: String,
+    pub(crate) approval_id: Option<String>,
+    pub(crate) evidence_ids_json: String,
+    pub(crate) safe_input_summary: String,
+}
+
+pub(crate) const ACTIVE_TOOL_CALL_SELECT_COLUMNS: &str = "room_id, tool_call_id, run_id, turn_id, \
+    bot_id, tool_id, tool_version, status, revision, execution_generation, execution_mode, \
+    approval_id, evidence_ids_json, safe_input_summary";
 
 pub(crate) async fn cancel_run_tool_calls_tx(
     conn: &mut SqliteConnection,
@@ -2763,19 +3078,18 @@ pub(crate) async fn cancel_run_tool_calls_tx(
     outcome_summary: &str,
     occurred_at: &str,
 ) -> Result<Vec<String>, BotRunStoreError> {
-    let rows: Vec<ActiveToolCallRow> = sqlx::query_as(
-        "SELECT tool_call_id, run_id, turn_id, bot_id, tool_id, tool_version, status,
-                revision, execution_generation, execution_mode, approval_id,
-                evidence_ids_json, safe_input_summary
+    let sql = format!(
+        "SELECT {ACTIVE_TOOL_CALL_SELECT_COLUMNS}
          FROM tool_calls
          WHERE room_id = ? AND run_id = ?
            AND status IN ('requested', 'awaiting_approval', 'authorized', 'running')
-         ORDER BY requested_at ASC, tool_call_id ASC",
-    )
-    .bind(room_id.as_str())
-    .bind(run_id.as_str())
-    .fetch_all(&mut *conn)
-    .await?;
+         ORDER BY requested_at ASC, tool_call_id ASC"
+    );
+    let rows: Vec<ActiveToolCallRow> = sqlx::query_as(&sql)
+        .bind(room_id.as_str())
+        .bind(run_id.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
 
     let mut cancelled_ids = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2794,6 +3108,71 @@ pub(crate) async fn cancel_run_tool_calls_tx(
     Ok(cancelled_ids)
 }
 
+pub(crate) async fn reconcile_run_tool_calls_for_interruption_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    run_id: &BotRunId,
+    actor_principal_id: Option<&PrincipalId>,
+    occurred_at: &str,
+) -> Result<(Vec<String>, Vec<String>, bool), BotRunStoreError> {
+    let has_existing_uncertain: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM tool_calls
+             WHERE room_id = ? AND run_id = ? AND status = 'uncertain'
+         )",
+    )
+    .bind(room_id.as_str())
+    .bind(run_id.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+
+    let sql = format!(
+        "SELECT {ACTIVE_TOOL_CALL_SELECT_COLUMNS}
+         FROM tool_calls
+         WHERE room_id = ? AND run_id = ?
+           AND status IN ('requested', 'awaiting_approval', 'authorized', 'running')
+         ORDER BY requested_at ASC, tool_call_id ASC"
+    );
+    let rows: Vec<ActiveToolCallRow> = sqlx::query_as(&sql)
+        .bind(room_id.as_str())
+        .bind(run_id.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+
+    let mut uncertain_ids = Vec::new();
+    let mut cancelled_ids = Vec::new();
+    for row in rows {
+        let was_running = row.status == "running";
+        let (target_status, summary) = if was_running {
+            (
+                "uncertain",
+                "Tool invocation was dispatched without confirmation before interruption; requires reconciliation.",
+            )
+        } else {
+            (
+                "cancelled",
+                "Pending tool invocation cancelled during interruption before execution.",
+            )
+        };
+        let id = transition_tool_call_terminal_tx(
+            conn,
+            room_id,
+            row,
+            target_status,
+            summary,
+            actor_principal_id,
+            occurred_at,
+        )
+        .await?;
+        if was_running {
+            uncertain_ids.push(id);
+        } else {
+            cancelled_ids.push(id);
+        }
+    }
+    Ok((uncertain_ids, cancelled_ids, has_existing_uncertain))
+}
+
 pub(crate) async fn transition_tool_call_terminal_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
@@ -2803,28 +3182,29 @@ pub(crate) async fn transition_tool_call_terminal_tx(
     actor_principal_id: Option<&PrincipalId>,
     occurred_at: &str,
 ) -> Result<String, BotRunStoreError> {
-    let (
+    let ActiveToolCallRow {
+        room_id: _row_room_id,
         tool_call_id,
         run_id,
         turn_id,
         bot_id,
         tool_id,
         tool_version,
-        _current_status,
+        status: _current_status,
         revision,
         execution_generation,
         execution_mode,
         approval_id,
         evidence_ids_json,
         safe_input_summary,
-    ) = row;
+    } = row;
     let current_rev = Revision::from_i64(revision)
         .map_err(|_| BotRunStoreError::CorruptData("invalid tool_call revision"))?;
     let next_rev = current_rev
         .checked_next()
         .map_err(|_| BotRunStoreError::CorruptData("tool_call revision overflow"))?;
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE tool_calls
          SET status = ?,
              revision = ?,
@@ -2840,6 +3220,12 @@ pub(crate) async fn transition_tool_call_terminal_tx(
     .bind(current_rev.as_i64())
     .execute(&mut *conn)
     .await?;
+    if updated.rows_affected() != 1 {
+        return Err(BotRunStoreError::Conflict {
+            code: RuntimeConflictCode::StaleRevision,
+            detail: "tool call changed concurrently during terminal transition".to_owned(),
+        });
+    }
 
     let evidence_ids: Vec<String> = serde_json::from_str(&evidence_ids_json)
         .map_err(|_| BotRunStoreError::CorruptData("invalid tool_call evidence_ids_json"))?;

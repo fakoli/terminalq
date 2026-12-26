@@ -24,12 +24,12 @@ use terminalq_store::bot_runs::{
     TransitionBotRunCommand,
 };
 use terminalq_store::events::{
-    EventStore, ReplayCursor, ReplayDecision, ReplayLimits, ReplayPageDecision,
+    EventStore, EventStoreError, ReplayCursor, ReplayDecision, ReplayLimits, ReplayPageDecision,
 };
-use terminalq_store::run_recovery::{RestartRecoveryCommand, RunRecoveryStore};
+use terminalq_store::run_recovery::{RestartRecoveryCommand, RunRecoveryError, RunRecoveryStore};
 use terminalq_store::runtime_bots::{
     ProcessingDestinationRecord, ProcessingPolicyRecord, RegisterBotCommand, RuntimeBotStore,
-    RuntimeConflictCode,
+    RuntimeConflictCode, UpsertBotRoomGrantCommand,
 };
 use terminalq_store::startup;
 
@@ -1227,10 +1227,9 @@ async fn restart_recovery_reconciles_inflight_runs_to_uncertain_and_replay_initi
         vec!["tc_crash_running"]
     );
 
-    // Domain safe-recovery check MUST refuse silent retry on uncertain external effect.
-    let domain_inflight = rec_inflight.run.to_domain_run().unwrap();
+    // Domain safe-recovery check MUST refuse silent retry on uncertain external effect (O(1)).
     assert!(matches!(
-        domain_inflight.require_safe_recovery(),
+        rec_inflight.run.require_safe_recovery(),
         Err(BotRunError::UncertainExternalEffectBlocksRetry { .. })
     ));
 
@@ -1261,14 +1260,7 @@ async fn restart_recovery_reconciles_inflight_runs_to_uncertain_and_replay_initi
     assert_eq!(rec_queued.run.status, BotRunState::Interrupted);
     assert!(!rec_queued.run.has_uncertain_external_effect);
     assert!(!rec_queued.requires_reconciliation);
-    assert!(
-        rec_queued
-            .run
-            .to_domain_run()
-            .unwrap()
-            .require_safe_recovery()
-            .is_ok()
-    );
+    assert!(rec_queued.run.require_safe_recovery().is_ok());
 
     // Already completed run remains untouched.
     assert_eq!(
@@ -1390,4 +1382,530 @@ async fn restart_recovery_reconciles_inflight_runs_to_uncertain_and_replay_initi
             .unwrap(),
     );
     assert_eq!(before_counts, after_counts);
+
+    // Every replayed event builds a valid contract envelope; unauthorized principals are refused.
+    for ev in &replay.events {
+        let env = ev.envelope().expect("valid replayed event envelope");
+        assert_eq!(env["room_id"].as_str(), Some(fx.room.as_str()));
+    }
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES ('usr_outsider', 'human', 'Outsider', '2026-12-26T00:00:00Z')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let outsider = PrincipalId::parse("usr_outsider").unwrap();
+    let unauth = recovery
+        .replay_room_history_readonly(
+            &outsider,
+            &fx.room,
+            Some(ReplayCursor::Sequence(0)),
+            ReplayLimits {
+                event_cap: 50,
+                byte_cap: 65_536,
+            },
+        )
+        .await
+        .expect_err("non-member cannot replay room history");
+    assert!(matches!(
+        unauth,
+        RunRecoveryError::EventStore(EventStoreError::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn room_grant_policy_and_membership_are_enforced_on_root_and_handoff_dispatch() {
+    let db = TestDb::new("room-grant-dispatch-boundary").await;
+    let fx = seed_fixture(&db.pool).await;
+    let bot_store = RuntimeBotStore::new(db.pool.clone());
+    let run_store = BotRunStore::new(db.pool.clone());
+
+    // Register a bot declaring an optional external destination.
+    let ext_bot = BotId::parse("bot_ext_capable").unwrap();
+    let mut bot_policy = ProcessingPolicyRecord::local_default();
+    bot_policy.selected_external_destinations = vec!["ext_partner".to_owned()];
+    bot_store
+        .register_bot(RegisterBotCommand {
+            bot_id: ext_bot.clone(),
+            principal_id: None,
+            operator_principal_id: fx.human.clone(),
+            display_name: "External Capable".to_owned(),
+            role: "Supports optional external destination".to_owned(),
+            instructions: "Internal instructions.".to_owned(),
+            instructions_summary: "Summary.".to_owned(),
+            harness_id: HarnessId::parse("synthetic").unwrap(),
+            model_selection: ModelSelection::new("local_anvil", "synthetic-v1").unwrap(),
+            declared_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            required_tools: BTreeSet::new(),
+            supported_output_types: BTreeSet::from([BotOutputType::Contribution]),
+            processing_policy: bot_policy.clone(),
+            occurred_at: "2026-12-26T05:00:00Z".to_owned(),
+        })
+        .await
+        .expect("register ext-capable bot");
+
+    // 1. Non-member human cannot dispatch in room.
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES ('usr_non_member', 'human', 'Non Member', '2026-12-26T00:00:00Z')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let non_member = PrincipalId::parse("usr_non_member").unwrap();
+    let non_member_err = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_nm_1").unwrap(),
+            turn_id: TurnId::parse("turn_nm_1").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            bot_version: None,
+            initiating_principal_id: non_member,
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            policy_revision: Revision::new(1).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:01:00Z".to_owned(),
+        })
+        .await
+        .expect_err("non-member dispatch must fail");
+    assert!(matches!(non_member_err, BotRunStoreError::Forbidden(_)));
+
+    // 2. Without a room grant, external destination is refused fail-closed even though bot declared it.
+    let no_grant_ext = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_ext_blocked_1").unwrap(),
+            turn_id: TurnId::parse("turn_ext_1").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::external("ext_partner"),
+            policy_revision: Revision::new(1).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:02:00Z".to_owned(),
+        })
+        .await
+        .expect_err("external destination must fail without room grant");
+    assert!(matches!(no_grant_ext, BotRunStoreError::Forbidden(_)));
+
+    // 3. Granting ext_partner at policy_revision=2 permits dispatch at revision 2, but rejects stale revision 1.
+    bot_store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            granted_by_principal_id: fx.human.clone(),
+            policy_revision: Revision::new(2).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: bot_policy,
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:03:00Z".to_owned(),
+        })
+        .await
+        .expect("grant external destination at rev 2");
+
+    let stale_pol = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_ext_stale_1").unwrap(),
+            turn_id: TurnId::parse("turn_ext_2").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::external("ext_partner"),
+            policy_revision: Revision::new(1).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:04:00Z".to_owned(),
+        })
+        .await
+        .expect_err("stale policy_revision must be rejected");
+    assert!(matches!(
+        stale_pol,
+        BotRunStoreError::Conflict {
+            code: RuntimeConflictCode::StalePolicyRevision,
+            ..
+        }
+    ));
+
+    let root = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_ext_ok_1").unwrap(),
+            turn_id: TurnId::parse("turn_ext_2").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::external("ext_partner"),
+            policy_revision: Revision::new(2).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 2).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:05:00Z".to_owned(),
+        })
+        .await
+        .expect("root dispatch with matching room grant rev 2 succeeds");
+
+    run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: root.run.run_id.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: None,
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: None,
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T05:05:01Z".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    // 4. Narrowing the room grant at policy_revision=3 removes ext_partner and blocks handoff dispatch.
+    bot_store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            granted_by_principal_id: fx.human.clone(),
+            policy_revision: Revision::new(3).unwrap(),
+            expected_policy_revision: Some(Revision::new(2).unwrap()),
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: ProcessingPolicyRecord::local_default(),
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:06:00Z".to_owned(),
+        })
+        .await
+        .expect("narrow room grant to local-only at rev 3");
+
+    let blocked_handoff = run_store
+        .spawn_handoff_run(SpawnHandoffRunCommand {
+            parent_run_id: root.run.run_id.clone(),
+            expected_parent_generation: ExecutionGeneration::initial(),
+            expected_parent_revision: None,
+            child_run_id: BotRunId::parse("run_ext_child_blocked").unwrap(),
+            child_bot_id: ext_bot.clone(),
+            child_bot_version: None,
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::external("ext_partner"),
+            requested_budget: TurnBudget::new(10_000, 1_000, 1, 0).unwrap(),
+            actor_principal_id: Some(fx.human.clone()),
+            occurred_at: "2026-12-26T05:06:01Z".to_owned(),
+        })
+        .await
+        .expect_err("narrowed room grant must block stale-policy handoff");
+    assert!(matches!(
+        blocked_handoff,
+        BotRunStoreError::Conflict {
+            code: RuntimeConflictCode::StalePolicyRevision,
+            ..
+        }
+    ));
+
+    // Even at matching rev 3, external destination is now forbidden by the narrowed room grant.
+    let blocked_root_v3 = run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: BotRunId::parse("run_ext_blocked_v3").unwrap(),
+            turn_id: TurnId::parse("turn_ext_3").unwrap(),
+            room_id: fx.room.clone(),
+            bot_id: ext_bot.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::external("ext_partner"),
+            policy_revision: Revision::new(3).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T05:07:00Z".to_owned(),
+        })
+        .await
+        .expect_err("narrowed local-only room grant must forbid external destination");
+    assert!(matches!(blocked_root_v3, BotRunStoreError::Forbidden(_)));
+}
+
+#[tokio::test]
+async fn terminal_outcome_validation_cleanup_and_orphaned_tool_reconciliation_reasons() {
+    let db = TestDb::new("terminal-validation-cleanup").await;
+    let fx = seed_fixture(&db.pool).await;
+    let run_store = BotRunStore::new(db.pool.clone());
+    let recovery = RunRecoveryStore::new(db.pool.clone());
+    let turn_id = TurnId::parse("turn_term_1").unwrap();
+
+    // Run 1: verify incompatible completion_outcome and non-terminal failure fields are rejected (F4).
+    let run_validate = BotRunId::parse("run_term_validate").unwrap();
+    run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: run_validate.clone(),
+            turn_id: turn_id.clone(),
+            room_id: fx.room.clone(),
+            bot_id: fx.bot_a.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            policy_revision: Revision::new(1).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T06:00:00Z".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let non_term_failure = run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: run_validate.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: Some("bad_leak".to_owned()),
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: None,
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T06:00:01Z".to_owned(),
+        })
+        .await
+        .expect_err("non-terminal transition must reject failure_code");
+    assert!(matches!(non_term_failure, BotRunStoreError::Validation(_)));
+
+    run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: run_validate.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: None,
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: None,
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T06:00:02Z".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let bad_outcome = run_store
+        .record_fenced_output(RecordFencedOutputCommand {
+            run_id: run_validate.clone(),
+            output_generation: ExecutionGeneration::initial(),
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: Some(ResourceId::parse("contrib_bad_1").unwrap()),
+            completion_outcome: CompletionOutcome::FailedProvider,
+            actor_principal_id: None,
+            occurred_at: "2026-12-26T06:00:03Z".to_owned(),
+        })
+        .await
+        .expect_err("completed run must reject failed_provider outcome");
+    assert!(matches!(bad_outcome, BotRunStoreError::Validation(_)));
+
+    // F8: Seed a running tool call on run_validate, complete run_validate, then recover_on_restart
+    // so the orphaned running tool call becomes `uncertain` on a `completed` run.
+    seed_tool_call(
+        &db.pool,
+        "tc_orphan_completed",
+        run_validate.as_str(),
+        turn_id.as_str(),
+        fx.room.as_str(),
+        fx.bot_a.as_str(),
+        "running",
+        1,
+    )
+    .await;
+    run_store
+        .record_fenced_output(RecordFencedOutputCommand {
+            run_id: run_validate.clone(),
+            output_generation: ExecutionGeneration::initial(),
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: Some(ResourceId::parse("contrib_ok_1").unwrap()),
+            completion_outcome: CompletionOutcome::Complete,
+            actor_principal_id: Some(fx.human.clone()),
+            occurred_at: "2026-12-26T06:00:04Z".to_owned(),
+        })
+        .await
+        .expect("complete run");
+
+    let orphan_report = recovery
+        .recover_on_restart(RestartRecoveryCommand {
+            recovered_at: "2026-12-26T06:00:05Z".to_owned(),
+            room_id: Some(fx.room.clone()),
+            actor_principal_id: None,
+        })
+        .await
+        .expect("recover orphaned tool call");
+    assert_eq!(
+        orphan_report.orphaned_uncertain_tool_call_ids,
+        vec!["tc_orphan_completed"]
+    );
+    let items = recovery
+        .list_reconciliation_items(Some(&fx.room))
+        .await
+        .expect("list reconciliation items");
+    let item = items
+        .iter()
+        .find(|entry| entry.run.run_id == run_validate)
+        .expect("completed run with uncertain tool call must be listed");
+    assert!(item.requires_reconciliation);
+    assert_eq!(item.uncertain_tool_call_ids, vec!["tc_orphan_completed"]);
+    let reason = item
+        .retry_blocked_reason
+        .as_deref()
+        .expect("clear reconciliation reason");
+    assert!(reason.contains("uncertain tool invocation"));
+    assert!(!reason.contains("requires an interrupted run"));
+
+    // F5: Non-Cancelled terminal transition (Failed) cancels pending approvals and active tool calls.
+    let run_fail = BotRunId::parse("run_term_fail").unwrap();
+    run_store
+        .create_root_run(CreateRootRunCommand {
+            run_id: run_fail.clone(),
+            turn_id: turn_id.clone(),
+            room_id: fx.room.clone(),
+            bot_id: fx.bot_b.clone(),
+            bot_version: None,
+            initiating_principal_id: fx.human.clone(),
+            execution_mode: ExecutionMode::Synthetic,
+            selected_harness_id: None,
+            selected_model_id: None,
+            destination: ProcessingDestinationRecord::local_default(),
+            policy_revision: Revision::new(1).unwrap(),
+            budget: TurnBudget::new(30_000, 4_000, 2, 1).unwrap(),
+            cause_kind: EventCauseKind::Submission,
+            occurred_at: "2026-12-26T06:01:00Z".to_owned(),
+        })
+        .await
+        .unwrap();
+    run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: run_fail.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: None,
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: None,
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T06:01:01Z".to_owned(),
+        })
+        .await
+        .unwrap();
+    seed_tool_call(
+        &db.pool,
+        "tc_fail_cleanup",
+        run_fail.as_str(),
+        turn_id.as_str(),
+        fx.room.as_str(),
+        fx.bot_b.as_str(),
+        "awaiting_approval",
+        1,
+    )
+    .await;
+    seed_pending_approval(
+        &db.pool,
+        "apr_fail_cleanup",
+        "bind_fail_cleanup",
+        fx.room.as_str(),
+        turn_id.as_str(),
+        run_fail.as_str(),
+        "tc_fail_cleanup",
+        fx.bot_b.as_str(),
+        fx.human.as_str(),
+    )
+    .await;
+
+    run_store
+        .transition_run(TransitionBotRunCommand {
+            run_id: run_fail.clone(),
+            target_state: BotRunState::Failed,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: None,
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: Some(CompletionOutcome::FailedProvider),
+            failure_code: Some("provider_unavailable".to_owned()),
+            failure_detail: Some("Local router returned 503".to_owned()),
+            has_uncertain_external_effect: None,
+            actor_principal_id: Some(fx.human.clone()),
+            cause_kind: EventCauseKind::System,
+            occurred_at: "2026-12-26T06:01:02Z".to_owned(),
+        })
+        .await
+        .expect("transition to failed");
+
+    let tc_status: String =
+        sqlx::query_scalar("SELECT status FROM tool_calls WHERE tool_call_id = 'tc_fail_cleanup'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let apr_status: String =
+        sqlx::query_scalar("SELECT status FROM approvals WHERE approval_id = 'apr_fail_cleanup'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(tc_status, "cancelled");
+    assert_eq!(apr_status, "cancelled");
 }

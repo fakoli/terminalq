@@ -4,27 +4,31 @@
 //! without confirmation is reconciled atomically into an `interrupted` /
 //! `uncertain` outcome requiring reconciliation, with `execution_generation`
 //! advanced to fence orphaned workers and stale leases cleared. Replaying
-//! durable history is strictly read-only and initiates zero executions.
+//! durable history executes inside a single read-only SQLite snapshot
+//! transaction and initiates zero executions.
 
 #![forbid(unsafe_code)]
 
 use crate::bot_runs::{
-    ActiveToolCallRow, BOT_RUN_SELECT_COLUMNS, BotRunRecord, BotRunRow, BotRunStoreError,
-    CompletionOutcome, EventCauseKind, append_bot_run_status_event_tx, cancel_run_approvals_tx,
-    decode_bot_run_row, insert_runtime_audit_record_tx, load_run_by_id_tx,
-    transition_tool_call_terminal_tx,
+    ACTIVE_TOOL_CALL_SELECT_COLUMNS, ActiveToolCallRow, BOT_RUN_SELECT_COLUMNS, BotRunRecord,
+    BotRunRow, BotRunStoreError, CompletionOutcome, EventCauseKind, append_bot_run_status_event_tx,
+    cancel_run_approvals_tx, decode_bot_run_row, insert_runtime_audit_record_tx, load_run_by_id_tx,
+    reconcile_run_tool_calls_for_interruption_tx, transition_tool_call_terminal_tx,
 };
 use crate::events::{
-    DurableEvent, EventStore, EventStoreError, ReplayCursor, ReplayDecision, ReplayLimits,
-    ReplayPageDecision, ReplayReset,
+    EventStoreError, RUNTIME_DURABLE_EVENT_TYPES, ReplayCursor, ReplayLimits, ReplayReset,
 };
-use crate::runtime_bots::{RuntimeValidationError, validate_utc_timestamp};
+use crate::runtime_bots::{
+    RuntimeConflictCode, RuntimeValidationError, is_valid_contract_identifier,
+    validate_utc_timestamp,
+};
+use serde_json::{Value, json};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::fmt;
-use terminalq_domain::bot_run::{BotRunError, BotRunId, BotRunState, ExecutionGeneration};
+use terminalq_domain::bot_run::{BotRunError, BotRunState, ExecutionGeneration};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_domain::ids::EventId;
-use terminalq_domain::room::RoomId;
+use terminalq_domain::ids::{EventId, Revision};
+use terminalq_domain::room::{ResourceId, RoomId};
 
 const FAILURE_CODE_INTERRUPTED_ON_RESTART: &str = "interrupted_on_restart";
 const FAILURE_CODE_INTERRUPTED_BEFORE_DISPATCH: &str = "interrupted_before_dispatch";
@@ -33,8 +37,6 @@ const DETAIL_INTERRUPTED_BEFORE_DISPATCH: &str =
     "Queued run was interrupted before dispatch during restart.";
 const TOOL_UNCERTAIN_SUMMARY: &str =
     "Tool invocation was dispatched before restart without confirmation; requires reconciliation.";
-const TOOL_CANCELLED_ON_RESTART_SUMMARY: &str =
-    "Pending tool invocation cancelled during restart recovery before execution.";
 
 /// Command to run restart recovery across all rooms (or one specific room).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,12 +79,96 @@ pub struct ReconciliationItem {
     pub retry_blocked_reason: Option<String>,
 }
 
-/// Read-only history replay report proving zero side effects and zero executions.
+/// A validated durable room event read inside a single read-only replay snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedRoomEvent {
+    event_id: EventId,
+    room_id: RoomId,
+    room_sequence: i64,
+    event_type: String,
+    entity_id: ResourceId,
+    entity_revision: Revision,
+    cause_kind: String,
+    actor_principal_id: Option<PrincipalId>,
+    occurred_at: String,
+    payload_json: String,
+}
+
+impl ReplayedRoomEvent {
+    pub fn event_id(&self) -> &str {
+        self.event_id.as_str()
+    }
+
+    pub fn room_id(&self) -> &RoomId {
+        &self.room_id
+    }
+
+    pub const fn room_sequence(&self) -> i64 {
+        self.room_sequence
+    }
+
+    pub fn event_type(&self) -> &str {
+        &self.event_type
+    }
+
+    pub fn entity_id(&self) -> &ResourceId {
+        &self.entity_id
+    }
+
+    pub const fn entity_revision(&self) -> Revision {
+        self.entity_revision
+    }
+
+    pub fn cause_kind(&self) -> &str {
+        &self.cause_kind
+    }
+
+    pub fn actor_principal_id(&self) -> Option<&PrincipalId> {
+        self.actor_principal_id.as_ref()
+    }
+
+    pub fn occurred_at(&self) -> &str {
+        &self.occurred_at
+    }
+
+    pub fn payload_json(&self) -> &str {
+        &self.payload_json
+    }
+
+    /// Builds the exact single-object data envelope declared by the SSE contract.
+    pub fn envelope(&self) -> Result<Value, EventStoreError> {
+        let payload: Value = serde_json::from_str(&self.payload_json)
+            .map_err(|_| EventStoreError::CorruptData("invalid durable event payload"))?;
+        if !payload.is_object() {
+            return Err(EventStoreError::CorruptData(
+                "durable event payload is not an object",
+            ));
+        }
+        Ok(json!({
+            "event_id": self.event_id(),
+            "room_id": self.room_id.as_str(),
+            "room_seq": self.room_sequence,
+            "event_type": self.event_type,
+            "entity_id": self.entity_id.as_str(),
+            "entity_revision": self.entity_revision.get(),
+            "cause": {
+                "kind": self.cause_kind,
+                "actor_principal_id": self.actor_principal_id.as_ref().map(PrincipalId::as_str),
+                "request_id": null,
+            },
+            "occurred_at": self.occurred_at,
+            "payload": payload,
+        }))
+    }
+}
+
+/// Read-only history replay report proving one consistent snapshot, zero side
+/// effects and zero executions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryReplayReport {
     pub room_id: RoomId,
     pub latest_sequence: i64,
-    pub events: Vec<DurableEvent>,
+    pub events: Vec<ReplayedRoomEvent>,
     pub runs: Vec<BotRunRecord>,
     pub reconciliation_items: Vec<ReconciliationItem>,
     /// Always `0`: replaying durable history never initiates executions.
@@ -207,18 +293,13 @@ impl RunRecoveryStore {
             let previous_status = run.status;
             let previous_generation = run.execution_generation;
 
-            let had_lease: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bot_run_leases WHERE run_id = ?)")
-                    .bind(run.run_id.as_str())
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if had_lease {
-                let deleted = sqlx::query("DELETE FROM bot_run_leases WHERE run_id = ?")
-                    .bind(run.run_id.as_str())
-                    .execute(&mut *tx)
-                    .await?;
-                released_lease_count += usize::try_from(deleted.rows_affected()).unwrap_or(0);
-            }
+            let deleted_lease = sqlx::query("DELETE FROM bot_run_leases WHERE run_id = ?")
+                .bind(run.run_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+            let deleted_rows = usize::try_from(deleted_lease.rows_affected()).unwrap_or(0);
+            let had_lease = deleted_rows > 0;
+            released_lease_count += deleted_rows;
 
             let cancelled_approval_ids = cancel_run_approvals_tx(
                 &mut tx,
@@ -229,8 +310,8 @@ impl RunRecoveryStore {
             )
             .await?;
 
-            let (uncertain_tool_call_ids, cancelled_tool_call_ids, existing_uncertain_tools) =
-                reconcile_run_tool_calls_tx(
+            let (uncertain_tool_call_ids, cancelled_tool_call_ids, had_existing_uncertain) =
+                reconcile_run_tool_calls_for_interruption_tx(
                     &mut tx,
                     &run.room_id,
                     &run.run_id,
@@ -246,7 +327,7 @@ impl RunRecoveryStore {
                 || run.started_at.is_some()
                 || run.has_uncertain_external_effect
                 || !uncertain_tool_call_ids.is_empty()
-                || existing_uncertain_tools > 0;
+                || had_existing_uncertain;
 
             let next_generation = run
                 .execution_generation
@@ -274,7 +355,7 @@ impl RunRecoveryStore {
                     )
                 };
 
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE bot_runs
                  SET status = 'interrupted',
                      revision = ?,
@@ -300,6 +381,12 @@ impl RunRecoveryStore {
             .bind(run.execution_generation.as_i64())
             .execute(&mut *tx)
             .await?;
+            if updated.rows_affected() != 1 {
+                return Err(RunRecoveryError::RunStore(BotRunStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: "bot run changed concurrently during restart recovery".to_owned(),
+                }));
+            }
 
             let updated_run = load_run_by_id_tx(&mut tx, &run.run_id).await?;
             let (event_id, room_sequence) = append_bot_run_status_event_tx(
@@ -357,8 +444,7 @@ impl RunRecoveryStore {
         )
         .await?;
 
-        // Clean up any stale leases left behind (e.g. if a test seeded a lease
-        // independently within the target room scope).
+        // Clean up any stale leases left behind within the target scope.
         let extra_deleted = match cmd.room_id.as_ref() {
             Some(room_id) => {
                 sqlx::query("DELETE FROM bot_run_leases WHERE room_id = ?")
@@ -390,13 +476,15 @@ impl RunRecoveryStore {
         &self,
         room_id: Option<&RoomId>,
     ) -> Result<Vec<ReconciliationItem>, RunRecoveryError> {
-        let mut conn = self.pool.acquire().await?;
-        load_reconciliation_items_tx(&mut conn, room_id).await
+        let mut tx = self.pool.begin().await?;
+        let items = load_reconciliation_items_tx(&mut tx, room_id).await?;
+        tx.rollback().await?;
+        Ok(items)
     }
 
     /// Replays durable room history for an authorized principal and inspects
-    /// run/reconciliation state without mutating the database or initiating any
-    /// execution.
+    /// run/reconciliation state inside ONE consistent read-only SQLite snapshot
+    /// transaction without mutating the database or initiating any execution.
     pub async fn replay_room_history_readonly(
         &self,
         principal_id: &PrincipalId,
@@ -404,61 +492,114 @@ impl RunRecoveryStore {
         after_sequence: Option<ReplayCursor>,
         limits: ReplayLimits,
     ) -> Result<HistoryReplayReport, RunRecoveryError> {
-        let event_store = EventStore::new(self.pool.clone());
-        let window = match event_store
-            .replay(principal_id, room_id, after_sequence, limits)
-            .await?
-        {
-            ReplayDecision::Events(window) => window,
-            ReplayDecision::Reset {
-                reason,
-                latest_sequence,
-            } => {
+        let event_cap =
+            i64::try_from(limits.event_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        let byte_cap =
+            i64::try_from(limits.byte_cap).map_err(|_| EventStoreError::InvalidCursor)?;
+        if event_cap < 1 || byte_cap < 1 {
+            return Err(EventStoreError::InvalidCursor.into());
+        }
+        if matches!(after_sequence, Some(ReplayCursor::Sequence(sequence)) if sequence < 0) {
+            return Err(EventStoreError::InvalidCursor.into());
+        }
+
+        // Single read-only DEFERRED transaction holds one consistent MVCC
+        // snapshot across authorization, event replay, bot_runs and tool_calls.
+        let mut tx = self.pool.begin().await?;
+
+        let room_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+                .bind(room_id.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+        if !room_exists {
+            return Err(EventStoreError::RoomNotFound.into());
+        }
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ?)",
+        )
+        .bind(room_id.as_str())
+        .bind(principal_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if !authorized {
+            return Err(EventStoreError::Unauthorized.into());
+        }
+
+        let latest_sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(
+                 (SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?), 0
+             )",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if latest_sequence < 0 {
+            return Err(EventStoreError::CorruptData("negative room event watermark").into());
+        }
+
+        let start_cursor = match after_sequence.unwrap_or(ReplayCursor::Sequence(0)) {
+            ReplayCursor::Sequence(sequence) => sequence,
+            ReplayCursor::AheadOfStore => {
                 return Err(RunRecoveryError::ReplayReset {
-                    reason,
+                    reason: ReplayReset::SequenceGap,
                     latest_sequence,
                 });
             }
         };
+        if start_cursor > latest_sequence {
+            return Err(RunRecoveryError::ReplayReset {
+                reason: ReplayReset::SequenceGap,
+                latest_sequence,
+            });
+        }
 
-        let mut cursor = match after_sequence {
-            Some(ReplayCursor::Sequence(seq)) => seq,
-            Some(ReplayCursor::AheadOfStore) => window.latest_sequence(),
-            None => 0,
-        };
-        let mut events = Vec::new();
-        while cursor < window.latest_sequence() {
-            match event_store
-                .replay_page(
-                    principal_id,
-                    room_id,
-                    cursor,
-                    window.latest_sequence(),
-                    limits,
-                )
-                .await?
-            {
-                ReplayPageDecision::Events(page) => {
-                    let page_events = page.into_events();
-                    if page_events.is_empty() {
-                        break;
-                    }
-                    cursor = page_events
-                        .last()
-                        .map(DurableEvent::room_sequence)
-                        .unwrap_or(window.latest_sequence());
-                    events.extend(page_events);
-                }
-                ReplayPageDecision::Reset { reason } => {
-                    return Err(RunRecoveryError::ReplayReset {
-                        reason,
-                        latest_sequence: window.latest_sequence(),
-                    });
-                }
+        if start_cursor < latest_sequence {
+            let earliest_sequence: Option<i64> = sqlx::query_scalar(
+                "SELECT MIN(room_sequence) FROM durable_events WHERE room_id = ?",
+            )
+            .bind(room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            let Some(earliest_sequence) = earliest_sequence else {
+                return Err(RunRecoveryError::ReplayReset {
+                    reason: ReplayReset::ReplayExpired,
+                    latest_sequence,
+                });
+            };
+            let expected_first = start_cursor
+                .checked_add(1)
+                .ok_or(EventStoreError::InvalidCursor)?;
+            if earliest_sequence > expected_first {
+                return Err(RunRecoveryError::ReplayReset {
+                    reason: ReplayReset::ReplayExpired,
+                    latest_sequence,
+                });
             }
         }
 
-        let mut conn = self.pool.acquire().await?;
+        let mut events = Vec::new();
+        let mut cursor = start_cursor;
+        while cursor < latest_sequence {
+            let page = read_replay_page_in_tx(
+                &mut tx,
+                room_id,
+                cursor,
+                latest_sequence,
+                event_cap,
+                byte_cap,
+            )
+            .await?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page
+                .last()
+                .map(ReplayedRoomEvent::room_sequence)
+                .unwrap_or(latest_sequence);
+            events.extend(page);
+        }
+
         let sql = format!(
             "SELECT {BOT_RUN_SELECT_COLUMNS} FROM bot_runs
              WHERE room_id = ?
@@ -466,23 +607,215 @@ impl RunRecoveryStore {
         );
         let run_rows: Vec<BotRunRow> = sqlx::query_as(&sql)
             .bind(room_id.as_str())
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *tx)
             .await?;
         let runs: Vec<BotRunRecord> = run_rows
             .into_iter()
             .map(decode_bot_run_row)
             .collect::<Result<_, _>>()?;
-        let reconciliation_items = load_reconciliation_items_tx(&mut conn, Some(room_id)).await?;
+        let reconciliation_items = load_reconciliation_items_tx(&mut tx, Some(room_id)).await?;
+
+        tx.rollback().await?;
 
         Ok(HistoryReplayReport {
             room_id: room_id.clone(),
-            latest_sequence: window.latest_sequence(),
+            latest_sequence,
             events,
             runs,
             reconciliation_items,
             executions_initiated: 0,
         })
     }
+}
+
+type DurableEventRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+);
+
+async fn read_replay_page_in_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    after_sequence: i64,
+    through_sequence: i64,
+    event_cap: i64,
+    byte_cap: i64,
+) -> Result<Vec<ReplayedRoomEvent>, RunRecoveryError> {
+    let expected_first = after_sequence
+        .checked_add(1)
+        .ok_or(EventStoreError::InvalidCursor)?;
+    let metadata: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT room_sequence,
+                length(CAST(event_id AS BLOB)) + length(CAST(room_id AS BLOB)) +
+                length(CAST(event_type AS BLOB)) + length(CAST(entity_id AS BLOB)) +
+                length(CAST(cause_kind AS BLOB)) +
+                length(CAST(COALESCE(actor_principal_id, '') AS BLOB)) +
+                length(CAST(occurred_at AS BLOB)) + length(CAST(payload_json AS BLOB)) + 128
+         FROM durable_events
+         WHERE room_id = ? AND room_sequence > ? AND room_sequence <= ?
+         ORDER BY room_sequence ASC
+         LIMIT ?",
+    )
+    .bind(room_id.as_str())
+    .bind(after_sequence)
+    .bind(through_sequence)
+    .bind(event_cap)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    if metadata.is_empty() {
+        return Err(RunRecoveryError::ReplayReset {
+            reason: ReplayReset::SequenceGap,
+            latest_sequence: through_sequence,
+        });
+    }
+
+    let mut expected_sequence = expected_first;
+    let mut selected_bytes = 0_i64;
+    let mut page_end = None;
+    for (sequence, encoded_bytes) in metadata {
+        if sequence != expected_sequence || encoded_bytes < 0 {
+            return Err(RunRecoveryError::ReplayReset {
+                reason: ReplayReset::SequenceGap,
+                latest_sequence: through_sequence,
+            });
+        }
+        if page_end.is_none() && encoded_bytes > byte_cap {
+            return Err(EventStoreError::ReplayEventTooLarge.into());
+        }
+        let Some(next_bytes) = selected_bytes.checked_add(encoded_bytes) else {
+            return Err(EventStoreError::CorruptData("event byte count overflow").into());
+        };
+        if next_bytes > byte_cap {
+            break;
+        }
+        selected_bytes = next_bytes;
+        page_end = Some(sequence);
+        expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or(EventStoreError::CorruptData("event sequence overflow"))?;
+    }
+    let page_end = page_end.ok_or(EventStoreError::ReplayEventTooLarge)?;
+
+    let rows: Vec<DurableEventRow> = sqlx::query_as(
+        "SELECT event_id, room_id, room_sequence, event_type, entity_id,
+                entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json
+         FROM durable_events
+         WHERE room_id = ? AND room_sequence > ? AND room_sequence <= ?
+         ORDER BY room_sequence ASC",
+    )
+    .bind(room_id.as_str())
+    .bind(after_sequence)
+    .bind(page_end)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let expected_count = usize::try_from(page_end - after_sequence)
+        .map_err(|_| EventStoreError::CorruptData("invalid replay page size"))?;
+    if rows.len() != expected_count {
+        return Err(RunRecoveryError::ReplayReset {
+            reason: ReplayReset::SequenceGap,
+            latest_sequence: through_sequence,
+        });
+    }
+
+    let mut events = Vec::with_capacity(rows.len());
+    let mut expected_sequence = expected_first;
+    for row in rows {
+        let event = decode_replayed_event(row)?;
+        if event.room_id != *room_id || event.room_sequence != expected_sequence {
+            return Err(RunRecoveryError::ReplayReset {
+                reason: ReplayReset::SequenceGap,
+                latest_sequence: through_sequence,
+            });
+        }
+        expected_sequence = expected_sequence
+            .checked_add(1)
+            .ok_or(EventStoreError::CorruptData("event sequence overflow"))?;
+        events.push(event);
+    }
+    Ok(events)
+}
+
+fn decode_replayed_event(row: DurableEventRow) -> Result<ReplayedRoomEvent, EventStoreError> {
+    let (
+        event_id,
+        room_id,
+        room_sequence,
+        event_type,
+        entity_id,
+        entity_revision,
+        cause_kind,
+        actor_principal_id,
+        occurred_at,
+        payload_json,
+    ) = row;
+    if room_sequence < 1 {
+        return Err(EventStoreError::CorruptData("invalid room sequence"));
+    }
+    if !is_valid_contract_identifier(&room_id) {
+        return Err(EventStoreError::CorruptData("invalid room id"));
+    }
+    if !is_valid_contract_identifier(&entity_id) {
+        return Err(EventStoreError::CorruptData("invalid entity id"));
+    }
+    if actor_principal_id
+        .as_deref()
+        .is_some_and(|actor| !is_valid_contract_identifier(actor))
+    {
+        return Err(EventStoreError::CorruptData("invalid actor principal id"));
+    }
+    if entity_revision < 1 {
+        return Err(EventStoreError::CorruptData("invalid entity revision"));
+    }
+    let entity_id = ResourceId::parse(entity_id)
+        .map_err(|_| EventStoreError::CorruptData("invalid entity id"))?;
+    let entity_revision = Revision::from_i64(entity_revision)
+        .map_err(|_| EventStoreError::CorruptData("invalid entity revision"))?;
+    let is_declared_event_type = matches!(
+        event_type.as_str(),
+        "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
+    ) || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type.as_str());
+    if !is_declared_event_type {
+        return Err(EventStoreError::CorruptData("undeclared event type"));
+    }
+    if !matches!(cause_kind.as_str(), "submission" | "mutation" | "system") {
+        return Err(EventStoreError::CorruptData("invalid event cause kind"));
+    }
+    validate_utc_timestamp(&occurred_at, "occurred_at")
+        .map_err(|_| EventStoreError::CorruptData("event timestamp is not canonical UTC"))?;
+    crate::tx::validate_persisted_event_payload(
+        &event_type,
+        &payload_json,
+        &entity_id,
+        entity_revision,
+    )
+    .map_err(EventStoreError::CorruptData)?;
+    Ok(ReplayedRoomEvent {
+        event_id: EventId::parse(event_id)
+            .map_err(|_| EventStoreError::CorruptData("invalid event id"))?,
+        room_id: RoomId::parse(room_id)
+            .map_err(|_| EventStoreError::CorruptData("invalid room id"))?,
+        room_sequence,
+        event_type,
+        entity_id,
+        entity_revision,
+        cause_kind,
+        actor_principal_id: actor_principal_id
+            .map(PrincipalId::parse)
+            .transpose()
+            .map_err(|_| EventStoreError::CorruptData("invalid actor principal id"))?,
+        occurred_at,
+        payload_json,
+    })
 }
 
 async fn load_active_runs_tx(
@@ -517,135 +850,40 @@ async fn load_active_runs_tx(
         .collect()
 }
 
-async fn reconcile_run_tool_calls_tx(
-    conn: &mut SqliteConnection,
-    room_id: &RoomId,
-    run_id: &BotRunId,
-    actor_principal_id: Option<&PrincipalId>,
-    recovered_at: &str,
-) -> Result<(Vec<String>, Vec<String>, i64), RunRecoveryError> {
-    let existing_uncertain: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tool_calls WHERE room_id = ? AND run_id = ? AND status = 'uncertain'",
-    )
-    .bind(room_id.as_str())
-    .bind(run_id.as_str())
-    .fetch_one(&mut *conn)
-    .await?;
-
-    let rows: Vec<ActiveToolCallRow> = sqlx::query_as(
-        "SELECT tool_call_id, run_id, turn_id, bot_id, tool_id, tool_version, status,
-                revision, execution_generation, execution_mode, approval_id,
-                evidence_ids_json, safe_input_summary
-         FROM tool_calls
-         WHERE room_id = ? AND run_id = ?
-           AND status IN ('requested', 'awaiting_approval', 'authorized', 'running')
-         ORDER BY requested_at ASC, tool_call_id ASC",
-    )
-    .bind(room_id.as_str())
-    .bind(run_id.as_str())
-    .fetch_all(&mut *conn)
-    .await?;
-
-    let mut uncertain_ids = Vec::new();
-    let mut cancelled_ids = Vec::new();
-    for row in rows {
-        let was_running = row.6 == "running";
-        if was_running {
-            let id = transition_tool_call_terminal_tx(
-                conn,
-                room_id,
-                row,
-                "uncertain",
-                TOOL_UNCERTAIN_SUMMARY,
-                actor_principal_id,
-                recovered_at,
-            )
-            .await?;
-            uncertain_ids.push(id);
-        } else {
-            let id = transition_tool_call_terminal_tx(
-                conn,
-                room_id,
-                row,
-                "cancelled",
-                TOOL_CANCELLED_ON_RESTART_SUMMARY,
-                actor_principal_id,
-                recovered_at,
-            )
-            .await?;
-            cancelled_ids.push(id);
-        }
-    }
-    Ok((uncertain_ids, cancelled_ids, existing_uncertain))
-}
-
-#[derive(sqlx::FromRow)]
-struct OrphanedToolCallRow {
-    room_id: String,
-    tool_call_id: String,
-    run_id: String,
-    turn_id: String,
-    bot_id: String,
-    tool_id: String,
-    tool_version: String,
-    status: String,
-    revision: i64,
-    execution_generation: i64,
-    execution_mode: String,
-    approval_id: Option<String>,
-    evidence_ids_json: String,
-    safe_input_summary: String,
-}
-
 async fn reconcile_orphaned_running_tool_calls_tx(
     conn: &mut SqliteConnection,
     room_id: Option<&RoomId>,
     actor_principal_id: Option<&PrincipalId>,
     recovered_at: &str,
 ) -> Result<Vec<String>, RunRecoveryError> {
-    let raw: Vec<OrphanedToolCallRow> = match room_id {
-        Some(room_id) => sqlx::query_as(
-            "SELECT room_id, tool_call_id, run_id, turn_id, bot_id, tool_id, tool_version, status,
-                        revision, execution_generation, execution_mode, approval_id,
-                        evidence_ids_json, safe_input_summary
+    let rows: Vec<ActiveToolCallRow> = match room_id {
+        Some(room_id) => {
+            let sql = format!(
+                "SELECT {ACTIVE_TOOL_CALL_SELECT_COLUMNS}
                  FROM tool_calls
                  WHERE room_id = ? AND status = 'running'
-                 ORDER BY requested_at ASC, tool_call_id ASC",
-        )
-        .bind(room_id.as_str())
-        .fetch_all(&mut *conn)
-        .await?,
-        None => sqlx::query_as(
-            "SELECT room_id, tool_call_id, run_id, turn_id, bot_id, tool_id, tool_version, status,
-                        revision, execution_generation, execution_mode, approval_id,
-                        evidence_ids_json, safe_input_summary
+                 ORDER BY requested_at ASC, tool_call_id ASC"
+            );
+            sqlx::query_as(&sql)
+                .bind(room_id.as_str())
+                .fetch_all(&mut *conn)
+                .await?
+        }
+        None => {
+            let sql = format!(
+                "SELECT {ACTIVE_TOOL_CALL_SELECT_COLUMNS}
                  FROM tool_calls
                  WHERE status = 'running'
-                 ORDER BY requested_at ASC, tool_call_id ASC",
-        )
-        .fetch_all(&mut *conn)
-        .await?,
+                 ORDER BY requested_at ASC, tool_call_id ASC"
+            );
+            sqlx::query_as(&sql).fetch_all(&mut *conn).await?
+        }
     };
 
-    let mut orphaned_ids = Vec::with_capacity(raw.len());
-    for item in raw {
-        let room_id = RoomId::parse(item.room_id)
+    let mut orphaned_ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        let room_id = RoomId::parse(row.room_id.clone())
             .map_err(|_| RunRecoveryError::CorruptData("invalid tool_call room_id"))?;
-        let row: ActiveToolCallRow = (
-            item.tool_call_id,
-            item.run_id,
-            item.turn_id,
-            item.bot_id,
-            item.tool_id,
-            item.tool_version,
-            item.status,
-            item.revision,
-            item.execution_generation,
-            item.execution_mode,
-            item.approval_id,
-            item.evidence_ids_json,
-            item.safe_input_summary,
-        );
         let id = transition_tool_call_terminal_tx(
             conn,
             &room_id,
@@ -717,15 +955,34 @@ async fn load_reconciliation_items_tx(
             .collect();
         let requires_reconciliation =
             run.has_uncertain_external_effect || !uncertain_tool_call_ids.is_empty();
-        let domain_run = run.to_domain_run()?;
-        let retry_blocked_reason = match domain_run.require_safe_recovery() {
-            Ok(()) if uncertain_tool_call_ids.is_empty() => None,
-            Ok(()) => Some(
-                "run has uncertain tool invocations that require explicit reconciliation"
-                    .to_owned(),
-            ),
-            Err(error) => Some(error.to_string()),
+
+        // Surface uncertain tool invocations explicitly even when the owning run
+        // reached another terminal state (e.g. completed with an orphaned tool call).
+        let retry_blocked_reason = if !uncertain_tool_call_ids.is_empty()
+            && run.has_uncertain_external_effect
+        {
+            Some(format!(
+                "run {} has uncertain external effects and {} uncertain tool invocation(s) requiring reconciliation",
+                run.run_id,
+                uncertain_tool_call_ids.len()
+            ))
+        } else if !uncertain_tool_call_ids.is_empty() {
+            Some(format!(
+                "run {} has {} uncertain tool invocation(s) requiring reconciliation before retry",
+                run.run_id,
+                uncertain_tool_call_ids.len()
+            ))
+        } else if run.has_uncertain_external_effect {
+            Some(
+                BotRunError::UncertainExternalEffectBlocksRetry {
+                    run_id: run.run_id.clone(),
+                }
+                .to_string(),
+            )
+        } else {
+            None
         };
+
         items.push(ReconciliationItem {
             run,
             uncertain_tool_call_ids,

@@ -606,7 +606,6 @@ impl ProcessingPolicyRecord {
             .map(|value| (*value).to_owned())
             .collect();
 
-        let paid_api_opt_in = self.paid_api_opt_in && other.paid_api_opt_in;
         let spending_policy = match (&self.spending_policy, &other.spending_policy) {
             (Some(left), Some(right)) if left.currency == right.currency => {
                 Some(SpendingPolicyRecord {
@@ -616,6 +615,8 @@ impl ProcessingPolicyRecord {
             }
             _ => None,
         };
+        let paid_api_opt_in =
+            self.paid_api_opt_in && other.paid_api_opt_in && spending_policy.is_some();
 
         Self {
             default_destination,
@@ -627,10 +628,28 @@ impl ProcessingPolicyRecord {
         }
     }
 
-    /// Converts to a domain [`ProcessingPolicy`] when a local endpoint is present.
+    /// Converts to a domain [`ProcessingPolicy`] when a permitted local endpoint
+    /// is present in `allowed_local_endpoints`.
     pub fn to_domain(&self) -> Result<ProcessingPolicy, ProcessingPolicyError> {
+        if !self.paid_api_disabled_in_v1 {
+            return Err(ProcessingPolicyError::PaidApiDisabledInV1 {
+                provider_id: "v1".to_owned(),
+            });
+        }
+        if self.allowed_local_endpoints.is_empty() {
+            return Err(ProcessingPolicyError::EmptyDestinationIdentifier);
+        }
         let primary_endpoint = match self.default_destination.endpoint_id.as_deref() {
             Some(endpoint) if self.default_destination.kind == ProcessingDestinationKind::Local => {
+                if !self
+                    .allowed_local_endpoints
+                    .iter()
+                    .any(|allowed| allowed == endpoint)
+                {
+                    return Err(ProcessingPolicyError::LocalEndpointNotAllowed {
+                        endpoint_id: endpoint.to_owned(),
+                    });
+                }
                 endpoint
             }
             _ => self
@@ -1429,11 +1448,11 @@ impl RuntimeBotStore {
                     ),
                 });
             }
-            if cmd.policy_revision < existing_rev {
+            if cmd.policy_revision <= existing_rev {
                 return Err(RuntimeBotStoreError::Conflict {
                     code: RuntimeConflictCode::StalePolicyRevision,
                     detail: format!(
-                        "policy_revision {} cannot regress below {}",
+                        "policy_revision {} must strictly exceed existing {}",
                         cmd.policy_revision, existing_rev
                     ),
                 });
@@ -1468,6 +1487,15 @@ impl RuntimeBotStore {
         let effective_policy = current_def
             .processing_policy
             .intersect(&normalized_room_policy);
+        if effective_policy.allowed_local_endpoints.is_empty() {
+            return Err(RuntimeBotStoreError::Validation(vec![
+                RuntimeValidationError::new(
+                    "room_processing_policy.allowed_local_endpoints",
+                    "disjoint_local_endpoints",
+                    "room processing policy shares no allowed local endpoint with the bot definition",
+                ),
+            ]));
+        }
 
         let granted_caps_vec: Vec<String> = granted_caps
             .iter()
@@ -1652,25 +1680,54 @@ impl RuntimeBotStore {
         if let Some(room_id) = filter.room_id.as_ref() {
             ensure_room_exists_tx(&mut conn, room_id).await?;
         }
-        let ids: Vec<(String,)> = match filter.status {
+        let rows: Vec<BotHeaderRow> = match filter.status {
             Some(status) => {
-                sqlx::query_as("SELECT bot_id FROM bots WHERE status = ? ORDER BY bot_id ASC")
-                    .bind(status.as_str())
-                    .fetch_all(&mut *conn)
-                    .await?
+                sqlx::query_as(
+                    "SELECT bot_id, principal_id, status, current_version, revision, updated_at
+                     FROM bots
+                     WHERE status = ?
+                     ORDER BY bot_id ASC",
+                )
+                .bind(status.as_str())
+                .fetch_all(&mut *conn)
+                .await?
             }
             None => {
-                sqlx::query_as("SELECT bot_id FROM bots ORDER BY bot_id ASC")
-                    .fetch_all(&mut *conn)
-                    .await?
+                sqlx::query_as(
+                    "SELECT bot_id, principal_id, status, current_version, revision, updated_at
+                     FROM bots
+                     ORDER BY bot_id ASC",
+                )
+                .fetch_all(&mut *conn)
+                .await?
             }
         };
 
-        let mut summaries = Vec::with_capacity(ids.len());
-        for (raw_id,) in ids {
-            let bot_id = BotId::parse(raw_id)
-                .map_err(|_| RuntimeBotStoreError::CorruptData("invalid stored bot_id"))?;
-            summaries.push(load_bot_summary_tx(&mut conn, &bot_id, filter.room_id.as_ref()).await?);
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bot = decode_bot_header_row(row)?;
+            let definition =
+                load_bot_version_tx(&mut conn, &bot.bot_id, bot.current_version).await?;
+            let effective_permissions = match filter.room_id.as_ref() {
+                Some(room_id) => {
+                    let grant = load_room_grant_tx(&mut conn, room_id, &bot.bot_id).await?;
+                    Some(
+                        compute_resolved_permissions(room_id, &bot, &definition, grant.as_ref())?
+                            .effective_permissions,
+                    )
+                }
+                None => None,
+            };
+            summaries.push(BotSummaryRecord {
+                bot_id: bot.bot_id.as_str().to_owned(),
+                principal_id: bot.principal_id.as_str().to_owned(),
+                status: bot.status,
+                current_version: bot.current_version.get(),
+                revision: bot.revision.get(),
+                definition,
+                effective_permissions,
+                updated_at: bot.updated_at,
+            });
         }
         Ok(summaries)
     }
@@ -1711,18 +1768,20 @@ impl RuntimeBotStore {
         ensure_room_exists_tx(&mut conn, room_id).await?;
         let bot = load_bot_header_tx(&mut conn, bot_id).await?;
         let target_version = version.unwrap_or(bot.current_version);
-        let definition_record = load_bot_version_tx(&mut conn, bot_id, target_version).await?;
-        let instructions: String = sqlx::query_scalar(
-            "SELECT instructions FROM bot_versions WHERE bot_id = ? AND version = ?",
-        )
-        .bind(bot_id.as_str())
-        .bind(i64::from(target_version.get()))
-        .fetch_one(&mut *conn)
-        .await?;
+        let (definition_record, instructions) =
+            load_bot_version_with_instructions_tx(&mut conn, bot_id, target_version).await?;
         let definition = definition_record.to_domain_definition(operator, instructions)?;
         let grant = load_room_grant_tx(&mut conn, room_id, bot_id).await?;
 
-        let (policy_revision, allowed_caps, allowed_tools, policy) = match grant {
+        let effective_policy_record = effective_processing_policy_for_room(
+            &definition_record.processing_policy,
+            grant.as_ref(),
+        );
+        let policy = effective_policy_record
+            .to_domain()
+            .map_err(|_| RuntimeBotStoreError::CorruptData("invalid effective room policy"))?;
+
+        let (policy_revision, allowed_caps, allowed_tools) = match grant {
             Some(grant) => {
                 let policy_revision = Revision::new(grant.policy_revision).map_err(|_| {
                     RuntimeBotStoreError::CorruptData("invalid room grant policy_revision")
@@ -1743,18 +1802,9 @@ impl RuntimeBotStore {
                             .map_err(|_| RuntimeBotStoreError::CorruptData("invalid tool id"))
                     })
                     .collect::<Result<_, _>>()?;
-                let policy = grant
-                    .effective_processing_policy
-                    .to_domain()
-                    .map_err(|_| RuntimeBotStoreError::CorruptData("invalid grant policy"))?;
-                (policy_revision, caps, tools, policy)
+                (policy_revision, caps, tools)
             }
-            None => (
-                Revision::zero(),
-                BTreeSet::new(),
-                BTreeSet::new(),
-                ProcessingPolicy::local_default(),
-            ),
+            None => (Revision::zero(), BTreeSet::new(), BTreeSet::new()),
         };
 
         let room_grants = RoomBotGrants::new(
@@ -1976,25 +2026,10 @@ async fn insert_bot_version_tx(
     })
 }
 
-async fn load_bot_header_tx(
-    conn: &mut SqliteConnection,
-    bot_id: &BotId,
-) -> Result<BotHeader, RuntimeBotStoreError> {
-    let row: Option<(String, String, String, i64, i64, String)> = sqlx::query_as(
-        "SELECT bot_id, principal_id, status, current_version, revision, updated_at
-         FROM bots WHERE bot_id = ?",
-    )
-    .bind(bot_id.as_str())
-    .fetch_optional(conn)
-    .await?;
-    let Some((raw_bot_id, raw_principal_id, raw_status, current_version, revision, updated_at)) =
-        row
-    else {
-        return Err(RuntimeBotStoreError::NotFound(format!(
-            "bot {} not found",
-            bot_id
-        )));
-    };
+type BotHeaderRow = (String, String, String, i64, i64, String);
+
+fn decode_bot_header_row(row: BotHeaderRow) -> Result<BotHeader, RuntimeBotStoreError> {
+    let (raw_bot_id, raw_principal_id, raw_status, current_version, revision, updated_at) = row;
     let bot_id = BotId::parse(raw_bot_id)
         .map_err(|_| RuntimeBotStoreError::CorruptData("invalid stored bot_id"))?;
     let principal_id = PrincipalId::parse(raw_principal_id)
@@ -2018,6 +2053,26 @@ async fn load_bot_header_tx(
         revision,
         updated_at,
     })
+}
+
+async fn load_bot_header_tx(
+    conn: &mut SqliteConnection,
+    bot_id: &BotId,
+) -> Result<BotHeader, RuntimeBotStoreError> {
+    let row: Option<BotHeaderRow> = sqlx::query_as(
+        "SELECT bot_id, principal_id, status, current_version, revision, updated_at
+         FROM bots WHERE bot_id = ?",
+    )
+    .bind(bot_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(RuntimeBotStoreError::NotFound(format!(
+            "bot {} not found",
+            bot_id
+        )));
+    };
+    decode_bot_header_row(row)
 }
 
 type BotVersionRow = (
@@ -2092,6 +2147,71 @@ fn decode_bot_version_row(row: BotVersionRow) -> Result<BotVersionRecord, Runtim
     })
 }
 
+#[derive(sqlx::FromRow)]
+struct BotVersionWithInstructionsRow {
+    bot_id: String,
+    version: i64,
+    operator_principal_id: String,
+    display_name: String,
+    role: String,
+    instructions: String,
+    instructions_summary: String,
+    instructions_digest: String,
+    harness_id: String,
+    model_provider_alias: String,
+    model_id: String,
+    declared_capabilities_json: String,
+    required_tools_json: String,
+    supported_output_types_json: String,
+    processing_policy_json: String,
+    created_at: String,
+}
+
+async fn load_bot_version_with_instructions_tx(
+    conn: &mut SqliteConnection,
+    bot_id: &BotId,
+    version: BotVersion,
+) -> Result<(BotVersionRecord, String), RuntimeBotStoreError> {
+    let row: Option<BotVersionWithInstructionsRow> = sqlx::query_as(
+        "SELECT bot_id, version, operator_principal_id, display_name, role,
+                instructions, instructions_summary, instructions_digest,
+                harness_id, model_provider_alias, model_id,
+                declared_capabilities_json, required_tools_json, supported_output_types_json,
+                processing_policy_json, created_at
+         FROM bot_versions
+         WHERE bot_id = ? AND version = ?",
+    )
+    .bind(bot_id.as_str())
+    .bind(i64::from(version.get()))
+    .fetch_optional(conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(RuntimeBotStoreError::NotFound(format!(
+            "bot {} version {} not found",
+            bot_id, version
+        )));
+    };
+    let instructions = row.instructions;
+    let record = decode_bot_version_row((
+        row.bot_id,
+        row.version,
+        row.operator_principal_id,
+        row.display_name,
+        row.role,
+        row.instructions_summary,
+        row.instructions_digest,
+        row.harness_id,
+        row.model_provider_alias,
+        row.model_id,
+        row.declared_capabilities_json,
+        row.required_tools_json,
+        row.supported_output_types_json,
+        row.processing_policy_json,
+        row.created_at,
+    ))?;
+    Ok((record, instructions))
+}
+
 async fn load_bot_version_tx(
     conn: &mut SqliteConnection,
     bot_id: &BotId,
@@ -2153,7 +2273,7 @@ type RoomGrantRow = (
     String,
 );
 
-async fn load_room_grant_tx(
+pub(crate) async fn load_room_grant_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
     bot_id: &BotId,
@@ -2214,6 +2334,20 @@ async fn load_room_grant_tx(
     }))
 }
 
+/// Computes the room-narrowed effective processing policy from a bot's declared
+/// policy and an optional room grant. When no room grant exists, fails closed
+/// to the intersection with the local-only v1 default policy so external
+/// destinations and non-default local endpoints are never implicitly allowed.
+pub(crate) fn effective_processing_policy_for_room(
+    declared: &ProcessingPolicyRecord,
+    grant: Option<&StoredBotRoomGrant>,
+) -> ProcessingPolicyRecord {
+    match grant {
+        Some(grant) => declared.intersect(&grant.effective_processing_policy),
+        None => declared.intersect(&ProcessingPolicyRecord::local_default()),
+    }
+}
+
 fn compute_resolved_permissions(
     room_id: &RoomId,
     bot: &BotHeader,
@@ -2222,12 +2356,13 @@ fn compute_resolved_permissions(
 ) -> Result<ResolvedBotRoomPermissions, RuntimeBotStoreError> {
     let declared_capabilities = definition.parsed_declared_capabilities()?;
     let declared_required_tools = definition.parsed_required_tools()?;
+    let effective_processing_policy =
+        effective_processing_policy_for_room(&definition.processing_policy, grant);
 
     let (
         policy_revision,
         granted_capabilities,
         allowed_tools,
-        effective_processing_policy,
         personal_resource_access_granted,
         private_publish_permission_granted,
     ) = match grant {
@@ -2258,26 +2393,15 @@ fn compute_resolved_permissions(
                 .intersection(&stored_tools)
                 .cloned()
                 .collect();
-            let effective_policy = definition
-                .processing_policy
-                .intersect(&grant.effective_processing_policy);
             (
                 grant.policy_revision,
                 effective_caps,
                 effective_tools,
-                effective_policy,
                 grant.personal_resource_access_granted,
                 grant.private_publish_permission_granted,
             )
         }
-        None => (
-            0,
-            BTreeSet::new(),
-            BTreeSet::new(),
-            definition.processing_policy.clone(),
-            false,
-            false,
-        ),
+        None => (0, BTreeSet::new(), BTreeSet::new(), false, false),
     };
 
     let denied_capabilities: BTreeSet<BotCapability> = declared_capabilities
@@ -2366,16 +2490,32 @@ async fn load_bot_detail_tx(
     Ok(BotDetailRecord { bot, versions })
 }
 
+pub(crate) async fn principal_kind_tx(
+    conn: &mut SqliteConnection,
+    principal_id: &PrincipalId,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
+        .bind(principal_id.as_str())
+        .fetch_optional(conn)
+        .await
+}
+
+pub(crate) async fn room_exists_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+        .bind(room_id.as_str())
+        .fetch_one(conn)
+        .await
+}
+
 async fn ensure_human_principal_tx(
     conn: &mut SqliteConnection,
     principal_id: &PrincipalId,
     field: &'static str,
 ) -> Result<(), RuntimeBotStoreError> {
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
-        .bind(principal_id.as_str())
-        .fetch_optional(conn)
-        .await?;
-    match kind.as_deref() {
+    match principal_kind_tx(conn, principal_id).await?.as_deref() {
         Some("human") => Ok(()),
         Some("bot") => Err(RuntimeBotStoreError::Forbidden(format!(
             "{field} must be a human principal, not a bot"
@@ -2394,11 +2534,10 @@ async fn ensure_or_create_bot_principal_tx(
     display_name: &str,
     created_at: &str,
 ) -> Result<(), RuntimeBotStoreError> {
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM principals WHERE id = ?")
-        .bind(principal_id.as_str())
-        .fetch_optional(&mut *conn)
-        .await?;
-    match kind.as_deref() {
+    match principal_kind_tx(&mut *conn, principal_id)
+        .await?
+        .as_deref()
+    {
         Some("bot") => Ok(()),
         Some("human") => Err(RuntimeBotStoreError::Conflict {
             code: RuntimeConflictCode::BindingMismatch,
@@ -2424,11 +2563,7 @@ async fn ensure_room_exists_tx(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
 ) -> Result<(), RuntimeBotStoreError> {
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
-        .bind(room_id.as_str())
-        .fetch_one(conn)
-        .await?;
-    if exists {
+    if room_exists_tx(conn, room_id).await? {
         Ok(())
     } else {
         Err(RuntimeBotStoreError::NotFound(format!(

@@ -19,7 +19,7 @@ use terminalq_store::bot_runs::{
 use terminalq_store::runtime_bots::{
     BotLifecycleStatus, ListBotsFilter, ProcessingDestinationRecord, ProcessingPolicyRecord,
     PublishBotVersionCommand, RegisterBotCommand, RuntimeBotStore, RuntimeBotStoreError,
-    RuntimeConflictCode, SetBotStatusCommand, UpsertBotRoomGrantCommand,
+    RuntimeConflictCode, SetBotStatusCommand, SpendingPolicyRecord, UpsertBotRoomGrantCommand,
 };
 use terminalq_store::startup;
 
@@ -680,4 +680,145 @@ async fn processing_policy_enforces_local_first_default_and_disabled_paid_api_in
         .await
         .expect_err("non-local default destination must be rejected in v1");
     assert!(matches!(err, RuntimeBotStoreError::Validation(_)));
+}
+
+#[tokio::test]
+async fn policy_intersection_and_no_grant_fallback_fail_closed_and_enforce_strict_policy_revisions()
+{
+    let db = TestDb::new("policy-intersection-hardening").await;
+    let (operator, room_id) = seed_human_and_room(&db.pool, "usr_pol_2", "room_pol_2").await;
+    let store = RuntimeBotStore::new(db.pool.clone());
+    let operator_principal = Principal::new(operator.clone(), PrincipalKind::Human, "Operator One")
+        .expect("valid human principal");
+
+    // Register a bot with an external destination and a USD paid-API opt-in.
+    let bot_id = BotId::parse("bot_cross_pol").unwrap();
+    let mut cmd = sample_register_command(bot_id.as_str(), &operator, "2026-12-26T05:00:00Z");
+    cmd.processing_policy.selected_external_destinations = vec!["ext_research".to_owned()];
+    cmd.processing_policy.paid_api_opt_in = true;
+    cmd.processing_policy.spending_policy = Some(SpendingPolicyRecord {
+        max_spend_micros: 5_000_000,
+        currency: "USD".to_owned(),
+    });
+    store.register_bot(cmd).await.expect("register bot");
+
+    // F3: Without a room grant, BOTH resolve_effective_permissions and
+    // resolve_domain_effective_permissions fail closed to local-only (stripping external).
+    let no_grant_resolved = store
+        .resolve_effective_permissions(&room_id, &bot_id, None)
+        .await
+        .expect("resolve without grant");
+    assert!(
+        no_grant_resolved
+            .effective_permissions
+            .effective_processing_policy
+            .selected_external_destinations
+            .is_empty()
+    );
+    let no_grant_domain = store
+        .resolve_domain_effective_permissions(&room_id, &bot_id, None, &operator_principal)
+        .await
+        .expect("domain resolve without grant");
+    assert!(
+        no_grant_domain
+            .effective_processing_policy()
+            .selected_external_destinations()
+            .is_empty()
+    );
+
+    // F2a: Disjoint allowed_local_endpoints are rejected by upsert_room_grant and by to_domain().
+    let mut disjoint_room_policy = ProcessingPolicyRecord::local_default();
+    disjoint_room_policy.default_destination = ProcessingDestinationRecord::local("local_other");
+    disjoint_room_policy.allowed_local_endpoints = vec!["local_other".to_owned()];
+    let disjoint_intersection =
+        ProcessingPolicyRecord::local_default().intersect(&disjoint_room_policy);
+    assert!(disjoint_intersection.allowed_local_endpoints.is_empty());
+    assert!(disjoint_intersection.to_domain().is_err());
+
+    let rejected_disjoint = store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: room_id.clone(),
+            bot_id: bot_id.clone(),
+            granted_by_principal_id: operator.clone(),
+            policy_revision: Revision::new(1).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: disjoint_room_policy,
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:01:00Z".to_owned(),
+        })
+        .await
+        .expect_err("disjoint local endpoints must be rejected");
+    assert!(matches!(
+        rejected_disjoint,
+        RuntimeBotStoreError::Validation(_)
+    ));
+
+    // F2b: Cross-currency paid_api_opt_in resets paid_api_opt_in=false so domain resolution never bricks.
+    let mut eur_room_policy = ProcessingPolicyRecord::local_default();
+    eur_room_policy.selected_external_destinations = vec!["ext_research".to_owned()];
+    eur_room_policy.paid_api_opt_in = true;
+    eur_room_policy.spending_policy = Some(SpendingPolicyRecord {
+        max_spend_micros: 2_000_000,
+        currency: "EUR".to_owned(),
+    });
+    let stored_grant = store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: room_id.clone(),
+            bot_id: bot_id.clone(),
+            granted_by_principal_id: operator.clone(),
+            policy_revision: Revision::new(1).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: eur_room_policy.clone(),
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:02:00Z".to_owned(),
+        })
+        .await
+        .expect("cross-currency intersection succeeds safely");
+    assert!(!stored_grant.effective_processing_policy.paid_api_opt_in);
+    assert!(
+        stored_grant
+            .effective_processing_policy
+            .spending_policy
+            .is_none()
+    );
+    let domain_after = store
+        .resolve_domain_effective_permissions(&room_id, &bot_id, None, &operator_principal)
+        .await
+        .expect("resolve_domain_effective_permissions must not brick on cross-currency opt-in");
+    assert!(
+        !domain_after
+            .effective_processing_policy()
+            .has_paid_api_opt_in()
+    );
+
+    // F9: Equal policy_revision (1 == 1) without advancing MUST be rejected.
+    let same_rev = store
+        .upsert_room_grant(UpsertBotRoomGrantCommand {
+            room_id: room_id.clone(),
+            bot_id: bot_id.clone(),
+            granted_by_principal_id: operator.clone(),
+            policy_revision: Revision::new(1).unwrap(),
+            expected_policy_revision: None,
+            allowed_capabilities: BTreeSet::from([BotCapability::ReadRoomContext]),
+            allowed_tool_ids: BTreeSet::new(),
+            room_processing_policy: eur_room_policy,
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: "2026-12-26T05:03:00Z".to_owned(),
+        })
+        .await
+        .expect_err("equal policy_revision overwrite must be rejected");
+    assert!(matches!(
+        same_rev,
+        RuntimeBotStoreError::Conflict {
+            code: RuntimeConflictCode::StalePolicyRevision,
+            ..
+        }
+    ));
 }
