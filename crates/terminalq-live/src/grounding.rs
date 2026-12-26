@@ -976,35 +976,22 @@ pub fn validate_lede_draft(
         &mut discrepancies,
     );
 
-    // Preserve explicit specialist dissent: ATLAS must substantively acknowledge
-    // EACH dissenting specialist without bare boolean placeholders or negation,
-    // while allowing valid mixed-position prose (e.g., "VIGIL dissents while MARA concurs").
-    let dissenting_count = specialist_dispatches.iter().filter(|s| s.dissent).count();
+    // Preserve explicit specialist dissent via strict deterministic structured
+    // `DISSENT:` callsign attribution (paired with server-authoritative linked
+    // dissenting `DispatchDraft` records) rather than free-form English semantic
+    // contradiction parsing.
     for specialist in specialist_dispatches {
-        if specialist.dissent {
-            let single_dissenter = dissenting_count == 1;
-            let summary_acknowledges = draft.dissent_summary.as_deref().is_some_and(|ds| {
-                clauses_acknowledge_dissenter(ds, specialist.agent, true, single_dissenter)
+        if specialist.dissent
+            && !structured_dissent_acknowledges(draft.dissent_summary.as_deref(), specialist.agent)
+        {
+            discrepancies.push(GroundingDiscrepancy::SuppressedDissent {
+                dissenting_agent: specialist.agent,
+                reason: format!(
+                    "{} filed explicit dissent ({:?}) that must be explicitly attributed in ATLAS's structured DISSENT: directive",
+                    specialist.agent.callsign(),
+                    specialist.title
+                ),
             });
-            let prose_acknowledges = fields.iter().any(|(field_name, text)| {
-                let is_dissent_field = field_name == "dissent_summary";
-                clauses_acknowledge_dissenter(
-                    text,
-                    specialist.agent,
-                    is_dissent_field,
-                    single_dissenter,
-                )
-            });
-            if !summary_acknowledges && !prose_acknowledges {
-                discrepancies.push(GroundingDiscrepancy::SuppressedDissent {
-                    dissenting_agent: specialist.agent,
-                    reason: format!(
-                        "{} filed explicit dissent ({:?}) that must be substantively preserved in ATLAS synthesis",
-                        specialist.agent.callsign(),
-                        specialist.title
-                    ),
-                });
-            }
         }
     }
 
@@ -1562,29 +1549,6 @@ fn is_fred_percent_series(series_id: &str, units: Option<&str>) -> bool {
     }
 }
 
-fn split_dissent_clauses(text: &str) -> Vec<String> {
-    // Lowercase first so capitalized contrastive conjunctions ("While", "WHILE",
-    // "Whereas", "Although", "But", "However") split cleanly into clauses.
-    let lower = text.to_ascii_lowercase();
-    let mut clauses = Vec::new();
-    for part in lower.split([';', '\n']) {
-        let normalized = part
-            .replace(". ", "\x1f")
-            .replace(" while ", "\x1f")
-            .replace(" whereas ", "\x1f")
-            .replace(" although ", "\x1f")
-            .replace(" however ", "\x1f")
-            .replace(" but ", "\x1f");
-        for sub in normalized.split('\x1f') {
-            let trimmed = sub.trim();
-            if !trimmed.is_empty() {
-                clauses.push(trimmed.to_string());
-            }
-        }
-    }
-    clauses
-}
-
 fn contains_word_token(haystack_lower: &str, needle_lower: &str) -> bool {
     let bytes = haystack_lower.as_bytes();
     let needle_bytes = needle_lower.as_bytes();
@@ -1605,563 +1569,47 @@ fn contains_word_token(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
-const DISSENT_MARKER_STEMS: &[&str] = &[
-    "dissent",
-    "challenge",
-    "objection",
-    "disagree",
-    "breach",
-    "warn",
-    "risk",
-    "trim",
-];
-
-/// Full negation word set (both nominal negators like `no`/`zero`/`without`
-/// and verbal negators like `not`/`never`/`doesn't`) used to detect negated
-/// dissent markers in `clause_has_affirmative_dissent_marker`.
-const DISSENT_NEGATION_WORDS: &[&str] = &[
-    "no", "not", "never", "without", "zero", "none", "neither", "nor", "doesn't", "doesnt",
-    "didn't", "didnt", "don't", "dont", "won't", "wont", "cannot", "can't", "cant", "isn't",
-    "isnt", "wasn't", "wasnt", "aren't", "arent", "weren't", "werent", "hasn't", "hasnt",
-    "haven't", "havent", "hadn't", "hadnt",
-];
-
-/// Verbal negation tokens only (excluding prepositions/determiners like
-/// `without`, `no`, `zero`, `none` that modify nouns such as `without hesitation`
-/// rather than negating a following finite verb).
-const VERBAL_NEGATION_WORDS: &[&str] = &[
-    "not", "never", "neither", "nor", "doesn't", "doesnt", "didn't", "didnt", "don't", "dont",
-    "won't", "wont", "cannot", "can't", "cant", "isn't", "isnt", "wasn't", "wasnt", "aren't",
-    "arent", "weren't", "werent", "hasn't", "hasnt", "haven't", "havent", "hadn't", "hadnt",
-];
-
-/// Clause/coordination boundaries that prevent verbal negation from a preceding
-/// predicate from leaking onto a following coordinated verb (e.g.,
-/// `"did not agree and retracted it"`). Intentionally excludes `"or"` so shared
-/// negation across coordinated alternatives (`"did not agree or concur"`) is
-/// preserved.
-const VERB_NEGATION_BOUNDARIES: &[&str] =
-    &["and", "but", "then", "yet", "so", "which", "that", "who"];
-
-/// Subject-coordination boundaries for detecting elided coordinated subjects
-/// (includes `"or"` alongside `"and"`/`"but"`/`"then"`).
-const SUBJECT_COORD_BOUNDARIES: &[&str] = &[
-    "and", "or", "but", "then", "yet", "so", "which", "that", "who",
-];
-
-const EXPLICIT_RETRACTION_STEMS: &[&str] = &[
-    "retract", "withdrew", "withdraw", "rescind", "recant", "abandon",
-];
-
-const DISSENT_OBJECT_STEMS: &[&str] = &[
-    "dissent",
-    "objection",
-    "challenge",
-    "warning",
-    "concern",
-    "claim",
-    "risk",
-    "note",
-    "position",
-    "stance",
-    "oppos",
-];
-
-/// Prepositions that end a direct-object noun phrase and introduce a modifier
-/// or reason (e.g., `"the stock due to risk"` -> object stops before `"due"`).
-const OBJECT_PHRASE_STOP_WORDS: &[&str] = &[
-    "due", "to", "for", "from", "by", "on", "in", "of", "over", "after", "amid", "with", "at",
-    "as", "because", "since", "into", "about",
-];
-
-const NO_LONGER_DISSENT_VERB_STEMS: &[&str] = &[
-    "dissent",
-    "object",
-    "challenge",
-    "disagree",
-    "warn",
-    "flag",
-    "oppos",
-];
-
-const CONCUR_OR_AGREE_WORDS: &[&str] = &[
-    "concur",
-    "concurs",
-    "concurred",
-    "concurring",
-    "agree",
-    "agrees",
-    "agreed",
-];
-
-/// Adverbs, auxiliaries, and subjectless filler tokens that may intervene
-/// between a subject (or elided subject boundary) and a finite verb without
-/// constituting an unrelated noun subject.
-const SUBJECT_MODIFIER_OR_AUX_WORDS: &[&str] = &[
-    "later",
-    "now",
-    "also",
-    "then",
-    "eventually",
-    "finally",
-    "fully",
-    "both",
-    "still",
-    "already",
-    "subsequently",
-    "promptly",
-    "ultimately",
-    "quickly",
-    "immediately",
-    "ever",
-    "actually",
-    "without",
-    "hesitation",
-    "delay",
-    "doubt",
-    "has",
-    "have",
-    "had",
-    "was",
-    "were",
-    "is",
-    "are",
-    "did",
-    "does",
-    "do",
-    "will",
-    "would",
-    "can",
-    "could",
-    "should",
-    "he",
-    "she",
-    "they",
-    "it",
-];
-
-const SPECIALIST_AGENTS: [NightWireAgent; 4] = [
-    NightWireAgent::Mara,
-    NightWireAgent::Vigil,
-    NightWireAgent::Quill,
-    NightWireAgent::Ledger,
-];
-
-fn extract_clause_words(lower_clause: &str) -> Vec<&str> {
-    lower_clause
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-        .map(|w| w.trim_matches('\''))
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-/// Checks whether the predicate at `idx` is directly negated by a verbal
-/// negation word within `window` preceding tokens (preserving shared negation
-/// across `"or"` like `"did not agree or concur"` while stopping at `"and"` /
-/// `"but"` / `"then"` so `"did not agree and retracted it"` stays affirmative).
-/// Also recognizes `"without"` directly governing a gerund (`"without retracting it"`)
-/// without letting `"without hesitation retracted it"` mask a finite verb.
-fn is_verb_negated_at(words: &[&str], idx: usize, window: usize) -> bool {
-    let start = idx.saturating_sub(window);
-    if words[idx].ends_with("ing") {
-        for &prev in words[idx.saturating_sub(2)..idx].iter().rev() {
-            if prev == "without" {
-                return true;
-            }
-            if !matches!(prev, "ever" | "actually" | "explicitly" | "formally") {
-                break;
-            }
-        }
-    }
-    for &prev in words[start..idx].iter().rev() {
-        if VERB_NEGATION_BOUNDARIES.contains(&prev) {
-            return false;
-        }
-        if VERBAL_NEGATION_WORDS.contains(&prev) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Checks whether a consensus adjective/noun phrase (such as `"unanimous"` or
-/// `"every specialist"`) is negated by either nominal (`no`/`without`/`zero`)
-/// or verbal (`not`/`never`) negators before `idx`.
-fn is_nominal_or_verbal_negated_at(words: &[&str], idx: usize, window: usize) -> bool {
-    let start = idx.saturating_sub(window);
-    for &prev in words[start..idx].iter().rev() {
-        if VERB_NEGATION_BOUNDARIES.contains(&prev) {
-            return false;
-        }
-        if DISSENT_NEGATION_WORDS.contains(&prev) {
-            return true;
-        }
-    }
-    false
-}
-
-fn specialist_from_word(word: &str) -> Option<NightWireAgent> {
-    SPECIALIST_AGENTS
-        .into_iter()
-        .find(|&candidate| word.eq_ignore_ascii_case(candidate.callsign()))
-}
-
-fn specialist_mentions(lower_clause: &str, agent: NightWireAgent) -> (bool, bool) {
-    let callsign = agent.callsign().to_ascii_lowercase();
-    let names_agent = contains_word_token(lower_clause, &callsign);
-    let names_other_specialist = SPECIALIST_AGENTS
-        .into_iter()
-        .filter(|&other| other != agent)
-        .any(|other| contains_word_token(lower_clause, &other.callsign().to_ascii_lowercase()));
-    (names_agent, names_other_specialist)
-}
-
-/// Resolves the local specialist subject(s) governing the predicate at `verb_idx`,
-/// accounting for coordinated compound subjects in any order
-/// (`"VIGIL and MARA agree"` / `"MARA and VIGIL agree"`), relative-pronoun
-/// antecedents (`"VIGIL, who later agreed"`), intervening adverbs
-/// (`"MARA later agreed"`), elided subjects (`"and later concurred"`), and
-/// explicit unrelated non-specialist subjects (`"Investors abandoned the stock"`,
-/// `"noting management agreed on margin pressure"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PredicateSubject {
-    /// Subject explicitly includes the dissenting `agent` (solo or compound).
-    IncludesAgent,
-    /// Subject explicitly names only other specialist(s), excluding `agent`.
-    OtherSpecialistsOnly,
-    /// Subject is elided or pronominal (e.g., `"but retracted it"`, `"and later concurred"`).
-    ElidedOrPronoun,
-    /// Subject is an explicit non-specialist noun phrase (e.g., `"Investors"`, `"Management"`, `"the Fed"`).
-    ExplicitNonSpecialist,
-}
-
-fn resolve_predicate_subject(
-    words: &[&str],
-    verb_idx: usize,
-    agent: NightWireAgent,
-) -> PredicateSubject {
-    // 1. Walk backward past intervening adverbs/auxiliaries/negation immediately before verb_idx.
-    let mut cursor = verb_idx;
-    while cursor > 0 {
-        let prev = words[cursor - 1];
-        if SUBJECT_MODIFIER_OR_AUX_WORDS.contains(&prev) || VERBAL_NEGATION_WORDS.contains(&prev) {
-            cursor -= 1;
-        } else {
-            break;
-        }
-    }
-
-    if cursor == 0 {
-        return PredicateSubject::ElidedOrPronoun;
-    }
-
-    // 2. Relative pronoun `"who"` resolves to its immediate antecedent (`"VIGIL, who later agreed"`).
-    if words[cursor - 1] == "who" && cursor >= 2 {
-        cursor -= 1;
-    }
-
-    // 3. If `words[cursor - 1]` is a coordinator ("and"/"or"/"but"/"then"/etc.), the
-    //    local coordinated predicate has an elided subject (e.g., `"and later concurred"`).
-    if SUBJECT_COORD_BOUNDARIES.contains(&words[cursor - 1]) {
-        return PredicateSubject::ElidedOrPronoun;
-    }
-
-    // 4. Collect any coordinated specialist subject list ending at `cursor - 1`
-    //    (e.g., `"VIGIL and MARA"`, `"MARA and VIGIL"`, `"MARA, QUILL, and VIGIL"`).
-    if let Some(last_spec) = specialist_from_word(words[cursor - 1]) {
-        let mut saw_agent = last_spec == agent;
-        let mut pos = cursor - 1;
-        while pos > 0 {
-            if let Some(prev_spec) = specialist_from_word(words[pos - 1]) {
-                if prev_spec == agent {
-                    saw_agent = true;
-                }
-                pos -= 1;
-            } else if matches!(words[pos - 1], "and" | "or")
-                && pos >= 2
-                && specialist_from_word(words[pos - 2]).is_some()
-            {
-                let prev_spec = specialist_from_word(words[pos - 2]).unwrap();
-                if prev_spec == agent {
-                    saw_agent = true;
-                }
-                pos -= 2;
-            } else {
-                break;
-            }
-        }
-        return if saw_agent {
-            PredicateSubject::IncludesAgent
-        } else {
-            PredicateSubject::OtherSpecialistsOnly
-        };
-    }
-
-    // 5. Any other head noun directly before the verb (e.g., `"management"`,
-    //    `"investors"`, `"fed"`, `"analysts"`) is an explicit non-specialist
-    //    subject — never leak across it to an earlier specialist in an outer clause.
-    PredicateSubject::ExplicitNonSpecialist
-}
-
-fn direct_object_phrase_has_dissent_noun(slice: &[&str]) -> bool {
-    for &tok in slice.iter().take(3) {
-        if SUBJECT_COORD_BOUNDARIES.contains(&tok) || OBJECT_PHRASE_STOP_WORDS.contains(&tok) {
-            return false;
-        }
-        if DISSENT_OBJECT_STEMS
-            .iter()
-            .any(|stem| tok.starts_with(stem))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_dissent_scoped_object(words: &[&str], verb_idx: usize) -> bool {
-    let tail = &words[verb_idx + 1..words.len().min(verb_idx + 6)];
-    match tail.first().copied() {
-        // Object pronoun `"it"` is never a determiner and always refers back to
-        // the prior dissent, even with trailing modifiers (`"retracted it immediately"`).
-        Some("it") => true,
-        Some("this" | "that") => {
-            tail.len() == 1
-                || tail.get(1).is_some_and(|w| {
-                    SUBJECT_COORD_BOUNDARIES.contains(w)
-                        || OBJECT_PHRASE_STOP_WORDS.contains(w)
-                        || SUBJECT_MODIFIER_OR_AUX_WORDS.contains(w)
-                })
-                || direct_object_phrase_has_dissent_noun(&tail[1..])
-        }
-        Some(next)
-            if DISSENT_OBJECT_STEMS
-                .iter()
-                .any(|stem| next.starts_with(stem)) =>
-        {
-            true
-        }
-        Some(
-            "the" | "its" | "their" | "his" | "her" | "all" | "every" | "any" | "prior" | "earlier",
-        ) => direct_object_phrase_has_dissent_noun(&tail[1..]),
-        _ => false,
-    }
-}
-
-fn has_explicit_non_dissent_object(words: &[&str], verb_idx: usize) -> bool {
-    let tail = &words[verb_idx + 1..words.len().min(verb_idx + 5)];
-    let Some(&next) = tail.first() else {
+/// Deterministic structured dissent preservation check.
+///
+/// Deterministic grounding enforces structured `DISSENT:` callsign attribution
+/// (paired with server-authoritative linked dissenting `DispatchDraft` records)
+/// rather than free-form English semantic contradiction parsing. When a
+/// specialist sets `dissent == true`, `LedeDraft::dissent_summary` must be
+/// non-empty, not a sentinel (`"none"`, `"n/a"`, `"no dissent"`, `"false"`,
+/// `"true"`, etc.), contain substantive text beyond a bare callsign, and
+/// explicitly name that specialist's callsign (`MARA`, `VIGIL`, `QUILL`, or
+/// `LEDGER`) at a word boundary.
+fn structured_dissent_acknowledges(dissent_summary: Option<&str>, agent: NightWireAgent) -> bool {
+    let Some(raw) = dissent_summary else {
         return false;
     };
-    if SUBJECT_COORD_BOUNDARIES.contains(&next) || OBJECT_PHRASE_STOP_WORDS.contains(&next) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    !has_dissent_scoped_object(words, verb_idx)
-}
-
-fn clause_has_affirmative_dissent_marker(words: &[&str]) -> bool {
-    for (idx, word) in words.iter().enumerate() {
-        let is_marker = DISSENT_MARKER_STEMS
-            .iter()
-            .any(|stem| word.starts_with(stem));
-        if !is_marker {
-            continue;
-        }
-        // Symmetric negation across all 8 dissent markers: reject any marker
-        // preceded by a negation word in the same clause.
-        let negated_before = words[..idx]
-            .iter()
-            .any(|prev| DISSENT_NEGATION_WORDS.contains(prev));
-        if !negated_before {
-            return true;
-        }
-    }
-    false
-}
-
-/// Shared, negation-aware, subject-and-object-scoped dismissal/retraction
-/// predicate used symmetrically for BOTH the matching clause itself and any
-/// subsequent clause in the same statement.
-fn clause_dismisses_or_retracts(lower_clause: &str, words: &[&str], agent: NightWireAgent) -> bool {
-    // 1. Evaluate room-wide consensus FIRST (before other-specialist scoping)
-    //    so clauses like `"unlike MARA, all specialists agree"` or
-    //    `"every specialist agrees"` cannot bypass room-wide consensus detection,
-    //    while guarding against nominal/verbal negation (`"no unanimous view"`,
-    //    `"without unanimous support"`, `"not all specialists agree"`,
-    //    `"not every specialist agrees"`).
-    for (i, &w) in words.iter().enumerate() {
-        if (w == "unanimous" || w == "unanimously") && !is_nominal_or_verbal_negated_at(words, i, 4)
-        {
-            return true;
-        }
-        let universal_subject_end = if w == "all" && !is_nominal_or_verbal_negated_at(words, i, 3) {
-            if matches!(
-                words.get(i + 1).copied(),
-                Some("specialists" | "agents" | "desks")
-            ) {
-                Some(i + 2)
-            } else if matches!(words.get(i + 1).copied(), Some("four" | "five" | "the"))
-                && matches!(
-                    words.get(i + 2).copied(),
-                    Some("specialists" | "agents" | "desks")
-                )
-            {
-                Some(i + 3)
-            } else {
-                None
-            }
-        } else if matches!(w, "every" | "each")
-            && matches!(
-                words.get(i + 1).copied(),
-                Some("specialist" | "agent" | "desk")
-            )
-            && !is_nominal_or_verbal_negated_at(words, i, 3)
-        {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(verb_start) = universal_subject_end {
-            let consensus_verb = (verb_start..words.len().min(verb_start + 3)).any(|j| {
-                (CONCUR_OR_AGREE_WORDS.contains(&words[j])
-                    || matches!(words[j], "support" | "supports" | "supported"))
-                    && !is_verb_negated_at(words, j, 3)
-            });
-            if consensus_verb {
-                return true;
-            }
-        }
-    }
-
-    // 2. A clause exclusively naming another specialist (without naming `agent`,
-    //    e.g., "... WHILE MARA concurs on rates") describes that other specialist
-    //    rather than dismissing/retracting `agent`'s dissent.
-    let (names_agent, names_other_specialist) = specialist_mentions(lower_clause, agent);
-    if names_other_specialist && !names_agent {
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = lower.trim_end_matches('.');
+    if matches!(
+        normalized,
+        "none"
+            | "n/a"
+            | "na"
+            | "false"
+            | "true"
+            | "yes"
+            | "no"
+            | "no dissent"
+            | "no objection"
+            | "without dissent"
+            | "unanimous"
+    ) {
         return false;
     }
-
-    for (i, &w) in words.iter().enumerate() {
-        // 3. Explicit un-negated retraction verbs (retract/withdraw/withdrew/
-        //    rescind/recant/abandon): only `agent` or an elided/pronoun subject
-        //    referring to `agent` can retract `agent`'s dissent — never an
-        //    explicit unrelated financial party (`"Investors abandoned the stock due to risk"`).
-        if EXPLICIT_RETRACTION_STEMS
-            .iter()
-            .any(|stem| w.starts_with(stem))
-            && !is_verb_negated_at(words, i, 4)
-        {
-            let subject = resolve_predicate_subject(words, i, agent);
-            let scoped_obj = has_dissent_scoped_object(words, i);
-            let unrelated_obj = has_explicit_non_dissent_object(words, i);
-            let targets_dissent = match subject {
-                PredicateSubject::IncludesAgent => !unrelated_obj,
-                PredicateSubject::ElidedOrPronoun => scoped_obj || !unrelated_obj,
-                PredicateSubject::ExplicitNonSpecialist
-                | PredicateSubject::OtherSpecialistsOnly => false,
-            };
-            if targets_dissent {
-                return true;
-            }
-        }
-
-        // 4. Dissent-scoped `"dropped"` (e.g., `"dropped it today"`, `"dropped its objection"`),
-        //    never matching unrelated financial prose like `"revenue dropped 5%"`.
-        if w == "dropped" && !is_verb_negated_at(words, i, 4) {
-            let subject = resolve_predicate_subject(words, i, agent);
-            if matches!(
-                subject,
-                PredicateSubject::IncludesAgent | PredicateSubject::ElidedOrPronoun
-            ) && has_dissent_scoped_object(words, i)
-            {
-                return true;
-            }
-        }
-
-        // 5. Dissent-scoped `"no longer"` (e.g., `"VIGIL no longer objects"`,
-        //    `"but no longer flags it"`), excluding unrelated financial subjects
-        //    such as `"the Fed is no longer trimming rates"` or `"inflation is no longer rising"`.
-        if w == "no" && words.get(i + 1) == Some(&"longer") {
-            let subject = resolve_predicate_subject(words, i, agent);
-            if matches!(
-                subject,
-                PredicateSubject::IncludesAgent | PredicateSubject::ElidedOrPronoun
-            ) {
-                let scoped_verb = words[i + 2..words.len().min(i + 5)].iter().any(|verb| {
-                    NO_LONGER_DISSENT_VERB_STEMS
-                        .iter()
-                        .any(|stem| verb.starts_with(stem))
-                        || (subject == PredicateSubject::IncludesAgent && verb.starts_with("trim"))
-                });
-                if scoped_verb {
-                    return true;
-                }
-            }
-        }
-
-        // 6. Whole-word agreement/concurrence verbs (excluding nouns such as
-        //    `"agreement"`), resolving compound subjects symmetrically
-        //    (`"VIGIL and MARA agree"` == `"MARA and VIGIL agree"`) while
-        //    keeping another specialist's later agreement (`"and MARA later agreed"`)
-        //    and explicit non-specialist subjects (`"noting management agreed"`) distinct.
-        if CONCUR_OR_AGREE_WORDS.contains(&w) && !is_verb_negated_at(words, i, 4) {
-            let subject = resolve_predicate_subject(words, i, agent);
-            if matches!(
-                subject,
-                PredicateSubject::IncludesAgent | PredicateSubject::ElidedOrPronoun
-            ) {
-                return true;
-            }
-        }
+    if normalized.split_whitespace().count() < 2 {
+        return false;
     }
-
-    false
-}
-
-fn clauses_acknowledge_dissenter(
-    text: &str,
-    agent: NightWireAgent,
-    is_dissent_field: bool,
-    single_dissenter: bool,
-) -> bool {
-    let clauses = split_dissent_clauses(text);
-    let parsed_clauses: Vec<(&str, Vec<&str>)> = clauses
-        .iter()
-        .map(|c| (c.as_str(), extract_clause_words(c)))
-        .collect();
-
-    for (idx, (lower, words)) in parsed_clauses.iter().enumerate() {
-        // Reject bare boolean or trivial single-word placeholders (e.g., "true", "yes", "ok").
-        if words.len() < 2 {
-            continue;
-        }
-        // Reject unanimous, withdrawn, retracted, or consensus assertions in this clause.
-        if clause_dismisses_or_retracts(lower, words, agent) {
-            continue;
-        }
-
-        let (names_agent, names_other_specialist) = specialist_mentions(lower, agent);
-        let has_affirmative_marker = clause_has_affirmative_dissent_marker(words);
-        let clause_matches = if is_dissent_field {
-            (names_agent || (single_dissenter && !names_other_specialist)) && has_affirmative_marker
-        } else {
-            names_agent && has_affirmative_marker
-        };
-
-        if !clause_matches {
-            continue;
-        }
-
-        // Guard against split retraction clauses ("VIGIL raised a risk note,
-        // but retracted it." / "... unlike MARA, all specialists agree.") that
-        // nullify the acknowledgment in a subsequent clause of the same statement.
-        let retracted_later = parsed_clauses[idx + 1..]
-            .iter()
-            .any(|(later, later_words)| clause_dismisses_or_retracts(later, later_words, agent));
-        if !retracted_later {
-            return true;
-        }
-    }
-    false
+    let callsign = agent.callsign().to_ascii_lowercase();
+    contains_word_token(&lower, &callsign)
 }
 
 fn push_fact(

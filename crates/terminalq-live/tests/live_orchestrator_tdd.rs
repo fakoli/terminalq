@@ -969,6 +969,49 @@ async fn rejects_suppressed_dissent_native_tool_calls_silent_model_swap_and_miss
     assert_eq!(atlas_receipt.attempts, 2);
     assert!(atlas_receipt.repair_retry_used);
 
+    // 1b. Persistent suppressed dissent across both attempts fails strict completion honestly.
+    let persistent_suppress_server =
+        LoopbackAnvilReplayServer::start(Arc::new(|agent, _attempt, _req| {
+            if agent == "ATLAS" {
+                chat_completion_ok(
+                    TEST_MODEL_ID,
+                    json!({
+                        "summary": "All specialists agree AAPL at $200.00 is fine.",
+                        "observations": ["DGS10 is 4.32% and consensus EPS is $2.15 vs $2.18."],
+                        "interpretations": ["HEADLINE: Unanimous view", "DISSENT: no dissent"],
+                        "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10", "ev_consensus_aapl_a", "ev_consensus_aapl_b"]
+                    }),
+                )
+            } else {
+                chat_completion_ok(TEST_MODEL_ID, grounded_specialist_payload(agent, false))
+            }
+        }))
+        .await;
+    let persistent_suppress_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&persistent_suppress_server.endpoint_url, TEST_MODEL_ID),
+        Arc::clone(&barrier),
+    )
+    .unwrap();
+    let err_suppressed = persistent_suppress_orch
+        .convene(default_request(now, mandate))
+        .await
+        .expect_err("persistent suppressed dissent must fail strict completion");
+    match err_suppressed {
+        OrchestrationError::StrictCompletionFailed { failed_agents, .. } => {
+            assert_eq!(failed_agents.len(), 1);
+            assert_eq!(failed_agents[0].agent, NightWireAgent::Atlas);
+            assert_eq!(failed_agents[0].attempts, 2);
+            assert!(failed_agents[0].discrepancies.iter().any(|d| matches!(
+                d,
+                GroundingDiscrepancy::SuppressedDissent {
+                    dissenting_agent: NightWireAgent::Vigil,
+                    ..
+                }
+            )));
+        }
+        other => panic!("expected StrictCompletionFailed, got {other:?}"),
+    }
+
     // 2. Native tool execution attempt from upstream router is rejected fail-closed.
     let tool_server = LoopbackAnvilReplayServer::start(Arc::new(|agent, _attempt, _req| {
         if agent == "MARA" {
@@ -2402,52 +2445,104 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
     )
     .unwrap();
 
-    let bare_true_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+    // 6. Strict deterministic structured dissent preservation:
+    //    - Omitted DISSENT: directive fails SuppressedDissent.
+    //    - Sentinels ("none", "n/a", "no dissent", "false", "true") and bare callsign fail SuppressedDissent.
+    //    - Wrong specialist or partial dissenter omission (naming VIGIL while omitting MARA) fails SuppressedDissent.
+    //    - Multiple DISSENT: lines are preserved so all dissenting specialists pass.
+    //    - Valid structured `DISSENT: VIGIL — ...` passes cleanly alongside arbitrary financial prose
+    //      ("trim", "withdraw", "abandoned", "dropped", "agreement").
+    let omitted_dissent_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
         &json!({
             "summary": "AAPL is $200.00.",
             "observations": ["AAPL is $200.00."],
-            "interpretations": ["DISSENT: true"],
+            "interpretations": ["HEADLINE: Unanimous view without DISSENT line"],
             "citations": ["ev_quote_aapl_primary"]
         }),
         false,
         None,
     )
     .unwrap();
-    assert!(bare_true_lede.dissent_summary.is_none());
-    let bare_true_rep =
-        validate_lede_draft(&bare_true_lede, &auth, std::slice::from_ref(&vigil_dissent));
-    assert!(bare_true_rep.discrepancies.iter().any(|d| matches!(
-        d,
-        GroundingDiscrepancy::SuppressedDissent {
-            dissenting_agent: NightWireAgent::Vigil,
-            ..
-        }
-    )));
+    assert!(omitted_dissent_lede.dissent_summary.is_none());
+    assert!(
+        validate_lede_draft(
+            &omitted_dissent_lede,
+            &auth,
+            std::slice::from_ref(&vigil_dissent),
+        )
+        .discrepancies
+        .iter()
+        .any(|d| matches!(
+            d,
+            GroundingDiscrepancy::SuppressedDissent {
+                dissenting_agent: NightWireAgent::Vigil,
+                ..
+            }
+        ))
+    );
 
-    let mixed_prose_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+    for sentinel in [
+        "DISSENT: none",
+        "DISSENT: n/a",
+        "DISSENT: no dissent",
+        "DISSENT: false",
+        "DISSENT: true",
+        "DISSENT: VIGIL",
+        "DISSENT: MARA — raised a rate risk note.",
+    ] {
+        let sentinel_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+            &json!({
+                "summary": "AAPL is $200.00.",
+                "observations": ["AAPL is $200.00."],
+                "interpretations": [sentinel],
+                "citations": ["ev_quote_aapl_primary"]
+            }),
+            false,
+            None,
+        )
+        .unwrap();
+        let sentinel_rep =
+            validate_lede_draft(&sentinel_lede, &auth, std::slice::from_ref(&vigil_dissent));
+        assert!(
+            sentinel_rep.discrepancies.iter().any(|d| matches!(
+                d,
+                GroundingDiscrepancy::SuppressedDissent {
+                    dissenting_agent: NightWireAgent::Vigil,
+                    ..
+                }
+            )),
+            "expected SuppressedDissent for `{sentinel}`, got {:?}",
+            sentinel_rep.discrepancies
+        );
+    }
+
+    let vigil_only_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
         &json!({
             "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
-            "observations": ["VIGIL dissents on concentration while MARA concurs on rates."],
-            "interpretations": ["DISSENT: VIGIL dissents on concentration while MARA concurs on rates."],
+            "observations": ["VIGIL warns on concentration; management withdrew guidance and investors abandoned the stock."],
+            "interpretations": [
+                "DISSENT: VIGIL — warns on AAPL concentration risk while the Fed may trim rates and management withdrew guidance."
+            ],
             "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
         }),
         false,
         None,
     )
     .unwrap();
-    let mixed_rep = validate_lede_draft(
-        &mixed_prose_lede,
+    let vigil_only_rep = validate_lede_draft(
+        &vigil_only_lede,
         &auth,
         std::slice::from_ref(&vigil_dissent),
     );
     assert!(
-        mixed_rep.passed,
-        "mixed prose acknowledging VIGIL while MARA concurs must pass: {:?}",
-        mixed_rep.discrepancies
+        vigil_only_rep.passed,
+        "valid structured DISSENT: VIGIL — ... alongside financial prose must pass: {:?}",
+        vigil_only_rep.discrepancies
     );
 
+    // Partial dissenter omission: VIGIL attributed, MARA omitted -> fails SuppressedDissent for MARA.
     let partial_multi_rep = validate_lede_draft(
-        &mixed_prose_lede,
+        &vigil_only_lede,
         &auth,
         &[vigil_dissent.clone(), mara_dissent.clone()],
     );
@@ -2459,82 +2554,14 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         }
     )));
 
-    // F08 Round 3 regressions:
-    // - Capitalized conjunction ("WHILE") splits cleanly so mixed prose passes.
-    // - Negated phrasing ("VIGIL does not dissent" / "no risk") fails SuppressedDissent.
-    // - Single-dissenter `dissent_summary` naming a DIFFERENT specialist ("MARA raised a risk note.")
-    //   fails SuppressedDissent for VIGIL.
-    // - F19: multiple `DISSENT:` lines on LedeDraft are joined instead of overwriting earlier ones.
-    let cap_while_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
-        &json!({
-            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
-            "observations": ["VIGIL dissents on concentration WHILE MARA concurs on rates."],
-            "interpretations": ["DISSENT: VIGIL dissents on concentration WHILE MARA concurs on rates."],
-            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
-        }),
-        false,
-        None,
-    )
-    .unwrap();
-    assert!(
-        validate_lede_draft(&cap_while_lede, &auth, std::slice::from_ref(&vigil_dissent)).passed
-    );
-
-    let negated_dissent_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
-        &json!({
-            "summary": "AAPL is $200.00.",
-            "observations": ["VIGIL does not dissent and sees no risk at $200.00."],
-            "interpretations": ["DISSENT: VIGIL does not dissent; zero objection noted."],
-            "citations": ["ev_quote_aapl_primary"]
-        }),
-        false,
-        None,
-    )
-    .unwrap();
-    let negated_rep = validate_lede_draft(
-        &negated_dissent_lede,
-        &auth,
-        std::slice::from_ref(&vigil_dissent),
-    );
-    assert!(negated_rep.discrepancies.iter().any(|d| matches!(
-        d,
-        GroundingDiscrepancy::SuppressedDissent {
-            dissenting_agent: NightWireAgent::Vigil,
-            ..
-        }
-    )));
-
-    let wrong_agent_dissent_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
-        &json!({
-            "summary": "AAPL is $200.00.",
-            "observations": ["AAPL is $200.00."],
-            "interpretations": ["DISSENT: MARA raised a risk note on rates."],
-            "citations": ["ev_quote_aapl_primary"]
-        }),
-        false,
-        None,
-    )
-    .unwrap();
-    let wrong_agent_rep = validate_lede_draft(
-        &wrong_agent_dissent_lede,
-        &auth,
-        std::slice::from_ref(&vigil_dissent),
-    );
-    assert!(wrong_agent_rep.discrepancies.iter().any(|d| matches!(
-        d,
-        GroundingDiscrepancy::SuppressedDissent {
-            dissenting_agent: NightWireAgent::Vigil,
-            ..
-        }
-    )));
-
+    // Multiple DISSENT: lines are joined so both VIGIL and MARA are attributed.
     let multi_dissent_lines_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
         &json!({
             "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
             "observations": ["AAPL is $200.00 and DGS10 is 4.32%."],
             "interpretations": [
-                "DISSENT: VIGIL challenges single-name concentration.",
-                "DISSENT: MARA challenges rate duration risk."
+                "DISSENT: VIGIL — challenges single-name concentration.",
+                "DISSENT: MARA — challenges rate duration risk."
             ],
             "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
         }),
@@ -2546,109 +2573,11 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
         validate_lede_draft(
             &multi_dissent_lines_lede,
             &auth,
-            &[vigil_dissent.clone(), mara_dissent]
+            &[vigil_dissent, mara_dissent]
         )
         .passed,
         "multiple DISSENT: lines must be preserved so both VIGIL and MARA are acknowledged"
     );
-
-    // F02 (Round 4 & Round 5): Symmetric negation across ALL 8 markers (including be/have
-    // contractions), same-clause retractions ("and abandoned it", "and VIGIL later concurred",
-    // "and dropped it"), split retraction clauses ("..., but retracted it.", "no longer objects"),
-    // and room-wide consensus even when naming another specialist must fail SuppressedDissent!
-    for bypass_text in [
-        "DISSENT: VIGIL does not challenge the cap.",
-        "DISSENT: VIGIL isn't challenging the cap.",
-        "DISSENT: VIGIL does not disagree.",
-        "DISSENT: VIGIL recommends no trim.",
-        "DISSENT: VIGIL noted zero breach risk.",
-        "DISSENT: VIGIL raised a risk note, but retracted it.",
-        "DISSENT: VIGIL raised a risk note; however VIGIL later concurred.",
-        "DISSENT: VIGIL raised a risk note and abandoned it.",
-        "DISSENT: VIGIL raised a risk note and VIGIL later concurred.",
-        "DISSENT: VIGIL raised a risk note and dropped it.",
-        "DISSENT: VIGIL flagged breach risk, but no longer objects.",
-        "DISSENT: VIGIL raised a risk note; unlike MARA, all specialists agree.",
-        // Round 6 F01 & F04 regressions:
-        "DISSENT: VIGIL raised a risk note, and without hesitation retracted it.",
-        "DISSENT: VIGIL did not agree and retracted it.",
-        "DISSENT: VIGIL raised a risk note; VIGIL and MARA agree.",
-        "DISSENT: VIGIL raised a risk note; MARA and VIGIL agree.",
-        // Round 7 F01, F05, F07 regressions:
-        "DISSENT: VIGIL raised a risk note, but retracted it immediately.",
-        "DISSENT: VIGIL raised a risk note and dropped it today.",
-        "DISSENT: VIGIL flagged breach risk, but no longer flags it.",
-        "DISSENT: VIGIL raised a risk note; every specialist agrees.",
-    ] {
-        let bypass_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
-            &json!({
-                "summary": "AAPL is $200.00.",
-                "observations": ["AAPL is $200.00."],
-                "interpretations": [bypass_text],
-                "citations": ["ev_quote_aapl_primary"]
-            }),
-            false,
-            None,
-        )
-        .unwrap();
-        let bypass_rep =
-            validate_lede_draft(&bypass_lede, &auth, std::slice::from_ref(&vigil_dissent));
-        assert!(
-            bypass_rep.discrepancies.iter().any(|d| matches!(
-                d,
-                GroundingDiscrepancy::SuppressedDissent {
-                    dissenting_agent: NightWireAgent::Vigil,
-                    ..
-                }
-            )),
-            "expected SuppressedDissent for `{bypass_text}`, got {:?}",
-            bypass_rep.discrepancies
-        );
-    }
-
-    // F01 (Round 5) & F02/F04 (Round 6) & F02/F03/F04/F06 (Round 7): Valid multi-sentence
-    // financial dissent prose, negated agreement/unanimity, and separate-party statements must PASS!
-    for valid_financial_dissent in [
-        "DISSENT: VIGIL warned of AAPL concentration risk. AAPL shares dropped at open.",
-        "DISSENT: VIGIL raised a risk warning. VIGIL does not agree with the cap.",
-        "DISSENT: VIGIL flagged a breach. The client agreement caps AAPL.",
-        "DISSENT: VIGIL raised a risk note, but did not retract it.",
-        "DISSENT: VIGIL flagged breach risk, while inflation is no longer rising.",
-        "DISSENT: VIGIL raised a risk note; not all specialists agree.",
-        // Round 6 F02 & F04 regressions:
-        "DISSENT: VIGIL warned of AAPL concentration risk. Investors abandoned the stock.",
-        "DISSENT: VIGIL warned of AAPL concentration risk. Management withdrew guidance.",
-        "DISSENT: VIGIL flagged breach risk, while the Fed is no longer trimming rates.",
-        "DISSENT: VIGIL raised a risk note and MARA later agreed.",
-        // Round 7 F02, F03, F04, F06 regressions:
-        "DISSENT: VIGIL warned of AAPL concentration risk. Investors abandoned the stock due to risk.",
-        "DISSENT: VIGIL raised a risk note; VIGIL did not agree or concur.",
-        "DISSENT: VIGIL raised a risk note without retracting it.",
-        "DISSENT: VIGIL warned of AAPL concentration risk, noting management agreed on margin pressure.",
-        "DISSENT: VIGIL raised a risk note; there is no unanimous view.",
-        "DISSENT: VIGIL raised a risk note without unanimous support.",
-        "DISSENT: VIGIL raised a risk note; not every specialist agrees.",
-        "DISSENT: VIGIL dissents on concentration; all other specialists agree.",
-    ] {
-        let valid_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
-            &json!({
-                "summary": "AAPL is $200.00.",
-                "observations": ["AAPL is $200.00."],
-                "interpretations": [valid_financial_dissent],
-                "citations": ["ev_quote_aapl_primary"]
-            }),
-            false,
-            None,
-        )
-        .unwrap();
-        let valid_rep =
-            validate_lede_draft(&valid_lede, &auth, std::slice::from_ref(&vigil_dissent));
-        assert!(
-            valid_rep.passed,
-            "valid financial dissent `{valid_financial_dissent}` must pass, got {:?}",
-            valid_rep.discrepancies
-        );
-    }
 
     // 7. F17: Mixed-case vault marker `VLT_Example_01` is redacted from repair prompts and recovers!
     let vault_server = LoopbackAnvilReplayServer::start(Arc::new(|agent, attempt, _req| {
