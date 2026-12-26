@@ -414,6 +414,7 @@ async fn http_503_provider_outages_degrade_all_adapters_with_redacted_diagnostic
 
     assert!(status.invariants_hold());
     assert_eq!(status.overall_status, LiveOverallStatus::Degraded);
+    assert_eq!(status.providers.len(), 3);
     assert!(
         status
             .providers
@@ -1026,6 +1027,7 @@ async fn live_mode_blocks_non_loopback_http_and_never_substitutes_synthetic_hold
         EvidenceFreshnessStatus::Unavailable
     );
 
+    let unavailable_id = unavailable_env.evidence_id.clone();
     let mut batch = LiveObservationBatch::new();
     batch.quotes.push(unavailable_env);
     let report = aggregate_conflict_ledger(&batch, &ConflictLedgerConfig::default(), now)
@@ -1042,6 +1044,17 @@ async fn live_mode_blocks_non_loopback_http_and_never_substitutes_synthetic_hold
     assert!(artifact.invariants_hold());
     assert!(artifact.entries.is_empty());
     assert_eq!(artifact.conflict_count, 0);
+    assert!(
+        !artifact.provenance_entries.is_empty(),
+        "unavailable observations must emit at least one provenance row"
+    );
+    assert!(
+        artifact
+            .provenance_entries
+            .iter()
+            .any(|row| row.evidence_ids.contains(&unavailable_id)),
+        "unavailable quote evidence_id must be preserved in provenance_entries"
+    );
     assert!(
         artifact
             .provenance_entries

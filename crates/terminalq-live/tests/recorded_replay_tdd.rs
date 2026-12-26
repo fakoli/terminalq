@@ -143,9 +143,21 @@ async fn spawn_recorded_provider_server(routes: HashMap<String, String>) -> Reco
             };
             let routes = Arc::clone(&routes);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let mut buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16 * 1024 {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
                 let target = req_str
                     .lines()
                     .next()
@@ -505,14 +517,15 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Option<Ve
             }
         })
         .unwrap_or(0);
-    while buf.len() < header_end + content_length {
+    let body_end = header_end.checked_add(content_length)?;
+    while buf.len() < body_end {
         let n = stream.read(&mut tmp).await.ok()?;
         if n == 0 {
-            break;
+            return None;
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    Some(buf[header_end..header_end + content_length].to_vec())
+    Some(buf[header_end..body_end].to_vec())
 }
 
 fn detect_agent_from_prompt(user_content: &str) -> String {
