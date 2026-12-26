@@ -197,12 +197,12 @@ impl SyntheticVault {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ensure_unlocked(guard.locked)?;
-        if let Some(existing) = guard.entries.get(vault_ref)
-            && &existing.owner_principal_id != owner
-        {
-            return Err(BrokerError::CrossPrincipalAccessDenied {
-                vault_ref: vault_ref.clone(),
-            });
+        if let Some(existing) = guard.entries.get(vault_ref) {
+            if &existing.owner_principal_id != owner {
+                return Err(BrokerError::CrossPrincipalAccessDenied {
+                    vault_ref: vault_ref.clone(),
+                });
+            }
         }
         guard.entries.insert(
             vault_ref.clone(),

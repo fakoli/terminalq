@@ -498,12 +498,12 @@ impl CredentialBroker {
             return Ok(existing.clone());
         }
 
-        if let Some(existing_owner) = guard.vault_owners.get(vault_ref)
-            && existing_owner != owner
-        {
-            return Err(BrokerError::CrossPrincipalAccessDenied {
-                vault_ref: vault_ref.clone(),
-            });
+        if let Some(existing_owner) = guard.vault_owners.get(vault_ref) {
+            if existing_owner != owner {
+                return Err(BrokerError::CrossPrincipalAccessDenied {
+                    vault_ref: vault_ref.clone(),
+                });
+            }
         }
 
         let status = if guard.revoked_vaults.contains(vault_ref) {
@@ -753,12 +753,12 @@ impl CredentialBroker {
             .registry
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing_owner) = guard.vault_owners.get(vault_ref)
-            && existing_owner != owner
-        {
-            return Err(BrokerError::CrossPrincipalAccessDenied {
-                vault_ref: vault_ref.clone(),
-            });
+        if let Some(existing_owner) = guard.vault_owners.get(vault_ref) {
+            if existing_owner != owner {
+                return Err(BrokerError::CrossPrincipalAccessDenied {
+                    vault_ref: vault_ref.clone(),
+                });
+            }
         }
         if require_not_revoked && guard.revoked_vaults.contains(vault_ref) {
             return Err(BrokerError::BindingRevoked {
@@ -768,16 +768,10 @@ impl CredentialBroker {
         Ok(())
     }
 
-    fn record_available(&self, owner: &PrincipalId, vault_ref: &VaultRef) {
-        let mut guard = self
-            .registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.store_unavailable = false;
-        guard.corrupted_vaults.remove(vault_ref);
-        guard.vault_owners.insert(vault_ref.clone(), owner.clone());
-        let corrupted = guard.corrupted_vaults.clone();
-        for binding in guard.bindings.values_mut() {
+    fn restore_available_locked(registry: &mut BrokerRegistry) {
+        registry.store_unavailable = false;
+        let corrupted = &registry.corrupted_vaults;
+        for binding in registry.bindings.values_mut() {
             if binding.vault_status == VaultStatus::Unavailable
                 && !corrupted.contains(&binding.vault_ref)
             {
@@ -786,20 +780,22 @@ impl CredentialBroker {
         }
     }
 
+    fn record_available(&self, owner: &PrincipalId, vault_ref: &VaultRef) {
+        let mut guard = self
+            .registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.corrupted_vaults.remove(vault_ref);
+        guard.vault_owners.insert(vault_ref.clone(), owner.clone());
+        Self::restore_available_locked(&mut guard);
+    }
+
     fn restore_store_available(&self) {
         let mut guard = self
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.store_unavailable = false;
-        let corrupted = guard.corrupted_vaults.clone();
-        for binding in guard.bindings.values_mut() {
-            if binding.vault_status == VaultStatus::Unavailable
-                && !corrupted.contains(&binding.vault_ref)
-            {
-                binding.vault_status = VaultStatus::Available;
-            }
-        }
+        Self::restore_available_locked(&mut guard);
     }
 
     fn mark_vault_revoked(&self, owner: &PrincipalId, vault_ref: &VaultRef) -> Vec<String> {
@@ -820,26 +816,23 @@ impl CredentialBroker {
         affected
     }
 
-    fn mark_bindings_unavailable(
-        &self,
-        store_wide: bool,
-        target_vault_ref: Option<&VaultRef>,
-    ) -> Vec<String> {
+    fn mark_bindings_unavailable(&self, scope: Option<&VaultRef>) -> Vec<String> {
         let mut guard = self
             .registry
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if store_wide {
-            guard.store_unavailable = true;
-        } else if let Some(vref) = target_vault_ref {
-            guard.corrupted_vaults.insert(vref.clone());
+        match scope {
+            None => guard.store_unavailable = true,
+            Some(vref) => {
+                guard.corrupted_vaults.insert(vref.clone());
+            }
         }
         let mut affected = Vec::new();
         for binding in guard.bindings.values_mut() {
             if binding.vault_status == VaultStatus::Revoked {
                 continue;
             }
-            if store_wide || target_vault_ref == Some(&binding.vault_ref) {
+            if scope.is_none() || scope == Some(&binding.vault_ref) {
                 binding.vault_status = VaultStatus::Unavailable;
                 affected.push(binding.binding_id.clone());
             }
@@ -856,9 +849,12 @@ impl CredentialBroker {
             BrokerError::StoreUnavailable {
                 backend, reason, ..
             } => {
-                let store_wide = reason.is_store_wide() || target_vault_ref.is_none();
-                let affected_bindings =
-                    self.mark_bindings_unavailable(store_wide, target_vault_ref);
+                let scope = if reason.is_store_wide() {
+                    None
+                } else {
+                    target_vault_ref
+                };
+                let affected_bindings = self.mark_bindings_unavailable(scope);
                 BrokerError::StoreUnavailable {
                     backend,
                     reason,
