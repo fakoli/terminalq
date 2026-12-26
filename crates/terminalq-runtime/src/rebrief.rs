@@ -617,17 +617,17 @@ impl MandateRebriefEngine {
                 },
             ]));
         }
-        if let Some(mid) = cmd.mandate_artifact_id.as_deref()
-            && !is_contract_identifier(mid)
-        {
-            return Err(RebriefError::Validation(vec![
-                MandateValidationFieldError {
-                    field: "mandate_artifact_id".to_owned(),
-                    code: "invalid_identifier".to_owned(),
-                    message: "Mandate identifier must match the contract identifier pattern."
-                        .to_owned(),
-                },
-            ]));
+        if let Some(mid) = cmd.mandate_artifact_id.as_deref() {
+            if !is_contract_identifier(mid) {
+                return Err(RebriefError::Validation(vec![
+                    MandateValidationFieldError {
+                        field: "mandate_artifact_id".to_owned(),
+                        code: "invalid_identifier".to_owned(),
+                        message: "Mandate identifier must match the contract identifier pattern."
+                            .to_owned(),
+                    },
+                ]));
+            }
         }
 
         let fingerprint = fingerprint_request_rebrief(&cmd);
@@ -663,16 +663,16 @@ impl MandateRebriefEngine {
             .room_state(cmd.room_id.as_str(), cmd.actor_principal_id.as_str())
             .await?;
 
-        if let Some(expected) = cmd.expected_revision
-            && expected != room_state.room_revision
-        {
-            return Err(RebriefError::Conflict {
-                code: RoomConflictCode::StaleRevision,
-                detail: format!(
-                    "stale room revision: expected {expected}, actual {}",
-                    room_state.room_revision
-                ),
-            });
+        if let Some(expected) = cmd.expected_revision {
+            if expected != room_state.room_revision {
+                return Err(RebriefError::Conflict {
+                    code: RoomConflictCode::StaleRevision,
+                    detail: format!(
+                        "stale room revision: expected {expected}, actual {}",
+                        room_state.room_revision
+                    ),
+                });
+            }
         }
 
         let source_briefing = room_state
@@ -1065,12 +1065,11 @@ impl AuthorizedRoomPolicyMeta {
         let mut default_bot_ids = Vec::new();
         let mut bot_display_names = BTreeMap::new();
         for member in &detail.members {
-            if member.kind == "bot"
-                && member.status == "active"
-                && let Ok(pid) = PrincipalId::parse(&member.principal_id)
-            {
-                bot_display_names.insert(pid.clone(), member.display_name.clone());
-                default_bot_ids.push(pid);
+            if member.kind == "bot" && member.status == "active" {
+                if let Ok(pid) = PrincipalId::parse(&member.principal_id) {
+                    bot_display_names.insert(pid.clone(), member.display_name.clone());
+                    default_bot_ids.push(pid);
+                }
             }
         }
         // Bound default planned bots by room direct reply ceiling (D007).

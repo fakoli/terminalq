@@ -35,10 +35,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use terminalq_domain::addressing::extract_body_mentions;
 use terminalq_domain::approval::ApprovalId;
-use terminalq_domain::bot_run::{BotRunId, CancellationScope, TurnId};
+use terminalq_domain::bot_run::{BotRunId, CancellationScope, ExecutionGeneration, TurnId};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_domain::ids::IdempotencyKey;
-use terminalq_domain::room::RoomId;
+use terminalq_domain::ids::{IdempotencyKey, Revision};
+use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_domain::room_policy::{RoomExecutionLimits, RoomStatus};
 use terminalq_domain::turn_rules::{
     DirectRunPlan, HandoffId, HandoffRequest, TurnBudgetTracker, TurnBudgetUsage, TurnRuleError,
@@ -53,7 +53,10 @@ use terminalq_store::room_lifecycle::{
     RoomConflictCode, RoomDetailRecord, RoomLifecycleError, RoomLifecycleStore,
     is_contract_identifier,
 };
-use terminalq_store::tool_calls::{ToolCallStore, ToolCallStoreError};
+use terminalq_store::tool_calls::{
+    ToolCallStatus as StoreToolCallStatus, ToolCallStore, ToolCallStoreError,
+    TransitionToolCallCommand,
+};
 use terminalq_store::turns::{
     MissingContributionReason, RoomBotRunStatus, RoomTurnStatus, SettleTurnCommand,
     TerminateRunCommand, TurnStore, TurnStoreError, elapsed_millis_between,
@@ -261,15 +264,13 @@ impl RoomHandoffPolicy {
             };
             let is_active = member.status == "active";
             if member.kind == "bot" {
+                // Fail closed when bot disclosure metadata is absent rather than
+                // synthesizing permissions at the authority-attenuation boundary.
                 let effective_permissions = member
                     .bot_disclosure
                     .as_ref()
                     .map(|d| d.effective_permissions.iter().cloned().collect())
-                    .unwrap_or_else(|| {
-                        ["room.read".to_owned(), "room.dispatch".to_owned()]
-                            .into_iter()
-                            .collect()
-                    });
+                    .unwrap_or_default();
                 active_bots.insert(
                     pid.clone(),
                     BotParticipantSpec {
@@ -735,11 +736,16 @@ impl HandoffCoordinator {
             detail: err.to_string(),
         })?;
 
+        let has_persisted_handoffs = turn
+            .handoffs
+            .iter()
+            .any(|h| h.status != HandoffStatus::Rejected.as_str() && h.child_run_id.is_some())
+            || turn.runs.iter().any(|r| r.parent_run_id.is_some());
         let mut tracker = TurnBudgetTracker::new(
             domain_turn_id,
             room_id.clone(),
             limits,
-            policy.allow_handoffs,
+            policy.allow_handoffs || has_persisted_handoffs,
         );
         let mut direct_plans = Vec::new();
         for run in turn.runs.iter().filter(|r| r.parent_run_id.is_none()) {
@@ -773,35 +779,257 @@ impl HandoffCoordinator {
                 .map_err(|err| map_turn_rule_error(err, None))?;
         }
 
+        // Replay persisted handoff edges and child runs in topological hop order
+        // so cycle detection, run caps, and `record_usage` remain intact.
+        let mut accepted_handoffs: Vec<&HandoffSummaryRecord> = turn
+            .handoffs
+            .iter()
+            .filter(|h| h.status != HandoffStatus::Rejected.as_str() && h.child_run_id.is_some())
+            .collect();
+        accepted_handoffs.sort_by(|a, b| {
+            a.hop_depth
+                .cmp(&b.hop_depth)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.handoff_id.cmp(&b.handoff_id))
+        });
+
+        let mut replayed_child_runs = BTreeSet::new();
+        for handoff in accepted_handoffs {
+            let Some(child_run_id_str) = handoff.child_run_id.as_deref() else {
+                continue;
+            };
+            let handoff_id =
+                HandoffId::parse(&handoff.handoff_id).map_err(|_| HandoffError::Validation {
+                    field: "handoff_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid handoff_id.".to_owned(),
+                })?;
+            let parent_run_id =
+                BotRunId::parse(&handoff.parent_run_id).map_err(|_| HandoffError::Validation {
+                    field: "parent_run_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid parent_run_id.".to_owned(),
+                })?;
+            let child_run_id =
+                BotRunId::parse(child_run_id_str).map_err(|_| HandoffError::Validation {
+                    field: "child_run_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid child_run_id.".to_owned(),
+                })?;
+            let target_bot = PrincipalId::parse(&handoff.target_principal_id).map_err(|_| {
+                HandoffError::Validation {
+                    field: "target_principal_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid target_principal_id.".to_owned(),
+                }
+            })?;
+            let target_perms = policy
+                .active_bots
+                .get(&target_bot)
+                .map(|b| b.effective_permissions.clone())
+                .unwrap_or_default();
+            let parent_perms = tracker
+                .runs()
+                .get(&parent_run_id)
+                .map(|n| n.effective_permissions.clone())
+                .unwrap_or_default();
+            let requested_permissions = parent_perms.intersection(&target_perms).cloned().collect();
+            tracker
+                .request_handoff(HandoffRequest {
+                    handoff_id,
+                    parent_run_id,
+                    child_run_id,
+                    target_bot,
+                    target_active_turns_in_room: 0,
+                    target_effective_permissions: target_perms,
+                    requested_permissions,
+                    estimated_tool_calls: 0,
+                    estimated_tokens: 0,
+                    elapsed_ms: 0,
+                })
+                .map_err(|err| map_turn_rule_error(err, None))?;
+            replayed_child_runs.insert(child_run_id_str.to_owned());
+        }
+
+        // Defensively replay any persisted child runs that lacked a matching
+        // `room_handoffs` row so every run in `turn.runs` exists in `tracker`.
+        let mut orphan_child_runs: Vec<&BotRunRecord> = turn
+            .runs
+            .iter()
+            .filter(|r| r.parent_run_id.is_some() && !replayed_child_runs.contains(&r.run_id))
+            .collect();
+        orphan_child_runs.sort_by(|a, b| {
+            a.hop_depth
+                .cmp(&b.hop_depth)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        });
+        for (idx, child_run) in orphan_child_runs.into_iter().enumerate() {
+            let Some(parent_id_str) = child_run.parent_run_id.as_deref() else {
+                continue;
+            };
+            let synthetic_hid = HandoffId::parse(format!("hnd_imp_{}", idx + 1)).map_err(|_| {
+                HandoffError::Validation {
+                    field: "handoff_id",
+                    code: "invalid_identifier",
+                    detail: "Failed to build replay handoff id.".to_owned(),
+                }
+            })?;
+            let parent_run_id =
+                BotRunId::parse(parent_id_str).map_err(|_| HandoffError::Validation {
+                    field: "parent_run_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid parent_run_id.".to_owned(),
+                })?;
+            let child_run_id =
+                BotRunId::parse(&child_run.run_id).map_err(|_| HandoffError::Validation {
+                    field: "run_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid child run_id.".to_owned(),
+                })?;
+            let target_bot = PrincipalId::parse(&child_run.bot_principal_id).map_err(|_| {
+                HandoffError::Validation {
+                    field: "bot_principal_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid bot_principal_id.".to_owned(),
+                }
+            })?;
+            let target_perms = policy
+                .active_bots
+                .get(&target_bot)
+                .map(|b| b.effective_permissions.clone())
+                .unwrap_or_default();
+            let parent_perms = tracker
+                .runs()
+                .get(&parent_run_id)
+                .map(|n| n.effective_permissions.clone())
+                .unwrap_or_default();
+            let requested_permissions = parent_perms.intersection(&target_perms).cloned().collect();
+            tracker
+                .request_handoff(HandoffRequest {
+                    handoff_id: synthetic_hid,
+                    parent_run_id,
+                    child_run_id,
+                    target_bot,
+                    target_active_turns_in_room: 0,
+                    target_effective_permissions: target_perms,
+                    requested_permissions,
+                    estimated_tool_calls: 0,
+                    estimated_tokens: 0,
+                    elapsed_ms: 0,
+                })
+                .map_err(|err| map_turn_rule_error(err, None))?;
+        }
+
+        // Seed accumulated shared budget usage (tool calls, tokens, elapsed_ms)
+        // from persisted turn state so budgets never reset to zero on import.
+        if let Some(first_run) = turn.runs.first() {
+            let first_run_id =
+                BotRunId::parse(&first_run.run_id).map_err(|_| HandoffError::Validation {
+                    field: "run_id",
+                    code: "invalid_identifier",
+                    detail: "Turn store returned invalid run_id.".to_owned(),
+                })?;
+            let clamped_tools = turn
+                .budget_usage
+                .tool_calls_used
+                .min(limits.max_tool_calls_per_turn());
+            let clamped_tokens = turn.budget_usage.tokens_used.min(limits.token_budget());
+            let clamped_elapsed = turn.budget_usage.elapsed_ms.min(limits.run_timeout_ms());
+            if clamped_tools > 0 || clamped_tokens > 0 || clamped_elapsed > 0 {
+                tracker
+                    .record_usage(
+                        &first_run_id,
+                        clamped_tools,
+                        clamped_tokens,
+                        clamped_elapsed,
+                    )
+                    .map_err(|err| map_turn_rule_error(err, None))?;
+            }
+        }
+
+        // Load active tool calls and linked pending approvals from durable
+        // `ToolCallStore` when attached so imported cancellation stops them too.
+        let mut pending_approvals = BTreeMap::new();
+        let mut pending_tool_calls = BTreeMap::new();
+        if let Some(tc_store) = self.tool_call_store.as_ref() {
+            for run in &turn.runs {
+                if let Ok(parsed_run_id) = BotRunId::parse(&run.run_id) {
+                    let receipts = tc_store.list_for_run(room_id, &parsed_run_id).await?;
+                    for receipt in receipts {
+                        if is_active_store_tool_call_status(receipt.status) {
+                            let status = if receipt.status == StoreToolCallStatus::Running {
+                                PendingWorkStatus::Running
+                            } else {
+                                PendingWorkStatus::Pending
+                            };
+                            pending_tool_calls.insert(
+                                receipt.tool_call_id.clone(),
+                                TrackedPendingToolCall {
+                                    tool_call_id: receipt.tool_call_id.clone(),
+                                    run_id: run.run_id.clone(),
+                                    status,
+                                    cancelled_at: None,
+                                },
+                            );
+                        }
+                        if receipt.approval_status.as_deref() == Some("pending") {
+                            if let Some(aid) = receipt.approval_id.as_ref() {
+                                pending_approvals.insert(
+                                    aid.clone(),
+                                    TrackedPendingApproval {
+                                        approval_id: aid.clone(),
+                                        run_id: run.run_id.clone(),
+                                        status: PendingWorkStatus::Pending,
+                                        cancelled_at: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut run_tokens = BTreeMap::new();
         let mut committed_replies = BTreeMap::new();
+        let mut max_imported_seq = 0_u64;
+        for handoff in &turn.handoffs {
+            if let Some(seq) = parse_numeric_suffix(&handoff.handoff_id, "hnd_") {
+                max_imported_seq = max_imported_seq.max(seq);
+            }
+        }
         for run in &turn.runs {
+            if let Some(seq) = parse_numeric_suffix(&run.run_id, "run_hnd_") {
+                max_imported_seq = max_imported_seq.max(seq);
+            }
             let token = WorkerCancellationToken::new();
             if run.status == RoomBotRunStatus::Cancelled.as_str() {
                 token.cancel();
             }
             run_tokens.insert(run.run_id.clone(), token);
-            if run.status == RoomBotRunStatus::Completed.as_str()
-                && let Some(cid) = run.contribution_id.as_ref()
-            {
-                committed_replies.insert(
-                    cid.clone(),
-                    CommittedRunReply {
-                        contribution_id: cid.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        run_id: run.run_id.clone(),
-                        bot_principal_id: run.bot_principal_id.clone(),
-                        body: String::new(),
-                        committed_at: run
-                            .completed_at
-                            .clone()
-                            .unwrap_or_else(|| turn.updated_at.clone()),
-                    },
-                );
+            if run.status == RoomBotRunStatus::Completed.as_str() {
+                if let Some(cid) = run.contribution_id.as_ref() {
+                    committed_replies.insert(
+                        cid.clone(),
+                        CommittedRunReply {
+                            contribution_id: cid.clone(),
+                            turn_id: turn.turn_id.clone(),
+                            run_id: run.run_id.clone(),
+                            bot_principal_id: run.bot_principal_id.clone(),
+                            body: String::new(),
+                            committed_at: run
+                                .completed_at
+                                .clone()
+                                .unwrap_or_else(|| turn.updated_at.clone()),
+                        },
+                    );
+                }
             }
         }
 
         let mut guard = self.lock_state();
+        guard.handoff_seq = guard.handoff_seq.max(max_imported_seq);
         guard.rooms.insert(room_id.clone(), policy);
         for run in &turn.runs {
             guard
@@ -814,8 +1042,8 @@ impl HandoffCoordinator {
                 record: turn.clone(),
                 tracker,
                 run_tokens,
-                pending_approvals: BTreeMap::new(),
-                pending_tool_calls: BTreeMap::new(),
+                pending_approvals,
+                pending_tool_calls,
                 committed_replies,
                 backed_by_turn_store: true,
             },
@@ -885,6 +1113,19 @@ impl HandoffCoordinator {
 
         for planned in &cmd.planned_runs {
             validate_identifier(&planned.run_id, "run_id")?;
+            if guard
+                .run_to_turn
+                .contains_key(&(cmd.room_id.clone(), planned.run_id.clone()))
+            {
+                return Err(HandoffError::Conflict {
+                    code: RoomConflictCode::StaleRevision,
+                    detail: format!(
+                        "run {} is already registered in room {}",
+                        planned.run_id, cmd.room_id
+                    ),
+                    visible_handoff: None,
+                });
+            }
             let Some(bot_spec) = room.active_bots.get(&planned.bot_principal_id) else {
                 return Err(HandoffError::Forbidden {
                     detail: format!(
@@ -1042,6 +1283,7 @@ impl HandoffCoordinator {
             run.started_at = Some(now.clone());
         }
         let updated_run = run.clone();
+        managed.record.revision += 1;
         sync_turn_active_status(&mut managed.record, &now);
         let token = managed
             .run_tokens
@@ -1066,6 +1308,12 @@ impl HandoffCoordinator {
         }
         let now = self.clock.now_rfc3339();
         let mut guard = self.lock_state();
+        let room = guard
+            .rooms
+            .get(room_id)
+            .ok_or_else(|| HandoffError::NotFound(format!("room {room_id} is not registered")))?;
+        ensure_room_active(room.room_status)?;
+
         let turn_id = guard
             .run_to_turn
             .get(&(room_id.clone(), run_id.to_owned()))
@@ -1112,6 +1360,7 @@ impl HandoffCoordinator {
                 },
             );
         }
+        managed.record.revision += 1;
         sync_turn_active_status(&mut managed.record, &now);
         Ok(updated_run)
     }
@@ -1126,6 +1375,12 @@ impl HandoffCoordinator {
     ) -> Result<TrackedPendingToolCall, HandoffError> {
         validate_identifier(tool_call_id, "tool_call_id")?;
         let mut guard = self.lock_state();
+        let room = guard
+            .rooms
+            .get(room_id)
+            .ok_or_else(|| HandoffError::NotFound(format!("room {room_id} is not registered")))?;
+        ensure_room_active(room.room_status)?;
+
         let turn_id = guard
             .run_to_turn
             .get(&(room_id.clone(), run_id.to_owned()))
@@ -1169,6 +1424,12 @@ impl HandoffCoordinator {
     ) -> Result<TurnBudgetUsageRecord, HandoffError> {
         let now = self.clock.now_rfc3339();
         let mut guard = self.lock_state();
+        let room = guard
+            .rooms
+            .get(room_id)
+            .ok_or_else(|| HandoffError::NotFound(format!("room {room_id} is not registered")))?;
+        ensure_room_active(room.room_status)?;
+
         let managed = guard
             .turns
             .get_mut(&(room_id.clone(), turn_id.to_owned()))
@@ -1189,6 +1450,7 @@ impl HandoffCoordinator {
         }
         let usage_record = usage_to_record(usage);
         managed.record.budget_usage = usage_record.clone();
+        managed.record.revision += 1;
         managed.record.updated_at = now;
         Ok(usage_record)
     }
@@ -1280,9 +1542,15 @@ impl HandoffCoordinator {
                 "budget_exceeded: turn {} is already {} ; further work requires a new human request",
                 req.turn_id, turn_status
             );
-            let rejected =
-                build_rejected_handoff(&handoff_id_str, &req, trimmed_task, 1, &reason, &now);
-            managed.record.handoffs.push(rejected.clone());
+            let rejected = record_visible_rejection(
+                managed,
+                &handoff_id_str,
+                &req,
+                trimmed_task,
+                1,
+                &reason,
+                &now,
+            );
             return Err(HandoffError::Conflict {
                 code: RoomConflictCode::BudgetExceeded,
                 detail: reason,
@@ -1290,7 +1558,8 @@ impl HandoffCoordinator {
             });
         }
 
-        // 2. Verify parent run exists, belongs to requester, and is currently Running.
+        // 2. Verify parent run exists, belongs to requester, requester is still
+        //    an active bot in the room, and parent run is currently Running.
         let Some(parent_run) = managed
             .record
             .runs
@@ -1313,12 +1582,17 @@ impl HandoffCoordinator {
             });
         }
         let parent_hop_depth = parent_run.hop_depth.saturating_add(1).max(1);
-        if parent_run.status != RoomBotRunStatus::Running.as_str() {
+        let requester_is_active_bot = room
+            .active_bots
+            .get(&req.requester_principal_id)
+            .is_some_and(|b| b.active);
+        if !requester_is_active_bot {
             let reason = format!(
-                "parent run {} is {} (handoffs require a running parent)",
-                parent_run.run_id, parent_run.status
+                "requester {} is no longer an active bot in room {}",
+                req.requester_principal_id, req.room_id
             );
-            let rejected = build_rejected_handoff(
+            let rejected = record_visible_rejection(
+                managed,
                 &handoff_id_str,
                 &req,
                 trimmed_task,
@@ -1326,7 +1600,25 @@ impl HandoffCoordinator {
                 &reason,
                 &now,
             );
-            managed.record.handoffs.push(rejected.clone());
+            return Err(HandoffError::Forbidden {
+                detail: reason,
+                visible_handoff: Some(Box::new(rejected)),
+            });
+        }
+        if parent_run.status != RoomBotRunStatus::Running.as_str() {
+            let reason = format!(
+                "parent run {} is {} (handoffs require a running parent)",
+                parent_run.run_id, parent_run.status
+            );
+            let rejected = record_visible_rejection(
+                managed,
+                &handoff_id_str,
+                &req,
+                trimmed_task,
+                parent_hop_depth,
+                &reason,
+                &now,
+            );
             return Err(HandoffError::Forbidden {
                 detail: reason,
                 visible_handoff: Some(Box::new(rejected)),
@@ -1352,7 +1644,8 @@ impl HandoffCoordinator {
         // 4. Policy gate: room policy must permit handoffs (R011).
         if !room.allow_handoffs {
             let reason = "handoffs_disabled: bot handoffs are disabled by room policy".to_owned();
-            let rejected = build_rejected_handoff(
+            let rejected = record_visible_rejection(
+                managed,
                 &handoff_id_str,
                 &req,
                 trimmed_task,
@@ -1360,7 +1653,6 @@ impl HandoffCoordinator {
                 &reason,
                 &now,
             );
-            managed.record.handoffs.push(rejected.clone());
             return Err(HandoffError::Forbidden {
                 detail: reason,
                 visible_handoff: Some(Box::new(rejected)),
@@ -1373,7 +1665,8 @@ impl HandoffCoordinator {
                 "target {} is not an active bot in room {}",
                 req.target_principal_id, req.room_id
             );
-            let rejected = build_rejected_handoff(
+            let rejected = record_visible_rejection(
+                managed,
                 &handoff_id_str,
                 &req,
                 trimmed_task,
@@ -1381,7 +1674,6 @@ impl HandoffCoordinator {
                 &reason,
                 &now,
             );
-            managed.record.handoffs.push(rejected.clone());
             return Err(HandoffError::Forbidden {
                 detail: reason,
                 visible_handoff: Some(Box::new(rejected)),
@@ -1392,7 +1684,8 @@ impl HandoffCoordinator {
                 "target bot {} is inactive or removed from room {}",
                 req.target_principal_id, req.room_id
             );
-            let rejected = build_rejected_handoff(
+            let rejected = record_visible_rejection(
+                managed,
                 &handoff_id_str,
                 &req,
                 trimmed_task,
@@ -1400,7 +1693,6 @@ impl HandoffCoordinator {
                 &reason,
                 &now,
             );
-            managed.record.handoffs.push(rejected.clone());
             return Err(HandoffError::Forbidden {
                 detail: reason,
                 visible_handoff: Some(Box::new(rejected)),
@@ -1462,7 +1754,8 @@ impl HandoffCoordinator {
             Ok(edge) => edge,
             Err(rule_err) => {
                 let reason = truncate_reason(&rule_err.to_string());
-                let rejected = build_rejected_handoff(
+                let rejected = record_visible_rejection(
+                    managed,
                     &handoff_id_str,
                     &req,
                     trimmed_task,
@@ -1470,8 +1763,6 @@ impl HandoffCoordinator {
                     &reason,
                     &now,
                 );
-                managed.record.handoffs.push(rejected.clone());
-                managed.record.updated_at = now;
                 return Err(map_turn_rule_error(rule_err, Some(rejected)));
             }
         };
@@ -1589,6 +1880,11 @@ impl HandoffCoordinator {
 
         let now = self.clock.now_rfc3339();
         let mut guard = self.lock_state();
+        let room = guard.rooms.get(&result.room_id).ok_or_else(|| {
+            HandoffError::NotFound(format!("room {} is not registered", result.room_id))
+        })?;
+        ensure_room_active(room.room_status)?;
+
         let managed = guard
             .turns
             .get_mut(&(result.room_id.clone(), result.turn_id.clone()))
@@ -1731,8 +2027,17 @@ impl HandoffCoordinator {
             cmd.idempotency_key.as_str().to_owned(),
         );
 
-        let (result, store_targets, backed_by_turn_store) = {
-            let mut guard = self.lock_state();
+        // Phase 1: Validate, authorize, and plan cancellation targets WITHOUT
+        // mutating in-memory state or caching idempotency yet.
+        let (
+            turn_id,
+            store_targets,
+            planned_approval_ids,
+            planned_tool_call_ids,
+            settle_turn_id,
+            backed_by_turn_store,
+        ) = {
+            let guard = self.lock_state();
             if let Some(existing) = guard.branch_cancel_idem.get(&idem_key) {
                 if existing.fingerprint != fingerprint || existing.room_id != cmd.room_id.as_str() {
                     return Err(HandoffError::Conflict {
@@ -1748,13 +2053,9 @@ impl HandoffCoordinator {
                 return Ok(replayed);
             }
 
-            let room = guard
-                .rooms
-                .get(&cmd.room_id)
-                .ok_or_else(|| {
-                    HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
-                })?
-                .clone();
+            let room = guard.rooms.get(&cmd.room_id).ok_or_else(|| {
+                HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
+            })?;
             ensure_room_active(room.room_status)?;
 
             let turn_id = guard
@@ -1764,125 +2065,185 @@ impl HandoffCoordinator {
                 .ok_or_else(|| HandoffError::NotFound(format!("run {} not found", cmd.run_id)))?;
             let managed = guard
                 .turns
-                .get_mut(&(cmd.room_id.clone(), turn_id))
+                .get(&(cmd.room_id.clone(), turn_id.clone()))
                 .ok_or_else(|| {
                     HandoffError::NotFound(format!("turn for run {} not found", cmd.run_id))
                 })?;
 
-            authorize_cancellation(&room, &managed.record, &cmd.actor_principal_id)?;
+            authorize_cancellation(room, &managed.record, &cmd.actor_principal_id)?;
 
-            if let Some(expected) = cmd.expected_revision
-                && expected != managed.record.revision
-            {
-                return Err(HandoffError::Conflict {
-                    code: RoomConflictCode::StaleRevision,
-                    detail: format!(
-                        "stale turn revision: expected {expected}, actual {}",
-                        managed.record.revision
-                    ),
-                    visible_handoff: None,
-                });
+            if let Some(expected) = cmd.expected_revision {
+                if expected != managed.record.revision {
+                    return Err(HandoffError::Conflict {
+                        code: RoomConflictCode::StaleRevision,
+                        detail: format!(
+                            "stale turn revision: expected {expected}, actual {}",
+                            managed.record.revision
+                        ),
+                        visible_handoff: None,
+                    });
+                }
             }
 
             let subtree_ids = collect_branch_subtree(&managed.record.runs, &cmd.run_id);
-            let mut cancelled_run_ids = Vec::new();
-            let mut unaffected_run_ids = Vec::new();
             let mut store_targets: Vec<(String, u64)> = Vec::new();
-            let mut max_invalidated_gen = 1_u64;
-
-            for run in &mut managed.record.runs {
-                if !subtree_ids.contains(&run.run_id) {
-                    unaffected_run_ids.push(run.run_id.clone());
-                    continue;
-                }
+            let mut all_will_be_terminal = true;
+            for run in &managed.record.runs {
                 let status =
                     RoomBotRunStatus::parse(&run.status).unwrap_or(RoomBotRunStatus::Failed);
-                if status.is_terminal() {
-                    max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
-                    continue;
-                }
-                let prev_gen = run.execution_generation;
-                run.status = RoomBotRunStatus::Cancelled.as_str().to_owned();
-                run.revision += 1;
-                run.execution_generation += 1;
-                run.queue_position = None;
-                run.failure_reason = Some(format!("cancelled: {reason_detail}"));
-                run.completed_at = Some(now.clone());
-
-                max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
-                cancelled_run_ids.push(run.run_id.clone());
-                store_targets.push((run.run_id.clone(), prev_gen));
-
-                if let Some(token) = managed.run_tokens.get(&run.run_id) {
-                    token.cancel();
+                if subtree_ids.contains(&run.run_id) {
+                    if !status.is_terminal() {
+                        store_targets.push((run.run_id.clone(), run.execution_generation));
+                    }
+                } else if !status.is_terminal() {
+                    all_will_be_terminal = false;
                 }
             }
-
-            let cancelled_approval_ids =
-                cancel_tracked_approvals(&mut managed.pending_approvals, &subtree_ids, &now);
-            let cancelled_tool_call_ids =
-                cancel_tracked_tool_calls(&mut managed.pending_tool_calls, &subtree_ids, &now);
-
-            for handoff in &mut managed.record.handoffs {
-                if handoff.status == HandoffStatus::Accepted.as_str()
-                    && handoff
-                        .child_run_id
-                        .as_deref()
-                        .is_some_and(|cid| subtree_ids.contains(cid))
-                {
-                    handoff.status = HandoffStatus::Cancelled.as_str().to_owned();
-                }
-            }
-
-            managed.record.revision += 1;
-            managed.record.updated_at = now.clone();
-            if !settle_turn_if_all_runs_terminal(&mut managed.record, &now) {
-                sync_turn_active_status(&mut managed.record, &now);
-            }
-
-            let updated_turn = managed.record.clone();
-            let backed = managed.backed_by_turn_store;
-
-            let next_room_rev = if let Some(room_mut) = guard.rooms.get_mut(&cmd.room_id) {
-                room_mut.room_revision += 1;
-                room_mut.room_revision
+            let planned_approval_ids =
+                collect_cancellable_approval_ids(&managed.pending_approvals, &subtree_ids);
+            let planned_tool_call_ids =
+                collect_cancellable_tool_call_ids(&managed.pending_tool_calls, &subtree_ids);
+            let settle_turn_id = if all_will_be_terminal {
+                Some(turn_id.clone())
             } else {
-                room.room_revision
+                None
             };
-
-            let result = BotRunCancelResult {
-                turn: updated_turn,
-                cancelled_run_ids,
-                unaffected_run_ids,
-                invalidated_generation: max_invalidated_gen,
-                cancelled_approval_ids,
-                cancelled_tool_call_ids,
-                room_revision: next_room_rev,
-                idempotent_replay: false,
-            };
-            guard.branch_cancel_idem.insert(
-                idem_key,
-                IdempotencyEntry {
-                    fingerprint,
-                    room_id: cmd.room_id.as_str().to_owned(),
-                    result: result.clone(),
-                },
-            );
-            (result, store_targets, backed)
+            (
+                turn_id,
+                store_targets,
+                planned_approval_ids,
+                planned_tool_call_ids,
+                settle_turn_id,
+                managed.backed_by_turn_store,
+            )
         };
 
+        // Phase 2: Propagate durable cancellations BEFORE committing in-memory
+        // state or idempotency so a store failure leaves retries unblocked.
         self.propagate_durable_cancellations(
             &cmd.room_id,
-            None,
+            settle_turn_id.as_deref(),
             &cmd.actor_principal_id,
             &store_targets,
-            &result.cancelled_approval_ids,
+            &planned_approval_ids,
+            &planned_tool_call_ids,
             &reason_detail,
             &now,
             backed_by_turn_store,
         )
         .await?;
 
+        // Phase 3: Commit in-memory state transitions, fire tokens, and cache
+        // idempotency receipt only after durable propagation succeeded.
+        let mut guard = self.lock_state();
+        if let Some(existing) = guard.branch_cancel_idem.get(&idem_key) {
+            if existing.fingerprint != fingerprint || existing.room_id != cmd.room_id.as_str() {
+                return Err(HandoffError::Conflict {
+                    code: RoomConflictCode::ConflictingIdempotencyKey,
+                    detail: "Idempotency key was reused with a different branch cancel payload."
+                        .to_owned(),
+                    visible_handoff: None,
+                });
+            }
+            let mut replayed = existing.result.clone();
+            replayed.idempotent_replay = true;
+            return Ok(replayed);
+        }
+
+        let room = guard
+            .rooms
+            .get(&cmd.room_id)
+            .ok_or_else(|| {
+                HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
+            })?
+            .clone();
+        ensure_room_active(room.room_status)?;
+
+        let managed = guard
+            .turns
+            .get_mut(&(cmd.room_id.clone(), turn_id))
+            .ok_or_else(|| {
+                HandoffError::NotFound(format!("turn for run {} not found", cmd.run_id))
+            })?;
+
+        let subtree_ids = collect_branch_subtree(&managed.record.runs, &cmd.run_id);
+        let mut cancelled_run_ids = Vec::new();
+        let mut unaffected_run_ids = Vec::new();
+        let mut max_invalidated_gen = 1_u64;
+
+        for run in &mut managed.record.runs {
+            if !subtree_ids.contains(&run.run_id) {
+                unaffected_run_ids.push(run.run_id.clone());
+                continue;
+            }
+            let status = RoomBotRunStatus::parse(&run.status).unwrap_or(RoomBotRunStatus::Failed);
+            if status.is_terminal() {
+                max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
+                continue;
+            }
+            run.status = RoomBotRunStatus::Cancelled.as_str().to_owned();
+            run.revision += 1;
+            run.execution_generation += 1;
+            run.queue_position = None;
+            run.failure_reason = Some(format!("cancelled: {reason_detail}"));
+            run.completed_at = Some(now.clone());
+
+            max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
+            cancelled_run_ids.push(run.run_id.clone());
+
+            if let Some(token) = managed.run_tokens.get(&run.run_id) {
+                token.cancel();
+            }
+        }
+
+        let cancelled_approval_ids =
+            cancel_tracked_approvals(&mut managed.pending_approvals, &subtree_ids, &now);
+        let cancelled_tool_call_ids =
+            cancel_tracked_tool_calls(&mut managed.pending_tool_calls, &subtree_ids, &now);
+
+        for handoff in &mut managed.record.handoffs {
+            if handoff.status == HandoffStatus::Accepted.as_str()
+                && handoff
+                    .child_run_id
+                    .as_deref()
+                    .is_some_and(|cid| subtree_ids.contains(cid))
+            {
+                handoff.status = HandoffStatus::Cancelled.as_str().to_owned();
+            }
+        }
+
+        managed.record.revision += 1;
+        managed.record.updated_at = now.clone();
+        if !settle_turn_if_all_runs_terminal(&mut managed.record, &now) {
+            sync_turn_active_status(&mut managed.record, &now);
+        }
+
+        let updated_turn = managed.record.clone();
+        let next_room_rev = if let Some(room_mut) = guard.rooms.get_mut(&cmd.room_id) {
+            room_mut.room_revision += 1;
+            room_mut.room_revision
+        } else {
+            room.room_revision
+        };
+
+        let result = BotRunCancelResult {
+            turn: updated_turn,
+            cancelled_run_ids,
+            unaffected_run_ids,
+            invalidated_generation: max_invalidated_gen,
+            cancelled_approval_ids,
+            cancelled_tool_call_ids,
+            room_revision: next_room_rev,
+            idempotent_replay: false,
+        };
+        guard.branch_cancel_idem.insert(
+            idem_key,
+            IdempotencyEntry {
+                fingerprint,
+                room_id: cmd.room_id.as_str().to_owned(),
+                result: result.clone(),
+            },
+        );
         Ok(result)
     }
 
@@ -1912,8 +2273,10 @@ impl HandoffCoordinator {
             cmd.idempotency_key.as_str().to_owned(),
         );
 
-        let (result, store_targets, backed_by_turn_store) = {
-            let mut guard = self.lock_state();
+        // Phase 1: Validate, authorize, and plan cancellation targets WITHOUT
+        // mutating in-memory state or caching idempotency yet.
+        let (store_targets, planned_approval_ids, planned_tool_call_ids, backed_by_turn_store) = {
+            let guard = self.lock_state();
             if let Some(existing) = guard.turn_cancel_idem.get(&idem_key) {
                 if existing.fingerprint != fingerprint || existing.room_id != cmd.room_id.as_str() {
                     return Err(HandoffError::Conflict {
@@ -1928,33 +2291,29 @@ impl HandoffCoordinator {
                 return Ok(replayed);
             }
 
-            let room = guard
-                .rooms
-                .get(&cmd.room_id)
-                .ok_or_else(|| {
-                    HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
-                })?
-                .clone();
+            let room = guard.rooms.get(&cmd.room_id).ok_or_else(|| {
+                HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
+            })?;
             ensure_room_active(room.room_status)?;
 
             let managed = guard
                 .turns
-                .get_mut(&(cmd.room_id.clone(), cmd.turn_id.clone()))
+                .get(&(cmd.room_id.clone(), cmd.turn_id.clone()))
                 .ok_or_else(|| HandoffError::NotFound(format!("turn {} not found", cmd.turn_id)))?;
 
-            authorize_cancellation(&room, &managed.record, &cmd.actor_principal_id)?;
+            authorize_cancellation(room, &managed.record, &cmd.actor_principal_id)?;
 
-            if let Some(expected) = cmd.expected_revision
-                && expected != managed.record.revision
-            {
-                return Err(HandoffError::Conflict {
-                    code: RoomConflictCode::StaleRevision,
-                    detail: format!(
-                        "stale turn revision: expected {expected}, actual {}",
-                        managed.record.revision
-                    ),
-                    visible_handoff: None,
-                });
+            if let Some(expected) = cmd.expected_revision {
+                if expected != managed.record.revision {
+                    return Err(HandoffError::Conflict {
+                        code: RoomConflictCode::StaleRevision,
+                        detail: format!(
+                            "stale turn revision: expected {expected}, actual {}",
+                            managed.record.revision
+                        ),
+                        visible_handoff: None,
+                    });
+                }
             }
 
             let all_run_ids: BTreeSet<String> = managed
@@ -1963,106 +2322,157 @@ impl HandoffCoordinator {
                 .iter()
                 .map(|r| r.run_id.clone())
                 .collect();
-            let mut cancelled_run_ids = Vec::new();
-            let mut retained_contribution_ids = Vec::new();
             let mut store_targets: Vec<(String, u64)> = Vec::new();
-            let mut max_invalidated_gen = 1_u64;
-
-            for run in &mut managed.record.runs {
+            for run in &managed.record.runs {
                 let status =
                     RoomBotRunStatus::parse(&run.status).unwrap_or(RoomBotRunStatus::Failed);
-                if status == RoomBotRunStatus::Completed
-                    && let Some(cid) = run.contribution_id.as_ref()
-                {
-                    retained_contribution_ids.push(cid.clone());
-                    max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
-                    continue;
-                }
-                if status.is_terminal() {
-                    max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
-                    continue;
-                }
-                let prev_gen = run.execution_generation;
-                run.status = RoomBotRunStatus::Cancelled.as_str().to_owned();
-                run.revision += 1;
-                run.execution_generation += 1;
-                run.queue_position = None;
-                run.failure_reason = Some(format!("cancelled: {reason_detail}"));
-                run.completed_at = Some(now.clone());
-
-                max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
-                cancelled_run_ids.push(run.run_id.clone());
-                store_targets.push((run.run_id.clone(), prev_gen));
-
-                if let Some(token) = managed.run_tokens.get(&run.run_id) {
-                    token.cancel();
+                if !status.is_terminal() {
+                    store_targets.push((run.run_id.clone(), run.execution_generation));
                 }
             }
-
-            let cancelled_approval_ids =
-                cancel_tracked_approvals(&mut managed.pending_approvals, &all_run_ids, &now);
-            let cancelled_tool_call_ids =
-                cancel_tracked_tool_calls(&mut managed.pending_tool_calls, &all_run_ids, &now);
-
-            for handoff in &mut managed.record.handoffs {
-                if handoff.status == HandoffStatus::Accepted.as_str() {
-                    handoff.status = HandoffStatus::Cancelled.as_str().to_owned();
-                }
-            }
-
-            managed.record.missing_contributions = compute_missing_contributions(&managed.record);
-            let current_turn_status =
-                RoomTurnStatus::parse(&managed.record.status).unwrap_or(RoomTurnStatus::Queued);
-            if !current_turn_status.is_terminal() {
-                managed.record.status = RoomTurnStatus::Cancelled.as_str().to_owned();
-                managed.record.settled_at = Some(now.clone());
-            }
-            managed.record.revision += 1;
-            managed.record.updated_at = now.clone();
-
-            let updated_turn = managed.record.clone();
-            let backed = managed.backed_by_turn_store;
-
-            let next_room_rev = if let Some(room_mut) = guard.rooms.get_mut(&cmd.room_id) {
-                room_mut.room_revision += 1;
-                room_mut.room_revision
-            } else {
-                room.room_revision
-            };
-
-            let result = TurnCancelResult {
-                turn: updated_turn,
-                cancelled_run_ids,
-                retained_contribution_ids,
-                invalidated_generation: max_invalidated_gen,
-                cancelled_approval_ids,
-                cancelled_tool_call_ids,
-                room_revision: next_room_rev,
-                idempotent_replay: false,
-            };
-            guard.turn_cancel_idem.insert(
-                idem_key,
-                IdempotencyEntry {
-                    fingerprint,
-                    room_id: cmd.room_id.as_str().to_owned(),
-                    result: result.clone(),
-                },
-            );
-            (result, store_targets, backed)
+            let planned_approval_ids =
+                collect_cancellable_approval_ids(&managed.pending_approvals, &all_run_ids);
+            let planned_tool_call_ids =
+                collect_cancellable_tool_call_ids(&managed.pending_tool_calls, &all_run_ids);
+            (
+                store_targets,
+                planned_approval_ids,
+                planned_tool_call_ids,
+                managed.backed_by_turn_store,
+            )
         };
 
+        // Phase 2: Propagate durable cancellations BEFORE committing in-memory
+        // state or idempotency so a store failure never diverges state.
         self.propagate_durable_cancellations(
             &cmd.room_id,
             Some(&cmd.turn_id),
             &cmd.actor_principal_id,
             &store_targets,
-            &result.cancelled_approval_ids,
+            &planned_approval_ids,
+            &planned_tool_call_ids,
             &reason_detail,
             &now,
             backed_by_turn_store,
         )
         .await?;
 
+        // Phase 3: Commit in-memory state transitions, fire tokens, and cache
+        // idempotency receipt only after durable propagation succeeded.
+        let mut guard = self.lock_state();
+        if let Some(existing) = guard.turn_cancel_idem.get(&idem_key) {
+            if existing.fingerprint != fingerprint || existing.room_id != cmd.room_id.as_str() {
+                return Err(HandoffError::Conflict {
+                    code: RoomConflictCode::ConflictingIdempotencyKey,
+                    detail: "Idempotency key was reused with a different turn cancel payload."
+                        .to_owned(),
+                    visible_handoff: None,
+                });
+            }
+            let mut replayed = existing.result.clone();
+            replayed.idempotent_replay = true;
+            return Ok(replayed);
+        }
+
+        let room = guard
+            .rooms
+            .get(&cmd.room_id)
+            .ok_or_else(|| {
+                HandoffError::NotFound(format!("room {} is not registered", cmd.room_id))
+            })?
+            .clone();
+        ensure_room_active(room.room_status)?;
+
+        let managed = guard
+            .turns
+            .get_mut(&(cmd.room_id.clone(), cmd.turn_id.clone()))
+            .ok_or_else(|| HandoffError::NotFound(format!("turn {} not found", cmd.turn_id)))?;
+
+        let all_run_ids: BTreeSet<String> = managed
+            .record
+            .runs
+            .iter()
+            .map(|r| r.run_id.clone())
+            .collect();
+        let mut cancelled_run_ids = Vec::new();
+        let mut retained_contribution_ids = Vec::new();
+        let mut max_invalidated_gen = 1_u64;
+
+        for run in &mut managed.record.runs {
+            let status = RoomBotRunStatus::parse(&run.status).unwrap_or(RoomBotRunStatus::Failed);
+            if status == RoomBotRunStatus::Completed {
+                if let Some(cid) = run.contribution_id.as_ref() {
+                    retained_contribution_ids.push(cid.clone());
+                }
+                max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
+                continue;
+            }
+            if status.is_terminal() {
+                max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
+                continue;
+            }
+            run.status = RoomBotRunStatus::Cancelled.as_str().to_owned();
+            run.revision += 1;
+            run.execution_generation += 1;
+            run.queue_position = None;
+            run.failure_reason = Some(format!("cancelled: {reason_detail}"));
+            run.completed_at = Some(now.clone());
+
+            max_invalidated_gen = max_invalidated_gen.max(run.execution_generation);
+            cancelled_run_ids.push(run.run_id.clone());
+
+            if let Some(token) = managed.run_tokens.get(&run.run_id) {
+                token.cancel();
+            }
+        }
+
+        let cancelled_approval_ids =
+            cancel_tracked_approvals(&mut managed.pending_approvals, &all_run_ids, &now);
+        let cancelled_tool_call_ids =
+            cancel_tracked_tool_calls(&mut managed.pending_tool_calls, &all_run_ids, &now);
+
+        for handoff in &mut managed.record.handoffs {
+            if handoff.status == HandoffStatus::Accepted.as_str() {
+                handoff.status = HandoffStatus::Cancelled.as_str().to_owned();
+            }
+        }
+
+        managed.record.missing_contributions = compute_missing_contributions(&managed.record);
+        let current_turn_status =
+            RoomTurnStatus::parse(&managed.record.status).unwrap_or(RoomTurnStatus::Queued);
+        if !current_turn_status.is_terminal() {
+            managed.record.status = RoomTurnStatus::Cancelled.as_str().to_owned();
+            managed.record.settled_at = Some(now.clone());
+        }
+        managed.record.revision += 1;
+        managed.record.updated_at = now.clone();
+
+        let updated_turn = managed.record.clone();
+        let next_room_rev = if let Some(room_mut) = guard.rooms.get_mut(&cmd.room_id) {
+            room_mut.room_revision += 1;
+            room_mut.room_revision
+        } else {
+            room.room_revision
+        };
+
+        let result = TurnCancelResult {
+            turn: updated_turn,
+            cancelled_run_ids,
+            retained_contribution_ids,
+            invalidated_generation: max_invalidated_gen,
+            cancelled_approval_ids,
+            cancelled_tool_call_ids,
+            room_revision: next_room_rev,
+            idempotent_replay: false,
+        };
+        guard.turn_cancel_idem.insert(
+            idem_key,
+            IdempotencyEntry {
+                fingerprint,
+                room_id: cmd.room_id.as_str().to_owned(),
+                result: result.clone(),
+            },
+        );
         Ok(result)
     }
 
@@ -2147,49 +2557,62 @@ impl HandoffCoordinator {
         actor_principal_id: &PrincipalId,
         store_targets: &[(String, u64)],
         cancelled_approval_ids: &[String],
+        cancelled_tool_call_ids: &[String],
         reason_detail: &str,
         now: &str,
         backed_by_turn_store: bool,
     ) -> Result<(), HandoffError> {
-        if backed_by_turn_store && let Some(turn_store) = self.turn_store.as_ref() {
-            for (run_id, prev_gen) in store_targets {
-                match turn_store
-                    .terminate_run(TerminateRunCommand {
-                        room_id: room_id.clone(),
-                        run_id: run_id.clone(),
-                        expected_execution_generation: Some(*prev_gen),
-                        terminal_status: RoomBotRunStatus::Cancelled,
-                        reason: MissingContributionReason::Cancelled,
-                        detail: reason_detail.to_owned(),
-                        tool_calls_used: 0,
-                        tokens_used: 0,
-                        elapsed_ms: 0,
-                        now: now.to_owned(),
-                    })
-                    .await
-                {
-                    Ok(_)
-                    | Err(TurnStoreError::NotFound)
-                    | Err(TurnStoreError::StaleExecutionGeneration { .. })
-                    | Err(TurnStoreError::IllegalStateTransition { .. }) => {}
-                    Err(err) => return Err(err.into()),
+        if backed_by_turn_store {
+            if let Some(turn_store) = self.turn_store.as_ref() {
+                for (run_id, prev_gen) in store_targets {
+                    match turn_store
+                        .terminate_run(TerminateRunCommand {
+                            room_id: room_id.clone(),
+                            run_id: run_id.clone(),
+                            expected_execution_generation: Some(*prev_gen),
+                            terminal_status: RoomBotRunStatus::Cancelled,
+                            reason: MissingContributionReason::Cancelled,
+                            detail: reason_detail.to_owned(),
+                            tool_calls_used: 0,
+                            tokens_used: 0,
+                            elapsed_ms: 0,
+                            now: now.to_owned(),
+                        })
+                        .await
+                    {
+                        Ok(_)
+                        | Err(TurnStoreError::NotFound)
+                        | Err(TurnStoreError::StaleExecutionGeneration { .. })
+                        | Err(TurnStoreError::IllegalStateTransition { .. }) => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
-            }
-            if let Some(tid) = settle_turn_id {
-                let _ = turn_store
-                    .settle_turn(SettleTurnCommand {
-                        room_id: room_id.clone(),
-                        turn_id: tid.to_owned(),
-                        now: now.to_owned(),
-                    })
-                    .await;
+                if let Some(tid) = settle_turn_id {
+                    match turn_store
+                        .settle_turn(SettleTurnCommand {
+                            room_id: room_id.clone(),
+                            turn_id: tid.to_owned(),
+                            now: now.to_owned(),
+                        })
+                        .await
+                    {
+                        Ok(_)
+                        | Err(TurnStoreError::NotFound)
+                        | Err(TurnStoreError::IllegalStateTransition { .. })
+                        | Err(TurnStoreError::Conflict {
+                            code: RoomConflictCode::StaleRevision,
+                            ..
+                        }) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
         }
 
         if let Some(bot_run_store) = self.bot_run_store.as_ref() {
             for (run_id, _) in store_targets {
                 if let Ok(parsed_run_id) = BotRunId::parse(run_id) {
-                    let _ = bot_run_store
+                    match bot_run_store
                         .cancel_scope(CancelScopeCommand {
                             scope: CancellationScope::Run(parsed_run_id),
                             actor_principal_id: Some(actor_principal_id.clone()),
@@ -2197,7 +2620,11 @@ impl HandoffCoordinator {
                             failure_detail: Some(truncate_reason(reason_detail)),
                             occurred_at: now.to_owned(),
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(_) | Err(BotRunStoreError::NotFound(_)) => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
         }
@@ -2205,22 +2632,70 @@ impl HandoffCoordinator {
         if let Some(approval_store) = self.approval_store.as_ref() {
             for aid in cancelled_approval_ids {
                 if let Ok(parsed_aid) = ApprovalId::parse(aid) {
-                    let _ = approval_store
+                    match approval_store
                         .cancel_approval(CancelApprovalCommand {
                             approval_id: parsed_aid,
                             actor_principal_id: Some(actor_principal_id.clone()),
                             reason: truncate_reason(reason_detail),
                             occurred_at: now.to_owned(),
                         })
-                        .await;
+                        .await
+                    {
+                        Ok(_)
+                        | Err(ApprovalStoreError::NotFound(_))
+                        | Err(ApprovalStoreError::Conflict { .. }) => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
         }
 
-        // `tool_call_store` cancellation is covered automatically when
-        // `bot_run_store.cancel_scope` runs; keep the field available for
-        // direct inspection/extension without warning.
-        let _ = &self.tool_call_store;
+        if let Some(tool_call_store) = self.tool_call_store.as_ref() {
+            for tcid in cancelled_tool_call_ids {
+                if let Ok(resource_id) = ResourceId::parse(tcid) {
+                    let receipt = match tool_call_store.get_receipt(room_id, &resource_id).await {
+                        Ok(receipt) => receipt,
+                        Err(ToolCallStoreError::NotFound(_)) => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if !is_active_store_tool_call_status(receipt.status) {
+                        continue;
+                    }
+                    let Ok(expected_rev) = Revision::new(receipt.revision) else {
+                        continue;
+                    };
+                    let Ok(expected_gen) = ExecutionGeneration::new(receipt.execution_generation)
+                    else {
+                        continue;
+                    };
+                    match tool_call_store
+                        .transition_tool_call(TransitionToolCallCommand {
+                            room_id: room_id.clone(),
+                            tool_call_id: resource_id,
+                            expected_revision: expected_rev,
+                            expected_execution_generation: expected_gen,
+                            next_status: StoreToolCallStatus::Cancelled,
+                            outcome_summary: Some(truncate_reason(reason_detail)),
+                            approval_id: None,
+                            evidence_ids: Vec::new(),
+                            calculation_lineage: None,
+                            isolation: None,
+                            cost: None,
+                            warnings: None,
+                            actor_principal_id: Some(actor_principal_id.clone()),
+                            occurred_at: now.to_owned(),
+                        })
+                        .await
+                    {
+                        Ok(_)
+                        | Err(ToolCallStoreError::NotFound(_))
+                        | Err(ToolCallStoreError::Conflict { .. }) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2254,16 +2729,76 @@ fn validate_utc_timestamp(value: &str) -> Result<(), HandoffError> {
 }
 
 fn validate_optional_reason(reason: Option<&str>) -> Result<(), HandoffError> {
-    if let Some(text) = reason
-        && text.chars().count() > MAX_REASON_CHARS
-    {
-        return Err(HandoffError::Validation {
-            field: "reason",
-            code: "too_long",
-            detail: format!("Cancellation reason must be at most {MAX_REASON_CHARS} characters."),
-        });
+    if let Some(text) = reason {
+        if text.chars().count() > MAX_REASON_CHARS {
+            return Err(HandoffError::Validation {
+                field: "reason",
+                code: "too_long",
+                detail: format!(
+                    "Cancellation reason must be at most {MAX_REASON_CHARS} characters."
+                ),
+            });
+        }
     }
     Ok(())
+}
+
+fn is_active_store_tool_call_status(status: StoreToolCallStatus) -> bool {
+    matches!(
+        status,
+        StoreToolCallStatus::Requested
+            | StoreToolCallStatus::AwaitingApproval
+            | StoreToolCallStatus::Authorized
+            | StoreToolCallStatus::Running
+    )
+}
+
+fn parse_numeric_suffix(id: &str, prefix: &str) -> Option<u64> {
+    id.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn record_visible_rejection(
+    managed: &mut ManagedTurn,
+    handoff_id: &str,
+    req: &ExplicitHandoffRequest,
+    task: &str,
+    hop_depth: u32,
+    reason: &str,
+    now: &str,
+) -> HandoffSummaryRecord {
+    let rejected = build_rejected_handoff(handoff_id, req, task, hop_depth, reason, now);
+    managed.record.handoffs.push(rejected.clone());
+    managed.record.revision += 1;
+    managed.record.updated_at = now.to_owned();
+    rejected
+}
+
+fn collect_cancellable_approval_ids(
+    approvals: &BTreeMap<String, TrackedPendingApproval>,
+    run_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    approvals
+        .values()
+        .filter(|a| run_ids.contains(&a.run_id) && a.status == PendingWorkStatus::Pending)
+        .map(|a| a.approval_id.clone())
+        .collect()
+}
+
+fn collect_cancellable_tool_call_ids(
+    tool_calls: &BTreeMap<String, TrackedPendingToolCall>,
+    run_ids: &BTreeSet<String>,
+) -> Vec<String> {
+    tool_calls
+        .values()
+        .filter(|tc| {
+            run_ids.contains(&tc.run_id)
+                && matches!(
+                    tc.status,
+                    PendingWorkStatus::Pending | PendingWorkStatus::Running
+                )
+        })
+        .map(|tc| tc.tool_call_id.clone())
+        .collect()
 }
 
 fn ensure_room_active(status: RoomStatus) -> Result<(), HandoffError> {

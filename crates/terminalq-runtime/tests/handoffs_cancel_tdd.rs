@@ -113,7 +113,7 @@ fn make_room_policy(
 }
 
 struct StoreFixture {
-    _pool: SqlitePool,
+    pool: SqlitePool,
     lifecycle: RoomLifecycleStore,
     messages: MessageStore,
     turns: TurnStore,
@@ -154,7 +154,7 @@ async fn open_store_fixture(label: &str) -> StoreFixture {
     let messages = MessageStore::new(pool.clone());
     let turns = TurnStore::new(pool.clone());
     StoreFixture {
-        _pool: pool,
+        pool,
         lifecycle,
         messages,
         turns,
@@ -1480,5 +1480,427 @@ async fn full_turn_cancellation_retains_committed_replies_and_fences_durable_sto
             .unwrap()
             .status,
         RoomBotRunStatus::Cancelled.as_str()
+    );
+}
+
+// ============================================================================
+// Hardening regressions: import replay (budgets, handoff graph, seq), durable
+// branch settlement, fail-closed disclosure, active requester, room-status
+// guards, cross-turn run_id uniqueness, and revision monotonicity
+// ============================================================================
+
+#[tokio::test]
+async fn import_from_store_preserves_handoffs_budgets_and_seq_and_branch_cancel_settles_store() {
+    let fixture = open_store_fixture("import_replay").await;
+    let clock = Arc::new(ManualSchedulerClock::from_rfc3339("2026-02-01T14:00:00Z").unwrap());
+    let tight_limits = RoomExecutionLimits::new(1, 3, 2, 6, 4, 1_000, 60).unwrap();
+    let detail = fixture
+        .lifecycle
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Import Replay Room".to_owned(),
+            purpose: None,
+            profile: RoomProfile::NightWire,
+            room_kind: RoomKind::Persistent,
+            preset_id: None,
+            initial_bot_principal_ids: vec![
+                pid("prn_quill_bot"),
+                pid("prn_vigil_bot"),
+                pid("prn_mara_bot"),
+            ],
+            reply_policy: None,
+            execution_limits: Some(tight_limits),
+            ttl_hours: None,
+            acknowledge_temporary_exceptions: false,
+            idempotency_key: idem("idem_imp_room"),
+            now: clock.now_rfc3339(),
+        })
+        .await
+        .expect("create room");
+    let room_id = rid(&detail.room.room_id);
+
+    // Fail-closed disclosure check: omitting bot_disclosure yields empty permissions.
+    let mut detail_without_disclosure = detail.clone();
+    for m in &mut detail_without_disclosure.members {
+        if m.kind == "bot" {
+            m.bot_disclosure = None;
+        }
+    }
+    let fail_closed_policy = RoomHandoffPolicy::from_room_detail(&detail_without_disclosure)
+        .expect("parse room detail without disclosure");
+    assert!(
+        fail_closed_policy
+            .active_bots
+            .get(&pid("prn_quill_bot"))
+            .unwrap()
+            .effective_permissions
+            .is_empty(),
+        "missing bot_disclosure must fail closed with empty permissions"
+    );
+
+    clock.advance(Duration::from_secs(5));
+    let msg = fixture
+        .messages
+        .create_message(CreateMessageCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            body: "Check AAPL exposure".to_owned(),
+            parent_contribution_id: None,
+            addressing: AddressingSelection {
+                mode: AddressingMode::ExplicitSelection,
+                selected_principal_ids: vec![pid("prn_quill_bot")],
+                mention_handles: Vec::new(),
+                broadcast_confirmed: false,
+            },
+            starter_id: None,
+            expected_roster_revision: 0,
+            expected_policy_revision: 0,
+            idempotency_key: idem("idem_imp_msg"),
+            now: clock.now_rfc3339(),
+        })
+        .await
+        .expect("create turn");
+    let turn = msg.turn.expect("scheduled turn");
+    let quill_run_id = turn.runs[0].run_id.clone();
+
+    // Start QUILL run in SQLite, then seed a persisted child handoff run
+    // (`run_hnd_000007` / `hnd_000007`) and accumulated shared usage (3 calls, 800 tokens).
+    fixture
+        .turns
+        .start_run(StartRunCommand {
+            room_id: room_id.clone(),
+            run_id: quill_run_id.clone(),
+            expected_execution_generation: Some(1),
+            disclosure: None,
+            now: clock.now_rfc3339(),
+        })
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO room_bot_runs ( \
+             run_id, turn_id, room_id, bot_principal_id, status, revision, \
+             execution_generation, queue_position, parent_run_id, hop_depth, \
+             input_cutoff_seq, contribution_id, failure_reason, \
+             tool_calls_used, tokens_used, started_at, completed_at, created_at \
+         ) VALUES ('run_hnd_000007', ?, ?, 'prn_vigil_bot', 'running', 1, 1, NULL, ?, 1, ?, NULL, NULL, 3, 800, ?, NULL, ?)",
+    )
+    .bind(&turn.turn_id)
+    .bind(room_id.as_str())
+    .bind(&quill_run_id)
+    .bind(turn.input_cutoff_seq as i64)
+    .bind(clock.now_rfc3339())
+    .bind(clock.now_rfc3339())
+    .execute(&fixture.pool)
+    .await
+    .expect("insert persisted handoff child run");
+
+    sqlx::query(
+        "INSERT INTO room_handoffs ( \
+             handoff_id, turn_id, room_id, requester_principal_id, target_principal_id, \
+             task, parent_run_id, originating_message_id, child_run_id, result_contribution_id, \
+             hop_depth, status, rejection_reason, created_at \
+         ) VALUES ('hnd_000007', ?, ?, 'prn_quill_bot', 'prn_vigil_bot', 'Check exposure', ?, ?, 'run_hnd_000007', NULL, 1, 'accepted', NULL, ?)",
+    )
+    .bind(&turn.turn_id)
+    .bind(room_id.as_str())
+    .bind(&quill_run_id)
+    .bind(&turn.trigger_contribution_id)
+    .bind(clock.now_rfc3339())
+    .execute(&fixture.pool)
+    .await
+    .expect("insert persisted handoff row");
+
+    sqlx::query(
+        "UPDATE room_turns SET runs_used = 2, max_hop_depth_used = 1, tool_calls_used = 3, tokens_used = 800, elapsed_ms = 2000 \
+         WHERE turn_id = ? AND room_id = ?",
+    )
+    .bind(&turn.turn_id)
+    .bind(room_id.as_str())
+    .execute(&fixture.pool)
+    .await
+    .expect("seed accumulated shared usage");
+
+    let coord = HandoffCoordinator::new()
+        .with_clock(clock.clone())
+        .with_turn_store(fixture.turns.clone());
+    coord
+        .import_turn_from_store(
+            &fixture.lifecycle,
+            &fixture.turns,
+            &pid("prn_owner_human"),
+            &room_id,
+            &turn.turn_id,
+        )
+        .await
+        .expect("import turn with persisted handoff and usage");
+
+    // 1. Persisted handoff edge QUILL -> VIGIL must STILL reject reciprocal cycle VIGIL -> QUILL!
+    let cycle_err = coord
+        .request_handoff(ExplicitHandoffRequest {
+            room_id: room_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            requester_principal_id: pid("prn_vigil_bot"),
+            parent_run_id: "run_hnd_000007".to_owned(),
+            target_principal_id: pid("prn_quill_bot"),
+            task: "Cycle back to QUILL after import".to_owned(),
+            originating_message_id: turn.trigger_contribution_id.clone(),
+            requested_permissions: BTreeSet::new(),
+            estimated_tool_calls: 0,
+            estimated_tokens: 0,
+            idempotency_key: idem("idem_imp_cycle"),
+        })
+        .expect_err("imported handoff graph must reject reciprocal cycle");
+    assert_eq!(
+        cycle_err.conflict_code(),
+        Some(RoomConflictCode::CycleRejected)
+    );
+    // Generated ID must advance strictly past imported hnd_000007!
+    assert_eq!(
+        cycle_err.visible_rejected_handoff().unwrap().handoff_id,
+        "hnd_000008"
+    );
+
+    // 2. Imported shared budget usage (3/4 calls, 800/1000 tokens) must NOT reset to zero!
+    let budget_err = coord
+        .request_handoff(ExplicitHandoffRequest {
+            room_id: room_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            requester_principal_id: pid("prn_vigil_bot"),
+            parent_run_id: "run_hnd_000007".to_owned(),
+            target_principal_id: pid("prn_mara_bot"),
+            task: "Exceed remaining shared budget after import".to_owned(),
+            originating_message_id: turn.trigger_contribution_id.clone(),
+            requested_permissions: BTreeSet::new(),
+            estimated_tool_calls: 2,
+            estimated_tokens: 100,
+            idempotency_key: idem("idem_imp_budget"),
+        })
+        .expect_err("imported shared tool call usage must be enforced (3 + 2 > 4)");
+    assert_eq!(
+        budget_err.conflict_code(),
+        Some(RoomConflictCode::BudgetExceeded)
+    );
+
+    // 3. Prove F2/F3 atomicity: while `run_hnd_000007` lacks its `resources` row,
+    //    durable propagation fails cleanly WITHOUT mutating in-memory state or
+    //    caching the idempotency key; once fixed, retrying with the EXACT SAME
+    //    idempotency key succeeds and settles the durable TurnStore turn!
+    let failed_prop = coord
+        .cancel_run_branch(CancelBranchCommand {
+            room_id: room_id.clone(),
+            run_id: quill_run_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            reason: Some("Cancel entire imported branch".to_owned()),
+            expected_revision: None,
+            idempotency_key: idem("idem_imp_cancel_root"),
+        })
+        .await
+        .expect_err("durable propagation failure must surface error");
+    assert!(matches!(failed_prop, HandoffError::TurnStore(_)));
+    // In-memory state must remain unmutated after failed durable propagation.
+    let mid_turn = coord.get_turn(&room_id, &turn.turn_id).unwrap();
+    assert_eq!(
+        mid_turn
+            .runs
+            .iter()
+            .find(|r| r.run_id == "run_hnd_000007")
+            .unwrap()
+            .status,
+        RoomBotRunStatus::Running.as_str()
+    );
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+         VALUES ('run_hnd_000007', NULL, ?, ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(clock.now_rfc3339())
+    .execute(&fixture.pool)
+    .await
+    .expect("seed missing resource row for child run");
+
+    let cancel_res = coord
+        .cancel_run_branch(CancelBranchCommand {
+            room_id: room_id.clone(),
+            run_id: quill_run_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            reason: Some("Cancel entire imported branch".to_owned()),
+            expected_revision: None,
+            idempotency_key: idem("idem_imp_cancel_root"),
+        })
+        .await
+        .expect("retrying with same idempotency key after store recovery succeeds");
+    assert!(!cancel_res.idempotent_replay);
+    assert_eq!(cancel_res.turn.status, RoomTurnStatus::Cancelled.as_str());
+    let db_turn = fixture
+        .turns
+        .get_scheduler_turn(&room_id, &turn.turn_id, &clock.now_rfc3339())
+        .await
+        .unwrap()
+        .turn;
+    assert_eq!(
+        db_turn.status,
+        RoomTurnStatus::Cancelled.as_str(),
+        "durable TurnStore turn must settle when branch cancel terminates the last active run"
+    );
+}
+
+#[tokio::test]
+async fn hardening_guards_reject_duplicate_run_ids_inactive_requester_readonly_completion_and_track_revisions()
+ {
+    let clock = Arc::new(ManualSchedulerClock::from_rfc3339("2026-02-01T15:00:00Z").unwrap());
+    let coord = HandoffCoordinator::new().with_clock(clock.clone());
+    let room_id = rid("room_hardening");
+    coord.register_room_policy(make_room_policy(
+        room_id.clone(),
+        true,
+        RoomExecutionLimits::default(),
+    ));
+
+    let t1 = coord
+        .register_turn(RegisterTurnCommand {
+            turn_id: "trn_h_1".to_owned(),
+            room_id: room_id.clone(),
+            initiator_principal_id: pid("prn_owner_human"),
+            trigger_contribution_id: "ctb_h_1".to_owned(),
+            root_contribution_id: "ctb_h_1".to_owned(),
+            input_cutoff_seq: 1,
+            mandate_version_id: None,
+            rebrief_of_artifact_id: None,
+            planned_runs: vec![PlannedDirectRun {
+                run_id: "run_shared_id".to_owned(),
+                bot_principal_id: pid("prn_quill_bot"),
+            }],
+            created_at: None,
+        })
+        .unwrap();
+    assert_eq!(t1.revision, 1);
+
+    // 1. Cross-turn duplicate run_id in same room is rejected without clobbering run_to_turn.
+    let dup_err = coord
+        .register_turn(RegisterTurnCommand {
+            turn_id: "trn_h_2".to_owned(),
+            room_id: room_id.clone(),
+            initiator_principal_id: pid("prn_owner_human"),
+            trigger_contribution_id: "ctb_h_2".to_owned(),
+            root_contribution_id: "ctb_h_2".to_owned(),
+            input_cutoff_seq: 2,
+            mandate_version_id: None,
+            rebrief_of_artifact_id: None,
+            planned_runs: vec![PlannedDirectRun {
+                run_id: "run_shared_id".to_owned(),
+                bot_principal_id: pid("prn_vigil_bot"),
+            }],
+            created_at: None,
+        })
+        .expect_err("duplicate run_id across turns must be rejected");
+    assert_eq!(
+        dup_err.conflict_code(),
+        Some(RoomConflictCode::StaleRevision)
+    );
+
+    // 2. start_run, record_run_usage, and visible rejected handoffs all bump turn revision.
+    coord.start_run(&room_id, "run_shared_id").unwrap();
+    let rev_after_start = coord.get_turn(&room_id, "trn_h_1").unwrap().revision;
+    assert!(rev_after_start > 1);
+
+    coord
+        .record_run_usage(&room_id, "trn_h_1", "run_shared_id", 1, 100)
+        .unwrap();
+    let rev_after_usage = coord.get_turn(&room_id, "trn_h_1").unwrap().revision;
+    assert!(rev_after_usage > rev_after_start);
+
+    // Deactivate QUILL in room policy -> requester is no longer active -> handoff rejected + revision bumped!
+    let mut updated_policy =
+        make_room_policy(room_id.clone(), true, RoomExecutionLimits::default());
+    updated_policy
+        .active_bots
+        .get_mut(&pid("prn_quill_bot"))
+        .unwrap()
+        .active = false;
+    coord.register_room_policy(updated_policy);
+
+    let inactive_req_err = coord
+        .request_handoff(ExplicitHandoffRequest {
+            room_id: room_id.clone(),
+            turn_id: "trn_h_1".to_owned(),
+            requester_principal_id: pid("prn_quill_bot"),
+            parent_run_id: "run_shared_id".to_owned(),
+            target_principal_id: pid("prn_vigil_bot"),
+            task: "Deactivated requester handoff".to_owned(),
+            originating_message_id: "ctb_h_1".to_owned(),
+            requested_permissions: BTreeSet::new(),
+            estimated_tool_calls: 0,
+            estimated_tokens: 0,
+            idempotency_key: idem("idem_inactive_req"),
+        })
+        .expect_err("deactivated requester bot must be forbidden");
+    assert!(matches!(inactive_req_err, HandoffError::Forbidden { .. }));
+    assert_eq!(
+        inactive_req_err.visible_rejected_handoff().unwrap().status,
+        "rejected"
+    );
+    let rev_after_reject = coord.get_turn(&room_id, "trn_h_1").unwrap().revision;
+    assert!(
+        rev_after_reject > rev_after_usage,
+        "visible rejected handoff must bump turn revision"
+    );
+
+    // Stale expected_revision (from before the rejected handoff) fails closed on cancel!
+    let stale_cancel = coord
+        .cancel_turn(CancelTurnCommand {
+            room_id: room_id.clone(),
+            turn_id: "trn_h_1".to_owned(),
+            actor_principal_id: pid("prn_owner_human"),
+            reason: None,
+            expected_revision: Some(rev_after_usage),
+            idempotency_key: idem("idem_stale_after_reject"),
+        })
+        .await
+        .expect_err("stale revision after rejected handoff must fail");
+    assert_eq!(
+        stale_cancel.conflict_code(),
+        Some(RoomConflictCode::StaleRevision)
+    );
+
+    // 3. Archiving the room blocks complete_run_fenced, mark_run_awaiting_approval,
+    //    register_pending_tool_call, and record_run_usage with RoomReadOnly!
+    coord
+        .set_room_status(&room_id, RoomStatus::Archived)
+        .unwrap();
+    let ro_complete = coord
+        .complete_run_fenced(FencedAdapterResult {
+            room_id: room_id.clone(),
+            turn_id: "trn_h_1".to_owned(),
+            run_id: "run_shared_id".to_owned(),
+            execution_generation: 1,
+            contribution_id: "ctb_ro_reply".to_owned(),
+            body: "Should not publish in archived room".to_owned(),
+            tool_calls_used: 0,
+            tokens_used: 10,
+        })
+        .expect_err("archived room must reject complete_run_fenced");
+    assert_eq!(
+        ro_complete.conflict_code(),
+        Some(RoomConflictCode::RoomReadOnly)
+    );
+    let ro_await = coord
+        .mark_run_awaiting_approval(&room_id, "run_shared_id", 1, Some("apr_ro_1"))
+        .expect_err("archived room must reject mark_run_awaiting_approval");
+    assert_eq!(
+        ro_await.conflict_code(),
+        Some(RoomConflictCode::RoomReadOnly)
+    );
+    let ro_tc = coord
+        .register_pending_tool_call(&room_id, "run_shared_id", "tcl_ro_1")
+        .expect_err("archived room must reject register_pending_tool_call");
+    assert_eq!(ro_tc.conflict_code(), Some(RoomConflictCode::RoomReadOnly));
+    let ro_usage = coord
+        .record_run_usage(&room_id, "trn_h_1", "run_shared_id", 1, 10)
+        .expect_err("archived room must reject record_run_usage");
+    assert_eq!(
+        ro_usage.conflict_code(),
+        Some(RoomConflictCode::RoomReadOnly)
     );
 }
