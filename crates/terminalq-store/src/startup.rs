@@ -9,10 +9,31 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::OnceCell;
 
-static MIGRATOR: Migrator = sqlx::migrate!();
+static RAW_MIGRATOR: Migrator = sqlx::migrate!();
+static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
+    let migrations: Vec<sqlx::migrate::Migration> = RAW_MIGRATOR
+        .iter()
+        .cloned()
+        .map(|mut migration| {
+            // `0040_privacy_services_memory.sql` keeps its PRD-declared filename while
+            // registering sequentially as schema version 6 in `_sqlx_migrations`.
+            if migration.version == 40 {
+                migration.version = 6;
+            }
+            migration
+        })
+        .collect();
+    Migrator {
+        migrations: std::borrow::Cow::Owned(migrations),
+        ignore_missing: RAW_MIGRATOR.ignore_missing,
+        locking: RAW_MIGRATOR.locking,
+        no_tx: RAW_MIGRATOR.no_tx,
+    }
+});
 static INSPECTION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static CANONICAL_V1: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V2_LEGACY: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
@@ -21,6 +42,7 @@ static CANONICAL_V2_VERSIONED: OnceCell<Vec<(String, String, String, String)>> =
 static CANONICAL_V3: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V4: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V5: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V6: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -91,6 +113,27 @@ const V5_TABLES: &[&str] = &[
     "tool_calls",
     "approvals",
     "runtime_audit_records",
+];
+const V6_TABLES: &[&str] = &[
+    "privacy_policy_epochs",
+    "service_bindings",
+    "service_binding_bot_grants",
+    "service_binding_room_grants",
+    "service_binding_activity",
+    "disclosure_proposals",
+    "room_privacy_policies",
+    "room_promotion_confirmations",
+    "memories",
+    "memories_fts",
+    "memories_fts_config",
+    "memories_fts_data",
+    "memories_fts_docsize",
+    "memories_fts_idx",
+    "memory_suggestions",
+    "memory_recall_audit",
+    "deletion_jobs",
+    "deletion_surface_progress",
+    "deletion_dependency_links",
 ];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
@@ -171,6 +214,56 @@ const V5_INDEXES: &[(&str, &str)] = &[
     (
         "runtime_audit_records_principal_idx",
         "runtime_audit_records",
+    ),
+];
+const V6_INDEXES: &[(&str, &str)] = &[
+    ("service_bindings_owner_status_idx", "service_bindings"),
+    ("service_bindings_owner_provider_idx", "service_bindings"),
+    (
+        "service_binding_bot_grants_bot_idx",
+        "service_binding_bot_grants",
+    ),
+    (
+        "service_binding_room_grants_room_idx",
+        "service_binding_room_grants",
+    ),
+    (
+        "service_binding_activity_binding_occurred_idx",
+        "service_binding_activity",
+    ),
+    (
+        "disclosure_proposals_owner_status_idx",
+        "disclosure_proposals",
+    ),
+    (
+        "disclosure_proposals_room_status_idx",
+        "disclosure_proposals",
+    ),
+    (
+        "disclosure_proposals_binding_status_idx",
+        "disclosure_proposals",
+    ),
+    (
+        "room_promotion_confirmations_room_idx",
+        "room_promotion_confirmations",
+    ),
+    ("memories_owner_scope_status_idx", "memories"),
+    ("memories_room_scope_status_idx", "memories"),
+    ("memories_bot_scope_status_idx", "memories"),
+    ("memories_supersedes_idx", "memories"),
+    ("memories_expires_idx", "memories"),
+    ("memory_suggestions_owner_status_idx", "memory_suggestions"),
+    ("memory_recall_audit_memory_idx", "memory_recall_audit"),
+    ("memory_recall_audit_owner_idx", "memory_recall_audit"),
+    ("deletion_jobs_owner_status_idx", "deletion_jobs"),
+    ("deletion_jobs_digest_idx", "deletion_jobs"),
+    (
+        "deletion_surface_progress_pending_idx",
+        "deletion_surface_progress",
+    ),
+    (
+        "deletion_dependency_links_source_idx",
+        "deletion_dependency_links",
     ),
 ];
 const V4_TRIGGERS: &[(&str, &str)] = &[
@@ -289,6 +382,117 @@ const V5_TRIGGERS: &[(&str, &str)] = &[
     (
         "runtime_audit_records_no_replace_insert",
         "runtime_audit_records",
+    ),
+];
+const V6_TRIGGERS: &[(&str, &str)] = &[
+    (
+        "privacy_policy_epochs_owner_is_human_insert",
+        "privacy_policy_epochs",
+    ),
+    (
+        "privacy_policy_epochs_monotonic_update",
+        "privacy_policy_epochs",
+    ),
+    ("privacy_policy_epochs_no_delete", "privacy_policy_epochs"),
+    ("service_bindings_validate_insert", "service_bindings"),
+    (
+        "service_bindings_immutable_and_monotonic_update",
+        "service_bindings",
+    ),
+    ("service_bindings_no_replace_insert", "service_bindings"),
+    (
+        "service_binding_bot_grants_owner_and_scopes_insert",
+        "service_binding_bot_grants",
+    ),
+    (
+        "service_binding_bot_grants_owner_and_scopes_update",
+        "service_binding_bot_grants",
+    ),
+    (
+        "service_binding_room_grants_owner_insert",
+        "service_binding_room_grants",
+    ),
+    (
+        "service_binding_room_grants_owner_update",
+        "service_binding_room_grants",
+    ),
+    (
+        "service_binding_activity_append_only_update",
+        "service_binding_activity",
+    ),
+    (
+        "service_binding_activity_no_replace_insert",
+        "service_binding_activity",
+    ),
+    (
+        "disclosure_proposals_human_owner_insert",
+        "disclosure_proposals",
+    ),
+    (
+        "disclosure_proposals_immutable_binding_and_human_decider_update",
+        "disclosure_proposals",
+    ),
+    (
+        "disclosure_proposals_no_replace_insert",
+        "disclosure_proposals",
+    ),
+    (
+        "room_privacy_policies_validate_insert",
+        "room_privacy_policies",
+    ),
+    (
+        "room_privacy_policies_validate_update",
+        "room_privacy_policies",
+    ),
+    ("rooms_default_privacy_policy", "rooms"),
+    (
+        "room_promotion_confirmations_owner_is_human_insert",
+        "room_promotion_confirmations",
+    ),
+    ("memories_enforce_author_and_owner_insert", "memories"),
+    (
+        "memories_enforce_no_bot_upgrade_or_promotion_update",
+        "memories",
+    ),
+    ("memories_no_replace_insert", "memories"),
+    ("memories_fts_insert", "memories"),
+    ("memories_fts_delete", "memories"),
+    ("memories_fts_update", "memories"),
+    (
+        "memory_suggestions_owner_is_human_insert",
+        "memory_suggestions",
+    ),
+    (
+        "memory_suggestions_human_decision_update",
+        "memory_suggestions",
+    ),
+    ("memory_suggestions_no_replace_insert", "memory_suggestions"),
+    (
+        "memory_recall_audit_append_only_update",
+        "memory_recall_audit",
+    ),
+    (
+        "memory_recall_audit_append_only_delete",
+        "memory_recall_audit",
+    ),
+    (
+        "memory_recall_audit_no_replace_insert",
+        "memory_recall_audit",
+    ),
+    ("deletion_jobs_owner_is_human_insert", "deletion_jobs"),
+    (
+        "deletion_jobs_immutable_target_and_monotonic_update",
+        "deletion_jobs",
+    ),
+    ("deletion_jobs_no_delete", "deletion_jobs"),
+    ("deletion_jobs_no_replace_insert", "deletion_jobs"),
+    (
+        "deletion_surface_progress_no_regress_update",
+        "deletion_surface_progress",
+    ),
+    (
+        "deletion_surface_progress_no_delete",
+        "deletion_surface_progress",
     ),
 ];
 const REQUIRED_TRIGGERS: &[(&str, &str)] = &[
@@ -1005,6 +1209,9 @@ fn validate_exact_application_tables(
         if schema_version >= 5 {
             expected.extend_from_slice(V5_TABLES);
         }
+        if schema_version >= 6 {
+            expected.extend_from_slice(V6_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1069,6 +1276,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 6 {
+        for name in V6_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -1087,6 +1299,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "index", name, table).await?;
         }
     }
+    if schema_version >= 6 {
+        for (name, table) in V6_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
@@ -1102,6 +1319,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 5 {
         for (name, table) in V5_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
+    if schema_version >= 6 {
+        for (name, table) in V6_TRIGGERS.iter().copied() {
             require_schema_object(pool, "trigger", name, table).await?;
         }
     }
@@ -1179,6 +1401,27 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 6 {
+        for probe in [
+            "SELECT owner_principal_id, policy_version, revocation_epoch, updated_at FROM privacy_policy_epochs LIMIT 0",
+            "SELECT binding_id, owner_principal_id, provider, account_ref, account_label, granted_scopes_json, read_only, status, vault_ref, vault_status, processing_policy_json, expires_at, revoked_at, revocation_reason, revocation_epoch, policy_version, revision, created_at, updated_at FROM service_bindings LIMIT 0",
+            "SELECT binding_id, bot_id, granted_scopes_json, granted_by_principal_id, policy_version, created_at, updated_at FROM service_binding_bot_grants LIMIT 0",
+            "SELECT binding_id, room_id, granted_by_principal_id, policy_version, created_at FROM service_binding_room_grants LIMIT 0",
+            "SELECT activity_id, binding_id, actor_principal_id, bot_id, room_id, run_id, outcome, summary, policy_version, occurred_at FROM service_binding_activity LIMIT 0",
+            "SELECT disclosure_id, owner_principal_id, requester_bot_id, requester_display_name, initiating_principal_id, source_binding_id, source_run_id, destination_room_id, audience_scope, proposed_summary, content_sha256, non_recallable_notice, processing_destination_json, policy_version, status, revision, expires_at, decider_principal_id, decision, decision_policy_version, non_recallable_acknowledged, decision_note, decided_at, published_contribution_id, invalidation_reason, created_at, updated_at FROM disclosure_proposals LIMIT 0",
+            "SELECT room_id, policy_version, memory_capture_mode, memory_recall_enabled, allow_service_invocations, allowed_service_providers_json, default_disclosure_requires_approval, local_only_processing, paid_ai_disabled_in_v1, temporary_survival_notice, updated_by_principal_id, updated_at FROM room_privacy_policies LIMIT 0",
+            "SELECT promotion_id, room_id, confirmed_by_principal_id, retained_content_ids_json, retained_memory_scope, audience_scope, retention_policy, policy_version, confirmed_at FROM room_promotion_confirmations LIMIT 0",
+            "SELECT memory_rowid, memory_id, owner_principal_id, subject, content, scope, visibility, author_principal_id, origin_evidence_ref, capture_method, confidence, confirmation_status, status, excluded_from_recall, version, revision, policy_version, supersedes_memory_id, superseded_by_memory_id, room_id, bot_id, recall_count, expires_at, created_at, updated_at, updated_by_principal_id FROM memories LIMIT 0",
+            "SELECT subject, content FROM memories_fts LIMIT 0",
+            "SELECT suggestion_id, owner_principal_id, proposing_bot_id, proposing_bot_display_name, room_id, source_run_id, origin_evidence_ref, proposed_subject, proposed_content, proposed_scope, confidence, status, revision, created_memory_id, decided_by_principal_id, expires_at, created_at, updated_at FROM memory_suggestions LIMIT 0",
+            "SELECT recall_id, memory_id, owner_principal_id, memory_version, consuming_bot_id, execution_id, room_id, authorization_outcome, policy_version, recalled_at FROM memory_recall_audit LIMIT 0",
+            "SELECT deletion_id, owner_principal_id, target_kind, target_id_digest, status, immediately_unavailable, conversation_history_unaffected, purge_target_seconds, backup_retention_days, backup_retention_notice, revision, requested_at, updated_at, completed_at FROM deletion_jobs LIMIT 0",
+            "SELECT deletion_id, surface, status, updated_at FROM deletion_surface_progress LIMIT 0",
+            "SELECT source_kind, source_id_digest, derivative_surface, derivative_ref, created_at FROM deletion_dependency_links LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1208,6 +1451,7 @@ async fn canonical_application_schema_objects(
         (3, _) => &CANONICAL_V3,
         (4, _) => &CANONICAL_V4,
         (5, _) => &CANONICAL_V5,
+        (6, _) => &CANONICAL_V6,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {
