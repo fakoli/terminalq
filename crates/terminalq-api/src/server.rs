@@ -5,6 +5,11 @@ use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use crate::live_night_wire::LiveNightWireService;
 use crate::live_portfolio::LivePortfolioService;
+use crate::memory_routes::MemoryRoutesState;
+use crate::privacy_lifecycle_routes::{
+    PrivacyLifecycleRoutesState, compose_memory_lifecycle_router,
+    record_service_revocation_on_revoke,
+};
 use crate::rooms_lifecycle::{RoomPromotionPrivacyHook, RoomsLifecycleState};
 use crate::rooms_membership::RoomsMembershipState;
 use crate::rooms_messages::RoomsMessagesState;
@@ -15,6 +20,7 @@ use crate::runtime_approval_routes::RuntimeApprovalRoutesState;
 use crate::runtime_routes::{
     RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
 };
+use crate::services_disclosure_routes::ServicesDisclosureState;
 use axum::Extension;
 use axum::Router;
 use axum::extract::Path;
@@ -27,18 +33,24 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
 use terminalq_domain::identity::PrincipalId;
+use terminalq_domain::policy::PolicyMode;
+use terminalq_runtime::revocation_bus::RevocationBus;
 use terminalq_runtime::submission::{
     NightWireSubmissionService, ProgressSchedule, SyntheticSubmissionStore,
 };
 use terminalq_store::STORE_SCHEMA_VERSION;
+use terminalq_store::deletion_journal::{PrivacyJournal, default_journal_path_for_store};
+use terminalq_store::disclosures::DisclosureStore;
 use terminalq_store::dispatch::{
     DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
 };
 use terminalq_store::events::EventStore;
 use terminalq_store::membership::MembershipStore;
+use terminalq_store::memory_store::MemoryStore;
 use terminalq_store::messages::MessageStore;
 use terminalq_store::room_lifecycle::RoomLifecycleStore;
 use terminalq_store::search_pins::SearchPinsStore;
+use terminalq_store::service_bindings::ServiceBindingStore;
 use terminalq_store::tx::AtomicMutationStore;
 use terminalq_store::user_room_state::UserRoomStateStore;
 use tokio::net::TcpListener;
@@ -121,6 +133,8 @@ pub struct PreparedServerServices {
     preferences: terminalq_store::preferences::PreferenceStore,
     ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
     runtime_cancellation: RuntimeCancellationRegistry,
+    revocation_bus: Arc<RevocationBus>,
+    privacy_journal: Option<PrivacyJournal>,
 }
 
 impl PreparedServerServices {
@@ -138,6 +152,17 @@ impl PreparedServerServices {
     /// Registry tracking in-flight harness handles and isolated tool workers.
     pub const fn runtime_cancellation_registry(&self) -> &RuntimeCancellationRegistry {
         &self.runtime_cancellation
+    }
+
+    /// Shared revocation bus enforcing `<= 1s` revocation propagation across
+    /// privacy, service and memory routes.
+    pub fn revocation_bus(&self) -> &Arc<RevocationBus> {
+        &self.revocation_bus
+    }
+
+    /// Independent content-free deletion & revocation journal (`privacy-journal.sqlite3`).
+    pub fn privacy_journal(&self) -> Option<&PrivacyJournal> {
+        self.privacy_journal.as_ref()
     }
 
     /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
@@ -163,6 +188,8 @@ impl PreparedServerServices {
             progress_schedule: None,
             runtime_cancellation: self.runtime_cancellation,
             promotion_privacy_hook: None,
+            revocation_bus: self.revocation_bus,
+            privacy_journal: self.privacy_journal,
         }
     }
 }
@@ -178,6 +205,8 @@ pub struct ServerServices {
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
+    revocation_bus: Arc<RevocationBus>,
+    privacy_journal: Option<PrivacyJournal>,
 }
 
 impl std::fmt::Debug for ServerServices {
@@ -194,6 +223,7 @@ impl std::fmt::Debug for ServerServices {
                 "has_promotion_privacy_hook",
                 &self.promotion_privacy_hook.is_some(),
             )
+            .field("has_privacy_journal", &self.privacy_journal.is_some())
             .finish()
     }
 }
@@ -210,6 +240,17 @@ impl ServerServices {
     /// Registry tracking in-flight harness handles and isolated tool workers.
     pub const fn runtime_cancellation_registry(&self) -> &RuntimeCancellationRegistry {
         &self.runtime_cancellation
+    }
+
+    /// Shared revocation bus enforcing `<= 1s` revocation propagation across
+    /// privacy, service and memory routes.
+    pub fn revocation_bus(&self) -> &Arc<RevocationBus> {
+        &self.revocation_bus
+    }
+
+    /// Independent content-free deletion & revocation journal (`privacy-journal.sqlite3`).
+    pub fn privacy_journal(&self) -> Option<&PrivacyJournal> {
+        self.privacy_journal.as_ref()
     }
 
     /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
@@ -233,6 +274,12 @@ impl ServerServices {
     /// enforces atomic privacy confirmation without duplicating the route.
     pub fn with_promotion_privacy_hook(mut self, hook: Arc<dyn RoomPromotionPrivacyHook>) -> Self {
         self.promotion_privacy_hook = Some(hook);
+        self
+    }
+
+    /// Overrides the independent [`PrivacyJournal`] handle for integration tests.
+    pub fn with_privacy_journal(mut self, journal: PrivacyJournal) -> Self {
+        self.privacy_journal = Some(journal);
         self
     }
 }
@@ -333,6 +380,13 @@ pub async fn initialize_services_with_ownership_and_preferences(
                 })?;
         }
     }
+    let journal_path = default_journal_path_for_store(&config.store_path());
+    let privacy_journal =
+        PrivacyJournal::open(&journal_path)
+            .await
+            .map_err(|error| ServerError::Store {
+                message: format!("cannot initialize privacy deletion journal: {error}"),
+            })?;
     let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
     Ok(PreparedServerServices {
         sse,
@@ -341,6 +395,8 @@ pub async fn initialize_services_with_ownership_and_preferences(
         preferences,
         ownership,
         runtime_cancellation: RuntimeCancellationRegistry::new(),
+        revocation_bus: RevocationBus::new(),
+        privacy_journal: Some(privacy_journal),
     })
 }
 
@@ -472,6 +528,8 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         None,
         RuntimeCancellationRegistry::new(),
         None,
+        None,
+        None,
     )
 }
 
@@ -492,6 +550,8 @@ pub fn router_with_auth_and_preferences(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
+        None,
         None,
     )
 }
@@ -517,6 +577,8 @@ pub fn router_with_auth_and_runtime(
         None,
         runtime_cancellation,
         None,
+        None,
+        None,
     )
 }
 
@@ -537,6 +599,8 @@ pub fn router_with_auth_and_sse(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
+        None,
         None,
     )
 }
@@ -563,6 +627,8 @@ pub fn router_with_auth_and_live(
         RuntimeCancellationRegistry::new(),
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -583,6 +649,8 @@ pub fn router_with_auth_and_services(
         progress_schedule,
         runtime_cancellation,
         promotion_privacy_hook,
+        revocation_bus,
+        privacy_journal,
     } = services;
     let submission_dispatcher = dispatcher.handle();
     router_with_optional_services(
@@ -596,6 +664,8 @@ pub fn router_with_auth_and_services(
         progress_schedule,
         runtime_cancellation,
         promotion_privacy_hook,
+        Some(revocation_bus),
+        privacy_journal,
     )
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
@@ -614,6 +684,8 @@ fn router_with_optional_services(
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
+    revocation_bus: Option<Arc<RevocationBus>>,
+    privacy_journal: Option<PrivacyJournal>,
 ) -> Router {
     let event_dispatcher = submission_dispatcher.clone();
     let submission = match config.mode {
@@ -664,6 +736,8 @@ fn router_with_optional_services(
         runtime_cancellation,
         event_dispatcher,
         promotion_privacy_hook,
+        revocation_bus,
+        privacy_journal,
     )
 }
 
@@ -688,7 +762,14 @@ fn router_with_components(
     runtime_cancellation: RuntimeCancellationRegistry,
     event_dispatcher: Option<EventDispatchHandle>,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
+    revocation_bus: Option<Arc<RevocationBus>>,
+    privacy_journal: Option<PrivacyJournal>,
 ) -> Router {
+    let policy_mode = match config.mode {
+        crate::config::Mode::Synthetic => PolicyMode::Synthetic,
+        crate::config::Mode::Live => PolicyMode::Live,
+    };
+    let default_journal_path = default_journal_path_for_store(&config.store_path());
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
@@ -801,9 +882,19 @@ fn router_with_components(
 
     let mut run_cancel_fallback: Option<Router> = None;
     if let Some(pool) = runtime_pool {
+        let revocation_bus = revocation_bus.unwrap_or_else(RevocationBus::new);
+        let services_disclosure_state = ServicesDisclosureState::new(
+            auth.clone(),
+            ServiceBindingStore::new(pool.clone(), policy_mode),
+            DisclosureStore::new(pool.clone(), policy_mode),
+            revocation_bus.clone(),
+        );
+        let effective_promotion_hook = promotion_privacy_hook
+            .or_else(|| Some(services_disclosure_state.promotion_privacy_hook()));
+
         let mut lifecycle_state =
             RoomsLifecycleState::new(auth.clone(), RoomLifecycleStore::new(pool.clone()));
-        if let Some(hook) = promotion_privacy_hook {
+        if let Some(hook) = effective_promotion_hook {
             lifecycle_state = lifecycle_state.with_promotion_privacy_hook(hook);
         }
         let membership_state =
@@ -813,11 +904,23 @@ fn router_with_components(
             RoomsSearchPinsState::new(auth.clone(), SearchPinsStore::new(pool.clone()));
         let rooms_state =
             RoomsStateRouterState::new(auth.clone(), UserRoomStateStore::new(pool.clone()));
-        let mut turns_state = RoomsTurnsState::new(auth.clone(), pool)
+        let mut turns_state = RoomsTurnsState::new(auth.clone(), pool.clone())
             .with_runtime_cancellation_hook(runtime_cancel_hook.clone());
         if let Some(dispatcher) = event_dispatcher.as_ref() {
             turns_state = turns_state.with_dispatcher(dispatcher.clone());
         }
+
+        let memory_store = MemoryStore::new(pool, policy_mode);
+        let memory_state = MemoryRoutesState::new(auth.clone(), memory_store.clone())
+            .with_sse(services_disclosure_state.sse().clone());
+        let mut privacy_lifecycle_state =
+            PrivacyLifecycleRoutesState::from_memory_store(auth.clone(), memory_store)
+                .with_revocation_bus(revocation_bus)
+                .with_sse(services_disclosure_state.sse().clone());
+        privacy_lifecycle_state = match privacy_journal {
+            Some(journal) => privacy_lifecycle_state.with_privacy_journal(journal),
+            None => privacy_lifecycle_state.with_privacy_journal_path(default_journal_path),
+        };
 
         let mut room_routers = Router::new()
             .merge(crate::rooms_lifecycle::router_with_state(lifecycle_state))
@@ -830,16 +933,40 @@ fn router_with_components(
             .merge(crate::rooms_turns::router_without_run_cancel(
                 turns_state.clone(),
             ));
+
+        // Mount all PRD-4 privacy sub-routers (services/disclosures REST without
+        // duplicating `/api/v1/rooms/{room_id}/events`, scoped memories, exports,
+        // and tracked deletions) behind `policy_guard` with zero route collisions.
+        let mut privacy_routers = Router::new()
+            .merge(
+                crate::services_disclosure_routes::router(services_disclosure_state).layer(
+                    middleware::from_fn_with_state(
+                        privacy_lifecycle_state.clone(),
+                        record_service_revocation_on_revoke,
+                    ),
+                ),
+            )
+            .merge(compose_memory_lifecycle_router(
+                memory_state,
+                privacy_lifecycle_state,
+            ))
+            .layer(middleware::from_fn(
+                crate::policy_guard::enforce_request_safety,
+            ));
+
         let mut cancel_router = crate::rooms_turns::run_cancel_router(turns_state);
         if let Some(dispatcher) = event_dispatcher {
             room_routers = room_routers
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher.clone()));
+            privacy_routers = privacy_routers
                 .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
                 .layer(Extension(dispatcher.clone()));
             cancel_router = cancel_router
                 .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
                 .layer(Extension(dispatcher));
         }
-        app = app.merge(room_routers);
+        app = app.merge(room_routers).merge(privacy_routers);
         run_cancel_fallback = Some(cancel_router);
     }
 
@@ -859,7 +986,9 @@ fn router_with_components(
         app = app.fallback_service(cancel_router);
     }
     app.layer(Extension(runtime_cancel_hook))
-        .layer(middleware::from_fn(crate::routes::enforce_local_request))
+        .layer(middleware::from_fn(
+            crate::policy_guard::enforce_request_safety,
+        ))
 }
 
 async fn wake_event_dispatcher_on_mutation(

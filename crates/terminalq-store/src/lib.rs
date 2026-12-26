@@ -8,6 +8,7 @@
 
 pub mod approvals;
 pub mod bot_runs;
+pub mod deletion_journal;
 pub mod disclosures;
 pub mod dispatch;
 pub mod events;
