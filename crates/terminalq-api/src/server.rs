@@ -5,6 +5,10 @@ use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
 use crate::live_night_wire::LiveNightWireService;
 use crate::live_portfolio::LivePortfolioService;
+use crate::runtime_approval_routes::RuntimeApprovalRoutesState;
+use crate::runtime_routes::{
+    RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
+};
 use axum::Extension;
 use axum::Router;
 use axum::extract::Path;
@@ -105,6 +109,7 @@ pub struct PreparedServerServices {
     mutations: AtomicMutationStore,
     preferences: terminalq_store::preferences::PreferenceStore,
     ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
+    runtime_cancellation: RuntimeCancellationRegistry,
 }
 
 impl PreparedServerServices {
@@ -117,6 +122,17 @@ impl PreparedServerServices {
     /// until dispatch is started after a successful listener bind.
     pub const fn mutations(&self) -> &AtomicMutationStore {
         &self.mutations
+    }
+
+    /// Registry tracking in-flight harness handles and isolated tool workers.
+    pub const fn runtime_cancellation_registry(&self) -> &RuntimeCancellationRegistry {
+        &self.runtime_cancellation
+    }
+
+    /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
+    /// `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` route.
+    pub fn runtime_cancellation_hook(&self) -> RuntimeCancellationHook {
+        RuntimeCancellationHook::new(Some(self.pool.clone()), self.runtime_cancellation.clone())
     }
 
     /// Starts the sole durable dispatcher after the listener is bound.
@@ -134,6 +150,7 @@ impl PreparedServerServices {
             dispatcher,
             ownership: self.ownership,
             progress_schedule: None,
+            runtime_cancellation: self.runtime_cancellation,
         }
     }
 }
@@ -147,6 +164,7 @@ pub struct ServerServices {
     dispatcher: Arc<EventDispatcher>,
     ownership: Arc<terminalq_store::startup::LocalStoreOwnership>,
     progress_schedule: Option<ProgressSchedule>,
+    runtime_cancellation: RuntimeCancellationRegistry,
 }
 
 impl ServerServices {
@@ -156,6 +174,20 @@ impl ServerServices {
 
     pub const fn mutations(&self) -> &AtomicMutationStore {
         &self.mutations
+    }
+
+    /// Registry tracking in-flight harness handles and isolated tool workers.
+    pub const fn runtime_cancellation_registry(&self) -> &RuntimeCancellationRegistry {
+        &self.runtime_cancellation
+    }
+
+    /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
+    /// `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` route.
+    pub fn runtime_cancellation_hook(&self) -> RuntimeCancellationHook {
+        RuntimeCancellationHook::new(
+            Some(self.preferences.pool().clone()),
+            self.runtime_cancellation.clone(),
+        )
     }
 
     /// Overrides the staged submission observation schedule for deterministic
@@ -269,6 +301,7 @@ pub async fn initialize_services_with_ownership_and_preferences(
         mutations,
         preferences,
         ownership,
+        runtime_cancellation: RuntimeCancellationRegistry::new(),
     })
 }
 
@@ -389,7 +422,17 @@ pub fn router(config: AppConfig, live: LiveDependencies) -> Router {
 
 /// Builds the local router with launcher-provided one-time authentication.
 pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthState) -> Router {
-    router_with_optional_services(config, live, auth, None, None, None, None, None)
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        None,
+        None,
+        None,
+        None,
+        None,
+        RuntimeCancellationRegistry::new(),
+    )
 }
 
 /// Builds the local router with durable preference and authorized reopen state.
@@ -408,6 +451,30 @@ pub fn router_with_auth_and_preferences(
         None,
         None,
         None,
+        RuntimeCancellationRegistry::new(),
+    )
+}
+
+/// Builds the local router with durable store state and an explicit
+/// [`RuntimeCancellationRegistry`] so callers can inspect and invoke the
+/// mounted runtime cancellation hook alongside all `/api/v1` runtime routes.
+pub fn router_with_auth_and_runtime(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    preferences: terminalq_store::preferences::PreferenceStore,
+    runtime_cancellation: RuntimeCancellationRegistry,
+) -> Router {
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        Some(preferences),
+        None,
+        None,
+        None,
+        None,
+        runtime_cancellation,
     )
 }
 
@@ -418,7 +485,17 @@ pub fn router_with_auth_and_sse(
     auth: AuthState,
     sse: crate::sse::SseService,
 ) -> Router {
-    router_with_optional_services(config, live, auth, None, Some(sse), None, None, None)
+    router_with_optional_services(
+        config,
+        live,
+        auth,
+        None,
+        Some(sse),
+        None,
+        None,
+        None,
+        RuntimeCancellationRegistry::new(),
+    )
 }
 
 /// Builds the live-mode router with explicit [`LivePortfolioService`] and
@@ -440,6 +517,7 @@ pub fn router_with_auth_and_live(
         None,
         live_portfolio,
         live_night_wire,
+        RuntimeCancellationRegistry::new(),
     )
 }
 
@@ -458,6 +536,7 @@ pub fn router_with_auth_and_services(
         dispatcher,
         ownership,
         progress_schedule,
+        runtime_cancellation,
     } = services;
     let submission_dispatcher = dispatcher.handle();
     router_with_optional_services(
@@ -469,6 +548,7 @@ pub fn router_with_auth_and_services(
         Some(mutations.clone()),
         Some(submission_dispatcher),
         progress_schedule,
+        runtime_cancellation,
     )
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
@@ -485,6 +565,7 @@ fn router_with_optional_services(
     submission_store: Option<AtomicMutationStore>,
     submission_dispatcher: Option<EventDispatchHandle>,
     progress_schedule: Option<ProgressSchedule>,
+    runtime_cancellation: RuntimeCancellationRegistry,
 ) -> Router {
     let submission = match config.mode {
         crate::config::Mode::Synthetic => {
@@ -531,6 +612,7 @@ fn router_with_optional_services(
         sse,
         live_portfolio,
         live_night_wire,
+        runtime_cancellation,
     )
 }
 
@@ -552,6 +634,7 @@ fn router_with_components(
     sse: Option<crate::sse::SseService>,
     live_portfolio: LivePortfolioService,
     live_night_wire: Option<LiveNightWireService>,
+    runtime_cancellation: RuntimeCancellationRegistry,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
@@ -629,6 +712,7 @@ fn router_with_components(
 
     let live_room_routes_active = live_night_wire.is_some();
     let submission_snapshot = submission.is_some() || live_room_routes_active;
+    let runtime_pool = preferences.as_ref().map(|prefs| prefs.pool().clone());
     let submission_preferences = preferences.clone();
     let protected_routes = if submission_snapshot {
         crate::routes::router_without_snapshot(auth.clone(), preferences)
@@ -638,6 +722,13 @@ fn router_with_components(
             None => crate::routes::router(auth.clone()),
         }
     };
+    let runtime_state = RuntimeRoutesState::with_cancellation(
+        auth.clone(),
+        runtime_pool.clone(),
+        runtime_cancellation,
+    );
+    let runtime_cancel_hook = runtime_state.cancellation_hook();
+    let runtime_approval_state = RuntimeApprovalRoutesState::new(auth.clone(), runtime_pool);
 
     let mut app = Router::new()
         .route("/", get(index))
@@ -648,7 +739,11 @@ fn router_with_components(
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
         .merge(protected_routes)
-        .merge(crate::live_portfolio::router(auth.clone(), live_portfolio));
+        .merge(crate::live_portfolio::router(auth.clone(), live_portfolio))
+        .merge(crate::runtime_routes::router(runtime_state))
+        .merge(crate::runtime_approval_routes::router(
+            runtime_approval_state,
+        ));
 
     if let Some(live_nw) = live_night_wire {
         app = app.merge(crate::live_night_wire::router(auth, live_nw));
@@ -662,7 +757,8 @@ fn router_with_components(
             app = app.merge(crate::sse::router(auth, sse));
         }
     }
-    app.layer(middleware::from_fn(crate::routes::enforce_local_request))
+    app.layer(Extension(runtime_cancel_hook))
+        .layer(middleware::from_fn(crate::routes::enforce_local_request))
 }
 
 /// Binds the local loopback address on an explicit port.
