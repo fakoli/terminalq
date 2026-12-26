@@ -9,7 +9,8 @@
 //!   price discrepancy exceeding configured tolerance (or currency mismatch)
 //!   emits `status: "flag"` rows guaranteed within the first 3 rows
 //!   (`0..TOP_LEDGER_VISIBLE_ROWS`).
-//! - `conflict_count` strictly equals the exact count of `status: "flag"` rows.
+//! - `conflict_count` reports the exact pre-rollup count of flagged conflicts
+//!   while visible `status: "flag"` rows remain bounded within `0..TOP_LEDGER_VISIBLE_ROWS`.
 //! - Stale observations (including consensus estimates older than 30 days),
 //!   single-source quotes/estimates, and unavailable provider responses emit
 //!   `status: "warn"`.
@@ -27,8 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use terminalq_finance::{
     CapEvaluation, FinanceError, LedgerEntry, ProvenanceLedger, ProvenanceLedgerEntry,
-    ProvenanceStatus, TOP_LEDGER_VISIBLE_ROWS, build_provenance_ledger,
-    secondary_cap_breach_entries,
+    ProvenanceStatus, build_provenance_ledger, secondary_cap_breach_entries,
 };
 use thiserror::Error;
 
@@ -426,20 +426,19 @@ pub fn aggregate_conflict_ledger(
         }
     }
 
-    // Guarantee every `status: "flag"` row fits within the top 3 rows
-    // (`0..TOP_LEDGER_VISIBLE_ROWS`) while preserving 100% of `evidence_ids`.
-    let compacted_flags = compact_flagged_rows(flagged_rows, &mut used_entry_ids, &now_rfc3339);
-
+    // Pass all uncompacted `flagged_rows` directly to `build_provenance_ledger`
+    // so it records the exact pre-rollup `conflict_count` while compacting
+    // >3 flagged entries into the 3rd top-rail slot and preserving 100% of
+    // `evidence_ids`.
     let mut combined_entries =
-        Vec::with_capacity(compacted_flags.len() + warn_rows.len() + ok_rows.len());
-    combined_entries.extend(compacted_flags);
+        Vec::with_capacity(flagged_rows.len() + warn_rows.len() + ok_rows.len());
+    combined_entries.extend(flagged_rows);
     combined_entries.extend(warn_rows);
     combined_entries.extend(ok_rows);
 
     let raw_sources = batch
         .total_envelopes()
-        .saturating_add(batch.extra_entries.len())
-        .max(combined_entries.len());
+        .saturating_add(batch.extra_entries.len());
     let source_count =
         u32::try_from(raw_sources).map_err(|_| ConflictLedgerError::LedgerBuild {
             message: "source count overflow".to_string(),
@@ -1347,53 +1346,6 @@ fn process_ohlcv_series(
             evidence_ids: vec![env.evidence_id.clone()],
         });
     }
-}
-
-/// Ensures every `status: "flag"` row fits within `0..TOP_LEDGER_VISIBLE_ROWS`
-/// (3 rows). When more than 3 conflicts occur concurrently, the first 2 rows
-/// remain individual conflicts and the remaining conflicts roll up into row 3
-/// while preserving 100% of `evidence_ids`.
-fn compact_flagged_rows(
-    mut flagged: Vec<ProvenanceLedgerEntry>,
-    used_entry_ids: &mut BTreeSet<String>,
-    now_rfc3339: &str,
-) -> Vec<ProvenanceLedgerEntry> {
-    if flagged.len() <= TOP_LEDGER_VISIBLE_ROWS {
-        return flagged;
-    }
-
-    let overflow = flagged.split_off(TOP_LEDGER_VISIBLE_ROWS - 1);
-    let overflow_count = overflow.len();
-    let mut merged_evidence_ids = BTreeSet::new();
-    let mut summary_parts = Vec::with_capacity(overflow_count);
-
-    for row in overflow {
-        for ev_id in row.evidence_ids {
-            merged_evidence_ids.insert(ev_id);
-        }
-        summary_parts.push(row.text);
-    }
-
-    let entry_id = make_unique_entry_id("prov_conflict_overflow", used_entry_ids);
-    let preview = summary_parts
-        .into_iter()
-        .take(2)
-        .collect::<Vec<_>>()
-        .join("; ");
-    let rollup_text = format!("+{overflow_count} conflicts: {preview}")
-        .chars()
-        .take(220)
-        .collect();
-
-    flagged.push(ProvenanceLedgerEntry {
-        entry_id,
-        tag: "CONFLICT".to_string(),
-        text: rollup_text,
-        status: ProvenanceStatus::Flag,
-        recorded_at: Some(now_rfc3339.to_string()),
-        evidence_ids: merged_evidence_ids.into_iter().collect(),
-    });
-    flagged
 }
 
 fn format_exceeded_window(age_secs: u64, threshold_secs: u64) -> String {

@@ -18,6 +18,7 @@ pub mod portfolio_ingest;
 pub mod portfolio_store;
 pub mod prompts;
 pub mod provider_health;
+pub mod revocation;
 pub mod watchlist_ingest;
 
 /// Short identifier of the live crate used in diagnostics and workspace checks.
@@ -106,6 +107,10 @@ pub use provider_health::{
     MAX_DIAGNOSTIC_SUMMARY_LEN, ProviderHealthError, ProviderHealthInput, ProviderHealthSummary,
     ProviderObservationSignal, build_live_providers_status, evaluate_live_providers,
     evaluate_provider_health,
+};
+pub use revocation::{
+    PersistedPolicyVersionFloor, PersistedRevocationSnapshot, PersistedRevokedBinding,
+    PersistedRevokedPrincipal, RevocationStoreError, SqliteRevocationStore,
 };
 pub use watchlist_ingest::{
     ValidatedWatchlist, WatchlistEntry, WatchlistPriority, ingest_watchlist_file,

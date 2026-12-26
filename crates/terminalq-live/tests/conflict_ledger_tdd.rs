@@ -205,6 +205,7 @@ fn fred_envelope(
                 realtime_start: None,
                 realtime_end: None,
             }],
+            omitted_missing_observations: 0,
         }),
     }
 }
@@ -471,8 +472,14 @@ fn conflict_ledger_compacts_more_than_three_conflicts_into_top_3_without_losing_
 
     assert!(report.ledger.invariants_hold());
     assert_eq!(report.conflicts.len(), 5);
+    assert_eq!(report.ledger.conflict_count, 5);
     assert_eq!(
-        report.ledger.conflict_count as usize,
+        report
+            .ledger
+            .provenance_entries
+            .iter()
+            .filter(|row| row.status == ProvenanceStatus::Flag)
+            .count(),
         TOP_LEDGER_VISIBLE_ROWS
     );
 

@@ -1306,6 +1306,7 @@ pub fn build_smoke_observation_batch(
                 realtime_start: None,
                 realtime_end: None,
             }],
+            omitted_missing_observations: 0,
         }),
     });
 

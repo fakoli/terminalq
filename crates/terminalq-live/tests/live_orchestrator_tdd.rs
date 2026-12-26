@@ -211,6 +211,7 @@ fn sample_observations(now: DateTime<Utc>) -> LiveObservationBatch {
                 realtime_start: None,
                 realtime_end: None,
             }],
+            omitted_missing_observations: 0,
         }),
     });
     batch.sec_filings.push(EvidenceEnvelope {
@@ -2060,6 +2061,7 @@ async fn review_regressions_non_owner_room_removal_stale_rebrief_scalar_and_diss
                 realtime_start: None,
                 realtime_end: None,
             }],
+            omitted_missing_observations: 0,
         }),
     });
     let ledger = terminalq_live::conflict_ledger::aggregate_conflict_ledger(

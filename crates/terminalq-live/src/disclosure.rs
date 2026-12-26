@@ -1176,6 +1176,42 @@ impl DisclosureBarrier {
         Ok(())
     }
 
+    async fn check_durable_live_cache_bus(
+        &self,
+        ctx: &LiveAccessContext,
+        stage: ReauthorizationStage,
+    ) -> Result<(), ReauthorizationDenied> {
+        let Some(cache_bus) = &self.live_cache_bus else {
+            return Ok(());
+        };
+        let probe_key = AdapterCacheKey::new(
+            &ctx.owner_principal_id,
+            ctx.service_binding_id.clone(),
+            ctx.policy_version,
+            "live_night_wire",
+            "revocation_probe",
+        )
+        .map_err(|_| ReauthorizationDenied {
+            operation_id: ctx.operation_id.clone(),
+            stage,
+            reason: RuntimeRevocationReason::InvalidIdentifier {
+                field: "service_binding_id".to_string(),
+            },
+            current_epoch: self.runtime_bus.epoch(),
+            checked_at: ctx.now,
+        })?;
+        if let Err(live_reason) = cache_bus.verify_key_durable(&probe_key, ctx.now).await {
+            return Err(ReauthorizationDenied {
+                operation_id: ctx.operation_id.clone(),
+                stage,
+                reason: map_live_cache_revocation(live_reason),
+                current_epoch: self.runtime_bus.epoch(),
+                checked_at: ctx.now,
+            });
+        }
+        Ok(())
+    }
+
     fn check_stage(
         &self,
         ctx: &LiveAccessContext,
@@ -1281,7 +1317,17 @@ impl DisclosureBarrier {
         let disclosure_binding =
             trimmed_disclosure_id.map(|id| (id, content_sha256.as_str(), target_audience));
 
-        // Step 1: Immediate PreDelivery revocation & room membership check.
+        // Step 1: Immediate PreDelivery revocation & room membership check
+        // (including fail-closed durable SQLite revocation lookup when attached).
+        if let Err(denied) = self
+            .check_durable_live_cache_bus(ctx, ReauthorizationStage::PreDelivery)
+            .await
+        {
+            return DisclosureGateOutcome::BlockedByRevocation {
+                stage: denied.stage,
+                reason: denied.reason,
+            };
+        }
         if let Err(denied) =
             self.check_stage(ctx, ReauthorizationStage::PreDelivery, disclosure_binding)
         {
@@ -1373,6 +1419,15 @@ impl DisclosureBarrier {
 
         // Step 5: Final PrePersistence revocation & room-audience check BEFORE
         // durably consuming the single-use approval.
+        if let Err(denied) = self
+            .check_durable_live_cache_bus(ctx, ReauthorizationStage::PrePersistence)
+            .await
+        {
+            return DisclosureGateOutcome::BlockedByRevocation {
+                stage: denied.stage,
+                reason: denied.reason,
+            };
+        }
         if let Err(denied) = self.check_stage(
             ctx,
             ReauthorizationStage::PrePersistence,
@@ -1474,6 +1529,12 @@ fn map_live_cache_revocation(reason: LiveCacheRevocationReason) -> RuntimeRevoca
             min_active_policy_version,
             epoch,
         },
+        LiveCacheRevocationReason::RevocationStoreUnavailable { .. } => {
+            RuntimeRevocationReason::StaleAuthorizationEpoch {
+                observed_epoch: 0,
+                revoked_at_epoch: u64::MAX,
+            }
+        }
     }
 }
 
